@@ -35,12 +35,14 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
 
 public enum SidebarDestination: Hashable, Identifiable, Sendable {
     case primary(PrimaryDestination)
+    case notebook
     case archive
     case subscriptions
 
     public var id: String {
         switch self {
         case .primary(let dest): return "primary_\(dest.rawValue)"
+        case .notebook: return "notebook"
         case .archive: return "archive"
         case .subscriptions: return "subscriptions"
         }
@@ -49,6 +51,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .primary(let dest): return dest.title
+        case .notebook: return "Notebook"
         case .archive: return "Archive"
         case .subscriptions: return "Subscriptions"
         }
@@ -57,6 +60,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
     public var systemImage: String {
         switch self {
         case .primary(let dest): return dest.systemImage
+        case .notebook: return "highlighter"
         case .archive: return "archivebox"
         case .subscriptions: return "dot.radiowaves.up.forward"
         }
@@ -417,6 +421,23 @@ public final class ReaderPodAppStore {
     public var subscriptions: [FeedSubscriptionItem]
     public var undoSnapshot: LibraryUndoSnapshot?
     public var bannerMessage: String?
+
+    // MARK: - 002–007 Feature State
+    public var discoverCatalog: [DiscoverSectionModel] = ReaderPodAppStore.sampleDiscoverSections
+    public var personalizationEnabled: Bool = true
+    public var dismissedDiscoverTargets: [NotInterestedTarget] = []
+    public var lastDismissedTarget: NotInterestedTarget? = nil
+
+    public var appearance = ReaderAppearanceSettings()
+    public var languagePreferences = LanguageAudioPreferences()
+    public var annotations: [ReaderAnnotation] = ReaderPodAppStore.sampleAnnotations
+    public var audioPlayer = AudioPlayerController()
+    public var coReaderThreads: [String: [CoReaderMessage]] = [:]
+    public var isOfflineMode: Bool = false
+    public var pendingJumpLocatorID: String? = nil
+
+    public var newsletterForwardingAddress: String = "reader-a7f2@mail.readerpod.app"
+    public var lastExportStatusMessage: String? = nil
 
     private let database: ReaderPodDatabase?
     private let libraryStore: LibraryStore?

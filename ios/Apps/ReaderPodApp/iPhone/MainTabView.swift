@@ -17,7 +17,7 @@ public struct MainTabView: View {
                 value: PrimaryDestination.discover
             ) {
                 NavigationStack {
-                    DiscoverPlaceholderView(store: store)
+                    DiscoverView(store: store)
                 }
             }
 
