@@ -1,3 +1,4 @@
+import ReaderPodShaders
 import SwiftUI
 
 /// Single-screen dark charcoal editorial onboarding:
@@ -69,12 +70,36 @@ public struct OnboardingView: View {
 
     private var welcomeScreen: some View {
         ZStack(alignment: .bottom) {
+            Color(red: 0.055, green: 0.055, blue: 0.059)
+                .ignoresSafeArea()
+
+            // Native 120Hz Metal Paper Shaders Dithering (`sphere` + 4x4 Bayer)
             VStack(spacing: 0) {
-                Color(red: 0.086, green: 0.086, blue: 0.090)
-                Color(red: 0.055, green: 0.055, blue: 0.059)
-                    .frame(height: 330)
+                PaperDitheringView(
+                    colorBack: Color(red: 0.055, green: 0.055, blue: 0.059),
+                    colorFront: Color(red: 0.0, green: 0.66, blue: 1.0).opacity(0.32),
+                    shape: .sphere,
+                    type: .bayer4x4,
+                    pixelSize: 2.2,
+                    scale: 0.78,
+                    speed: 0.85
+                )
+                .frame(height: 460)
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: .white.opacity(0.85), location: 0.68),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                Spacer(minLength: 0)
             }
             .ignoresSafeArea()
+            .accessibilityHidden(true)
 
             VStack(spacing: 0) {
                 queueAnyFormatHero
@@ -116,46 +141,125 @@ public struct OnboardingView: View {
         }
     }
 
-    // MARK: - Queue Any Format 8-Icon Ring (Real Brand Icons)
+    // MARK: - Queue Any Format Enrichment Orbit (Native SwiftUI Port of affectUI EnrichmentOrbit)
 
     private var queueAnyFormatHero: some View {
-        let iconAssets: [String] = [
-            "BrandMedium",
-            "BrandSubstack",
-            "BrandX",
-            "BrandPDF",
-            "BrandYouTube",
-            "BrandNYT",
-            "BrandPodcasts",
-            "BrandWikipedia"
-        ]
-
-        return ZStack {
-            Circle()
-                .stroke(Color.white.opacity(0.06), lineWidth: 1)
-                .frame(width: 224, height: 224)
-
-            ForEach(Array(iconAssets.enumerated()), id: \.offset) { index, assetName in
-                let angle = (Double(index) / Double(iconAssets.count)) * 2.0 * .pi - .pi / 2.0
-                let radius: CGFloat = 112
-                let x = cos(angle) * radius
-                let y = sin(angle) * radius
-
-                Image(assetName)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 56, height: 56)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                    )
-                    .shadow(color: Color.black.opacity(0.35), radius: 8, x: 0, y: 4)
-                    .offset(x: x, y: y)
-            }
-        }
+        EnrichmentOrbitHeroView(
+            centerAsset: "BrandAppIcon",
+            orbitAssets: [
+                "BrandMedium",
+                "BrandSubstack",
+                "BrandX",
+                "BrandPDF",
+                "BrandYouTube",
+                "BrandNYT",
+                "BrandPodcasts",
+                "BrandWikipedia"
+            ],
+            reduceMotion: reduceMotion
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Native SwiftUI Port of affectUI Enrichment Orbit
+
+private struct EnrichmentOrbitHeroView: View {
+    let centerAsset: String
+    let orbitAssets: [String]
+    let reduceMotion: Bool
+
+    private let innerRadius: CGFloat = 86
+    private let outerRadius: CGFloat = 136
+    private let cometPeriod: Double = 7.0
+    private let orbitPeriod: Double = 22.0
+
+    private var cometGradient: AngularGradient {
+        AngularGradient(
+            gradient: Gradient(stops: [
+                .init(color: Color(red: 1.0, green: 0.42, blue: 0.36).opacity(0.0), location: 0.0),
+                .init(color: Color(red: 1.0, green: 0.72, blue: 0.62).opacity(0.95), location: 0.05),
+                .init(color: Color(red: 0.78, green: 0.66, blue: 0.90).opacity(0.95), location: 0.11),
+                .init(color: Color(red: 0.66, green: 0.71, blue: 1.0).opacity(0.95), location: 0.16),
+                .init(color: Color(red: 0.66, green: 0.71, blue: 1.0).opacity(0.0), location: 0.21),
+                .init(color: .clear, location: 1.0)
+            ]),
+            center: .center
+        )
+    }
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { timeline in
+            let elapsed = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
+            let outerCometDeg = (elapsed.truncatingRemainder(dividingBy: cometPeriod) / cometPeriod) * 360.0
+            let innerCometDeg = -outerCometDeg
+            let orbitPhase = (elapsed.truncatingRemainder(dividingBy: orbitPeriod) / orbitPeriod) * 2.0 * .pi
+
+            ZStack {
+                // Two concentric rings
+                Circle()
+                    .stroke(Color.white.opacity(0.08), lineWidth: 1.2)
+                    .frame(width: innerRadius * 2, height: innerRadius * 2)
+
+                Circle()
+                    .stroke(Color.white.opacity(0.15), lineWidth: 1.2)
+                    .frame(width: outerRadius * 2, height: outerRadius * 2)
+
+                // Outer ring comet (clockwise, 7s period)
+                Circle()
+                    .trim(from: 0.0, to: 0.21)
+                    .stroke(
+                        cometGradient,
+                        style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
+                    )
+                    .frame(width: outerRadius * 2, height: outerRadius * 2)
+                    .rotationEffect(.degrees(outerCometDeg - 90))
+
+                // Inner ring comet (counter-clockwise, 7s period)
+                Circle()
+                    .trim(from: 0.0, to: 0.21)
+                    .stroke(
+                        cometGradient,
+                        style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                    )
+                    .frame(width: innerRadius * 2, height: innerRadius * 2)
+                    .rotationEffect(.degrees(innerCometDeg - 90))
+
+                // Central circular ReaderPod App Icon
+                Image(centerAsset)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 88, height: 88)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.2)
+                    )
+                    .shadow(color: Color.black.opacity(0.55), radius: 16, x: 0, y: 6)
+
+                // Orbiting real brand icons staying upright on the outer ring (22s period)
+                ForEach(Array(orbitAssets.enumerated()), id: \.offset) { index, assetName in
+                    let baseAngle = (Double(index) / Double(max(orbitAssets.count, 1))) * 2.0 * .pi - .pi / 2.0
+                    let angle = baseAngle + orbitPhase
+                    let x = cos(angle) * outerRadius
+                    let y = sin(angle) * outerRadius
+
+                    Image(assetName)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 56, height: 56)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.45), radius: 10, x: 0, y: 4)
+                        .offset(x: x, y: y)
+                }
+            }
+            .frame(width: (outerRadius + 34) * 2, height: (outerRadius + 34) * 2)
+        }
     }
 }
 
@@ -262,7 +366,7 @@ struct OnboardingDirectAuthButtons: View {
                         Image("BrandGoogle")
                             .resizable()
                             .scaledToFit()
-                            .frame(width: 18, height: 18)
+                            .frame(width: 20, height: 20)
                         Text("Continue with Google")
                             .font(.system(size: 16, weight: .medium))
                     }

@@ -2,13 +2,35 @@
 #include <SwiftUI/SwiftUI_Metal.h>
 using namespace metal;
 
-// 4x4 Bayer ordered dithering matrix (normalized 0..1)
-constant float BAYER_4X4[16] = {
-     0.0/16.0,  8.0/16.0,  2.0/16.0, 10.0/16.0,
-    12.0/16.0,  4.0/16.0, 14.0/16.0,  6.0/16.0,
-     3.0/16.0, 11.0/16.0,  1.0/16.0,  9.0/16.0,
-    15.0/16.0,  7.0/16.0, 13.0/16.0,  5.0/16.0
+// Exact Bayer ordered dithering matrices from @paper-design/shaders (dithering.ts)
+constant int BAYER_2X2[4] = { 0, 2, 3, 1 };
+
+constant int BAYER_4X4[16] = {
+     0,  8,  2, 10,
+    12,  4, 14,  6,
+     3, 11,  1,  9,
+    15,  7, 13,  5
 };
+
+constant int BAYER_8X8[64] = {
+     0, 32,  8, 40,  2, 34, 10, 42,
+    48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44,  4, 36, 14, 46,  6, 38,
+    60, 28, 52, 20, 62, 30, 54, 22,
+     3, 35, 11, 43,  1, 33,  9, 41,
+    51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47,  7, 39, 13, 45,  5, 37,
+    63, 31, 55, 23, 61, 29, 53, 21
+};
+
+constant float PI_F = 3.14159265359;
+constant float TWO_PI_F = 6.28318530718;
+
+static float hash11(float p) {
+    p = fract(p * 0.3183099) + 0.1;
+    p *= p + 19.19;
+    return fract(p * (p + p));
+}
 
 static float hash21(float2 p) {
     p = fract(p * float2(123.34, 456.21));
@@ -16,30 +38,172 @@ static float hash21(float2 p) {
     return fract(p.x * p.y);
 }
 
-static float valueNoise(float2 p) {
-    float2 i = floor(p);
-    float2 f = fract(p);
-    float2 u = f * f * (3.0 - 2.0 * f);
-    float a = hash21(i);
-    float b = hash21(i + float2(1.0, 0.0));
-    float c = hash21(i + float2(0.0, 1.0));
-    float d = hash21(i + float2(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+static float3 mod289(float3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+static float2 mod289(float2 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+static float3 permute(float3 x) { return mod289(((x * 34.0) + 1.0) * x); }
+
+// 2D Simplex Noise matching @paper-design/shaders
+static float snoise(float2 v) {
+    const float4 C = float4(0.211324865405187, 0.366025403784439, -0.577350269189626, 0.024390243902439);
+    float2 i = floor(v + dot(v, C.yy));
+    float2 x0 = v - i + dot(i, C.xx);
+    float2 i1 = (x0.x > x0.y) ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    float4 x12 = x0.xyxy + C.xxzz;
+    x12.xy -= i1;
+    i = mod289(i);
+    float3 p = permute(permute(i.y + float3(0.0, i1.y, 1.0)) + i.x + float3(0.0, i1.x, 1.0));
+    float3 m = max(0.5 - float3(dot(x0, x0), dot(x12.xy, x12.xy), dot(x12.zw, x12.zw)), 0.0);
+    m = m * m;
+    m = m * m;
+    float3 x = 2.0 * fract(p * C.www) - 1.0;
+    float3 h = abs(x) - 0.5;
+    float3 ox = floor(x + 0.5);
+    float3 a0 = x - ox;
+    m *= 1.79284291400159 - 0.85373472095314 * (a0 * a0 + h * h);
+    float3 g;
+    g.x = a0.x * x0.x + h.x * x0.y;
+    g.yz = a0.yz * x12.xz + h.yz * x12.yw;
+    return 130.0 * dot(m, g);
 }
 
-static float fbm(float2 p) {
-    float v = 0.0;
-    float amp = 0.5;
-    for (int i = 0; i < 4; i++) {
-        v += amp * valueNoise(p);
-        p *= 2.02;
-        amp *= 0.5;
+static float getSimplexNoise(float2 uv, float t) {
+    float noise = 0.5 * snoise(uv - float2(0.0, 0.3 * t));
+    noise += 0.5 * snoise(2.0 * uv + float2(0.0, 0.32 * t));
+    return noise;
+}
+
+static float getBayerValue(float2 uv, int size) {
+    int2 pos = int2(fract(uv / float(size)) * float(size));
+    pos = clamp(pos, int2(0), int2(size - 1));
+    int index = pos.y * size + pos.x;
+    if (size == 2) {
+        return float(BAYER_2X2[index]) / 4.0;
+    } else if (size == 4) {
+        return float(BAYER_4X4[index]) / 16.0;
+    } else if (size == 8) {
+        return float(BAYER_8X8[index]) / 64.0;
     }
-    return v;
+    return 0.0;
 }
 
-/// Procedural animated Bayer 4x4 dithering shader inspired by shaders.paper.design/dithering
-/// Designed for ReaderPod Onboarding & Pro surfaces (native 120fps Metal GPU).
+/// 1:1 Native Metal port of @paper-design/shaders `dithering` (https://shaders.paper.design/dithering)
+/// Shapes: 1=simplex, 2=warp, 3=dots, 4=wave, 5=ripple, 6=swirl, 7=sphere
+/// Types:  1=random, 2=2x2 Bayer, 3=4x4 Bayer, 4=8x8 Bayer
+[[ stitchable ]] half4 paperDithering(
+    float2 position,
+    half4 currentColor,
+    float2 size,
+    float time,
+    float pixelSize,
+    float scale,
+    float shapeType,
+    float ditherType,
+    half4 colorBack,
+    half4 colorFront
+) {
+    float t = 0.5 * time;
+    float2 res = max(size, float2(1.0));
+    float pxSize = max(pixelSize, 1.0);
+
+    // Flip Y to match WebGL coordinate convention (bottom-up)
+    float2 fragCoord = float2(position.x, res.y - position.y);
+    float2 pxSizeUV = (fragCoord - 0.5 * res) / pxSize;
+    float2 canvasPixelizedUV = (floor(pxSizeUV) + 0.5) * pxSize;
+    float2 normalizedUV = canvasPixelizedUV / res;
+    float2 ditheringNoiseUV = canvasPixelizedUV;
+
+    float safeScale = max(scale, 0.05);
+    float2 shapeUV = normalizedUV;
+
+    if (shapeType > 3.5) {
+        float minDim = min(res.x, res.y);
+        float2 objectWorldScale = res / max(minDim, 1.0);
+        shapeUV *= objectWorldScale;
+        shapeUV /= safeScale;
+    } else {
+        shapeUV = (canvasPixelizedUV / safeScale);
+    }
+
+    float shape = 0.0;
+    if (shapeType < 1.5) {
+        // 1: Simplex noise
+        shapeUV *= 0.0025;
+        shape = 0.5 + 0.5 * getSimplexNoise(shapeUV, t);
+        shape = smoothstep(0.3, 0.9, shape);
+    } else if (shapeType < 2.5) {
+        // 2: Warp
+        shapeUV *= 0.006;
+        for (float i = 1.0; i < 6.0; i += 1.0) {
+            shapeUV.x += 0.6 / i * cos(i * 2.5 * shapeUV.y + t);
+            shapeUV.y += 0.6 / i * cos(i * 1.5 * shapeUV.x + t);
+        }
+        shape = 0.15 / max(0.001, abs(sin(t - shapeUV.y - shapeUV.x)));
+        shape = smoothstep(0.02, 1.0, shape);
+    } else if (shapeType < 3.5) {
+        // 3: Dots
+        shapeUV *= 0.08;
+        float stripeIdx = floor(2.0 * shapeUV.x / TWO_PI_F);
+        float rnd = hash11(stripeIdx * 10.0);
+        rnd = sign(rnd - 0.5) * pow(0.1 + abs(rnd), 0.4);
+        shape = sin(shapeUV.x) * cos(shapeUV.y - 5.0 * rnd * t);
+        shape = pow(abs(shape), 6.0);
+    } else if (shapeType < 4.5) {
+        // 4: Sine wave
+        shapeUV *= 4.0;
+        float wave = cos(0.5 * shapeUV.x - 2.0 * t) * sin(1.5 * shapeUV.x + t) * (0.75 + 0.25 * cos(3.0 * t));
+        shape = 1.0 - smoothstep(-1.0, 1.0, shapeUV.y + wave);
+    } else if (shapeType < 5.5) {
+        // 5: Ripple
+        float dist = length(shapeUV);
+        shape = sin(pow(dist, 1.7) * 7.0 - 3.0 * t) * 0.5 + 0.5;
+    } else if (shapeType < 6.5) {
+        // 6: Swirl
+        float l = length(shapeUV);
+        float angle = 6.0 * atan2(shapeUV.y, shapeUV.x) + 4.0 * t;
+        float twist = 1.2;
+        float offset = 1.0 / pow(max(l, 1e-6), twist) + angle / TWO_PI_F;
+        float mid = smoothstep(0.0, 1.0, pow(l, twist));
+        shape = mix(0.0, fract(offset), mid);
+    } else {
+        // 7: Sphere (default showcase on shaders.paper.design/dithering)
+        shapeUV *= 2.0;
+        float d = 1.0 - pow(length(shapeUV), 2.0);
+        float3 pos = float3(shapeUV, sqrt(max(0.0, d)));
+        float3 lightPos = normalize(float3(cos(1.5 * t), 0.8, sin(1.25 * t)));
+        shape = 0.5 + 0.5 * dot(lightPos, pos);
+        shape *= step(0.0, d);
+    }
+
+    int dType = int(floor(ditherType));
+    float dithering = 0.0;
+    if (dType == 1) {
+        dithering = step(hash21(ditheringNoiseUV), shape);
+    } else if (dType == 2) {
+        dithering = getBayerValue(pxSizeUV, 2);
+    } else if (dType == 3) {
+        dithering = getBayerValue(pxSizeUV, 4);
+    } else {
+        dithering = getBayerValue(pxSizeUV, 8);
+    }
+
+    dithering -= 0.5;
+    float resMask = step(0.5, shape + dithering);
+
+    half3 fgColor = colorFront.rgb * colorFront.a;
+    half fgOpacity = colorFront.a;
+    half3 bgColor = colorBack.rgb * colorBack.a;
+    half bgOpacity = colorBack.a;
+
+    half3 color = fgColor * half(resMask);
+    half opacity = fgOpacity * half(resMask);
+
+    color += bgColor * (half(1.0) - opacity);
+    opacity += bgOpacity * (half(1.0) - opacity);
+
+    return half4(color, opacity);
+}
+
+/// Backwards-compatible entry point delegating to `paperDithering` (warp + 4x4 Bayer).
 [[ stitchable ]] half4 proceduralDithering(
     float2 position,
     half4 currentColor,
@@ -49,23 +213,5 @@ static float fbm(float2 p) {
     half4 colorBack,
     half4 colorFront
 ) {
-    float cell = max(pixelSize, 1.0);
-    float2 quantized = floor(position / cell);
-    float2 uv = (quantized * cell) / max(size, float2(1.0));
-
-    // Organic warped field (smooth, restrained editorial motion)
-    float2 warped = uv * 2.6;
-    warped.x += 0.35 * sin(uv.y * 3.2 + time * 0.45);
-    warped.y += 0.35 * cos(uv.x * 3.2 - time * 0.35);
-    float field = fbm(warped + float2(time * 0.12, -time * 0.08));
-
-    // Gentle radial vignette so centered typography remains crisp
-    float dist = length(uv - float2(0.5, 0.45));
-    float lum = clamp(field * 1.15 - dist * 0.45, 0.0, 1.0);
-
-    int bx = int(quantized.x) & 3;
-    int by = int(quantized.y) & 3;
-    float threshold = BAYER_4X4[by * 4 + bx];
-
-    return lum > threshold ? colorFront : colorBack;
+    return paperDithering(position, currentColor, size, time, pixelSize, 0.8, 2.0, 3.0, colorBack, colorFront);
 }

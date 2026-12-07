@@ -1,3 +1,4 @@
+import ReaderPodShaders
 import SwiftUI
 
 /// Mobbin Matter & Figma 06B Pro Paywall (`33:1326`–`33:1560`):
@@ -118,17 +119,31 @@ public struct ProPaywallView: View {
             Color(red: 0.047, green: 0.047, blue: 0.059)
                 .ignoresSafeArea()
 
-            // Ambient purple/magenta radial glow behind marquee & hero headline
-            RadialGradient(
-                colors: [
-                    Color(red: 0.56, green: 0.18, blue: 0.58).opacity(0.55),
-                    Color(red: 0.34, green: 0.12, blue: 0.46).opacity(0.28),
-                    Color.clear
-                ],
-                center: UnitPoint(x: 0.48, y: 0.18),
-                startRadius: 12,
-                endRadius: 340
-            )
+            // Native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer) behind marquee & hero headline
+            VStack(spacing: 0) {
+                PaperDitheringView(
+                    colorBack: Color(red: 0.047, green: 0.047, blue: 0.059),
+                    colorFront: Color(red: 0.72, green: 0.24, blue: 0.76).opacity(0.58),
+                    shape: .warp,
+                    type: .bayer4x4,
+                    pixelSize: 2.5,
+                    scale: 0.85,
+                    speed: 0.65
+                )
+                .frame(height: 440)
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .white, location: 0.0),
+                            .init(color: .white.opacity(0.8), location: 0.6),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                Spacer(minLength: 0)
+            }
             .ignoresSafeArea()
             .accessibilityHidden(true)
 

@@ -1,5 +1,6 @@
 import ClerkKit
 import ReaderPodCore
+import ReaderPodShaders
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -814,17 +815,29 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - Helpers
 
     private var proTopGlow: some View {
-        LinearGradient(
-            colors: [
-                Color(red: 0.29, green: 0.24, blue: 0.72).opacity(0.75),
-                Color(red: 0.56, green: 0.20, blue: 0.54).opacity(0.45),
-                Color.clear
-            ],
-            startPoint: .top,
-            endPoint: .bottom
+        PaperDitheringView(
+            colorBack: Color(red: 0.08, green: 0.08, blue: 0.085),
+            colorFront: Color(red: 0.56, green: 0.24, blue: 0.78).opacity(0.62),
+            shape: .warp,
+            type: .bayer4x4,
+            pixelSize: 2.4,
+            scale: 0.82,
+            speed: 0.7
         )
         .frame(height: 360)
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .white, location: 0.0),
+                    .init(color: .white.opacity(0.75), location: 0.6),
+                    .init(color: .clear, location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
         .ignoresSafeArea()
+        .accessibilityHidden(true)
     }
 
     private func circularBackButton(action: @escaping () -> Void) -> some View {
