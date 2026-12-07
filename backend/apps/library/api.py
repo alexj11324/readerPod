@@ -521,12 +521,14 @@ def import_content_url(
             )
             item.import_status = LibraryItem.ImportStatus.READY
             item.save(update_fields=["import_status"])
-            job.status = ImportJob.Status.SUCCEEDED
-            job.save(update_fields=["status"])
+            job.status = ImportJob.Status.COMPLETED
+            job.completed_at = timezone.now()
+            job.save(update_fields=["status", "completed_at"])
         except Exception as exc:
             job.status = ImportJob.Status.FAILED
-            job.error_code = type(exc).__name__[:64]
-            job.save(update_fields=["status", "error_code"])
+            job.error_category = type(exc).__name__[:64]
+            job.completed_at = timezone.now()
+            job.save(update_fields=["status", "error_category", "completed_at"])
 
     return Status(
         201,
