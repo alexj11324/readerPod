@@ -1,0 +1,11 @@
+.git
+ios/
+tools/
+specs/
+docs/
+backend/.venv/
+backend/db.sqlite3
+backend/**/__pycache__/
+infra/node_modules/
+.specify/
+.agents/

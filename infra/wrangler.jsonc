@@ -3,6 +3,35 @@
   "name": "readerpod-edge-gateway",
   "main": "workers/index.ts",
   "compatibility_date": "2026-12-01",
+  "vars": {
+    "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
+    "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",
+    "CLOUDFLARE_R2_BUCKET": "readerpod-content"
+  },
+  "containers": [
+    {
+      "class_name": "DjangoBackendContainer",
+      "image": "./containers/Dockerfile",
+      "image_build_context": "..",
+      "max_instances": 3,
+      "rollout_step_percentage": 100,
+      "rollout_active_grace_period": 0
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DJANGO_BACKEND",
+        "class_name": "DjangoBackendContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DjangoBackendContainer"]
+    }
+  ],
   "r2_buckets": [
     {
       "binding": "CONTENT_BUCKET",

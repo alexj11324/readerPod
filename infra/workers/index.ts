@@ -1,3 +1,4 @@
+import { Container, getContainer } from "@cloudflare/containers";
 import {
   handleIngestionQueue,
   RssIngestionWorkflow,
@@ -5,23 +6,44 @@ import {
   type IngestionQueueMessage,
 } from "../workflows/rss-ingestion";
 
-export type Env = IngestionEnv;
+export interface Env extends IngestionEnv {
+  DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  CLERK_ISSUER?: string;
+  CLERK_JWKS_URL?: string;
+  CLOUDFLARE_R2_BUCKET?: string;
+  DATABASE_URL?: string;
+}
+
+export class DjangoBackendContainer extends Container<Env> {
+  defaultPort = 8000;
+  sleepAfter = "10m";
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.envVars = {
+      CLERK_ISSUER: env.CLERK_ISSUER ?? "",
+      CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
+      ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
+    };
+  }
+}
+
 export { RssIngestionWorkflow };
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
-      return Response.json({ status: "ok", gateway: "cloudflare-worker" });
+      return Response.json({
+        status: "ok",
+        gateway: "cloudflare-worker",
+        container_backend: "enabled",
+      });
     }
-    if (!env.BACKEND_ORIGIN) {
-      return Response.json(
-        { code: "backend_unconfigured", message: "BACKEND_ORIGIN binding not set" },
-        { status: 503 }
-      );
-    }
-    const target = new URL(url.pathname + url.search, env.BACKEND_ORIGIN);
-    return fetch(new Request(target.toString(), request));
+    // Route /v1/* and all backend paths to the Django Cloudflare Container
+    const container = getContainer(env.DJANGO_BACKEND, "primary");
+    return container.fetch(request);
   },
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
