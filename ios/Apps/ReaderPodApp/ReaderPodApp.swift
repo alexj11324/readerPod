@@ -87,6 +87,9 @@ struct ReaderPodApp: App {
                             shouldPresentProPaywallAfterOnboardingDismiss = true
                             store.isPresentingOnboardingReplay = false
                         },
+                        onImportEntries: { entries in
+                            _ = store.importParsedEntries(entries)
+                        },
                         onDismiss: {
                             store.isPresentingOnboardingReplay = false
                         }
@@ -172,6 +175,9 @@ private struct AdaptiveRootView: View {
                 },
                 onExplorePro: {
                     store.isPresentingProPaywall = true
+                },
+                onImportEntries: { entries in
+                    _ = store.importParsedEntries(entries)
                 }
             )
         } else if horizontalSizeClass == .regular {
@@ -187,7 +193,11 @@ private struct AdaptiveRootView: View {
         let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first
         switch screen {
         case "onboarding":
-            OnboardingView(onContinue: { store.completeOnboarding() }, onExplorePro: { store.isPresentingProPaywall = true })
+            OnboardingView(
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportEntries: { entries in _ = store.importParsedEntries(entries) }
+            )
         case "queue", "discover", "inbox", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {

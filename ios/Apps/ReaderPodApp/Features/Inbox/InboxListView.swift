@@ -13,8 +13,6 @@ public struct InboxListView: View {
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
-    @AppStorage("readerpod.inbox.gmailBannerDismissed") private var isGmailBannerDismissed: Bool = false
 
     @State private var isBulkSelecting: Bool = false
     @State private var selectedIDs: Set<String> = []
@@ -22,10 +20,7 @@ public struct InboxListView: View {
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
 
-    @State private var isShowingSyncNewsletters: Bool = false
-    @State private var isShowingManageGmail: Bool = false
-    @State private var manageGmailStartsSyncing: Bool = false
-    @State private var shouldOpenManageGmailAfterSyncDismiss: Bool = false
+    @State private var isShowingGmailComingSoonAlert: Bool = false
     @State private var isShowingForwardNewsletters: Bool = false
     @State private var statusToastMessage: String?
 
@@ -91,44 +86,12 @@ public struct InboxListView: View {
         colorScheme == .dark ? .white : .black
     }
 
-    private var shouldShowGmailBanner: Bool {
-        isGmailConnected && !isGmailBannerDismissed
-    }
-
-    private var syncedNewsletterCount: Int {
-        let gmailSenderMatches = ManageGmailSyncView.defaultSenders.filter { sender in
-            store.subscriptions.contains {
-                $0.feedURL.caseInsensitiveCompare(sender.feedURL) == .orderedSame
-                    || $0.title.caseInsensitiveCompare(sender.name) == .orderedSame
-            }
-        }.count
-        if gmailSenderMatches > 0 {
-            return gmailSenderMatches
-        }
-        let newsletterSubs = store.subscriptions.filter { sub in
-            let domain = sub.siteDomain.lowercased()
-            let title = sub.title.lowercased()
-            return domain.contains("substack") || domain.contains("stratechery") || title.contains("newsletter")
-        }.count
-        if newsletterSubs > 0 {
-            return newsletterSubs
-        }
-        let newsletterItems = store.items.filter { item in
-            item.sourceDomain.localizedCaseInsensitiveContains("substack")
-                || item.tags.contains { $0.localizedCaseInsensitiveContains("newsletter") }
-        }.count
-        if newsletterItems > 0 {
-            return newsletterItems
-        }
-        return store.subscriptions.count
-    }
-
     public var body: some View {
         ZStack(alignment: .bottom) {
             surfaceBackground.ignoresSafeArea()
 
             Group {
-                if visibleItems.isEmpty && !shouldShowGmailBanner && !store.inboxFilter.isActive {
+                if visibleItems.isEmpty && !store.inboxFilter.isActive {
                     ScrollView(.vertical) {
                         minimalEmptyState
                             .containerRelativeFrame(.vertical)
@@ -147,27 +110,6 @@ public struct InboxListView: View {
                                     .listRowBackground(surfaceBackground)
                                     .listRowSeparator(.hidden)
                                     .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
-                            }
-                            .listSectionSeparator(.hidden)
-                        }
-
-                        if shouldShowGmailBanner {
-                            Section {
-                                GmailSyncCompleteBanner(
-                                    newsletterCount: syncedNewsletterCount,
-                                    onManage: {
-                                        manageGmailStartsSyncing = false
-                                        isShowingManageGmail = true
-                                    },
-                                    onDismiss: {
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            isGmailBannerDismissed = true
-                                        }
-                                    }
-                                )
-                                .listRowBackground(surfaceBackground)
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 12, trailing: 16))
                             }
                             .listSectionSeparator(.hidden)
                         }
@@ -309,15 +251,10 @@ public struct InboxListView: View {
                     Menu {
                         Menu {
                             Button {
-                                if isGmailConnected {
-                                    manageGmailStartsSyncing = false
-                                    isShowingManageGmail = true
-                                } else {
-                                    isShowingSyncNewsletters = true
-                                }
+                                isShowingGmailComingSoonAlert = true
                             } label: {
                                 Label {
-                                    Text(isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail")
+                                    Text("Connect Gmail")
                                 } icon: {
                                     Image("BrandGmail")
                                 }
@@ -380,40 +317,13 @@ public struct InboxListView: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .fullScreenCover(
-            isPresented: $isShowingSyncNewsletters,
-            onDismiss: {
-                if shouldOpenManageGmailAfterSyncDismiss {
-                    shouldOpenManageGmailAfterSyncDismiss = false
-                    isShowingManageGmail = true
-                }
-            }
-        ) {
-            SyncNewslettersView(
-                onConnectGmail: {
-                    isGmailConnected = true
-                    isGmailBannerDismissed = false
-                    manageGmailStartsSyncing = true
-                    shouldOpenManageGmailAfterSyncDismiss = true
-                    isShowingSyncNewsletters = false
-                }
-            )
-        }
-        .sheet(isPresented: $isShowingManageGmail) {
-            NavigationStack {
-                ManageGmailSyncView(
-                    store: store,
-                    startsSyncing: manageGmailStartsSyncing,
-                    onDisconnected: {
-                        isGmailConnected = false
-                        isGmailBannerDismissed = false
-                        showStatusToast("Gmail disconnected")
-                    }
-                )
-            }
-        }
         .sheet(isPresented: $isShowingForwardNewsletters) {
             ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
+        }
+        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailComingSoonAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Direct Gmail OAuth newsletter sync is rolling out soon. In the meantime, you can subscribe to newsletters via RSS/Feed URL or email forwarding today.")
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)

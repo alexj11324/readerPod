@@ -65,6 +65,7 @@ public struct CoReaderMessage: Identifiable, Equatable, Sendable {
     public let citations: [CoReaderCitation]
     public let externalSources: [CoReaderExternalSource]
     public let strippedCitationCount: Int
+    public let isOnDeviceFallback: Bool
     public let createdAt: Date
 
     public init(
@@ -76,6 +77,7 @@ public struct CoReaderMessage: Identifiable, Equatable, Sendable {
         citations: [CoReaderCitation] = [],
         externalSources: [CoReaderExternalSource] = [],
         strippedCitationCount: Int = 0,
+        isOnDeviceFallback: Bool = false,
         createdAt: Date = Date()
     ) {
         self.id = id
@@ -86,6 +88,7 @@ public struct CoReaderMessage: Identifiable, Equatable, Sendable {
         self.citations = citations
         self.externalSources = externalSources
         self.strippedCitationCount = strippedCitationCount
+        self.isOnDeviceFallback = isOnDeviceFallback
         self.createdAt = createdAt
     }
 }
@@ -149,7 +152,8 @@ public enum CoReaderGroundingGate {
                 evidenceKind: .inArticle,
                 citations: verified,
                 externalSources: [],
-                strippedCitationCount: stripped
+                strippedCitationCount: stripped,
+                isOnDeviceFallback: true
             )
         }
 
@@ -161,33 +165,215 @@ public enum CoReaderGroundingGate {
             inArticleAnswer = "Based on the article [1], the author centers this point on \"\(String(focusExcerpt.prefix(90)))…\".\(verified.count > 1 ? " A follow-up passage [2] reinforces how this applies in practice." : "") Tap any citation pill below to jump directly to the exact paragraph in the reader."
         }
 
-        if asksExternal && allowExternalContext {
-            let external = [
-                CoReaderExternalSource(
-                    title: "Broader Editorial & Technical Context",
-                    domain: "external-reference",
-                    url: item.canonicalURL,
-                    disclaimer: "External Context — clearly separated from what the author wrote in this article."
-                )
-            ]
-            return CoReaderMessage(
-                isUser: false,
-                text: inArticleAnswer,
-                evidenceKind: .externalRetrieval,
-                citations: verified,
-                externalSources: external,
-                strippedCitationCount: stripped
-            )
-        }
-
         return CoReaderMessage(
             isUser: false,
             text: inArticleAnswer,
             evidenceKind: .inArticle,
             citations: verified,
             externalSources: [],
-            strippedCitationCount: stripped
+            strippedCitationCount: stripped,
+            isOnDeviceFallback: true
         )
+    }
+}
+
+public enum CoReaderLiveClient {
+    public struct LiveResponse: Sendable {
+        public let message: CoReaderMessage
+        public let threadID: String
+    }
+
+    private struct ThreadDetailResponse: Decodable {
+        struct ThreadSummary: Decodable {
+            let id: String
+        }
+        let thread: ThreadSummary
+    }
+
+    private struct MessageTurnResponse: Decodable {
+        struct CitationDTO: Decodable {
+            let citation_index: Int
+            let locator_id: String
+            let quoted_snippet: String
+            let verified: Bool?
+        }
+        struct ExternalSourceDTO: Decodable {
+            let title: String
+            let domain: String?
+            let url: String?
+            let disclaimer: String
+        }
+        struct AnswerSectionDTO: Decodable {
+            let evidence_kind: String
+        }
+        struct AssistantMessageDTO: Decodable {
+            let id: String
+            let content_markdown: String
+            let answer_sections: [AnswerSectionDTO]?
+            let citations: [CitationDTO]?
+            let external_sources: [ExternalSourceDTO]?
+            let stripped_citation_count: Int?
+        }
+        let assistant_message: AssistantMessageDTO
+    }
+
+    @MainActor
+    public static func sendPrompt(
+        prompt: String,
+        item: LibraryItemViewModel,
+        selectedBlock: ContentBlock?,
+        allowExternalContext: Bool,
+        responseLanguage: SupportedLanguage,
+        existingThreadID: String?
+    ) async -> LiveResponse? {
+        guard UUID(uuidString: item.id) != nil else {
+            return nil
+        }
+        guard let token = try? await ClerkAuthTokenProvider().bearerToken(),
+              !token.isEmpty else {
+            return nil
+        }
+
+        let baseURL = LiveServicesManager.apiBaseURL
+        let threadID: String
+        if let existingThreadID, !existingThreadID.isEmpty {
+            threadID = existingThreadID
+        } else if let createdID = await createThread(
+            baseURL: baseURL,
+            bearerToken: token,
+            libraryItemID: item.id,
+            title: item.title,
+            allowExternalContext: allowExternalContext
+        ) {
+            threadID = createdID
+        } else {
+            return nil
+        }
+
+        let messagesURL = baseURL
+            .appendingPathComponent("co-reader")
+            .appendingPathComponent("threads")
+            .appendingPathComponent(threadID)
+            .appendingPathComponent("messages")
+        var request = URLRequest(url: messagesURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+
+        let payload: [String: Any] = [
+            "action_kind": "qa",
+            "prompt": String(prompt.prefix(4000)),
+            "response_language": responseLanguage.rawValue,
+            "selected_locator_ids": selectedBlock.map { [$0.locatorID] } ?? [],
+            "selected_quote": selectedBlock.map { String($0.plainText.prefix(4000)) } ?? "",
+            "allow_external_context": allowExternalContext
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return nil
+        }
+        request.httpBody = bodyData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(MessageTurnResponse.self, from: data)
+            let assistant = decoded.assistant_message
+            let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+            let rawCitations = (assistant.citations ?? []).map { cit in
+                CoReaderCitation(
+                    index: cit.citation_index,
+                    locatorID: cit.locator_id,
+                    quotedSnippet: cit.quoted_snippet,
+                    verified: cit.verified ?? true
+                )
+            }
+            let (verifiedCitations, localStripped) = CoReaderGroundingGate.verifyCitations(rawCitations, validBlocks: blocks)
+
+            let normalizedArticleURL = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sanitizedExternalSources: [CoReaderExternalSource] = (assistant.external_sources ?? []).compactMap { ext in
+                guard let rawURL = ext.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawURL.isEmpty,
+                      rawURL.lowercased() != normalizedArticleURL,
+                      let parsed = URL(string: rawURL),
+                      let scheme = parsed.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https" else {
+                    return nil
+                }
+                return CoReaderExternalSource(
+                    title: ext.title,
+                    domain: ext.domain ?? (parsed.host ?? ""),
+                    url: rawURL,
+                    disclaimer: ext.disclaimer
+                )
+            }
+
+            let resolvedKind: CoReaderEvidenceKind = {
+                if let firstKind = assistant.answer_sections?.first?.evidence_kind,
+                   let parsed = CoReaderEvidenceKind(rawValue: firstKind) {
+                    return parsed
+                }
+                return sanitizedExternalSources.isEmpty ? .inArticle : .externalRetrieval
+            }()
+
+            let message = CoReaderMessage(
+                id: assistant.id,
+                isUser: false,
+                text: assistant.content_markdown,
+                evidenceKind: resolvedKind,
+                citations: verifiedCitations,
+                externalSources: sanitizedExternalSources,
+                strippedCitationCount: (assistant.stripped_citation_count ?? 0) + localStripped,
+                isOnDeviceFallback: false
+            )
+            return LiveResponse(message: message, threadID: threadID)
+        } catch {
+            return nil
+        }
+    }
+
+    private static func createThread(
+        baseURL: URL,
+        bearerToken: String,
+        libraryItemID: String,
+        title: String,
+        allowExternalContext: Bool
+    ) async -> String? {
+        let url = baseURL
+            .appendingPathComponent("co-reader")
+            .appendingPathComponent("threads")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+
+        let body: [String: Any] = [
+            "library_item_id": libraryItemID,
+            "allow_external_context": allowExternalContext,
+            "title": String(title.prefix(255))
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+            return nil
+        }
+        request.httpBody = bodyData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(ThreadDetailResponse.self, from: data)
+            return decoded.thread.id
+        } catch {
+            return nil
+        }
     }
 }
 

@@ -486,6 +486,10 @@ public struct FullAudioPlayerSheet: View {
         .sheet(isPresented: $isPresentingVoicePicker) {
             VoicePickerSheet(controller: controller)
         }
+        .onAppear {
+            controller.applyAudioSessionPreferences()
+            controller.refreshRemoteCommandPreferences()
+        }
     }
 
     private func compactTranscriptHeader(for item: LibraryItemViewModel) -> some View {

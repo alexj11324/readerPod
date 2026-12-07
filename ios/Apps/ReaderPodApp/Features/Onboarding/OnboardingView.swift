@@ -10,6 +10,7 @@ public struct OnboardingView: View {
 
     public let onContinue: () -> Void
     public let onExplorePro: () -> Void
+    public let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
     public let onDismiss: (() -> Void)?
 
     @State private var authMode: OnboardingAuthMode = .getStarted
@@ -18,10 +19,12 @@ public struct OnboardingView: View {
     public init(
         onContinue: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
+        onImportEntries: (([ImportedLibraryEntry]) -> Void)? = nil,
         onDismiss: (() -> Void)? = nil
     ) {
         self.onContinue = onContinue
         self.onExplorePro = onExplorePro
+        self.onImportEntries = onImportEntries
         self.onDismiss = onDismiss
     }
 
@@ -37,7 +40,8 @@ public struct OnboardingView: View {
                             navPath.removeAll()
                         },
                         onComplete: onContinue,
-                        onExplorePro: onExplorePro
+                        onExplorePro: onExplorePro,
+                        onImportEntries: onImportEntries
                     )
                     .toolbar(.hidden, for: .navigationBar)
                 }
@@ -270,8 +274,6 @@ enum OnboardingFlowStep: Hashable, Equatable, Sendable {
     case linkSaving
     case syncNewsletters
     case proIntro
-    case proReminder
-    case proWelcomeGift
 }
 
 // MARK: - Direct 3-Button Liquid Glass Auth Stack (Apple, Google, Email + HIG Native Alert)

@@ -50,6 +50,8 @@ public struct ArticleReaderView: View {
     @State private var scrollMetrics = ReaderScrollMetrics()
     @State private var centeredBlockLocatorID: String? = nil
     @State private var lastPersistedProgressRatio: Double = -1
+    @State private var didApplyDefaultReaderMode: Bool = false
+    @State private var isPresentingMailFallbackAlert: Bool = false
 
     public init(
         item: LibraryItemViewModel,
@@ -404,8 +406,14 @@ public struct ArticleReaderView: View {
             }
             .toolbar(.hidden, for: .tabBar)
             .onAppear {
-                if store.languagePreferences.autoTranslateArticles && targetLanguage != .en {
-                    languageMode = .bilingual
+                if !didApplyDefaultReaderMode {
+                    didApplyDefaultReaderMode = true
+                    if languageMode == .original {
+                        let storedMode = UserDefaults.standard.string(forKey: "readerpod.reader.defaultMode")
+                        if storedMode == "bilingual" { languageMode = .bilingual }
+                        else if storedMode == "translated" || storedMode == ReaderLanguageMode.fullTranslation.rawValue { languageMode = .fullTranslation }
+                        else if store.languagePreferences.autoTranslateArticles && targetLanguage != .en { languageMode = .bilingual }
+                    }
                 }
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
@@ -422,22 +430,17 @@ public struct ArticleReaderView: View {
                         && !isPresentingAppearance
                         && !isPresentingCoReader
                     {
-                        isPresentingAppearance = false
-                        isPresentingCoReader = false
-                        isPresentingSummary = false
-                        isPresentingAddTags = false
+                        isPresentingAppearance = false; isPresentingCoReader = false
+                        isPresentingSummary = false; isPresentingAddTags = false
                         isPresentingNotebook = false
                         store.audioPlayer.isExpandedPlayerPresented = true
                     }
                 }
             }
             .onDisappear {
-                isPresentingAppearance = false
-                isPresentingCoReader = false
-                isPresentingSummary = false
-                isPresentingAddTags = false
-                isPresentingNotebook = false
-                isPresentingSimilar = false
+                isPresentingAppearance = false; isPresentingCoReader = false
+                isPresentingSummary = false; isPresentingAddTags = false
+                isPresentingNotebook = false; isPresentingSimilar = false
             }
             .onChange(of: store.pendingJumpLocatorID) { _, newTarget in
                 if let newTarget {
@@ -606,6 +609,15 @@ public struct ArticleReaderView: View {
             SafariFallbackView(url: target.url)
                 .ignoresSafeArea()
         }
+        .alert("Mail Unavailable", isPresented: $isPresentingMailFallbackAlert) {
+            Button("Copy Email") {
+                #if canImport(UIKit)
+                UIPasteboard.general.string = "support@readerpod.app"
+                #endif
+                showToast(icon: "doc.on.doc", message: "Copied support@readerpod.app")
+            }
+            Button("OK", role: .cancel) {}
+        } message: { Text("Email support@readerpod.app with the article URL to report an issue.") }
     }
 
     // MARK: - Top-Right Liquid Glass Pill (▷ | ↑ | 🔖 | •••)
@@ -708,7 +720,7 @@ public struct ArticleReaderView: View {
                     }
 
                     Button {
-                        showToast(icon: "checkmark.circle.fill", message: "Issue reported — thank you")
+                        reportArticleIssue()
                     } label: {
                         Label("Report an issue", systemImage: "exclamationmark.bubble")
                     }
@@ -1080,6 +1092,18 @@ public struct ArticleReaderView: View {
             return
         }
         openURL(url)
+    }
+
+    private func reportArticleIssue() {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = "support@readerpod.app"
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "ReaderPod Issue Report: \(liveItem.title)"),
+            URLQueryItem(name: "body", value: "Article: \(liveItem.title)\nURL: \(liveItem.canonicalURL)\n\nDescribe the issue:\n")
+        ]
+        guard let mailURL = components.url else { isPresentingMailFallbackAlert = true; return }
+        openURL(mailURL) { accepted in if !accepted { isPresentingMailFallbackAlert = true } }
     }
 
     private func archiveCurrentArticle() {

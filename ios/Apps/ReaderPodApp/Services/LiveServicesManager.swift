@@ -29,6 +29,17 @@ public enum LiveServicesManager {
         }
     }
 
+    public enum AccountActionError: LocalizedError {
+        case notSignedIn
+
+        public var errorDescription: String? {
+            switch self {
+            case .notSignedIn:
+                return "You must be signed in to manage this account."
+            }
+        }
+    }
+
     public static var currentUserID: String? {
         guard isClerkConfigured else { return nil }
         return Clerk.shared.user?.id
@@ -191,6 +202,33 @@ public enum LiveServicesManager {
         }
         PostHogSDK.shared.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+    }
+
+    public static func deleteCurrentAccount() async throws {
+        configureIfNeeded()
+        guard isClerkConfigured, let user = Clerk.shared.user else {
+            throw AccountActionError.notSignedIn
+        }
+        _ = try await user.delete()
+        if Purchases.isConfigured {
+            _ = try? await Purchases.shared.logOut()
+        }
+        PostHogSDK.shared.reset()
+        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+    }
+
+    public static func requestEmailChange(to newEmail: String) async throws -> EmailAddress {
+        configureIfNeeded()
+        guard isClerkConfigured, let user = Clerk.shared.user else {
+            throw AccountActionError.notSignedIn
+        }
+        let created = try await user.createEmailAddress(newEmail)
+        return try await created.sendCode()
+    }
+
+    public static func verifyEmailChange(code: String, emailAddress: EmailAddress) async throws {
+        _ = try await emailAddress.verifyCode(code)
+        syncAuthenticatedIdentity()
     }
 
     // MARK: - RevenueCat Pro Entitlements

@@ -20,6 +20,8 @@ public struct CoReaderSheetView: View {
     @State private var promptText: String = ""
     @State private var didDispatchInitialPrompt: Bool = false
     @State private var isConfirmingClearConversation: Bool = false
+    @State private var isSending: Bool = false
+    @State private var activeBackendThreadID: String? = nil
 
     public init(
         item: LibraryItemViewModel,
@@ -207,6 +209,7 @@ public struct CoReaderSheetView: View {
         ) {
             Button("Clear Conversation", role: .destructive) {
                 store.clearCoReaderThread(for: item.id)
+                activeBackendThreadID = nil
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -261,6 +264,15 @@ public struct CoReaderSheetView: View {
                             .padding(.top, 4)
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
+                            if message.isOnDeviceFallback {
+                                Label("On-Device Extractive Answer", systemImage: "cpu")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(groupedCardBackground, in: Capsule())
+                            }
+
                             Text(message.text)
                                 .font(.system(.body, design: .serif))
                                 .lineSpacing(5)
@@ -293,9 +305,13 @@ public struct CoReaderSheetView: View {
                                 }
                             }
 
-                            if !message.externalSources.isEmpty {
+                            let validExternalSources = message.externalSources.filter { source in
+                                source.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                    != item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            }
+                            if !validExternalSources.isEmpty {
                                 VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(message.externalSources) { source in
+                                    ForEach(validExternalSources) { source in
                                         if let sourceURL = URL(string: source.url) {
                                             Link(destination: sourceURL) {
                                                 externalSourceRow(source, isLink: true)
@@ -311,6 +327,17 @@ public struct CoReaderSheetView: View {
                     }
                 }
                 .id(message.id)
+            }
+
+            if isSending {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Thinking…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 2)
             }
 
             HStack {
@@ -356,7 +383,7 @@ public struct CoReaderSheetView: View {
 
     private var composerPill: some View {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let canSend = !store.isOfflineMode && !trimmed.isEmpty
+        let canSend = !store.isOfflineMode && !isSending && !trimmed.isEmpty
 
         return HStack(alignment: .bottom, spacing: 8) {
             TextField(
@@ -414,13 +441,53 @@ public struct CoReaderSheetView: View {
 
     private func submit(_ text: String) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, !store.isOfflineMode else { return }
-        store.sendCoReaderPrompt(
-            clean,
-            for: item,
-            selectedBlock: selectedBlock,
-            allowExternalContext: true
-        )
+        guard !clean.isEmpty, !store.isOfflineMode, !isSending else { return }
         promptText = ""
+
+        var history = store.coReaderThreads[item.id] ?? []
+        history.append(
+            CoReaderMessage(
+                isUser: true,
+                text: clean,
+                selectedQuote: selectedBlock.map { String($0.plainText.prefix(120)) }
+            )
+        )
+        store.coReaderThreads[item.id] = history
+        isSending = true
+
+        let targetItem = item
+        let targetBlock = selectedBlock
+        let responseLanguage = store.languagePreferences.preferredReadLanguage
+        let existingThreadID = activeBackendThreadID
+
+        Task { @MainActor in
+            let liveResult = await CoReaderLiveClient.sendPrompt(
+                prompt: clean,
+                item: targetItem,
+                selectedBlock: targetBlock,
+                allowExternalContext: true,
+                responseLanguage: responseLanguage,
+                existingThreadID: existingThreadID
+            )
+
+            let assistantMessage: CoReaderMessage
+            if let liveResult {
+                activeBackendThreadID = liveResult.threadID
+                assistantMessage = liveResult.message
+            } else {
+                assistantMessage = CoReaderGroundingGate.generateGroundedResponse(
+                    prompt: clean,
+                    item: targetItem,
+                    selectedBlock: targetBlock,
+                    allowExternalContext: true,
+                    responseLanguage: responseLanguage
+                )
+            }
+
+            var updated = store.coReaderThreads[targetItem.id] ?? []
+            updated.append(assistantMessage)
+            store.coReaderThreads[targetItem.id] = updated
+            isSending = false
+        }
     }
 }

@@ -257,7 +257,13 @@ struct QueueTagsSheet: View {
 // MARK: - Import a Library Sheet (Figma 29:1030 & 29:1101)
 
 struct ImportLibrarySheet: View {
-    @State private var hasSent: Bool = false
+    @Bindable var store: ReaderPodAppStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var isPresentingFileImporter: Bool = false
+    @State private var importAlertTitle: String = ""
+    @State private var importAlertMessage: String = ""
+    @State private var isPresentingImportAlert: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -265,35 +271,74 @@ struct ImportLibrarySheet: View {
                 .font(.system(size: 22, weight: .bold))
                 .foregroundStyle(.primary)
 
-            Text("Import from Pocket, Instapaper, Readwise, or other services. We support any CSV format as long as one column contains URLs.")
+            Text("Import from Pocket, Instapaper, Readwise, Omnivore, or browser bookmarks. Supports CSV, HTML, OPML, and JSON files.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 12) {
-                stepRow(1, "We'll email you instructions")
-                stepRow(2, "Reply to the email with your CSV")
-                stepRow(3, "Your library will import in ~1 hour")
+                stepRow(1, "Export your saved links as CSV, HTML, OPML, or JSON")
+                stepRow(2, "Choose the exported file from your device")
+                stepRow(3, "Articles and highlights are added directly to your Queue")
             }
             .padding(.top, 4)
 
             Spacer()
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    hasSent = true
+            HStack(spacing: 12) {
+                Button {
+                    isPresentingFileImporter = true
+                } label: {
+                    Text("Choose File")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(Color.primary, in: Capsule())
                 }
-            } label: {
-                Text(hasSent ? "✓ Sent!" : "Email Me Instructions")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(Color.primary, in: Capsule())
+                .buttonStyle(.plain)
+
+                Button("Done") {
+                    dismiss()
+                }
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(width: 96)
+                .frame(height: 52)
+                .background(Color.primary.opacity(0.10), in: Capsule())
             }
-            .buttonStyle(.plain)
         }
         .padding(24)
+        .fileImporter(
+            isPresented: $isPresentingFileImporter,
+            allowedContentTypes: FileImportService.supportedContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                do {
+                    let entries = try FileImportService.importFile(at: url)
+                    let summary = store.importParsedEntries(entries)
+                    importAlertTitle = "Import Complete"
+                    importAlertMessage = "Imported \(summary.itemsAdded) items and \(summary.highlightsAdded) highlights into your Queue."
+                    isPresentingImportAlert = true
+                } catch {
+                    importAlertTitle = "Import Failed"
+                    importAlertMessage = error.localizedDescription
+                    isPresentingImportAlert = true
+                }
+            case .failure(let error):
+                importAlertTitle = "Import Failed"
+                importAlertMessage = error.localizedDescription
+                isPresentingImportAlert = true
+            }
+        }
+        .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importAlertMessage)
+        }
     }
 
     private func stepRow(_ number: Int, _ text: String) -> some View {
@@ -453,9 +498,6 @@ struct SetUpLinkSavingSheet: View {
 struct SaveFromDesktopSheet: View {
     let onCompleted: () -> Void
     @Environment(\.colorScheme) private var colorScheme
-    @State private var copied: Bool = false
-
-    private let desktopURL = "web.readerpod.app/o/7JFR53HQ"
 
     var body: some View {
         ZStack {
@@ -465,94 +507,45 @@ struct SaveFromDesktopSheet: View {
             VStack(spacing: 18) {
                 Spacer()
 
-                // Desktop preview graphic
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("How to Do Great Work")
-                        .font(.system(size: 18, weight: .bold, design: .serif))
+                VStack(spacing: 14) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 36, weight: .semibold))
                         .foregroundStyle(.primary)
-                    Text("Paul Graham · 2023")
-                        .font(.caption)
+                        .frame(width: 68, height: 68)
+                        .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                    Text("Desktop Web Companion Coming Soon")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+
+                    Text("Browser extensions for Chrome, Safari, and Firefox are in development. In the meantime, save any article directly from your iPhone or iPad via the Share menu or paste a link in your Queue.")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("Four steps: choose a field, learn enough to get to the frontier, notice gaps, explore promising ones.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+                .frame(maxWidth: .infinity)
                 .background(
                     colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
 
                 Spacer()
 
-                Text("Save from desktop")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.primary)
-
-                Text("Install the browser extension on\nChrome, Safari, or Firefox")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-
-                Button {
-                    #if canImport(UIKit)
-                    UIPasteboard.general.string = "https://\(desktopURL)"
-                    #endif
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        copied = true
-                    }
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Open this link on your computer:")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text(copied ? "Copied!" : desktopURL)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                        }
-                        Spacer()
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(16)
-                    .background(
-                        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
+                Button("Done") {
+                    onCompleted()
                 }
-                .buttonStyle(.plain)
-
-                HStack(spacing: 12) {
-                    ShareLink(item: URL(string: "https://\(desktopURL)")!) {
-                        Text("Share Link")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .background(Color.primary, in: Capsule())
-                    }
-
-                    Button("Done") {
-                        onCompleted()
-                    }
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 96)
-                    .frame(height: 52)
-                    .background(Color.primary.opacity(0.10), in: Capsule())
-                }
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(Color.primary, in: Capsule())
             }
             .padding(24)
         }
@@ -695,21 +688,6 @@ struct KindleSetupSheet: View {
                         .buttonStyle(.plain)
                         .disabled(trimmedDraftEmail.isEmpty)
                     }
-
-                    VStack(spacing: 4) {
-                        Text("Need help with step-by-step Kindle instructions?")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-
-                        Link(
-                            "Visit ReaderPod Help Center",
-                            destination: URL(string: "https://readerpod.app/help/kindle")!
-                        )
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(accentBlue)
-                    }
-                    .padding(.top, 4)
                 }
                 .padding(24)
             }

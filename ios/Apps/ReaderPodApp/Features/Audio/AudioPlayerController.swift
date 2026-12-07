@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import MediaPlayer
+import NaturalLanguage
 import ReaderPodCore
 import SwiftUI
 
@@ -59,7 +60,13 @@ public final class AudioPlayerController: NSObject {
     public var targetLanguage: SupportedLanguage = .zhHans
     public var isPlaying: Bool = false
     public var playbackRate: Double = 1.0
-    public var enhanceDialogue: Bool = true
+    public var enhanceDialogue: Bool = true {
+        didSet {
+            guard oldValue != enhanceDialogue else { return }
+            UserDefaults.standard.set(enhanceDialogue, forKey: Self.enhanceDialogueDefaultsKey)
+            configureAudioSession()
+        }
+    }
     public var currentBlockIndex: Int = 0
     public var activeLocatorID: String?
     public var totalSeconds: Double = 0
@@ -117,6 +124,12 @@ public final class AudioPlayerController: NSObject {
         return "\(mins) min left"
     }
 
+    private static let enhanceDialogueDefaultsKey = "readerpod.audio.enhanceDialogue"
+    private static let voicePreferenceDefaultsKey = "readerpod.audio.voice"
+    private static let ttsAutoDetectDefaultsKey = "readerpod.customize.ttsAutoDetect"
+    private static let headphoneDoubleDefaultsKey = "readerpod.customize.headphoneDouble"
+    private static let headphoneTripleDefaultsKey = "readerpod.customize.headphoneTriple"
+
     private let synthesizer = AVSpeechSynthesizer()
     private var cloudAudioPlayer: AVAudioPlayer?
     private var previewAudioPlayer: AVAudioPlayer?
@@ -127,11 +140,24 @@ public final class AudioPlayerController: NSObject {
     private var progressTimer: Timer?
     private var blockDurations: [Double] = []
     private var sleepDeadline: Date?
+    private var lastAppliedVoicePreference: String?
+
+    public var isTTSAutoDetectEnabled: Bool {
+        if UserDefaults.standard.object(forKey: Self.ttsAutoDetectDefaultsKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: Self.ttsAutoDetectDefaultsKey)
+    }
 
     public override init() {
         super.init()
+        if UserDefaults.standard.object(forKey: Self.enhanceDialogueDefaultsKey) != nil {
+            self.enhanceDialogue = UserDefaults.standard.bool(forKey: Self.enhanceDialogueDefaultsKey)
+        }
+        syncVoiceFromUserDefaults(forLanguageCode: "en", force: true)
         synthesizer.delegate = self
         configureRemoteCommands()
+        refreshRemoteCommandPreferences()
     }
 
     public var hasActiveSession: Bool {
@@ -180,6 +206,9 @@ public final class AudioPlayerController: NSObject {
             activeLocatorID = spokenBlocks[currentBlockIndex].locatorID
             elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
         }
+        let activeLang = audioMode == .translated ? targetLanguage.rawValue : "en"
+        syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
+        refreshRemoteCommandPreferences()
         configureAudioSession()
         speakCurrentBlock()
     }
@@ -275,6 +304,8 @@ public final class AudioPlayerController: NSObject {
         let chosen = TTSVoiceCatalog.voice(named: name)
         let activeLang = audioMode == .translated ? targetLanguage.rawValue : "en"
         TTSVoiceCatalog.setDefaultVoice(chosen, forLanguageCode: activeLang)
+        UserDefaults.standard.set(chosen.displayName, forKey: Self.voicePreferenceDefaultsKey)
+        lastAppliedVoicePreference = chosen.displayName
         if isPlaying {
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentBlock()
@@ -515,7 +546,9 @@ public final class AudioPlayerController: NSObject {
         isPlaying = true
         updateNowPlayingInfo()
 
-        let selectedVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
+        let activeLang = audioMode == .translated ? targetLanguage.rawValue : "en"
+        syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
+        let selectedVoice = resolvedCloudVoice(for: text)
         activeSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
             if let mp3Data = await self.fetchCloudTTSAudio(text: text, voice: selectedVoice),
@@ -578,7 +611,7 @@ public final class AudioPlayerController: NSObject {
     private func speakWithLocalFallback(text: String) {
         isOfflinePreviewFallback = true
         let utterance = AVSpeechUtterance(string: text)
-        let localeID = audioMode == .translated ? targetLanguage.speechLocaleIdentifier : "en-US"
+        let localeID = resolvedSpeechLocale(for: text)
         let (voice, pitch) = resolvedVoiceAndPitch(for: localeID)
         utterance.voice = voice
         utterance.pitchMultiplier = pitch
@@ -655,12 +688,140 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    private func syncVoiceFromUserDefaults(forLanguageCode langCode: String, force: Bool) {
+        let storedPref = UserDefaults.standard.string(forKey: Self.voicePreferenceDefaultsKey)
+        guard force || storedPref != lastAppliedVoicePreference else { return }
+        lastAppliedVoicePreference = storedPref
+        if let storedPref, !storedPref.isEmpty {
+            let mapped = mapPreferenceVoice(storedPref, fallbackLanguageCode: langCode)
+            selectedVoiceName = mapped.displayName
+        } else {
+            selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: langCode).displayName
+        }
+    }
+
+    private func mapPreferenceVoice(_ pref: String, fallbackLanguageCode: String) -> TTSVoiceOption {
+        if let exact = TTSVoiceCatalog.allVoices.first(where: { $0.displayName == pref || $0.id == pref }) {
+            return exact
+        }
+        let lower = pref.lowercased()
+        let mappedID: String?
+        if lower.contains("elena") {
+            mappedID = "edge_en_aria"
+        } else if lower.contains("marcus") {
+            mappedID = "edge_en_guy"
+        } else if lower.contains("sora") {
+            mappedID = "edge_zh_xiaoxiao"
+        } else if lower.contains("clara") || lower.contains("yichen") {
+            mappedID = "fish_yutong"
+        } else {
+            mappedID = nil
+        }
+        if let mappedID, let match = TTSVoiceCatalog.allVoices.first(where: { $0.id == mappedID }) {
+            return match
+        }
+        return TTSVoiceCatalog.defaultVoice(forLanguageCode: fallbackLanguageCode)
+    }
+
+    private func detectedLanguageCode(for text: String) -> String? {
+        guard isTTSAutoDetectEnabled else { return nil }
+        let sample = String(text.prefix(400))
+        if let lang = NLLanguageRecognizer.dominantLanguage(for: sample) {
+            switch lang {
+            case .simplifiedChinese, .traditionalChinese:
+                return "zh-Hans"
+            case .japanese:
+                return "ja"
+            case .korean:
+                return "ko"
+            case .spanish:
+                return "es"
+            case .french:
+                return "fr"
+            case .english:
+                return "en"
+            default:
+                break
+            }
+        }
+        return nil
+    }
+
+    private func resolvedSpeechLocale(for text: String) -> String {
+        if let detected = detectedLanguageCode(for: text) {
+            switch detected {
+            case "zh-Hans": return "zh-CN"
+            case "ja": return "ja-JP"
+            case "ko": return "ko-KR"
+            case "es": return "es-ES"
+            case "fr": return "fr-FR"
+            default: return "en-US"
+            }
+        }
+        return audioMode == .translated ? targetLanguage.speechLocaleIdentifier : "en-US"
+    }
+
+    private func resolvedCloudVoice(for text: String) -> TTSVoiceOption {
+        let baseVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
+        guard let detected = detectedLanguageCode(for: text) else {
+            return baseVoice
+        }
+        let isBaseChinese = baseVoice.languageTag.contains("中文")
+        if detected == "zh-Hans" && !isBaseChinese {
+            return TTSVoiceCatalog.defaultVoice(forLanguageCode: "zh-Hans")
+        }
+        if detected == "en" && isBaseChinese {
+            return TTSVoiceCatalog.defaultVoice(forLanguageCode: "en")
+        }
+        return baseVoice
+    }
+
+    public func applyAudioSessionPreferences() {
+        configureAudioSession()
+    }
+
     private func configureAudioSession() {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        let mode: AVAudioSession.Mode = enhanceDialogue ? .spokenAudio : .default
+        try? session.setCategory(.playback, mode: mode, options: [.allowAirPlay, .allowBluetoothA2DP])
         try? session.setActive(true)
         #endif
+    }
+
+    public func refreshRemoteCommandPreferences() {
+        let center = MPRemoteCommandCenter.shared()
+        let doubleAction = UserDefaults.standard.string(forKey: Self.headphoneDoubleDefaultsKey) ?? "Highlight text"
+        let tripleAction = UserDefaults.standard.string(forKey: Self.headphoneTripleDefaultsKey) ?? "Jump back"
+
+        let forwardInterval: Double = (doubleAction == "Jump forward" || tripleAction == "Jump forward") ? 30 : 15
+        let backwardInterval: Double = (doubleAction == "Jump back" || tripleAction == "Jump back") ? 15 : 15
+
+        center.skipForwardCommand.preferredIntervals = [NSNumber(value: forwardInterval)]
+        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: backwardInterval)]
+        center.nextTrackCommand.isEnabled = (doubleAction != "None")
+        center.previousTrackCommand.isEnabled = (tripleAction != "None")
+    }
+
+    private func performHeadphoneGestureAction(_ action: String) {
+        switch action {
+        case "Jump back":
+            skip(seconds: -15)
+        case "Jump forward":
+            skip(seconds: 30)
+        case "Play / Pause":
+            togglePlayPause()
+        case "Highlight text":
+            if let locatorID = activeLocatorID {
+                NotificationCenter.default.post(
+                    name: Notification.Name("readerpod.audio.highlightActivePassage"),
+                    object: nil,
+                    userInfo: ["locatorID": locatorID]
+                )
+            }
+        default:
+            break
+        }
     }
 
     private func configureRemoteCommands() {
@@ -673,14 +834,24 @@ public final class AudioPlayerController: NSObject {
             Task { @MainActor in self?.pause() }
             return .success
         }
-        center.skipForwardCommand.preferredIntervals = [15]
-        center.skipForwardCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.skip(seconds: 15) }
+        center.skipForwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 30
+            Task { @MainActor in self?.skip(seconds: interval) }
             return .success
         }
-        center.skipBackwardCommand.preferredIntervals = [15]
-        center.skipBackwardCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.skip(seconds: -15) }
+        center.skipBackwardCommand.addTarget { [weak self] event in
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? 15
+            Task { @MainActor in self?.skip(seconds: -interval) }
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            let action = UserDefaults.standard.string(forKey: Self.headphoneDoubleDefaultsKey) ?? "Highlight text"
+            Task { @MainActor in self?.performHeadphoneGestureAction(action) }
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            let action = UserDefaults.standard.string(forKey: Self.headphoneTripleDefaultsKey) ?? "Jump back"
+            Task { @MainActor in self?.performHeadphoneGestureAction(action) }
             return .success
         }
     }

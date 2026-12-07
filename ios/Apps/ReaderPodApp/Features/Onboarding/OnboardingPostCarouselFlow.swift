@@ -15,6 +15,7 @@ struct OnboardingPostCarouselFlow: View {
     let onDismissToCarousel: () -> Void
     let onComplete: () -> Void
     let onExplorePro: () -> Void
+    let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
 
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -39,13 +40,15 @@ struct OnboardingPostCarouselFlow: View {
         initialStep: OnboardingFlowStep,
         onDismissToCarousel: @escaping () -> Void,
         onComplete: @escaping () -> Void,
-        onExplorePro: @escaping () -> Void
+        onExplorePro: @escaping () -> Void,
+        onImportEntries: (([ImportedLibraryEntry]) -> Void)? = nil
     ) {
         self.mode = mode
         _step = State(initialValue: initialStep)
         self.onDismissToCarousel = onDismissToCarousel
         self.onComplete = onComplete
         self.onExplorePro = onExplorePro
+        self.onImportEntries = onImportEntries
     }
 
     private let useCaseOptions: [(id: String, title: String, subtitle: String)] = [
@@ -91,10 +94,6 @@ struct OnboardingPostCarouselFlow: View {
                 syncNewslettersScreen
             case .proIntro:
                 proIntroScreen
-            case .proReminder:
-                proReminderScreen
-            case .proWelcomeGift:
-                proWelcomeGiftScreen
             }
         }
         .task(id: resendTrigger) {
@@ -229,16 +228,15 @@ struct OnboardingPostCarouselFlow: View {
                     .padding(.top, 10)
 
                 Button {
-                    if resendSeconds == 0 {
-                        submitEmail()
-                    }
+                    submitEmail()
                 } label: {
-                    Text("Didn't receive the email?")
+                    Text(resendSeconds > 0 ? "Resend code in \(resendSeconds)s" : "Didn't receive the email?")
                         .font(.system(size: 13))
-                        .underline()
-                        .foregroundStyle(Color.white.opacity(0.65))
+                        .underline(resendSeconds == 0)
+                        .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.45) : Color.white.opacity(0.75))
                 }
                 .buttonStyle(.plain)
+                .disabled(resendSeconds > 0 || isLoading)
                 .padding(.top, 10)
 
                 // 6-box OTP visual field matching Clerk's 6-digit codes
@@ -776,82 +774,14 @@ struct OnboardingPostCarouselFlow: View {
 
                 VStack(spacing: 12) {
                     Button {
-                        step = .proReminder
-                    } label: {
-                        Text("Get 7 Days Free")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .readerPodGlassCapsule(prominent: true)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onComplete()
-                    } label: {
-                        Text("Continue Free")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.bottom, 16)
-            }
-            .padding(.horizontal, 20)
-            .frame(maxWidth: 460)
-        }
-    }
-
-    // MARK: 17 · Pro Trial Reminder (Figma 31:1756)
-
-    private var proReminderScreen: some View {
-        ZStack(alignment: .top) {
-            proTopGlow
-
-            VStack(spacing: 16) {
-                Spacer()
-
-                Image(systemName: "bell.fill")
-                    .font(.system(size: 32))
-                    .foregroundStyle(.white)
-
-                Text("Free to cancel anytime")
-                    .font(.subheadline)
-                    .foregroundStyle(Color.white.opacity(0.75))
-
-                Text("We'll remind you 2\ndays before your trial\nends")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-
-                Spacer()
-
-                VStack(spacing: 12) {
-                    Button {
-                        step = .proWelcomeGift
-                    } label: {
-                        Text("Get 7 Days Free")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .readerPodGlassCapsule(prominent: true)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
                         onExplorePro()
                     } label: {
-                        Text("See Pro Annual Plans")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.72))
+                        Text("Explore ReaderPod Pro")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                             .frame(maxWidth: .infinity)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
                     }
                     .buttonStyle(.plain)
 
@@ -868,67 +798,6 @@ struct OnboardingPostCarouselFlow: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.bottom, 16)
-            }
-            .padding(.horizontal, 20)
-            .frame(maxWidth: 460)
-        }
-    }
-
-    // MARK: 19 · Pro Welcome Gift (Figma 31:1821)
-
-    private var proWelcomeGiftScreen: some View {
-        ZStack(alignment: .top) {
-            proTopGlow
-
-            VStack(spacing: 16) {
-                Spacer()
-
-                Image(systemName: "gift.fill")
-                    .font(.system(size: 52))
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color(red: 0.98, green: 0.36, blue: 0.32), Color(red: 0.98, green: 0.78, blue: 0.28)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-
-                HStack(spacing: 8) {
-                    Text("Here's a week of")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text("PRO")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-
-                Text("Our welcome gift to you.")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(.white)
-
-                Text("Experience Pro with no credit card down.\nAfter 7 days, you can subscribe or\ncontinue with the Basic plan.")
-                    .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.75))
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(3)
-
-                Spacer()
-
-                Button {
-                    onComplete()
-                } label: {
-                    Text("Let's go!")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 22)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 460)
@@ -1074,9 +943,10 @@ struct OnboardingPostCarouselFlow: View {
         case .success(let url):
             do {
                 let entries = try FileImportService.importFile(at: url)
+                onImportEntries?(entries)
                 importedFileCount += entries.count
-                alertTitle = "File Ready to Import"
-                alertMessage = "Found \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent). Tap Continue to finish setup."
+                alertTitle = "Import Complete"
+                alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
                 isShowingAlert = true
             } catch {
                 alertTitle = "Import Failed"

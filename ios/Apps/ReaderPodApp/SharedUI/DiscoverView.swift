@@ -240,6 +240,7 @@ public struct DiscoverView: View {
                 Menu {
                     Button(role: .destructive) {
                         feedbackToastMessage = nil
+                        UserDefaults.standard.removeObject(forKey: Self.feedbackPreferenceKey(for: card.id))
                         withAnimation(.snappy) {
                             store.markNotInterested(.article(card.id))
                         }
@@ -248,15 +249,17 @@ public struct DiscoverView: View {
                     }
 
                     Button {
-                        showFeedbackToast("Your feedback has been received")
+                        recordPositiveFeedback(for: card, level: "like")
                     } label: {
-                        Label("Like it", systemImage: "hand.thumbsup")
+                        let isLiked = UserDefaults.standard.string(forKey: Self.feedbackPreferenceKey(for: card.id)) == "like"
+                        Label("Like it", systemImage: isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
                     }
 
                     Button {
-                        showFeedbackToast("Your feedback has been received")
+                        recordPositiveFeedback(for: card, level: "love")
                     } label: {
-                        Label("Love it!", systemImage: "heart")
+                        let isLoved = UserDefaults.standard.string(forKey: Self.feedbackPreferenceKey(for: card.id)) == "love"
+                        Label("Love it!", systemImage: isLoved ? "heart.fill" : "heart")
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -361,11 +364,29 @@ public struct DiscoverView: View {
 
     // MARK: - Helpers & Actions
 
+    private static func feedbackPreferenceKey(for cardID: String) -> String {
+        "readerpod.discover.feedback.\(cardID)"
+    }
+
+    private func recordPositiveFeedback(for card: DiscoverCardItem, level: String) {
+        UserDefaults.standard.set(level, forKey: Self.feedbackPreferenceKey(for: card.id))
+        let saved = store.saveDiscoverCard(card)
+        if level == "love" {
+            if !saved.isFavorite {
+                store.toggleFavorite(saved.id)
+            }
+            showFeedbackToast("Saved & favorited in your Queue")
+        } else {
+            showFeedbackToast("Saved to your Queue")
+        }
+    }
+
     private func showFeedbackToast(_ message: String) {
         withAnimation(.snappy) {
             feedbackToastMessage = message
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.5))
             if feedbackToastMessage == message {
                 withAnimation(.snappy) {
                     feedbackToastMessage = nil
@@ -723,11 +744,6 @@ public struct SimilarArticlesSheet: View {
         self.onOpen = onOpen
     }
 
-    private func matchPercent(for index: Int) -> Int {
-        let scores = [88, 84, 81, 79, 76]
-        return scores[index % scores.count]
-    }
-
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
@@ -743,59 +759,53 @@ public struct SimilarArticlesSheet: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(candidates.enumerated()), id: \.element.id) { index, card in
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("\(matchPercent(for: index))% match")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.secondary)
+                    ForEach(candidates) { card in
+                        ZStack(alignment: .bottomLeading) {
+                            EditorialCardArtworkView(
+                                coverImageURL: card.coverImageURL,
+                                tone: card.editorialTone,
+                                seed: card.id
+                            )
 
-                            ZStack(alignment: .bottomLeading) {
-                                EditorialCardArtworkView(
-                                    coverImageURL: card.coverImageURL,
-                                    tone: card.editorialTone,
-                                    seed: card.id
-                                )
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: Color.black.opacity(0.22), location: 0.38),
+                                    .init(color: Color.black.opacity(0.76), location: 0.74),
+                                    .init(color: Color.black.opacity(0.92), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
 
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .clear, location: 0.0),
-                                        .init(color: Color.black.opacity(0.22), location: 0.38),
-                                        .init(color: Color.black.opacity(0.76), location: 0.74),
-                                        .init(color: Color.black.opacity(0.92), location: 1.0)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(card.primaryAuthor)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.white.opacity(0.84))
+                                    .lineLimit(1)
 
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(card.primaryAuthor)
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(Color.white.opacity(0.84))
-                                        .lineLimit(1)
+                                Text(card.title)
+                                    .font(.headline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
 
-                                    Text(card.title)
-                                        .font(.headline.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .lineLimit(2)
+                                Text("\(card.readingTimeMinutes) min · \(card.summary)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.white.opacity(0.82))
+                                    .lineLimit(3)
 
-                                    Text("\(card.readingTimeMinutes) min · \(card.summary)")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.white.opacity(0.82))
-                                        .lineLimit(3)
-
-                                    Text(card.reasonLabel)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color(red: 0.34, green: 0.82, blue: 0.46))
-                                        .padding(.top, 2)
-                                }
-                                .padding(16)
+                                Text(card.reasonLabel)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(red: 0.34, green: 0.82, blue: 0.46))
+                                    .padding(.top, 2)
                             }
-                            .frame(width: 248, height: 300)
-                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                            .shadow(color: Color.black.opacity(0.12), radius: 10, y: 5)
-                            .onTapGesture {
-                                onOpen(card)
-                            }
+                            .padding(16)
+                        }
+                        .frame(width: 248, height: 300)
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.12), radius: 10, y: 5)
+                        .onTapGesture {
+                            onOpen(card)
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 import ReaderPodCore
 import SwiftUI
+import UserNotifications
 #if canImport(UIKit)
 import SafariServices
 import UIKit
@@ -13,10 +14,12 @@ public struct AuthorDetailView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isFollowing: Bool = false
+    @Environment(\.openURL) private var openURL
     @State private var notificationsEnabled: Bool = false
     @State private var toastMessage: String? = nil
     @State private var pushedArticle: LibraryItemViewModel? = nil
+    @State private var isPresentingNotificationDeniedAlert: Bool = false
+    @State private var isPresentingMailFallbackAlert: Bool = false
 
     public init(authorName: String, store: ReaderPodAppStore) {
         self.authorName = authorName
@@ -28,7 +31,66 @@ public struct AuthorDetailView: View {
     }
 
     private var primaryDomain: String {
-        authorEssays.first?.sourceDomain ?? ""
+        if let essayDomain = authorEssays.first?.sourceDomain, !essayDomain.isEmpty {
+            return essayDomain
+        }
+        if let libraryDomain = store.items.first(where: {
+            $0.authorsDisplay.caseInsensitiveCompare(authorName) == .orderedSame
+        })?.sourceDomain, !libraryDomain.isEmpty {
+            return libraryDomain
+        }
+        return ""
+    }
+
+    private var normalizedDomain: String {
+        primaryDomain
+            .replacingOccurrences(of: "www.", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    private var notificationDefaultsKey: String {
+        let domainKey = normalizedDomain.isEmpty
+            ? authorName.lowercased().replacingOccurrences(of: " ", with: "-")
+            : normalizedDomain
+        return "readerpod.notifications.feed.\(domainKey)"
+    }
+
+    private var resolvedFeedURL: String {
+        if !normalizedDomain.isEmpty {
+            return "https://\(normalizedDomain)/feed"
+        }
+        if let firstURLString = authorEssays.first?.canonicalURL,
+           let url = URL(string: firstURLString),
+           let host = url.host?.lowercased(), !host.isEmpty {
+            return "https://\(host)/feed"
+        }
+        let slug = authorName
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
+        return "https://\(slug.isEmpty ? "readerpod.app" : "\(slug).substack.com")/feed"
+    }
+
+    private var existingSubscription: FeedSubscriptionItem? {
+        store.subscriptions.first { sub in
+            let subDomain = sub.siteDomain
+                .replacingOccurrences(of: "www.", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !normalizedDomain.isEmpty && subDomain == normalizedDomain {
+                return true
+            }
+            if sub.feedURL.caseInsensitiveCompare(resolvedFeedURL) == .orderedSame {
+                return true
+            }
+            return sub.title.caseInsensitiveCompare(authorName) == .orderedSame
+        }
+    }
+
+    private var isFollowing: Bool {
+        existingSubscription != nil
     }
 
     public var body: some View {
@@ -51,15 +113,7 @@ public struct AuthorDetailView: View {
                         .foregroundStyle(.primary)
 
                     Button {
-                        withAnimation(.snappy) {
-                            isFollowing.toggle()
-                        }
-                        if isFollowing {
-                            showToast("Following \(authorName)")
-                        } else {
-                            notificationsEnabled = false
-                            showToast("Unfollowed \(authorName)")
-                        }
+                        toggleFollow()
                     } label: {
                         Text(isFollowing ? "Following" : "Follow")
                             .font(.subheadline.weight(.semibold))
@@ -128,6 +182,32 @@ public struct AuthorDetailView: View {
         .navigationDestination(item: $pushedArticle) { article in
             ArticleReaderView(item: article, store: store)
         }
+        .onAppear {
+            notificationsEnabled = UserDefaults.standard.bool(forKey: notificationDefaultsKey)
+        }
+        .alert("Notifications Disabled", isPresented: $isPresentingNotificationDeniedAlert) {
+            #if canImport(UIKit)
+            Button("Open Settings") {
+                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(settingsURL)
+                }
+            }
+            #endif
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Enable notifications for ReaderPod in Settings to get alerts when \(authorName) publishes.")
+        }
+        .alert("Mail Unavailable", isPresented: $isPresentingMailFallbackAlert) {
+            Button("Copy Email") {
+                #if canImport(UIKit)
+                UIPasteboard.general.string = "support@readerpod.app"
+                #endif
+                showToast("Copied support@readerpod.app")
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Please email support@readerpod.app to report an issue with \(authorName).")
+        }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button {
@@ -143,21 +223,13 @@ public struct AuthorDetailView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        isFollowing.toggle()
-                        if !isFollowing {
-                            notificationsEnabled = false
-                        }
-                        showToast(isFollowing ? "Following \(authorName)" : "Unfollowed \(authorName)")
+                        toggleFollow()
                     } label: {
                         Label(isFollowing ? "Unfollow" : "Follow", systemImage: isFollowing ? "person.badge.minus" : "person.badge.plus")
                     }
 
                     Button {
-                        notificationsEnabled.toggle()
-                        if notificationsEnabled {
-                            isFollowing = true
-                        }
-                        showToast(notificationsEnabled ? "Notifications turned on" : "Notifications turned off")
+                        toggleNotifications()
                     } label: {
                         Label(
                             notificationsEnabled ? "Turn off Notifications" : "Get Notifications",
@@ -168,7 +240,7 @@ public struct AuthorDetailView: View {
                     Divider()
 
                     Button {
-                        showToast("Report submitted")
+                        reportAuthorIssue()
                     } label: {
                         Label("Report issue", systemImage: "exclamationmark.bubble")
                     }
@@ -178,6 +250,69 @@ public struct AuthorDetailView: View {
                         .foregroundStyle(.primary)
                 }
                 .accessibilityLabel("Author options")
+            }
+        }
+    }
+
+    private func toggleFollow() {
+        withAnimation(.snappy) {
+            if let existing = existingSubscription {
+                store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
+                notificationsEnabled = false
+                UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                showToast("Unfollowed \(authorName)")
+            } else if store.subscribeFeed(urlString: resolvedFeedURL, title: authorName) {
+                showToast("Following \(authorName)")
+            }
+        }
+    }
+
+    private func toggleNotifications() {
+        if notificationsEnabled {
+            notificationsEnabled = false
+            UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+            showToast("Notifications turned off")
+            return
+        }
+
+        Task { @MainActor in
+            do {
+                let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+                if granted {
+                    if !isFollowing {
+                        _ = store.subscribeFeed(urlString: resolvedFeedURL, title: authorName)
+                    }
+                    notificationsEnabled = true
+                    UserDefaults.standard.set(true, forKey: notificationDefaultsKey)
+                    showToast("Notifications turned on")
+                } else {
+                    notificationsEnabled = false
+                    UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                    isPresentingNotificationDeniedAlert = true
+                }
+            } catch {
+                notificationsEnabled = false
+                UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                isPresentingNotificationDeniedAlert = true
+            }
+        }
+    }
+
+    private func reportAuthorIssue() {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = "support@readerpod.app"
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "ReaderPod Author Issue: \(authorName)"),
+            URLQueryItem(name: "body", value: "Author: \(authorName)\nDomain: \(normalizedDomain)\n\nDescribe the issue:\n")
+        ]
+        guard let mailURL = components.url else {
+            isPresentingMailFallbackAlert = true
+            return
+        }
+        openURL(mailURL) { accepted in
+            if !accepted {
+                isPresentingMailFallbackAlert = true
             }
         }
     }

@@ -21,9 +21,11 @@ public struct QueueListView: View {
     @State private var isShowingPhoneSetupSheet: Bool = false
     @State private var isShowingDesktopSetupSheet: Bool = false
     @State private var isShowingKindleSetupSheet: Bool = false
+    @State private var kindleExportPayload: KindleExportPayload? = nil
+    @State private var kindleExportErrorMessage: String? = nil
+    @State private var statusToastMessage: String? = nil
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
-    @State private var statusToastMessage: String? = nil
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -185,7 +187,7 @@ public struct QueueListView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $isShowingImportSheet) {
-            ImportLibrarySheet()
+            ImportLibrarySheet(store: store)
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
         }
@@ -201,7 +203,6 @@ public struct QueueListView: View {
         .sheet(isPresented: $isShowingDesktopSetupSheet) {
             SaveFromDesktopSheet(
                 onCompleted: {
-                    store.hasEnabledSaveFromComputer = true
                     isShowingDesktopSetupSheet = false
                 }
             )
@@ -217,6 +218,28 @@ public struct QueueListView: View {
                 }
             )
             .presentationDetents([.large])
+        }
+        .sheet(item: $kindleExportPayload, onDismiss: {
+            exitBulkSelect()
+        }) { payload in
+            KindleExportActivitySheet(
+                fileURL: payload.fileURL,
+                subject: "Send to Kindle (\(payload.kindleEmail))"
+            )
+            .ignoresSafeArea()
+        }
+        .alert(
+            "Kindle Export Failed",
+            isPresented: Binding(
+                get: { kindleExportErrorMessage != nil },
+                set: { if !$0 { kindleExportErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                kindleExportErrorMessage = nil
+            }
+        } message: {
+            Text(kindleExportErrorMessage ?? "Could not prepare the selected articles for Kindle.")
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
@@ -461,12 +484,68 @@ public struct QueueListView: View {
     }
 
     private func handleBulkSendToKindle() {
-        if store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let kindleEmail = store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !kindleEmail.isEmpty else {
             isShowingKindleSetupSheet = true
-        } else {
-            showTemporaryToast("Sent \(selectedIDs.count) item(s) to Kindle")
-            exitBulkSelect()
+            return
         }
+        let selectedItems = visibleItems.filter { selectedIDs.contains($0.id) }
+        guard !selectedItems.isEmpty else { return }
+
+        do {
+            let fileURL = try Self.exportKindleHTML(items: selectedItems, kindleEmail: kindleEmail)
+            kindleExportPayload = KindleExportPayload(fileURL: fileURL, kindleEmail: kindleEmail)
+        } catch {
+            kindleExportErrorMessage = error.localizedDescription
+        }
+    }
+
+    private static func exportKindleHTML(items: [LibraryItemViewModel], kindleEmail: String) throws -> URL {
+        func escapeHTML(_ raw: String) -> String {
+            raw
+                .replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+        }
+
+        let sections = items.map { item -> String in
+            let bodyParagraphs: [String]
+            if !item.blocks.isEmpty {
+                bodyParagraphs = item.blocks.map { "<p>\(escapeHTML($0.plainText))</p>" }
+            } else if !item.summary.isEmpty {
+                bodyParagraphs = ["<p>\(escapeHTML(item.summary))</p>"]
+            } else {
+                bodyParagraphs = []
+            }
+            return """
+            <article>
+              <h1>\(escapeHTML(item.title))</h1>
+              <p><em>\(escapeHTML(item.authorsDisplay))</em> — <a href="\(escapeHTML(item.canonicalURL))">\(escapeHTML(item.canonicalURL))</a></p>
+              \(bodyParagraphs.joined(separator: "\n  "))
+            </article>
+            """
+        }.joined(separator: "\n<hr/>\n")
+
+        let title = items.count == 1 ? items[0].title : "ReaderPod Digest (\(items.count) articles)"
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <title>\(escapeHTML(title))</title>
+        </head>
+        <body>
+          <p><small>Prepared for Kindle (\(escapeHTML(kindleEmail)))</small></p>
+          \(sections)
+        </body>
+        </html>
+        """
+
+        let filename = "ReaderPod-Kindle-\(Int(Date().timeIntervalSince1970)).html"
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        try html.write(to: fileURL, atomically: true, encoding: .utf8)
+        return fileURL
     }
 
     private func showTemporaryToast(_ message: String) {
@@ -484,6 +563,30 @@ public struct QueueListView: View {
         isBulkSelecting = false
     }
 }
+
+private struct KindleExportPayload: Identifiable {
+    let id = UUID()
+    let fileURL: URL
+    let kindleEmail: String
+}
+
+#if canImport(UIKit)
+private struct KindleExportActivitySheet: UIViewControllerRepresentable {
+    let fileURL: URL
+    let subject: String
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: [fileURL],
+            applicationActivities: nil
+        )
+        controller.setValue(subject, forKey: "subject")
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+#endif
 
 // MARK: - Get Started Checklist Card (Figma 30:1661, 30:1733, 30:435)
 

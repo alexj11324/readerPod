@@ -11,16 +11,11 @@ public struct SubscriptionsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
-    @AppStorage("readerpod.inbox.gmailBannerDismissed") private var isGmailBannerDismissed: Bool = false
 
     @State private var searchText: String = ""
     @State private var activeFilter: FeedKindFilter? = nil
     @State private var isPushingDiscoverWriters: Bool = false
-    @State private var isShowingSyncNewsletters: Bool = false
-    @State private var isShowingManageGmail: Bool = false
-    @State private var manageGmailStartsSyncing: Bool = false
-    @State private var shouldOpenManageGmailAfterSyncDismiss: Bool = false
+    @State private var isShowingGmailComingSoonAlert: Bool = false
     @State private var isShowingForwardNewsletters: Bool = false
     @State private var didSanitizeSeededFeeds: Bool = false
     @State private var toastMessage: String?
@@ -264,15 +259,10 @@ public struct SubscriptionsView: View {
                 Menu {
                     Menu {
                         Button {
-                            if isGmailConnected {
-                                manageGmailStartsSyncing = false
-                                isShowingManageGmail = true
-                            } else {
-                                isShowingSyncNewsletters = true
-                            }
+                            isShowingGmailComingSoonAlert = true
                         } label: {
                             Label {
-                                Text(isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail")
+                                Text("Connect Gmail")
                             } icon: {
                                 Image("BrandGmail")
                             }
@@ -302,40 +292,13 @@ public struct SubscriptionsView: View {
         .navigationDestination(isPresented: $isPushingDiscoverWriters) {
             DiscoverWritersView(store: store, onToast: { showToast($0) })
         }
-        .fullScreenCover(
-            isPresented: $isShowingSyncNewsletters,
-            onDismiss: {
-                if shouldOpenManageGmailAfterSyncDismiss {
-                    shouldOpenManageGmailAfterSyncDismiss = false
-                    isShowingManageGmail = true
-                }
-            }
-        ) {
-            SyncNewslettersView(
-                onConnectGmail: {
-                    isGmailConnected = true
-                    isGmailBannerDismissed = false
-                    manageGmailStartsSyncing = true
-                    shouldOpenManageGmailAfterSyncDismiss = true
-                    isShowingSyncNewsletters = false
-                }
-            )
-        }
-        .sheet(isPresented: $isShowingManageGmail) {
-            NavigationStack {
-                ManageGmailSyncView(
-                    store: store,
-                    startsSyncing: manageGmailStartsSyncing,
-                    onDisconnected: {
-                        isGmailConnected = false
-                        isGmailBannerDismissed = false
-                        showToast("Gmail disconnected")
-                    }
-                )
-            }
-        }
         .sheet(isPresented: $isShowingForwardNewsletters) {
             ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
+        }
+        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailComingSoonAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Direct Gmail OAuth newsletter sync is rolling out soon. In the meantime, you can subscribe to newsletters via RSS/Feed URL or email forwarding today.")
         }
         .alert(
             "Feed Error",

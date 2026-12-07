@@ -11,7 +11,6 @@ import UIKit
 struct ConnectionsSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
-    @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
     @State private var copiedSaveAddress: Bool = false
     @State private var copiedSubsAddress: Bool = false
     @State private var isPresentingInboxForwardingInfo: Bool = false
@@ -81,18 +80,12 @@ struct ConnectionsSettingsView: View {
             // Section 2: Inbox
             Section {
                 NavigationLink {
-                    GmailConnectionDetailView(isConnected: $isGmailConnected, forwardingAddress: inboxSubsAddress)
+                    GmailConnectionDetailView(forwardingAddress: inboxSubsAddress)
                 } label: {
                     HStack(spacing: 12) {
                         ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
                         Text("Connect Gmail")
                             .foregroundStyle(.primary)
-                        Spacer()
-                        if isGmailConnected {
-                            Text("Connected")
-                                .font(.body)
-                                .foregroundStyle(.green)
-                        }
                     }
                 }
             } header: {
@@ -230,7 +223,6 @@ struct ConnectionBrandIcon: View {
 }
 
 struct GmailConnectionDetailView: View {
-    @Binding var isConnected: Bool
     let forwardingAddress: String
     @State private var isPresentingOAuthNotice: Bool = false
 
@@ -242,18 +234,12 @@ struct GmailConnectionDetailView: View {
                     Text("Gmail")
                         .font(.body.weight(.medium))
                     Spacer()
-                    Text(isConnected ? "Connected" : "Not Connected")
-                        .foregroundStyle(isConnected ? .green : .secondary)
+                    Text("Not Connected")
+                        .foregroundStyle(.secondary)
                 }
 
-                if isConnected {
-                    Button("Disconnect Gmail", role: .destructive) {
-                        isConnected = false
-                    }
-                } else {
-                    Button("Connect Gmail") {
-                        isPresentingOAuthNotice = true
-                    }
+                Button("Connect Gmail") {
+                    isPresentingOAuthNotice = true
                 }
             } footer: {
                 Text("Direct Gmail OAuth sync is rolling out. You can forward newsletters immediately to \(forwardingAddress) to receive them in your Inbox.")
@@ -662,10 +648,7 @@ struct ImportStepCardHeader: View {
 // MARK: - 06C · API and CLI (`33:956`, `33:1016`, `33:1090`, `33:1163`)
 
 struct APIAndCLISettingsView: View {
-    @State private var copiedCLI: Bool = false
     @State private var isPresentingTokenNotice: Bool = false
-
-    private let cliInstallCommand = "curl -fsSL https://cli.readerpod.app/install.sh | sh"
 
     var body: some View {
         List {
@@ -678,64 +661,22 @@ struct APIAndCLISettingsView: View {
             } header: {
                 Text("API Token")
             } footer: {
-                Text("Personal tokens for the ReaderPod Public API require a verified server session.")
-            }
-
-            Section {
-                Link(destination: URL(string: "https://docs.readerpod.app/api")!) {
-                    HStack {
-                        Text("Docs")
-                            .foregroundStyle(Color.accentColor)
-                        Spacer()
-                        Image(systemName: "arrow.up.right")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                }
+                Text("Personal tokens for the ReaderPod Public API require a verified server session and are coming soon.")
             }
 
             // Section 2: CLI
-            Section("CLI") {
-                Text("Install macOS / Linux:")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-
-                Button {
-                    UIPasteboard.general.string = cliInstallCommand
-                    copiedCLI = true
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(2))
-                        copiedCLI = false
-                    }
-                } label: {
-                    HStack(spacing: 10) {
-                        Text(cliInstallCommand)
-                            .font(.callout.monospaced())
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 8)
-                        Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc")
-                            .font(.subheadline)
-                            .foregroundStyle(copiedCLI ? .green : .secondary)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
-
             Section {
-                Link(destination: URL(string: "https://docs.readerpod.app/cli")!) {
-                    HStack {
-                        Text("Docs")
-                            .foregroundStyle(Color.accentColor)
-                        Spacer()
-                        Image(systemName: "arrow.up.right")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                    }
+                HStack {
+                    Text("ReaderPod CLI")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("Coming Soon")
+                        .foregroundStyle(.secondary)
                 }
+            } header: {
+                Text("CLI")
             } footer: {
-                Text("CLI and interactive TUI for ReaderPod. Designed for humans and agents. Works with Claude Code, Codex, and other agents.")
+                Text("CLI and interactive TUI for ReaderPod are in development for macOS and Linux. Designed for humans and agents.")
             }
         }
         .listStyle(.insetGrouped)
@@ -745,7 +686,7 @@ struct APIAndCLISettingsView: View {
         .alert("API Tokens Unavailable", isPresented: $isPresentingTokenNotice) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Server-issued Personal API tokens are not yet enabled in this preview build. Sign in on the web dashboard when Public API access opens.")
+            Text("Server-issued Personal API tokens are not yet enabled in this preview build.")
         }
     }
 }

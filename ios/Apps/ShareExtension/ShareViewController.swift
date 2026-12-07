@@ -771,7 +771,7 @@ public struct ShareExtensionComposerView: View {
 
                 Spacer(minLength: 4)
 
-                if !model.isExtracting {
+                if !model.isExtracting && isValidHTTPURL {
                     Button {
                         let closingEditor = shouldShowURLEditor
                         withAnimation(.snappy(duration: 0.22)) {

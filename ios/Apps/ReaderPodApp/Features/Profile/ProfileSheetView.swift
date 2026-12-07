@@ -1,3 +1,4 @@
+import ClerkKit
 import ReaderPodCore
 import RevenueCat
 import StoreKit
@@ -101,7 +102,13 @@ public struct ProfileSheetView: View {
                 Section {
                     if store.isProEntitled {
                         NavigationLink {
-                            SubscriptionStatusView(store: store)
+                            SubscriptionStatusView(store: store) {
+                                dismiss()
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(160))
+                                    store.isPresentingProPaywall = true
+                                }
+                            }
                         } label: {
                             ProfileSettingsRow(
                                 icon: "checkmark.seal.fill",
@@ -298,7 +305,9 @@ public struct ProfileSheetView: View {
 
 struct SubscriptionStatusView: View {
     @Bindable var store: ReaderPodAppStore
+    var onRequestProPaywall: (() -> Void)? = nil
     @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
 
     @State private var planLabel: String = ""
     @State private var renewalDetail: String? = nil
@@ -349,7 +358,15 @@ struct SubscriptionStatusView: View {
                     }
                 } else {
                     Button("View ReaderPod Pro Plans") {
-                        store.isPresentingProPaywall = true
+                        if let onRequestProPaywall {
+                            onRequestProPaywall()
+                        } else {
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(160))
+                                store.isPresentingProPaywall = true
+                            }
+                        }
                     }
                 }
 
@@ -507,8 +524,15 @@ struct AccountSettingsView: View {
     @State private var isPresentingChangeEmailAlert: Bool = false
     @State private var pendingEmailInput: String = ""
     @State private var isPresentingInvalidEmailAlert: Bool = false
-    @State private var isPresentingCheckEmailAlert: Bool = false
-    @State private var sentMagicLinkEmail: String = ""
+    @State private var isPresentingVerifyEmailAlert: Bool = false
+    @State private var pendingEmailAddress: EmailAddress? = nil
+    @State private var pendingEmailTarget: String = ""
+    @State private var emailVerificationCode: String = ""
+    @State private var isSendingEmailCode: Bool = false
+    @State private var isDeletingAccount: Bool = false
+    @State private var accountAlertTitle: String = ""
+    @State private var accountAlertMessage: String = ""
+    @State private var isPresentingAccountAlert: Bool = false
     @State private var isPresentingExportSheet: Bool = false
     @State private var isPresentingDeleteAlert: Bool = false
     @State private var isPresentingSignOutAlert: Bool = false
@@ -530,11 +554,12 @@ struct AccountSettingsView: View {
                     .font(.body)
                     .foregroundStyle(displayedEmail == "Not signed in" ? .secondary : .primary)
 
-                Button("Change email") {
+                Button(isSendingEmailCode ? "Sending verification code…" : "Change email") {
                     pendingEmailInput = ""
                     isPresentingChangeEmailAlert = true
                 }
                 .foregroundStyle(Color.accentColor)
+                .disabled(isSendingEmailCode)
             }
 
             Section {
@@ -550,9 +575,10 @@ struct AccountSettingsView: View {
                 Button(role: .destructive) {
                     isPresentingDeleteAlert = true
                 } label: {
-                    Label("Delete account", systemImage: "trash")
+                    Label(isDeletingAccount ? "Deleting account…" : "Delete account", systemImage: "trash")
                         .foregroundStyle(.red)
                 }
+                .disabled(isDeletingAccount)
             } footer: {
                 Text("Warning: Deleting your account will permanently delete all your content and data. This action cannot be undone.")
             }
@@ -576,38 +602,45 @@ struct AccountSettingsView: View {
                 .keyboardType(.emailAddress)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            Button("Email me a magic link") {
+            Button("Send Verification Code") {
                 let trimmed = pendingEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                if isValidEmailAddress(trimmed) {
-                    userEmail = trimmed
-                    sentMagicLinkEmail = trimmed
-                    isPresentingCheckEmailAlert = true
-                } else {
+                guard isValidEmailAddress(trimmed) else {
                     isPresentingInvalidEmailAlert = true
+                    return
                 }
+                requestEmailChange(to: trimmed)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("We'll send you a magic sign-in link to confirm your email")
+            Text("We'll send a verification code to confirm your new email address.")
         }
         .alert("Invalid Email Address", isPresented: $isPresentingInvalidEmailAlert) {
             Button("OK", role: .cancel) {}
         } message: {
             Text("Please enter a valid email address such as name@example.com.")
         }
-        .alert("Next, check your email", isPresented: $isPresentingCheckEmailAlert) {
-            Button("Okay", role: .cancel) {}
+        .alert("Verify New Email", isPresented: $isPresentingVerifyEmailAlert) {
+            TextField("6-digit code", text: $emailVerificationCode)
+                .keyboardType(.numberPad)
+                .textContentType(.oneTimeCode)
+            Button("Verify") {
+                verifyPendingEmailChange()
+            }
+            Button("Cancel", role: .cancel) {
+                emailVerificationCode = ""
+            }
         } message: {
-            Text("To confirm your email, tap the link in the email we sent to \(sentMagicLinkEmail)")
+            Text("Enter the verification code sent to \(pendingEmailTarget).")
+        }
+        .alert(accountAlertTitle, isPresented: $isPresentingAccountAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(accountAlertMessage)
         }
         .alert("Are you sure you want to delete your account?", isPresented: $isPresentingDeleteAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
-                store.deleteAccountAndWipeLocalData()
-                Task {
-                    await store.signOut()
-                    onAccountClosed()
-                }
+                deleteAccount()
             }
         } message: {
             Text("This action cannot be undone")
@@ -622,6 +655,68 @@ struct AccountSettingsView: View {
             }
         } message: {
             Text("You can sign back in anytime to access your library and highlights.")
+        }
+    }
+
+    private func requestEmailChange(to newEmail: String) {
+        guard !isSendingEmailCode else { return }
+        isSendingEmailCode = true
+        Task { @MainActor in
+            defer { isSendingEmailCode = false }
+            do {
+                let created = try await LiveServicesManager.requestEmailChange(to: newEmail)
+                pendingEmailAddress = created
+                pendingEmailTarget = newEmail
+                emailVerificationCode = ""
+                isPresentingVerifyEmailAlert = true
+            } catch {
+                accountAlertTitle = "Unable to Update Email"
+                accountAlertMessage = error.localizedDescription
+                isPresentingAccountAlert = true
+            }
+        }
+    }
+
+    private func verifyPendingEmailChange() {
+        let code = emailVerificationCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let target = pendingEmailAddress, !code.isEmpty else {
+            accountAlertTitle = "Verification Required"
+            accountAlertMessage = "Please enter the verification code sent to your new email."
+            isPresentingAccountAlert = true
+            return
+        }
+        Task { @MainActor in
+            do {
+                try await LiveServicesManager.verifyEmailChange(code: code, emailAddress: target)
+                userEmail = pendingEmailTarget
+                pendingEmailAddress = nil
+                emailVerificationCode = ""
+                accountAlertTitle = "Email Verified"
+                accountAlertMessage = "\(pendingEmailTarget) has been added and verified on your account."
+                isPresentingAccountAlert = true
+            } catch {
+                accountAlertTitle = "Verification Failed"
+                accountAlertMessage = error.localizedDescription
+                isPresentingAccountAlert = true
+            }
+        }
+    }
+
+    private func deleteAccount() {
+        guard !isDeletingAccount else { return }
+        isDeletingAccount = true
+        Task { @MainActor in
+            defer { isDeletingAccount = false }
+            do {
+                try await LiveServicesManager.deleteCurrentAccount()
+                store.deleteAccountAndWipeLocalData()
+                await store.signOut()
+                onAccountClosed()
+            } catch {
+                accountAlertTitle = "Account Deletion Failed"
+                accountAlertMessage = error.localizedDescription
+                isPresentingAccountAlert = true
+            }
         }
     }
 }

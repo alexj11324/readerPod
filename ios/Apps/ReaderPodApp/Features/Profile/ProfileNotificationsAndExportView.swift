@@ -16,19 +16,16 @@ struct CustomizeSettingsView: View {
     @AppStorage("readerpod.customize.showLengthIn") private var showLengthIn: String = "Reading time"
     @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
     @AppStorage("readerpod.customize.ttsAutoDetect") private var ttsAutoDetectLanguage: Bool = true
-    @AppStorage("readerpod.customize.ttsVoice") private var ttsVoice: String = "Yichen · Chinese"
+    @AppStorage("readerpod.audio.voice") private var ttsVoice: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
     @AppStorage("readerpod.customize.headphoneDouble") private var doubleSqueezeAction: String = "Highlight text"
     @AppStorage("readerpod.customize.headphoneTriple") private var tripleSqueezeAction: String = "Jump back"
     @State private var selectedPlaybackRate: Double = 1.0
 
     private let startTabOptions: [PrimaryDestination] = [.queue, .inbox, .discover]
     private let lengthOptions: [String] = ["Reading time", "Word count"]
-    private let voiceOptions: [String] = [
-        "Yichen · Chinese",
-        "Elena · English",
-        "Marcus · Editorial",
-        "Sora · Bilingual"
-    ]
+    private var voiceOptions: [String] {
+        AudioPlayerController.availableVoices
+    }
     private let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private let headphoneActions: [String] = [
         "Highlight text",
@@ -119,6 +116,18 @@ struct CustomizeSettingsView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
             selectedPlaybackRate = store.audioPlayer.playbackRate
+            if voiceOptions.contains(ttsVoice) {
+                if store.audioPlayer.selectedVoiceName != ttsVoice {
+                    store.audioPlayer.selectVoice(ttsVoice)
+                }
+            } else {
+                ttsVoice = store.audioPlayer.selectedVoiceName
+            }
+        }
+        .onChange(of: ttsVoice) { _, newValue in
+            if store.audioPlayer.selectedVoiceName != newValue {
+                store.audioPlayer.selectVoice(newValue)
+            }
         }
         .onChange(of: selectedPlaybackRate) { _, newValue in
             if store.audioPlayer.playbackRate != newValue {
@@ -243,10 +252,12 @@ struct WriterNotificationsListView: View {
         var isEnabled: Bool
     }
 
+    @Environment(\.openURL) private var openURL
     @State private var selectedCategory: FeedCategory? = nil
     @State private var searchText: String = ""
     @State private var toastMessage: String? = nil
     @State private var enabledByFeedID: [String: Bool] = [:]
+    @State private var notificationAlertMessage: String? = nil
 
     private static func notificationStorageKey(for feedID: String) -> String {
         "readerpod.notifications.feed.\(feedID)"
@@ -444,16 +455,61 @@ struct WriterNotificationsListView: View {
                 enabledByFeedID[sub.id] = UserDefaults.standard.bool(forKey: Self.notificationStorageKey(for: sub.id))
             }
         }
+        .alert("Notifications Disabled in Settings", isPresented: Binding(
+            get: { notificationAlertMessage != nil },
+            set: { if !$0 { notificationAlertMessage = nil } }
+        )) {
+            Button("Open Settings") {
+                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(settingsURL)
+                }
+            }
+            Button("Cancel", role: .cancel) { notificationAlertMessage = nil }
+        } message: {
+            Text(notificationAlertMessage ?? "")
+        }
     }
 
     private func toggleWriterNotification(id: String) {
         let key = Self.notificationStorageKey(for: id)
         let current = enabledByFeedID[id] ?? UserDefaults.standard.bool(forKey: key)
-        let enabled = !current
-        enabledByFeedID[id] = enabled
-        UserDefaults.standard.set(enabled, forKey: key)
+        if current {
+            enabledByFeedID[id] = false
+            UserDefaults.standard.set(false, forKey: key)
+            showToast("Notifications turned off")
+            return
+        }
+
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            switch settings.authorizationStatus {
+            case .denied:
+                notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive alerts when writers publish."
+            case .notDetermined:
+                do {
+                    let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
+                    if granted {
+                        enabledByFeedID[id] = true
+                        UserDefaults.standard.set(true, forKey: key)
+                        showToast("Notifications turned on")
+                    } else {
+                        notificationAlertMessage = "Notifications were not granted. You can enable them anytime in iOS Settings."
+                    }
+                } catch {
+                    notificationAlertMessage = error.localizedDescription
+                }
+            default:
+                enabledByFeedID[id] = true
+                UserDefaults.standard.set(true, forKey: key)
+                showToast("Notifications turned on")
+            }
+        }
+    }
+
+    private func showToast(_ message: String) {
         withAnimation(.easeInOut(duration: 0.2)) {
-            toastMessage = enabled ? "Notifications turned on" : "Notifications turned off"
+            toastMessage = message
         }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2))
@@ -468,44 +524,66 @@ struct WriterNotificationsListView: View {
 
 struct SendFeedbackSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @State private var feedbackText: String = ""
-    @State private var sent: Bool = false
+    @State private var isPresentingMailUnavailableAlert: Bool = false
+
+    private var trimmedFeedback: String {
+        feedbackText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var feedbackMailtoURL: URL? {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = "support@readerpod.app"
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "ReaderPod iOS Feedback"),
+            URLQueryItem(name: "body", value: trimmedFeedback)
+        ]
+        return components.url
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                if sent {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Thank you for your feedback", systemImage: "checkmark.circle.fill")
-                                .font(.headline)
-                                .foregroundStyle(.green)
-                            Text("We read every message and use it to make ReaderPod better.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 6)
-                    }
-                } else {
-                    Section("Tell us what's on your mind") {
-                        TextEditor(text: $feedbackText)
-                            .frame(minHeight: 130)
-                    }
+                Section("Tell us what's on your mind") {
+                    TextEditor(text: $feedbackText)
+                        .frame(minHeight: 130)
+                }
 
-                    Section {
-                        Button("Send Feedback") {
-                            sent = true
+                Section {
+                    Button("Send Feedback") {
+                        guard let mailURL = feedbackMailtoURL else {
+                            isPresentingMailUnavailableAlert = true
+                            return
                         }
-                        .disabled(feedbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        openURL(mailURL) { accepted in
+                            if accepted {
+                                dismiss()
+                            } else {
+                                isPresentingMailUnavailableAlert = true
+                            }
+                        }
                     }
+                    .disabled(trimmedFeedback.isEmpty)
+                } footer: {
+                    Text("Opens your Mail app addressed to support@readerpod.app.")
                 }
             }
             .navigationTitle("Send Feedback")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(sent ? "Done" : "Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }
                 }
+            }
+            .alert("Mail Unavailable", isPresented: $isPresentingMailUnavailableAlert) {
+                Button("Copy Feedback") {
+                    UIPasteboard.general.string = trimmedFeedback
+                }
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("No Mail app is configured on this device. Copy your message and email it to support@readerpod.app.")
             }
         }
         .presentationDetents([.medium])

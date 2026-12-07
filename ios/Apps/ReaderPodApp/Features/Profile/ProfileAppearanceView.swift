@@ -12,15 +12,12 @@ struct LanguageAudioSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @AppStorage("readerpod.reader.defaultMode") private var defaultReaderModeRaw: String = ReaderLanguageMode.original.rawValue
-    @AppStorage("readerpod.audio.voice") private var selectedVoice: String = "Elena (Natural)"
+    @AppStorage("readerpod.audio.voice") private var selectedVoice: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
     @State private var selectedPlaybackRate: Double = 1.0
 
-    private let availableVoices: [String] = [
-        "Elena (Natural)",
-        "Marcus (Editorial)",
-        "Sora (Bilingual)",
-        "Clara (Warm)"
-    ]
+    private var availableVoices: [String] {
+        AudioPlayerController.availableVoices
+    }
 
     private let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -75,6 +72,18 @@ struct LanguageAudioSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             selectedPlaybackRate = store.audioPlayer.playbackRate
+            if availableVoices.contains(selectedVoice) {
+                if store.audioPlayer.selectedVoiceName != selectedVoice {
+                    store.audioPlayer.selectVoice(selectedVoice)
+                }
+            } else {
+                selectedVoice = store.audioPlayer.selectedVoiceName
+            }
+        }
+        .onChange(of: selectedVoice) { _, newValue in
+            if store.audioPlayer.selectedVoiceName != newValue {
+                store.audioPlayer.selectVoice(newValue)
+            }
         }
         .onChange(of: selectedPlaybackRate) { _, newValue in
             if store.audioPlayer.playbackRate != newValue {
