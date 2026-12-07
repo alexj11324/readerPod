@@ -528,12 +528,19 @@ public struct ProPaywallView: View {
             let annualPackage = current.annual ?? current.availablePackages.first(where: { $0.packageType == .annual })
             let monthlyPackage = current.monthly ?? current.availablePackages.first(where: { $0.packageType == .monthly })
 
+            // Fail-closed trial eligibility check: ONLY show introductory/trial copy when StoreKit confirms `.eligible`
+            // (`.unknown` and `.ineligible` are treated as NOT eligible so returning users are never misled).
+            let productIDs = [annualPackage, monthlyPackage].compactMap { $0?.storeProduct.productIdentifier }
+            let eligibilityMap = await Purchases.shared.checkTrialOrIntroDiscountEligibility(productIdentifiers: productIDs)
+
             var builtPlans: [LoadedPlan] = []
             if let annual = annualPackage {
-                builtPlans.append(makeLoadedPlan(option: .annual, package: annual, monthlyReference: monthlyPackage))
+                let isTrialEligible = eligibilityMap[annual.storeProduct.productIdentifier]?.status == .eligible
+                builtPlans.append(makeLoadedPlan(option: .annual, package: annual, monthlyReference: monthlyPackage, isTrialEligible: isTrialEligible))
             }
             if let monthly = monthlyPackage {
-                builtPlans.append(makeLoadedPlan(option: .monthly, package: monthly, monthlyReference: nil))
+                let isTrialEligible = eligibilityMap[monthly.storeProduct.productIdentifier]?.status == .eligible
+                builtPlans.append(makeLoadedPlan(option: .monthly, package: monthly, monthlyReference: nil, isTrialEligible: isTrialEligible))
             }
 
             if builtPlans.isEmpty {
@@ -549,10 +556,11 @@ public struct ProPaywallView: View {
     private func makeLoadedPlan(
         option: PlanOption,
         package: Package,
-        monthlyReference: Package?
+        monthlyReference: Package?,
+        isTrialEligible: Bool
     ) -> LoadedPlan {
         let product = package.storeProduct
-        let trialNote = Self.formattedTrialNote(for: product)
+        let trialNote = isTrialEligible ? Self.formattedTrialNote(for: product) : nil
 
         switch option {
         case .annual:

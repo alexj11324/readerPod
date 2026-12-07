@@ -644,9 +644,8 @@ public final class LiveTranslationCache {
         targetLanguage: SupportedLanguage
     ) async {
         guard targetLanguage != .en else { return }
-        guard UUID(uuidString: articleID) != nil else { return }
 
-        let needsTranslation = blocks.contains { block in
+        let untranslatedBlocks = blocks.filter { block in
             guard block.blockType != "code",
                   block.blockType != "formula",
                   block.blockType != "divider",
@@ -659,65 +658,89 @@ public final class LiveTranslationCache {
             }
             return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) == block.plainText
         }
-        guard needsTranslation else { return }
+        guard !untranslatedBlocks.isEmpty else { return }
 
         let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
         guard !inFlightArticleKeys.contains(flightKey) else { return }
         inFlightArticleKeys.insert(flightKey)
         defer { inFlightArticleKeys.remove(flightKey) }
 
+        // Direct Cloudflare Edge -> Vertex AI gemini-3.8-flash progressive block translation
+        // Batch in chunks of 6 paragraphs so the first screenful renders in ~2-3s and long essays never time out.
         let url = LiveServicesManager.apiBaseURL
             .appendingPathComponent("translations")
-            .appendingPathComponent("articles")
-            .appendingPathComponent(articleID)
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 45
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+            .appendingPathComponent("blocks")
+        let bearerToken = try? await ClerkAuthTokenProvider().bearerToken()
 
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        struct EdgeBlockTranslationDTO: Decodable {
+            let locator_id: String
+            let translated_text: String?
+        }
+        struct EdgeTranslationResponseDTO: Decodable {
+            let blocks: [EdgeBlockTranslationDTO]
         }
 
-        let payload: [String: Any] = [
-            "target_lang": targetLanguage.rawValue,
-            "retry_failed_only": false
-        ]
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
-            return
-        }
-        request.httpBody = bodyData
+        let batchSize = 6
+        let fallbackPrefix = "[\(targetLanguage.rawValue)] "
+        let targetBlocks = Array(untranslatedBlocks.prefix(60))
 
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return
+        var startIndex = 0
+        while startIndex < targetBlocks.count {
+            let endIndex = min(startIndex + batchSize, targetBlocks.count)
+            let chunk = targetBlocks[startIndex..<endIndex]
+            startIndex = endIndex
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 30
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let bearerToken, !bearerToken.isEmpty {
+                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
             }
-            let decoded = try JSONDecoder().decode(ArticleTranslationResponseDTO.self, from: data)
-            let fallbackPrefix = "[\(targetLanguage.rawValue)] "
-            var updated = translations
-            var didAdd = false
-            for block in decoded.blocks {
-                guard !block.is_passthrough,
-                      let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawText.isEmpty,
-                      !rawText.hasPrefix(fallbackPrefix) else {
+
+            let blockPayload = chunk.map { block in
+                [
+                    "locator_id": block.locatorID,
+                    "text": block.plainText
+                ]
+            }
+            let payload: [String: Any] = [
+                "target_lang": targetLanguage.rawValue,
+                "blocks": blockPayload
+            ]
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+                continue
+            }
+            request.httpBody = bodyData
+
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     continue
                 }
-                let key = cacheKey(locatorID: block.locator_id, targetLanguage: targetLanguage)
-                if updated[key] != rawText {
-                    updated[key] = rawText
-                    didAdd = true
+                let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
+                var updated = translations
+                var didAdd = false
+                for block in decoded.blocks {
+                    guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !rawText.isEmpty,
+                          !rawText.hasPrefix(fallbackPrefix) else {
+                        continue
+                    }
+                    let key = cacheKey(locatorID: block.locator_id, targetLanguage: targetLanguage)
+                    if updated[key] != rawText {
+                        updated[key] = rawText
+                        didAdd = true
+                    }
                 }
+                if didAdd {
+                    translations = updated
+                    UserDefaults.standard.set(updated, forKey: Self.storageKey)
+                }
+            } catch {
+                NSLog("[LiveTranslationCache] edge block translation batch failed for %@: %@", articleID, error.localizedDescription)
             }
-            if didAdd {
-                translations = updated
-                UserDefaults.standard.set(updated, forKey: Self.storageKey)
-            }
-        } catch {
-            NSLog("[LiveTranslationCache] article translation failed for %@: %@", articleID, error.localizedDescription)
         }
     }
 }

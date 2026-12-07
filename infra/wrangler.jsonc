@@ -11,7 +11,9 @@
     "CF_AIG_GATEWAY_ID": "readerpod-ai-gateway",
     "CF_AI_GATEWAY_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
     "CF_AI_GATEWAY_ID": "readerpod-ai-gateway",
-    "AI_GATEWAY_MODEL": "google-ai-studio/gemini-2.5-flash"
+    "CF_VERTEX_PROJECT_ID": "crucial-robot-487704-q4",
+    "CF_VERTEX_REGION": "global",
+    "AI_GATEWAY_MODEL": "google-vertex-ai/gemini-3.8-flash"
   },
   "containers": [
     {

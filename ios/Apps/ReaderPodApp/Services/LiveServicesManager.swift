@@ -4,6 +4,7 @@ import Foundation
 import PostHog
 import ReaderPodCore
 import RevenueCat
+import StoreKit
 
 /// Configures live Clerk, RevenueCat, and PostHog SDKs from Info.plist keys (zero hardcoded secrets in Swift).
 @MainActor
@@ -193,6 +194,40 @@ public enum LiveServicesManager {
             return true
         }
         return false
+    }
+
+    /// Checks RevenueCat Pro entitlement and repairs reinstall anonymous-ID drift via StoreKit 2 `Transaction.currentEntitlements` + `syncPurchases()`.
+    public static func refreshProEntitlementWithReinstallRepair() async -> Bool {
+        configureIfNeeded()
+        guard Purchases.isConfigured else { return false }
+        let knownProductIDs: Set<String> = [
+            "app.readerpod.pro.annual",
+            "app.readerpod.pro.monthly"
+        ]
+        do {
+            let info = try await Purchases.shared.customerInfo()
+            if !info.entitlements.active.isEmpty {
+                return true
+            }
+            // Reinstall safeguard: if StoreKit 2 already holds a verified active entitlement for our products,
+            // silently sync purchases with RevenueCat without prompting a StoreKit login sheet.
+            var hasVerifiedStoreKitEntitlement = false
+            for await result in Transaction.currentEntitlements {
+                if case .verified(let transaction) = result,
+                   knownProductIDs.contains(transaction.productID),
+                   transaction.revocationDate == nil {
+                    hasVerifiedStoreKitEntitlement = true
+                    break
+                }
+            }
+            if hasVerifiedStoreKitEntitlement {
+                let synced = try await Purchases.shared.syncPurchases()
+                return !synced.entitlements.active.isEmpty
+            }
+            return false
+        } catch {
+            return false
+        }
     }
 
     public static func signOut() async {

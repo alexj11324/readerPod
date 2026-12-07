@@ -226,6 +226,10 @@ public enum CoReaderLiveClient {
         responseLanguage: SupportedLanguage,
         existingThreadID: String?
     ) async -> LiveResponse? {
+        // Direct Cloudflare Edge -> Vertex AI gemini-3.8-flash grounded Co-Reader (works for ANY local or synced article)
+        if let edgeResponse = await sendEdgeAsk(prompt: prompt, item: item, selectedBlock: selectedBlock) {
+            return edgeResponse
+        }
         guard UUID(uuidString: item.id) != nil else {
             return nil
         }
@@ -332,6 +336,97 @@ public enum CoReaderLiveClient {
                 isOnDeviceFallback: false
             )
             return LiveResponse(message: message, threadID: threadID)
+        } catch {
+            return nil
+        }
+    }
+
+    private struct EdgeAskResponse: Decodable {
+        struct EdgeCitation: Decodable {
+            let locator_id: String
+            let quoted_text: String?
+        }
+        let provider_model: String?
+        let answer_markdown: String
+        let citations: [EdgeCitation]?
+    }
+
+    @MainActor
+    private static func sendEdgeAsk(
+        prompt: String,
+        item: LibraryItemViewModel,
+        selectedBlock: ContentBlock?
+    ) async -> LiveResponse? {
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+        guard !blocks.isEmpty else { return nil }
+
+        let url = LiveServicesManager.apiBaseURL
+            .appendingPathComponent("co-reader")
+            .appendingPathComponent("co-reader")
+            .appendingPathComponent("ask")
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let questionText: String
+        if let selectedBlock {
+            questionText = "\(prompt)\n\nSelected passage [\(selectedBlock.locatorID)]: \(String(selectedBlock.plainText.prefix(800)))"
+        } else {
+            questionText = prompt
+        }
+
+        let payload: [String: Any] = [
+            "article_title": item.title,
+            "question": String(questionText.prefix(4000)),
+            "blocks": blocks.prefix(40).map { block in
+                [
+                    "locator_id": block.locatorID,
+                    "plain_text": String(block.plainText.prefix(1200))
+                ]
+            }
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return nil
+        }
+        request.httpBody = bodyData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(EdgeAskResponse.self, from: data)
+            let trimmedAnswer = decoded.answer_markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedAnswer.isEmpty else { return nil }
+
+            let rawCitations: [CoReaderCitation] = (decoded.citations ?? []).enumerated().map { idx, cit in
+                let fallbackText = blocks.first(where: { $0.locatorID == cit.locator_id })?.plainText ?? ""
+                let snippet = (cit.quoted_text?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? String(fallbackText.prefix(140))
+                return CoReaderCitation(
+                    index: idx + 1,
+                    locatorID: cit.locator_id,
+                    quotedSnippet: snippet,
+                    verified: true
+                )
+            }
+            let (verifiedCitations, localStripped) = CoReaderGroundingGate.verifyCitations(rawCitations, validBlocks: blocks)
+
+            let message = CoReaderMessage(
+                id: UUID().uuidString.lowercased(),
+                isUser: false,
+                text: trimmedAnswer,
+                evidenceKind: .inArticle,
+                citations: verifiedCitations,
+                externalSources: [],
+                strippedCitationCount: localStripped,
+                isOnDeviceFallback: false
+            )
+            return LiveResponse(message: message, threadID: "edge-\(item.id)")
         } catch {
             return nil
         }

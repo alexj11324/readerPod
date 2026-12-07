@@ -40,6 +40,14 @@ struct ReaderPodApp: App {
                     UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "readerpod.customize.keepScreenAwake")
                     #endif
                 }
+                .task {
+                    // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
+                    // created a fresh anonymous ID on reinstall, silently syncPurchases() without showing a login prompt.
+                    let activePro = await LiveServicesManager.refreshProEntitlementWithReinstallRepair()
+                    if activePro {
+                        store.isProEntitled = true
+                    }
+                }
                 .sheet(isPresented: $store.isPresentingSaveLinkSheet) {
                     SaveLinkSheet(store: store)
                 }
