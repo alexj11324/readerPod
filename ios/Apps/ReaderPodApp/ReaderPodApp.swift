@@ -35,6 +35,20 @@ struct ReaderPodApp: App {
                             }
                     }
                 }
+                .sheet(isPresented: $store.isPresentingProfileSheet) {
+                    ProfileSheetView(store: store)
+                }
+                .fullScreenCover(isPresented: $store.isPresentingOnboardingReplay) {
+                    OnboardingView(
+                        onContinue: {
+                            store.completeOnboarding()
+                        },
+                        onExplorePro: {
+                            store.isPresentingOnboardingReplay = false
+                            store.isPresentingProPaywall = true
+                        }
+                    )
+                }
         }
         .commands {
             ReaderPodCommands(store: store)
@@ -51,8 +65,7 @@ private struct AdaptiveRootView: View {
             if !store.hasCompletedOnboarding {
                 OnboardingView(
                     onContinue: {
-                        store.isAuthenticated = true
-                        store.hasCompletedOnboarding = true
+                        store.completeOnboarding()
                     },
                     onExplorePro: {
                         store.isPresentingProPaywall = true

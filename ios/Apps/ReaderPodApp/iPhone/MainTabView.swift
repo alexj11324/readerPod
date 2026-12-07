@@ -1,7 +1,7 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Strict 4-entrypoint native iPhone navigation: Discover, Inbox, Queue, Search.
+/// Strict 4-entrypoint native iPhone navigation: Discover, Inbox, Queue, and native iOS 26 standalone Search.
 public struct MainTabView: View {
     @Bindable var store: ReaderPodAppStore
 
@@ -11,41 +11,45 @@ public struct MainTabView: View {
 
     public var body: some View {
         TabView(selection: $store.selectedPrimaryTab) {
-            NavigationStack {
-                DiscoverPlaceholderView(store: store)
+            Tab(
+                PrimaryDestination.discover.title,
+                systemImage: PrimaryDestination.discover.systemImage,
+                value: PrimaryDestination.discover
+            ) {
+                NavigationStack {
+                    DiscoverPlaceholderView(store: store)
+                }
             }
-            .tabItem {
-                Label(PrimaryDestination.discover.title, systemImage: PrimaryDestination.discover.systemImage)
-            }
-            .tag(PrimaryDestination.discover)
 
-            NavigationStack {
-                InboxListView(store: store)
+            Tab(
+                PrimaryDestination.inbox.title,
+                systemImage: PrimaryDestination.inbox.systemImage,
+                value: PrimaryDestination.inbox
+            ) {
+                NavigationStack {
+                    InboxListView(store: store)
+                }
             }
-            .tabItem {
-                Label(PrimaryDestination.inbox.title, systemImage: PrimaryDestination.inbox.systemImage)
-            }
-            .tag(PrimaryDestination.inbox)
 
-            NavigationStack {
-                QueueListView(store: store)
+            Tab(
+                PrimaryDestination.queue.title,
+                systemImage: PrimaryDestination.queue.systemImage,
+                value: PrimaryDestination.queue
+            ) {
+                NavigationStack {
+                    QueueListView(store: store)
+                }
             }
-            .tabItem {
-                Label(PrimaryDestination.queue.title, systemImage: PrimaryDestination.queue.systemImage)
-            }
-            .tag(PrimaryDestination.queue)
 
-            NavigationStack {
-                LibrarySearchView(store: store)
+            Tab(value: PrimaryDestination.search, role: .search) {
+                NavigationStack {
+                    LibrarySearchView(store: store)
+                }
             }
-            .tabItem {
-                Label(PrimaryDestination.search.title, systemImage: PrimaryDestination.search.systemImage)
-            }
-            .tag(PrimaryDestination.search)
         }
     }
 }
 
 #Preview {
-    MainTabView(store: ReaderPodAppStore())
+    MainTabView(store: ReaderPodAppStore.previewStore())
 }

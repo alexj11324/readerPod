@@ -2,11 +2,13 @@ import ReaderPodCore
 import SwiftUI
 
 /// Calm, Matter-style vertical Inbox for newly fetched RSS/author subscription items.
-/// Distinct from Discover; supports swipe triage to Queue or Archive, bulk select + undo, and filter popover.
+/// Distinct from Discover; supports swipe triage to Queue or Archive, bulk select + undo,
+/// and Matter Liquid Glass `•••` + Profile header controls.
 public struct InboxListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isBulkSelecting: Bool = false
     @State private var selectedIDs: Set<String> = []
     @State private var isShowingFilterPopover: Bool = false
@@ -22,12 +24,14 @@ public struct InboxListView: View {
         store.filteredItems(for: .inbox, filter: store.inboxFilter, sort: .dateAdded)
     }
 
-    private var hasFeedWarnings: Bool {
-        store.subscriptions.contains { $0.status == .error }
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
     }
 
     public var body: some View {
         ZStack(alignment: .bottom) {
+            surfaceBackground.ignoresSafeArea()
+
             Group {
                 if visibleItems.isEmpty {
                     ContentUnavailableView {
@@ -46,6 +50,9 @@ public struct InboxListView: View {
                     List(selection: isBulkSelecting ? $selectedIDs : nil) {
                         ForEach(visibleItems) { item in
                             rowContainer(for: item)
+                                .listRowBackground(surfaceBackground)
+                                .listRowSeparatorTint(Color.primary.opacity(0.08))
+                                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                     Button {
                                         store.moveItem(item.id, to: .queue)
@@ -71,6 +78,8 @@ public struct InboxListView: View {
                         }
                     }
                     .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(surfaceBackground)
                     .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
                 }
             }
@@ -110,42 +119,42 @@ public struct InboxListView: View {
         }
         .navigationTitle("Inbox")
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    store.isPresentingSubscriptions = true
-                } label: {
-                    Label(
-                        "Subscriptions",
-                        systemImage: hasFeedWarnings ? "dot.radiowaves.up.forward" : "dot.radiowaves.up.forward"
-                    )
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(hasFeedWarnings ? Color.orange : Color.accentColor)
-                }
-                .accessibilityLabel(hasFeedWarnings ? "Subscriptions, feed warnings present" : "Subscriptions")
-
-                Button {
-                    isShowingFilterPopover = true
-                } label: {
-                    Label("Filter", systemImage: store.inboxFilter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-                .popover(isPresented: $isShowingFilterPopover) {
-                    LibraryFilterPopover(
-                        sort: .constant(.dateAdded),
-                        previewStyle: $store.previewStyle,
-                        filter: $store.inboxFilter,
-                        availableTags: store.allTags,
-                        showSortOptions: false
-                    )
-                }
-
-                Button(isBulkSelecting ? "Done" : "Select") {
-                    if isBulkSelecting {
+            if isBulkSelecting {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
                         exitBulkSelect()
-                    } else {
-                        isBulkSelecting = true
                     }
+                    .fontWeight(.semibold)
+                }
+            } else {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    MatterOverflowMenu(
+                        store: store,
+                        filter: $store.inboxFilter,
+                        sort: .constant(.dateAdded),
+                        showSortOptions: false,
+                        onOpenMoreFilters: { isShowingFilterPopover = true },
+                        onStartSelect: { isBulkSelecting = true }
+                    )
+
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person")
+                    }
+                    .accessibilityLabel("Profile, subscriptions, and settings")
                 }
             }
+        }
+        .sheet(isPresented: $isShowingFilterPopover) {
+            LibraryFilterPopover(
+                sort: .constant(.dateAdded),
+                previewStyle: $store.previewStyle,
+                filter: $store.inboxFilter,
+                availableTags: store.allTags,
+                showSortOptions: false
+            )
+            .presentationDetents([.medium, .large])
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
@@ -172,13 +181,18 @@ public struct InboxListView: View {
             }
             .buttonStyle(.plain)
         } else {
-            NavigationLink {
-                if item.isTranscriptItem {
-                    TranscriptReaderView(item: item, store: store)
-                } else {
-                    ArticleReaderView(item: item, store: store)
+            ZStack(alignment: .leading) {
+                NavigationLink {
+                    if item.isTranscriptItem {
+                        TranscriptReaderView(item: item, store: store)
+                    } else {
+                        ArticleReaderView(item: item, store: store)
+                    }
+                } label: {
+                    EmptyView()
                 }
-            } label: {
+                .opacity(0)
+
                 LibraryRowView(item: item, previewStyle: store.previewStyle)
             }
         }
@@ -192,6 +206,6 @@ public struct InboxListView: View {
 
 #Preview {
     NavigationStack {
-        InboxListView(store: ReaderPodAppStore())
+        InboxListView(store: ReaderPodAppStore.previewStore())
     }
 }

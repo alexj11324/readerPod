@@ -5,6 +5,7 @@ import SwiftUI
 public struct LibrarySearchView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -15,8 +16,14 @@ public struct LibrarySearchView: View {
         store.searchResults(for: store.searchQuery)
     }
 
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
+    }
+
     public var body: some View {
-        Group {
+        ZStack {
+            surfaceBackground.ignoresSafeArea()
+
             if store.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ContentUnavailableView(
                     "Search Your Library",
@@ -37,13 +44,18 @@ public struct LibrarySearchView: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                NavigationLink {
-                                    if item.isTranscriptItem {
-                                        TranscriptReaderView(item: item, store: store)
-                                    } else {
-                                        ArticleReaderView(item: item, store: store)
+                                ZStack(alignment: .leading) {
+                                    NavigationLink {
+                                        if item.isTranscriptItem {
+                                            TranscriptReaderView(item: item, store: store)
+                                        } else {
+                                            ArticleReaderView(item: item, store: store)
+                                        }
+                                    } label: {
+                                        EmptyView()
                                     }
-                                } label: {
+                                    .opacity(0)
+
                                     LibraryRowView(item: item, previewStyle: store.previewStyle)
                                 }
                             }
@@ -51,10 +63,16 @@ public struct LibrarySearchView: View {
                             Text(item.state.rawValue.capitalized)
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
+                                .padding(.leading, 60)
                         }
+                        .listRowBackground(surfaceBackground)
+                        .listRowSeparatorTint(Color.primary.opacity(0.08))
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(surfaceBackground)
             }
         }
         .navigationTitle("Search")
@@ -108,6 +126,6 @@ public struct DiscoverPlaceholderView: View {
 
 #Preview {
     NavigationStack {
-        LibrarySearchView(store: ReaderPodAppStore())
+        LibrarySearchView(store: ReaderPodAppStore.previewStore())
     }
 }

@@ -207,17 +207,24 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             articleID: articleID,
             sourceType: sourceType.rawValue,
             canonicalURL: canonicalURL,
+            sourceDomain: sourceDomain,
             title: title,
             authorsText: authors.joined(separator: ", "),
             state: state.rawValue,
             queueOrder: queueOrder,
             isPinned: isPinned,
             isFavorite: isFavorite,
-            tagsText: tags.joined(separator: ","),
+            tagsText: tags.joined(separator: " "),
+            tagsJSON: LocalLibraryRecord.encodeTagsJSON(tags),
             note: note,
             accessState: accessState.rawValue,
+            fallbackReason: fallbackReason,
             progressLocatorID: progressLocatorID,
-            progressRatio: progressRatio
+            progressRatio: progressRatio,
+            importStatus: importStatus,
+            wordCount: max(1, estimatedMinutes * 220),
+            publishedAt: publishedAt,
+            savedAt: savedAt
         )
     }
 
@@ -236,6 +243,75 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+    }
+}
+
+public extension LibraryItemViewModel {
+    init(
+        from record: LocalLibraryRecord,
+        blocks: [ContentBlock],
+        transcriptSegments: [TranscriptSegment]
+    ) {
+        let resolvedSourceType = SourceType(rawValue: record.sourceType) ?? .web
+        let resolvedDomain: String = {
+            if !record.sourceDomain.isEmpty { return record.sourceDomain }
+            return URL(string: record.canonicalURL)?.host?.lowercased() ?? ""
+        }()
+        let resolvedAuthors = record.authorsText
+            .split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let derivedSummary: String = {
+            if let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty }) {
+                return firstParagraph.plainText
+            }
+            if let firstBlock = blocks.first(where: { !$0.plainText.isEmpty }) {
+                return firstBlock.plainText
+            }
+            if let firstSegment = transcriptSegments.first(where: { !$0.text.isEmpty }) {
+                return firstSegment.text
+            }
+            return record.note
+        }()
+        let resolvedTranscriptMetadata: TranscriptMetadata? = {
+            if resolvedSourceType == .youtube || resolvedSourceType == .podcast || !transcriptSegments.isEmpty {
+                return TranscriptMetadata(
+                    audioLanguage: record.detectedLanguage,
+                    transcriptLanguage: record.detectedLanguage,
+                    sourceKind: resolvedSourceType == .youtube ? .manualCaption : .rssTranscript,
+                    isTranslatedTrack: false
+                )
+            }
+            return nil
+        }()
+
+        self.init(
+            id: record.id,
+            articleID: record.articleID,
+            sourceType: resolvedSourceType,
+            canonicalURL: record.canonicalURL,
+            sourceDomain: resolvedDomain,
+            title: record.title,
+            authors: resolvedAuthors,
+            summary: derivedSummary,
+            state: record.libraryState,
+            queueOrder: record.queueOrder,
+            isPinned: record.isPinned,
+            isFavorite: record.isFavorite,
+            tags: record.tags,
+            note: record.note,
+            accessState: AccessState(rawValue: record.accessState) ?? .publicFull,
+            fallbackReason: record.fallbackReason,
+            importStatus: record.importStatus,
+            estimatedMinutes: record.estimatedMinutes,
+            publishedAt: record.publishedAt,
+            savedAt: record.savedAt,
+            progressLocatorID: record.progressLocatorID,
+            progressRatio: record.progressRatio,
+            blocks: blocks,
+            transcriptMetadata: resolvedTranscriptMetadata,
+            transcriptSegments: transcriptSegments
+        )
     }
 }
 
@@ -311,9 +387,14 @@ public struct LibraryUndoSnapshot: Sendable {
 @Observable
 public final class ReaderPodAppStore {
     public static let appGroupIdentifier = "group.app.readerpod.shared"
+    private static let onboardingDefaultsKey = "readerpod.hasCompletedOnboarding"
 
     public var isAuthenticated: Bool = true
-    public var hasCompletedOnboarding: Bool = true
+    public var hasCompletedOnboarding: Bool {
+        didSet {
+            UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
+        }
+    }
     public var isProEntitled: Bool = false
 
     public var selectedPrimaryTab: PrimaryDestination = .queue
@@ -328,6 +409,8 @@ public final class ReaderPodAppStore {
     public var isPresentingSaveLinkSheet: Bool = false
     public var isPresentingProPaywall: Bool = false
     public var isPresentingSubscriptions: Bool = false
+    public var isPresentingProfileSheet: Bool = false
+    public var isPresentingOnboardingReplay: Bool = false
     public var searchQuery: String = ""
 
     public var items: [LibraryItemViewModel]
@@ -336,16 +419,82 @@ public final class ReaderPodAppStore {
     public var bannerMessage: String?
 
     private let database: ReaderPodDatabase?
+    private let libraryStore: LibraryStore?
+    private let apiClient: ReaderPodAPIClient?
+    private let syncEngine: OfflineImportSyncEngine?
 
     public init(
-        database: ReaderPodDatabase? = try? ReaderPodDatabase.inMemory(),
-        items: [LibraryItemViewModel] = ReaderPodAppStore.sampleItems,
-        subscriptions: [FeedSubscriptionItem] = ReaderPodAppStore.sampleSubscriptions
+        database: ReaderPodDatabase? = nil,
+        seedItems: [LibraryItemViewModel] = ReaderPodAppStore.sampleItems,
+        subscriptions: [FeedSubscriptionItem] = ReaderPodAppStore.sampleSubscriptions,
+        apiBaseURL: URL? = URL(string: "https://api.readerpod.app/v1"),
+        authTokenProvider: (any AuthTokenProvider)? = nil,
+        overrideOnboardingCompleted: Bool? = nil
     ) {
-        self.database = database
-        self.items = items
+        let resolvedDatabase = database ?? Self.openPersistentDatabase()
+        self.database = resolvedDatabase
+        self.libraryStore = resolvedDatabase.map { LibraryStore(database: $0) }
+        if let apiBaseURL {
+            let client = ReaderPodAPIClient(
+                baseURL: apiBaseURL,
+                tokenProvider: authTokenProvider ?? StaticAuthTokenProvider(token: nil),
+                requireAuthToken: true
+            )
+            self.apiClient = client
+            self.syncEngine = resolvedDatabase.map { OfflineImportSyncEngine(database: $0, apiClient: client) }
+        } else {
+            self.apiClient = nil
+            self.syncEngine = nil
+        }
+        self.hasCompletedOnboarding = overrideOnboardingCompleted
+            ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
         self.subscriptions = subscriptions
-        persistAllToLocalDatabase()
+        self.items = []
+
+        loadOrSeedFromDatabase(seedItems: seedItems)
+    }
+
+    /// Convenience factory for SwiftUI previews and isolated tests using an in-memory SQLite database.
+    public static func previewStore() -> ReaderPodAppStore {
+        ReaderPodAppStore(
+            database: try? ReaderPodDatabase.inMemory(),
+            overrideOnboardingCompleted: true
+        )
+    }
+
+    public static func openPersistentDatabase() -> ReaderPodDatabase? {
+        if let sharedDB = try? ReaderPodDatabase.appGroup(identifier: appGroupIdentifier) {
+            return sharedDB
+        }
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let fallbackURL = appSupport
+                .appendingPathComponent("ReaderPod", isDirectory: true)
+                .appendingPathComponent("readerpod.sqlite", isDirectory: false)
+            if let fallbackDB = try? ReaderPodDatabase.atPath(fallbackURL.path) {
+                return fallbackDB
+            }
+        }
+        return try? ReaderPodDatabase.inMemory()
+    }
+
+    public func completeOnboarding() {
+        isAuthenticated = true
+        hasCompletedOnboarding = true
+        isPresentingOnboardingReplay = false
+    }
+
+    public func replayOnboarding() {
+        isPresentingProfileSheet = false
+        isPresentingOnboardingReplay = true
+    }
+
+    public func flushPendingImports() async -> OfflineFlushReport {
+        guard let syncEngine else { return OfflineFlushReport() }
+        let report = await syncEngine.flushPendingImports()
+        if !report.succeeded.isEmpty {
+            reloadFromDatabase()
+        }
+        return report
     }
 
     // MARK: - Filtered Queries
@@ -399,9 +548,11 @@ public final class ReaderPodAppStore {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        if let db = database, let records = try? db.searchOffline(query: trimmed), !records.isEmpty {
-            let ids = Set(records.map(\.id))
-            return items.filter { ids.contains($0.id) }
+        if let store = libraryStore, let records = try? store.searchOffline(query: trimmed), !records.isEmpty {
+            let orderByID = Dictionary(uniqueKeysWithValues: records.enumerated().map { ($0.element.id, $0.offset) })
+            return items
+                .filter { orderByID[$0.id] != nil }
+                .sorted { (orderByID[$0.id] ?? .max) < (orderByID[$1.id] ?? .max) }
         }
 
         let needle = trimmed.lowercased()
@@ -490,7 +641,19 @@ public final class ReaderPodAppStore {
         )
 
         items.insert(newItem, at: 0)
-        persist(newItem)
+        persist(newItem, includeContent: true)
+        if let syncEngine {
+            let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
+                ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
+            }
+            _ = try? syncEngine.enqueueSave(
+                url: normalizedURL,
+                savedVia: .manual,
+                tags: cleanTags,
+                note: newItem.note,
+                xSaveMode: coreXSaveMode
+            )
+        }
         bannerMessage = "Saved to your Queue."
         return (newItem, false)
     }
@@ -505,24 +668,26 @@ public final class ReaderPodAppStore {
             let topOrder = items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0
             items[index].queueOrder = topOrder - 100.0
         }
+        _ = try? libraryStore?.triage(itemID: id, to: newState)
         persist(items[index])
     }
 
     public func togglePin(_ id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isPinned.toggle()
-        persist(items[index])
+        _ = try? libraryStore?.setPinned(itemID: id, isPinned: items[index].isPinned)
     }
 
     public func toggleFavorite(_ id: String) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].isFavorite.toggle()
-        persist(items[index])
+        _ = try? libraryStore?.setFavorite(itemID: id, isFavorite: items[index].isFavorite)
     }
 
     public func deleteItem(_ id: String) {
         recordUndo(actionLabel: "Deleted item")
         items.removeAll { $0.id == id }
+        try? libraryStore?.deleteItem(id: id)
     }
 
     public func reorderQueueItems(visibleIDs: [String], from source: IndexSet, to destination: Int) {
@@ -538,9 +703,10 @@ public final class ReaderPodAppStore {
 
     public func updateReadingProgress(itemID: String, locatorID: String, ratio: Double) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        let clamped = min(max(ratio, 0), 1)
         items[index].progressLocatorID = locatorID
-        items[index].progressRatio = min(max(ratio, 0), 1)
-        persist(items[index])
+        items[index].progressRatio = clamped
+        _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
     }
 
     // MARK: - Bulk Actions with Undo
@@ -550,8 +716,8 @@ public final class ReaderPodAppStore {
         recordUndo(actionLabel: "Archived \(ids.count) item(s)")
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].state = .archive
-            persist(items[idx])
         }
+        _ = try? libraryStore?.performBulkAction(.archive, itemIDs: Array(ids))
     }
 
     public func bulkMoveToQueue(_ ids: Set<String>) {
@@ -559,8 +725,8 @@ public final class ReaderPodAppStore {
         recordUndo(actionLabel: "Queued \(ids.count) item(s)")
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].state = .queue
-            persist(items[idx])
         }
+        _ = try? libraryStore?.performBulkAction(.queue, itemIDs: Array(ids))
     }
 
     public func bulkAddTag(_ tag: String, to ids: Set<String>) {
@@ -570,22 +736,29 @@ public final class ReaderPodAppStore {
         for idx in items.indices where ids.contains(items[idx].id) {
             if !items[idx].tags.contains(normalized) {
                 items[idx].tags.append(normalized)
-                persist(items[idx])
             }
         }
+        _ = try? libraryStore?.performBulkAction(.addTags([normalized]), itemIDs: Array(ids))
     }
 
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         recordUndo(actionLabel: "Deleted \(ids.count) item(s)")
         items.removeAll { ids.contains($0.id) }
+        _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
     }
 
     public func performUndo() {
         guard let snapshot = undoSnapshot else { return }
+        let currentIDs = Set(items.map(\.id))
+        let restoredIDs = Set(snapshot.previousItems.map(\.id))
+        let idsToDelete = currentIDs.subtracting(restoredIDs)
+        for id in idsToDelete {
+            try? libraryStore?.deleteItem(id: id)
+        }
         items = snapshot.previousItems
         undoSnapshot = nil
-        persistAllToLocalDatabase()
+        persistAllToLocalDatabase(includeContent: true)
     }
 
     public func dismissUndo() {
@@ -623,29 +796,69 @@ public final class ReaderPodAppStore {
         subscriptions.removeAll { $0.id == id }
         if clearUnreadInbox {
             // Queue and Archive items (and any items with notes) are ALWAYS preserved per spec Q3.
-            items.removeAll { item in
+            let removedIDs = items.filter { item in
                 item.state == .inbox &&
                     item.sourceDomain == sub.siteDomain &&
                     item.note.isEmpty &&
                     item.progressRatio == 0
+            }.map(\.id)
+            items.removeAll { removedIDs.contains($0.id) }
+            for removedID in removedIDs {
+                try? libraryStore?.deleteItem(id: removedID)
             }
         }
     }
 
     // MARK: - Helpers
 
+    private func loadOrSeedFromDatabase(seedItems: [LibraryItemViewModel]) {
+        guard let store = libraryStore else {
+            self.items = seedItems
+            return
+        }
+        let persisted = (try? store.fetchItems(sort: .manual)) ?? []
+        if persisted.isEmpty {
+            self.items = seedItems
+            persistAllToLocalDatabase(includeContent: true)
+        } else {
+            self.items = persisted.map { record in
+                let blocks = (try? store.fetchContentBlocks(articleID: record.articleID)) ?? []
+                let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
+                return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
+            }
+        }
+    }
+
+    public func reloadFromDatabase() {
+        guard let store = libraryStore,
+              let persisted = try? store.fetchItems(sort: .manual) else { return }
+        self.items = persisted.map { record in
+            let blocks = (try? store.fetchContentBlocks(articleID: record.articleID)) ?? []
+            let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
+            return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
+        }
+    }
+
     private func recordUndo(actionLabel: String) {
         undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
     }
 
-    private func persist(_ item: LibraryItemViewModel) {
-        try? database?.upsert(item.toLocalRecord)
+    private func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
+        guard let store = libraryStore else { return }
+        try? store.upsert(item.toLocalRecord)
+        if includeContent {
+            if !item.blocks.isEmpty {
+                try? store.saveContentBlocks(articleID: item.articleID, blocks: item.blocks)
+            }
+            if !item.transcriptSegments.isEmpty {
+                try? store.saveTranscriptSegments(articleID: item.articleID, segments: item.transcriptSegments)
+            }
+        }
     }
 
-    private func persistAllToLocalDatabase() {
-        guard let db = database else { return }
+    private func persistAllToLocalDatabase(includeContent: Bool = false) {
         for item in items {
-            try? db.upsert(item.toLocalRecord)
+            persist(item, includeContent: includeContent)
         }
     }
 

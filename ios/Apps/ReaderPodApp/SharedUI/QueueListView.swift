@@ -9,6 +9,7 @@ public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isBulkSelecting: Bool = false
     @State private var selectedIDs: Set<String> = []
     @State private var isShowingFilterPopover: Bool = false
@@ -24,8 +25,14 @@ public struct QueueListView: View {
         store.filteredItems(for: .queue, filter: store.queueFilter, sort: store.queueSort)
     }
 
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
+    }
+
     public var body: some View {
         ZStack(alignment: .bottom) {
+            surfaceBackground.ignoresSafeArea()
+
             Group {
                 if visibleItems.isEmpty {
                     ContentUnavailableView {
@@ -84,37 +91,42 @@ public struct QueueListView: View {
         }
         .navigationTitle("Queue")
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    store.isPresentingSaveLinkSheet = true
-                } label: {
-                    Label("Save Link", systemImage: "plus")
-                }
-                .accessibilityLabel("Save a link to your Queue")
-
-                Button {
-                    isShowingFilterPopover = true
-                } label: {
-                    Label("Sort & Filter", systemImage: store.queueFilter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }
-                .popover(isPresented: $isShowingFilterPopover) {
-                    LibraryFilterPopover(
-                        sort: $store.queueSort,
-                        previewStyle: $store.previewStyle,
-                        filter: $store.queueFilter,
-                        availableTags: store.allTags,
-                        showSortOptions: true
-                    )
-                }
-
-                Button(isBulkSelecting ? "Done" : "Select") {
-                    if isBulkSelecting {
+            if isBulkSelecting {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
                         exitBulkSelect()
-                    } else {
-                        isBulkSelecting = true
                     }
+                    .fontWeight(.semibold)
+                }
+            } else {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    MatterOverflowMenu(
+                        store: store,
+                        filter: $store.queueFilter,
+                        sort: $store.queueSort,
+                        showSortOptions: true,
+                        onOpenMoreFilters: { isShowingFilterPopover = true },
+                        onStartSelect: { isBulkSelecting = true }
+                    )
+
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person")
+                    }
+                    .accessibilityLabel("Profile, subscriptions, and settings")
                 }
             }
+        }
+        .sheet(isPresented: $isShowingFilterPopover) {
+            LibraryFilterPopover(
+                sort: $store.queueSort,
+                previewStyle: $store.previewStyle,
+                filter: $store.queueFilter,
+                availableTags: store.allTags,
+                showSortOptions: true
+            )
+            .presentationDetents([.medium, .large])
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
@@ -137,6 +149,9 @@ public struct QueueListView: View {
         List(selection: selectionBinding) {
             ForEach(visibleItems) { item in
                 rowContainer(for: item)
+                    .listRowBackground(surfaceBackground)
+                    .listRowSeparatorTint(Color.primary.opacity(0.08))
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         Button {
                             store.togglePin(item.id)
@@ -163,6 +178,8 @@ public struct QueueListView: View {
             .onMove(perform: store.queueSort == .manual ? { handleMove(from: $0, to: $1) } : nil)
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(surfaceBackground)
         .environment(\.editMode, Binding<EditMode>.constant(isBulkSelecting ? .active : .inactive))
     }
 
@@ -176,13 +193,18 @@ public struct QueueListView: View {
             }
             .buttonStyle(.plain)
         } else {
-            NavigationLink {
-                if item.isTranscriptItem {
-                    TranscriptReaderView(item: item, store: store)
-                } else {
-                    ArticleReaderView(item: item, store: store)
+            ZStack(alignment: .leading) {
+                NavigationLink {
+                    if item.isTranscriptItem {
+                        TranscriptReaderView(item: item, store: store)
+                    } else {
+                        ArticleReaderView(item: item, store: store)
+                    }
+                } label: {
+                    EmptyView()
                 }
-            } label: {
+                .opacity(0)
+
                 LibraryRowView(item: item, previewStyle: store.previewStyle)
             }
         }
@@ -199,7 +221,240 @@ public struct QueueListView: View {
     }
 }
 
-// MARK: - Canonical Matter-Style 2-Line Row
+// MARK: - Matter Surface Palette & Shared Overflow Menu
+
+public enum ReaderPodPalette {
+    /// Soft #F3F3F5 editorial canvas in Light Mode, native system grouped dark background in Dark Mode.
+    public static func surfaceBackground(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(uiColor: .systemGroupedBackground)
+            : Color(red: 243.0 / 255.0, green: 243.0 / 255.0, blue: 245.0 / 255.0)
+    }
+}
+
+public struct MatterOverflowMenu: View {
+    @Bindable var store: ReaderPodAppStore
+    @Binding var filter: LibraryFilterCriteria
+    @Binding var sort: LibrarySortOption
+    public let showSortOptions: Bool
+    public let onOpenMoreFilters: () -> Void
+    public let onStartSelect: () -> Void
+
+    public var body: some View {
+        Menu {
+            Section("Ways to Save") {
+                Button {
+                    store.isPresentingSaveLinkSheet = true
+                } label: {
+                    Label("Save Via URL", systemImage: "link")
+                }
+            }
+
+            Section("Sort & Filter") {
+                if showSortOptions {
+                    Menu {
+                        Picker("Sort By", selection: $sort) {
+                            ForEach(LibrarySortOption.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        }
+                    } label: {
+                        Label("Sort By", systemImage: "arrow.up.arrow.down")
+                    }
+                }
+
+                Menu {
+                    Picker("Content Type", selection: $filter.sourceType) {
+                        Text("All Types").tag(SourceType?.none)
+                        Text("Web Articles").tag(SourceType?.some(.web))
+                        Text("X Posts").tag(SourceType?.some(.xPost))
+                        Text("X Articles").tag(SourceType?.some(.xArticle))
+                        Text("WeChat").tag(SourceType?.some(.wechat))
+                        Text("YouTube").tag(SourceType?.some(.youtube))
+                        Text("Podcasts").tag(SourceType?.some(.podcast))
+                    }
+                } label: {
+                    Label("Content Type", systemImage: "square.grid.2x2")
+                }
+
+                Button(action: onOpenMoreFilters) {
+                    Label("More Filters", systemImage: filter.isActive ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                }
+
+                Menu {
+                    Picker("Preview Style", selection: $store.previewStyle) {
+                        ForEach(ListPreviewStyle.allCases) { style in
+                            Text(style.label).tag(style)
+                        }
+                    }
+                } label: {
+                    Label("Preview Style", systemImage: "text.alignleft")
+                }
+            }
+
+            Section("Bulk Actions") {
+                Button {
+                    store.isPresentingSubscriptions = true
+                } label: {
+                    Label("Import", systemImage: "square.and.arrow.down")
+                }
+
+                Button(action: onStartSelect) {
+                    Label("Select", systemImage: "checkmark.circle")
+                }
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .accessibilityLabel("More actions, sort, and filters")
+    }
+}
+
+// MARK: - Canonical Matter-Style 2-Line Row with 48x48 Editorial Monogram
+
+public struct PublicationMonogramView: View {
+    public let item: LibraryItemViewModel
+
+    private struct EditorialStyle {
+        let background: Color
+        let foreground: Color
+        let text: String?
+        let systemImage: String?
+        let fontDesign: Font.Design
+        let isItalic: Bool
+    }
+
+    private var style: EditorialStyle {
+        let domain = item.sourceDomain.lowercased()
+        if domain.contains("nytimes.com") {
+            return EditorialStyle(
+                background: Color(red: 0.08, green: 0.08, blue: 0.09),
+                foreground: .white,
+                text: "T",
+                systemImage: nil,
+                fontDesign: .serif,
+                isItalic: false
+            )
+        }
+        if domain.contains("paulgraham.com") {
+            return EditorialStyle(
+                background: Color(red: 0.91, green: 0.37, blue: 0.09),
+                foreground: .white,
+                text: "PG",
+                systemImage: nil,
+                fontDesign: .serif,
+                isItalic: false
+            )
+        }
+        if domain.contains("youtube.com") || domain.contains("youtu.be") || item.sourceType == .youtube {
+            return EditorialStyle(
+                background: Color(red: 0.85, green: 0.16, blue: 0.16),
+                foreground: .white,
+                text: nil,
+                systemImage: "play.fill",
+                fontDesign: .default,
+                isItalic: false
+            )
+        }
+        if domain.contains("theatlantic.com") {
+            return EditorialStyle(
+                background: Color(red: 0.72, green: 0.11, blue: 0.14),
+                foreground: .white,
+                text: "A",
+                systemImage: nil,
+                fontDesign: .serif,
+                isItalic: true
+            )
+        }
+        if domain.contains("stratechery.com") {
+            return EditorialStyle(
+                background: Color(red: 0.11, green: 0.27, blue: 0.20),
+                foreground: .white,
+                text: "S",
+                systemImage: nil,
+                fontDesign: .serif,
+                isItalic: false
+            )
+        }
+        if domain.contains("mp.weixin.qq.com") || item.sourceType == .wechat {
+            return EditorialStyle(
+                background: Color(red: 0.03, green: 0.72, blue: 0.35),
+                foreground: .white,
+                text: "文",
+                systemImage: nil,
+                fontDesign: .serif,
+                isItalic: false
+            )
+        }
+        if domain.contains("x.com") || domain.contains("twitter.com") || item.sourceType == .xPost || item.sourceType == .xArticle {
+            return EditorialStyle(
+                background: Color(red: 0.09, green: 0.10, blue: 0.12),
+                foreground: .white,
+                text: "𝕏",
+                systemImage: nil,
+                fontDesign: .default,
+                isItalic: false
+            )
+        }
+        if item.sourceType == .podcast || domain.contains("podcasts.apple.com") || domain.contains("spotify.com") {
+            return EditorialStyle(
+                background: Color(red: 0.36, green: 0.24, blue: 0.84),
+                foreground: .white,
+                text: nil,
+                systemImage: "headphones",
+                fontDesign: .default,
+                isItalic: false
+            )
+        }
+
+        let cleaned = domain.replacingOccurrences(of: "www.", with: "")
+        let primaryLabel = cleaned.split(separator: ".").first.map(String.init) ?? item.title
+        let initials = String(primaryLabel.prefix(2)).uppercased()
+        let palette: [Color] = [
+            Color(red: 0.16, green: 0.25, blue: 0.39),
+            Color(red: 0.31, green: 0.23, blue: 0.36),
+            Color(red: 0.18, green: 0.35, blue: 0.34),
+            Color(red: 0.44, green: 0.27, blue: 0.18),
+            Color(red: 0.22, green: 0.24, blue: 0.28)
+        ]
+        let hashValue = cleaned.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        let bg = palette[abs(hashValue) % palette.count]
+        return EditorialStyle(
+            background: bg,
+            foreground: .white,
+            text: initials.isEmpty ? "R" : initials,
+            systemImage: nil,
+            fontDesign: .serif,
+            isItalic: false
+        )
+    }
+
+    public var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(style.background)
+
+            if let systemImage = style.systemImage {
+                Image(systemName: systemImage)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(style.foreground)
+            } else if let text = style.text {
+                Text(text)
+                    .font(.system(size: text.count > 1 ? 18 : 22, weight: .bold, design: style.fontDesign))
+                    .italic(style.isItalic)
+                    .foregroundStyle(style.foreground)
+                    .minimumScaleFactor(0.7)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: 48, height: 48)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+        .accessibilityHidden(true)
+    }
+}
 
 public struct LibraryRowView: View {
     public let item: LibraryItemViewModel
@@ -211,97 +466,72 @@ public struct LibraryRowView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if item.isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .accessibilityLabel("Pinned")
+        HStack(alignment: .top, spacing: 12) {
+            PublicationMonogramView(item: item)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    if item.accessState == .paywallPreview {
+                        Spacer(minLength: 4)
+                        Image(systemName: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Paywall preview only")
+                    }
                 }
 
-                Text(item.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
+                HStack(spacing: 5) {
+                    if item.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Pinned")
+                    }
 
-                Spacer(minLength: 4)
+                    Text(item.authorsDisplay)
+                        .lineLimit(1)
 
-                if item.accessState != .publicFull && item.accessState != .authorizedFull {
-                    Image(systemName: item.accessState == .paywallPreview ? "lock.fill" : "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(item.accessState == .paywallPreview ? Color.secondary : Color.orange)
-                        .accessibilityLabel(accessStateAccessibilityLabel)
-                }
-            }
-
-            HStack(spacing: 6) {
-                sourceIcon
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-
-                Text(item.authorsDisplay)
-                    .lineLimit(1)
-
-                Text("·")
-                    .accessibilityHidden(true)
-
-                Text("\(item.estimatedMinutes) min")
-
-                if item.progressRatio > 0.05 && item.progressRatio < 0.95 {
                     Text("·")
                         .accessibilityHidden(true)
-                    Text("\(Int(item.progressRatio * 100))%")
-                }
 
-                if item.isFavorite {
-                    Image(systemName: "star.fill")
-                        .font(.caption2)
-                        .foregroundStyle(.yellow)
-                        .accessibilityLabel("Favorite")
+                    Text("\(item.estimatedMinutes) min")
+
+                    if item.progressRatio > 0.05 && item.progressRatio < 0.95 {
+                        Text("·")
+                            .accessibilityHidden(true)
+                        Text("\(Int(item.progressRatio * 100))%")
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+                if previewStyle == .summary && !item.summary.isEmpty {
+                    Text(item.summary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(.top, 2)
                 }
             }
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-
-            if previewStyle == .summary && !item.summary.isEmpty {
-                Text(item.summary)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(rowAccessibilityLabel)
-    }
-
-    private var sourceIcon: Image {
-        switch item.sourceType {
-        case .web: return Image(systemName: "doc.text")
-        case .xPost, .xArticle: return Image(systemName: "bubble.left.and.text.bubble.right")
-        case .wechat: return Image(systemName: "text.book.closed")
-        case .youtube: return Image(systemName: "play.rectangle")
-        case .podcast: return Image(systemName: "headphones")
-        }
-    }
-
-    private var accessStateAccessibilityLabel: String {
-        switch item.accessState {
-        case .paywallPreview: return "Paywall preview only"
-        case .partialExtraction: return "Partial extraction"
-        case .fetchFailed: return "Extraction failed"
-        case .unsupportedFormat: return "Unsupported format"
-        case .publicFull, .authorizedFull: return "Full text available"
-        }
     }
 
     private var rowAccessibilityLabel: String {
         var parts = [item.title, item.authorsDisplay, "\(item.estimatedMinutes) minutes"]
         if item.isPinned { parts.insert("Pinned", at: 0) }
-        if item.accessState != .publicFull && item.accessState != .authorizedFull {
-            parts.append(accessStateAccessibilityLabel)
+        if item.accessState == .paywallPreview {
+            parts.append("Paywall preview only")
         }
         return parts.joined(separator: ", ")
     }
@@ -565,6 +795,7 @@ public struct UndoToastBar: View {
 public struct ArchiveListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -575,8 +806,14 @@ public struct ArchiveListView: View {
         store.filteredItems(for: .archive, filter: LibraryFilterCriteria(), sort: .dateAdded)
     }
 
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
+    }
+
     public var body: some View {
-        Group {
+        ZStack {
+            surfaceBackground.ignoresSafeArea()
+
             if archivedItems.isEmpty {
                 ContentUnavailableView(
                     "Archive is Empty",
@@ -595,17 +832,25 @@ public struct ArchiveListView: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                NavigationLink {
-                                    if item.isTranscriptItem {
-                                        TranscriptReaderView(item: item, store: store)
-                                    } else {
-                                        ArticleReaderView(item: item, store: store)
+                                ZStack(alignment: .leading) {
+                                    NavigationLink {
+                                        if item.isTranscriptItem {
+                                            TranscriptReaderView(item: item, store: store)
+                                        } else {
+                                            ArticleReaderView(item: item, store: store)
+                                        }
+                                    } label: {
+                                        EmptyView()
                                     }
-                                } label: {
+                                    .opacity(0)
+
                                     LibraryRowView(item: item, previewStyle: store.previewStyle)
                                 }
                             }
                         }
+                        .listRowBackground(surfaceBackground)
+                        .listRowSeparatorTint(Color.primary.opacity(0.08))
+                        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             Button {
                                 store.moveItem(item.id, to: .queue)
@@ -617,6 +862,8 @@ public struct ArchiveListView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(surfaceBackground)
             }
         }
         .navigationTitle("Archive")
@@ -625,6 +872,6 @@ public struct ArchiveListView: View {
 
 #Preview {
     NavigationStack {
-        QueueListView(store: ReaderPodAppStore())
+        QueueListView(store: ReaderPodAppStore.previewStore())
     }
 }
