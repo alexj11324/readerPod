@@ -1,0 +1,373 @@
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from ninja import Header, Query, Router, Schema, Status
+from ninja.security.base import AuthBase
+from pydantic import Field
+
+from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.models import UserProfile
+from apps.discovery.service import (
+    VALID_SECTION_KEYS,
+    build_discover_feed,
+    get_discover_section_page,
+    get_dismissed_counts,
+    get_or_create_preferences,
+    record_engagement_event,
+    reset_personalization,
+    submit_feedback,
+    update_preferences,
+)
+from apps.library.api import ErrorResponseSchema
+
+router = Router(tags=["discovery"])
+
+DiscoverSectionKeyLiteral = Literal[
+    "top_picks",
+    "for_you",
+    "because_you_read",
+    "trending",
+    "favorite_authors",
+    "timeless_classics",
+]
+PersonalizationStateLiteral = Literal[
+    "personalized",
+    "cold_start_anonymous",
+    "cold_start_new_user",
+    "personalization_disabled",
+]
+SectionLayoutLiteral = Literal["carousel_hero", "carousel_standard", "carousel_compact"]
+ReasonTypeLiteral = Literal[
+    "editorial_pick",
+    "external_trending",
+    "platform_trending",
+    "because_you_read",
+    "favorite_author",
+    "topic_match",
+    "timeless_classic",
+]
+FeedbackActionLiteral = Literal["not_interested", "undo_not_interested"]
+FeedbackTargetTypeLiteral = Literal["article", "author", "source", "topic"]
+ResetScopeLiteral = Literal["history", "dismissals", "all"]
+EngagementEventTypeLiteral = Literal[
+    "valid_read",
+    "completion",
+    "favorite",
+    "highlight",
+    "share",
+    "valid_listen",
+]
+
+
+class _AnonymousSentinel:
+    """Marker returned by OptionalClerkBearerAuth when no Authorization header is sent."""
+
+
+ANONYMOUS = _AnonymousSentinel()
+
+
+class OptionalClerkBearerAuth(AuthBase):
+    """Allows unauthenticated Zone A cold-start requests while still validating Bearer tokens if sent."""
+
+    openapi_type = "http"
+    openapi_scheme = "bearer"
+
+    def __init__(self) -> None:
+        self._bearer = ClerkBearerAuth()
+
+    def __call__(self, request: Any) -> UserProfile | _AnonymousSentinel | None:
+        auth_header = request.headers.get("Authorization") or request.META.get("HTTP_AUTHORIZATION")
+        if not auth_header:
+            return ANONYMOUS
+        parts = auth_header.split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer":
+            return None
+        return self._bearer.authenticate(request, parts[1].strip())
+
+
+optional_clerk_auth = OptionalClerkBearerAuth()
+
+
+class AuthorSchema(Schema):
+    name: str
+    slug: str
+
+
+class RecommendationReasonSchema(Schema):
+    reason_type: ReasonTypeLiteral
+    label: str
+    is_external_signal: bool
+    anchor_article_id: UUID | None = None
+
+
+class DiscoverCardSchema(Schema):
+    catalog_item_id: UUID
+    article_id: UUID
+    canonical_url: str
+    title: str
+    summary: str
+    translated_title: str | None = None
+    translated_summary: str | None = None
+    translation_disclosure: str | None = None
+    authors: list[AuthorSchema]
+    source_name: str
+    source_domain: str
+    cover_image_url: str | None = None
+    detected_language: str
+    topics: list[str]
+    reading_time_minutes: int
+    published_at: datetime
+    reason: RecommendationReasonSchema
+    is_saved: bool
+
+
+class DiscoverSectionSchema(Schema):
+    section_key: DiscoverSectionKeyLiteral
+    title: str
+    subtitle: str | None = None
+    layout: SectionLayoutLiteral
+    has_more: bool
+    cards: list[DiscoverCardSchema]
+
+
+class DiscoverFeedResponseSchema(Schema):
+    personalization_state: PersonalizationStateLiteral
+    generated_at: datetime
+    sections: list[DiscoverSectionSchema]
+
+
+class DiscoverSectionPageResponseSchema(Schema):
+    section_key: DiscoverSectionKeyLiteral
+    title: str
+    cards: list[DiscoverCardSchema]
+    next_cursor: str | None = None
+
+
+class DiscoverFeedbackRequestSchema(Schema):
+    action: FeedbackActionLiteral
+    target_type: FeedbackTargetTypeLiteral
+    target_value: str = Field(min_length=1, max_length=255)
+
+
+class DiscoverFeedbackResponseSchema(Schema):
+    applied: bool
+    target_type: FeedbackTargetTypeLiteral
+    target_value: str
+
+
+class DismissedCountsSchema(Schema):
+    articles: int
+    authors: int
+    sources: int
+    topics: int
+
+
+class DiscoverPreferencesResponseSchema(Schema):
+    personalization_enabled: bool
+    preferred_topics: list[str]
+    dismissed_counts: DismissedCountsSchema
+    last_reset_at: datetime | None = None
+
+
+class DiscoverPreferencesUpdateRequestSchema(Schema):
+    personalization_enabled: bool | None = None
+    preferred_topics: list[str] | None = Field(default=None, max_length=20)
+
+
+class ResetPersonalizationRequestSchema(Schema):
+    scope: ResetScopeLiteral
+
+
+class EngagementEventRequestSchema(Schema):
+    catalog_item_id: UUID
+    event_type: EngagementEventTypeLiteral
+    dwell_seconds: int | None = Field(default=None, ge=0)
+
+
+class EngagementEventResponseSchema(Schema):
+    accepted: bool
+
+
+def _get_optional_user(request: Any) -> UserProfile | None:
+    auth = getattr(request, "auth", None)
+    return auth if isinstance(auth, UserProfile) else None
+
+
+def _get_required_user(request: Any) -> UserProfile:
+    auth = getattr(request, "auth", None)
+    if not isinstance(auth, UserProfile):
+        raise PermissionError("Authenticated UserProfile required")
+    return auth
+
+
+def _serialize_preferences(user: UserProfile) -> DiscoverPreferencesResponseSchema:
+    pref = get_or_create_preferences(user)
+    counts = get_dismissed_counts(user)
+    return DiscoverPreferencesResponseSchema(
+        personalization_enabled=pref.personalization_enabled,
+        preferred_topics=list(pref.preferred_topics or []),
+        dismissed_counts=DismissedCountsSchema(**counts),
+        last_reset_at=pref.last_reset_at,
+    )
+
+
+def _validate_idempotency_key(key: str | None) -> str | None:
+    if not key or not (8 <= len(key.strip()) <= 128):
+        return None
+    return key.strip()
+
+
+@router.get(
+    "/feed",
+    auth=optional_clerk_auth,
+    response={200: DiscoverFeedResponseSchema},
+    operation_id="getDiscoverFeed",
+)
+def get_discover_feed(
+    request: Any,
+    preferred_lang: str | None = Query(default=None),
+    limit_per_section: int = Query(default=10, ge=4, le=20),
+):
+    user = _get_optional_user(request)
+    payload = build_discover_feed(
+        user=user,
+        preferred_lang=preferred_lang,
+        limit_per_section=limit_per_section,
+    )
+    return Status(200, DiscoverFeedResponseSchema(**payload))
+
+
+@router.get(
+    "/sections/{section_key}",
+    auth=optional_clerk_auth,
+    response={
+        200: DiscoverSectionPageResponseSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="getDiscoverSectionDetail",
+)
+def get_discover_section_detail(
+    request: Any,
+    section_key: str,
+    preferred_lang: str | None = Query(default=None),
+    cursor: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    if section_key not in VALID_SECTION_KEYS:
+        return Status(
+            404,
+            ErrorResponseSchema(code="section_not_found", message=f"Unknown section: {section_key}"),
+        )
+    user = _get_optional_user(request)
+    try:
+        payload = get_discover_section_page(
+            section_key=section_key,
+            user=user,
+            preferred_lang=preferred_lang,
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
+    return Status(200, DiscoverSectionPageResponseSchema(**payload))
+
+
+@router.post(
+    "/feedback",
+    response={200: DiscoverFeedbackResponseSchema, 400: ErrorResponseSchema},
+    operation_id="submitDiscoverFeedback",
+)
+def submit_discover_feedback(
+    request: Any,
+    payload: DiscoverFeedbackRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    if _validate_idempotency_key(idempotency_key) is None:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_idempotency_key",
+                message="Idempotency-Key header (8-128 chars) is required.",
+            ),
+        )
+    user = _get_required_user(request)
+    applied = submit_feedback(
+        user=user,
+        action=payload.action,
+        target_type=payload.target_type,
+        target_value=payload.target_value,
+    )
+    return Status(
+        200,
+        DiscoverFeedbackResponseSchema(
+            applied=applied,
+            target_type=payload.target_type,
+            target_value=payload.target_value,
+        ),
+    )
+
+
+@router.get(
+    "/preferences",
+    response={200: DiscoverPreferencesResponseSchema},
+    operation_id="getDiscoverPreferences",
+)
+def get_discover_preferences(request: Any):
+    user = _get_required_user(request)
+    return Status(200, _serialize_preferences(user))
+
+
+@router.patch(
+    "/preferences",
+    response={200: DiscoverPreferencesResponseSchema, 400: ErrorResponseSchema},
+    operation_id="updateDiscoverPreferences",
+)
+def update_discover_preferences(request: Any, payload: DiscoverPreferencesUpdateRequestSchema):
+    user = _get_required_user(request)
+    update_preferences(
+        user,
+        personalization_enabled=payload.personalization_enabled,
+        preferred_topics=payload.preferred_topics,
+    )
+    return Status(200, _serialize_preferences(user))
+
+
+@router.post(
+    "/preferences/reset",
+    response={200: DiscoverPreferencesResponseSchema, 400: ErrorResponseSchema},
+    operation_id="resetDiscoverPersonalization",
+)
+def reset_discover_personalization(
+    request: Any,
+    payload: ResetPersonalizationRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    if _validate_idempotency_key(idempotency_key) is None:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_idempotency_key",
+                message="Idempotency-Key header (8-128 chars) is required.",
+            ),
+        )
+    user = _get_required_user(request)
+    reset_personalization(user, payload.scope)
+    return Status(200, _serialize_preferences(user))
+
+
+@router.post(
+    "/events",
+    response={202: EngagementEventResponseSchema},
+    operation_id="recordDiscoverEngagementEvent",
+)
+def record_discover_engagement_event(request: Any, payload: EngagementEventRequestSchema):
+    user = _get_required_user(request)
+    accepted = record_engagement_event(
+        user=user,
+        catalog_item_id=payload.catalog_item_id,
+        event_type=payload.event_type,
+        dwell_seconds=payload.dwell_seconds,
+    )
+    return Status(202, EngagementEventResponseSchema(accepted=accepted))

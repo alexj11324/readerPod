@@ -1,0 +1,952 @@
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+from uuid import UUID
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+from openai import OpenAI
+
+from apps.accounts.models import UserProfile
+from apps.discovery.models import CatalogItem
+from apps.extraction.models import TranscriptDocument
+from apps.library.models import CanonicalArticle
+from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.translation.models import (
+    DiscoverCardTranslation,
+    TranslationArtifact,
+    TranslationJob,
+    TranslationQuotaLedger,
+    TranslationSegment,
+    UserLanguagePreference,
+)
+
+BCP47_RE = re.compile(r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$")
+PASSTHROUGH_BLOCK_TYPES = frozenset({"code", "formula", "divider", "image"})
+DEFAULT_PROMPT_VERSION = "v1"
+DEFAULT_SEGMENT_SIZE = 6
+DEFAULT_PROVIDER_MODEL = "google-ai-studio/gemini-2.5-flash"
+DEFAULT_MONTHLY_TOKEN_QUOTA = 2_000_000
+
+
+class InvalidLanguageTagError(ValueError):
+    """Raised when a BCP-47 language tag fails validation."""
+
+
+class QuotaExceededError(RuntimeError):
+    """Raised when a user exceeds their monthly translation token quota."""
+
+
+class TranslationProviderError(RuntimeError):
+    """Raised when the upstream translation provider fails for a segment or card."""
+
+    def __init__(self, message: str, error_category: str = "provider_timeout") -> None:
+        super().__init__(message)
+        self.error_category = error_category
+
+
+@dataclass
+class CardTranslationResult:
+    translated_title: str
+    translated_summary: str
+    provider_model: str = DEFAULT_PROVIDER_MODEL
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+@dataclass
+class SegmentTranslationResult:
+    translations_by_locator: dict[str, str]
+    glossary_updates: dict[str, str] = field(default_factory=dict)
+    provider_model: str = DEFAULT_PROVIDER_MODEL
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class TranslationClient(Protocol):
+    """Pluggable translation provider interface (ADR 0004)."""
+
+    def translate_card(
+        self,
+        *,
+        title: str,
+        summary: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> CardTranslationResult: ...
+
+    def translate_blocks(
+        self,
+        *,
+        blocks: list[dict[str, Any]],
+        source_lang: str,
+        target_lang: str,
+        glossary: dict[str, str],
+        segment_index: int,
+    ) -> SegmentTranslationResult: ...
+
+
+class OpenAIGatewayTranslationClient:
+    """Official openai Python SDK pointed at Cloudflare AI Gateway /compat (ADR 0004)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        model: str = DEFAULT_PROVIDER_MODEL,
+    ) -> None:
+        self.base_url = base_url if base_url is not None else settings.CLOUDFLARE_AI_GATEWAY_COMPAT_URL
+        self.api_key = api_key if api_key is not None else settings.CLOUDFLARE_AI_GATEWAY_TOKEN
+        self.model = model
+
+    def _sdk_client(self) -> OpenAI:
+        if not self.base_url:
+            raise TranslationProviderError(
+                "CLOUDFLARE_AI_GATEWAY_COMPAT_URL is not configured.",
+                error_category="validation_failed",
+            )
+        return OpenAI(base_url=self.base_url, api_key=self.api_key or "cf-gateway")
+
+    def translate_card(
+        self,
+        *,
+        title: str,
+        summary: str,
+        source_lang: str,
+        target_lang: str,
+    ) -> CardTranslationResult:
+        prompt = (
+            f"Translate the following article card metadata from {source_lang} to {target_lang}. "
+            'Return strict JSON: {"translated_title": "...", "translated_summary": "..."}.\n'
+            f"Title: {title}\nSummary: {summary}"
+        )
+        try:
+            resp = self._sdk_client().chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "You are a precise technical translator. Output valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+            content = resp.choices[0].message.content or "{}"
+            data = json.loads(content)
+            usage = getattr(resp, "usage", None)
+            return CardTranslationResult(
+                translated_title=str(data.get("translated_title") or title),
+                translated_summary=str(data.get("translated_summary") or summary),
+                provider_model=self.model,
+                input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+                output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+            )
+        except TranslationProviderError:
+            raise
+        except Exception as exc:
+            raise TranslationProviderError(str(exc), error_category="provider_timeout") from exc
+
+    def translate_blocks(
+        self,
+        *,
+        blocks: list[dict[str, Any]],
+        source_lang: str,
+        target_lang: str,
+        glossary: dict[str, str],
+        segment_index: int,
+    ) -> SegmentTranslationResult:
+        payload = [
+            {"locator_id": b["locator_id"], "text": b.get("plain_text", "")}
+            for b in blocks
+        ]
+        prompt = (
+            f"Translate each block from {source_lang} to {target_lang}, preserving every locator_id exactly. "
+            f"Use this glossary for consistent terminology: {json.dumps(glossary, ensure_ascii=False)}. "
+            'Return strict JSON: {"blocks": [{"locator_id": "...", "translated_text": "..."}], "glossary": {}}.\n'
+            f"Input: {json.dumps(payload, ensure_ascii=False)}"
+        )
+        try:
+            resp = self._sdk_client().chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": "You are a precise long-form translator. Output valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+            )
+            content = resp.choices[0].message.content or "{}"
+            data = json.loads(content)
+            translated_map = {
+                str(item["locator_id"]): str(item.get("translated_text", ""))
+                for item in data.get("blocks", [])
+                if "locator_id" in item
+            }
+            usage = getattr(resp, "usage", None)
+            return SegmentTranslationResult(
+                translations_by_locator=translated_map,
+                glossary_updates=dict(data.get("glossary") or {}),
+                provider_model=self.model,
+                input_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
+                output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+            )
+        except TranslationProviderError:
+            raise
+        except Exception as exc:
+            raise TranslationProviderError(str(exc), error_category="provider_timeout") from exc
+
+
+_default_client: TranslationClient | None = None
+
+
+def set_default_translation_client(client: TranslationClient | None) -> None:
+    global _default_client
+    _default_client = client
+
+
+def get_default_translation_client() -> TranslationClient:
+    if _default_client is not None:
+        return _default_client
+    return OpenAIGatewayTranslationClient()
+
+
+def validate_bcp47_tag(tag: str) -> str:
+    cleaned = tag.strip()
+    if not BCP47_RE.match(cleaned):
+        raise InvalidLanguageTagError(f"Invalid BCP-47 language tag: {tag}")
+    return cleaned
+
+
+def build_disclosure_label(source_lang: str) -> str:
+    return f"Machine translated from {source_lang}"
+
+
+def resolve_effective_visibility_zone(article: CanonicalArticle) -> str:
+    """Zone Isolation Invariant: private OR non-public_full articles MUST use Zone C private cache."""
+    if (
+        article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
+        or article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL
+    ):
+        return CanonicalArticle.VisibilityZone.PRIVATE
+    return CanonicalArticle.VisibilityZone.PUBLIC
+
+
+def build_r2_translation_key(
+    *,
+    article_id: UUID | str,
+    content_version: int,
+    target_lang: str,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+) -> str:
+    """Generate strict Zone A vs. Zone C permission-scoped Cloudflare R2 translation keys."""
+    if visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC:
+        return f"public-translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.json"
+    if visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE:
+        if not owner_user_id:
+            raise TenantIsolationError("Zone C private translation requires owner_user_id")
+        return f"private/{owner_user_id}/translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.json"
+    raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+def get_user_language_preferences(user: UserProfile) -> dict[str, Any]:
+    pref, _ = UserLanguagePreference.objects.get_or_create(user=user)
+    return {
+        "preferred_read_lang": user.preferred_read_lang or "zh-Hans",
+        "preferred_audio_lang": user.preferred_audio_lang or "zh-Hans",
+        "default_reader_mode": pref.default_reader_mode,
+        "translate_discover_cards": pref.translate_discover_cards,
+    }
+
+
+def update_user_language_preferences(
+    user: UserProfile,
+    *,
+    preferred_read_lang: str | None = None,
+    preferred_audio_lang: str | None = None,
+    default_reader_mode: str | None = None,
+    translate_discover_cards: bool | None = None,
+) -> dict[str, Any]:
+    user_fields: list[str] = []
+    if preferred_read_lang is not None:
+        user.preferred_read_lang = validate_bcp47_tag(preferred_read_lang)
+        user_fields.append("preferred_read_lang")
+    if preferred_audio_lang is not None:
+        user.preferred_audio_lang = validate_bcp47_tag(preferred_audio_lang)
+        user_fields.append("preferred_audio_lang")
+    if user_fields:
+        user.save(update_fields=[*user_fields, "updated_at"])
+
+    pref, _ = UserLanguagePreference.objects.get_or_create(user=user)
+    pref_fields: list[str] = []
+    if default_reader_mode is not None:
+        pref.default_reader_mode = default_reader_mode
+        pref_fields.append("default_reader_mode")
+    if translate_discover_cards is not None:
+        pref.translate_discover_cards = translate_discover_cards
+        pref_fields.append("translate_discover_cards")
+    if pref_fields:
+        pref.save(update_fields=[*pref_fields, "updated_at"])
+
+    return get_user_language_preferences(user)
+
+
+def _current_period_key() -> str:
+    return timezone.now().strftime("%Y-%m")
+
+
+def _check_and_record_quota(
+    user: UserProfile,
+    *,
+    add_input_tokens: int = 0,
+    add_output_tokens: int = 0,
+    monthly_quota: int = DEFAULT_MONTHLY_TOKEN_QUOTA,
+) -> TranslationQuotaLedger:
+    period = _current_period_key()
+    ledger, _ = TranslationQuotaLedger.objects.get_or_create(user=user, period_key=period)
+    if (ledger.input_tokens + ledger.output_tokens) >= monthly_quota:
+        raise QuotaExceededError("Monthly translation quota exceeded.")
+    if add_input_tokens or add_output_tokens:
+        ledger.input_tokens += add_input_tokens
+        ledger.output_tokens += add_output_tokens
+        # Rough micro-USD estimate (~$0.30/M input, $1.20/M output)
+        ledger.estimated_cost_microusd += int((add_input_tokens * 0.3) + (add_output_tokens * 1.2))
+        ledger.save(
+            update_fields=["input_tokens", "output_tokens", "estimated_cost_microusd", "updated_at"]
+        )
+    return ledger
+
+
+def translate_discover_cards(
+    *,
+    user: UserProfile,
+    catalog_item_ids: list[UUID],
+    target_lang: str,
+    client: TranslationClient | None = None,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+) -> dict[str, Any]:
+    """Bounded on-demand Zone A translation for visible Discover cards with MT disclosure."""
+    validated_lang = validate_bcp47_tag(target_lang)
+    _check_and_record_quota(user)
+    provider = client or get_default_translation_client()
+
+    items_by_id = {
+        item.id: item
+        for item in CatalogItem.objects.select_related("article").filter(
+            id__in=catalog_item_ids,
+            is_dead_link=False,
+            is_suppressed=False,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+        )
+    }
+
+    results: list[dict[str, Any]] = []
+    for cid in catalog_item_ids:
+        item = items_by_id.get(cid)
+        if item is None:
+            continue
+        source_lang = item.detected_language or "en"
+        if source_lang.lower() == validated_lang.lower():
+            results.append(
+                {
+                    "catalog_item_id": item.id,
+                    "source_lang": source_lang,
+                    "target_lang": validated_lang,
+                    "is_translated": False,
+                    "translated_title": None,
+                    "translated_summary": None,
+                    "disclosure_label": None,
+                    "cache_hit": False,
+                }
+            )
+            continue
+
+        cached = DiscoverCardTranslation.objects.filter(
+            catalog_item=item,
+            content_version=item.article.content_version,
+            target_lang=validated_lang,
+            prompt_version=prompt_version,
+        ).first()
+        if cached is not None:
+            results.append(
+                {
+                    "catalog_item_id": item.id,
+                    "source_lang": cached.source_lang,
+                    "target_lang": cached.target_lang,
+                    "is_translated": True,
+                    "translated_title": cached.translated_title,
+                    "translated_summary": cached.translated_summary,
+                    "disclosure_label": cached.disclosure_label,
+                    "cache_hit": True,
+                }
+            )
+            continue
+
+        try:
+            translated = provider.translate_card(
+                title=item.title,
+                summary=item.summary,
+                source_lang=source_lang,
+                target_lang=validated_lang,
+            )
+            disclosure = build_disclosure_label(source_lang)
+            DiscoverCardTranslation.objects.update_or_create(
+                catalog_item=item,
+                content_version=item.article.content_version,
+                target_lang=validated_lang,
+                prompt_version=prompt_version,
+                defaults={
+                    "source_lang": source_lang,
+                    "translated_title": translated.translated_title,
+                    "translated_summary": translated.translated_summary,
+                    "disclosure_label": disclosure,
+                    "provider_model": translated.provider_model,
+                },
+            )
+            _check_and_record_quota(
+                user,
+                add_input_tokens=translated.input_tokens,
+                add_output_tokens=translated.output_tokens,
+            )
+            results.append(
+                {
+                    "catalog_item_id": item.id,
+                    "source_lang": source_lang,
+                    "target_lang": validated_lang,
+                    "is_translated": True,
+                    "translated_title": translated.translated_title,
+                    "translated_summary": translated.translated_summary,
+                    "disclosure_label": disclosure,
+                    "cache_hit": False,
+                }
+            )
+        except TranslationProviderError:
+            # Graceful degradation: return untranslated card without failing the batch
+            results.append(
+                {
+                    "catalog_item_id": item.id,
+                    "source_lang": source_lang,
+                    "target_lang": validated_lang,
+                    "is_translated": False,
+                    "translated_title": None,
+                    "translated_summary": None,
+                    "disclosure_label": None,
+                    "cache_hit": False,
+                }
+            )
+
+    return {"target_lang": validated_lang, "items": results}
+
+
+def _load_source_blocks(article: CanonicalArticle) -> list[dict[str, Any]]:
+    """Load canonical ContentBlocks (blk_v1_*) or TranscriptSegments (trn_v1_*) from R2."""
+    if article.r2_content_key:
+        payload = content_store.get_json(article.r2_content_key)
+        if payload and payload.get("blocks"):
+            return list(payload["blocks"])
+
+    transcript = TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
+    if transcript and transcript.r2_transcript_key:
+        t_payload = content_store.get_json(transcript.r2_transcript_key)
+        if t_payload and t_payload.get("segments"):
+            return [
+                {
+                    "locator_id": seg["locator_id"],
+                    "block_type": "paragraph",
+                    "plain_text": seg.get("text", ""),
+                    "rich_spans": [],
+                }
+                for seg in t_payload["segments"]
+            ]
+    return []
+
+
+def _partition_blocks(
+    blocks: list[dict[str, Any]], segment_size: int = DEFAULT_SEGMENT_SIZE
+) -> list[list[dict[str, Any]]]:
+    if not blocks:
+        return []
+    return [blocks[i : i + segment_size] for i in range(0, len(blocks), segment_size)]
+
+
+def _collect_all_translated_blocks(
+    artifact: TranslationArtifact, *, after_segment_index: int | None = None
+) -> list[dict[str, Any]]:
+    qs = artifact.segments.all().order_by("segment_index")
+    if after_segment_index is not None:
+        qs = qs.filter(segment_index__gt=after_segment_index)
+    blocks: list[dict[str, Any]] = []
+    for seg in qs:
+        blocks.extend(seg.translated_blocks or [])
+    return blocks
+
+
+def _write_artifact_to_r2(artifact: TranslationArtifact) -> None:
+    blocks = _collect_all_translated_blocks(artifact)
+    payload = {
+        "schema_version": 1,
+        "article_id": str(artifact.article_id),
+        "content_version": artifact.content_version,
+        "source_lang": artifact.source_lang,
+        "target_lang": artifact.target_lang,
+        "prompt_version": artifact.prompt_version,
+        "glossary": dict(artifact.glossary_json or {}),
+        "blocks": blocks,
+    }
+    content_store.put_json(artifact.r2_translation_key, payload)
+
+
+def _serialize_job(job: TranslationJob, artifact: TranslationArtifact) -> dict[str, Any]:
+    return {
+        "id": job.id,
+        "article_id": job.article_id,
+        "target_lang": job.target_lang,
+        "status": job.status,
+        "completed_segments": artifact.completed_segments,
+        "total_segments": artifact.total_segments,
+        "first_segment_latency_ms": job.first_segment_latency_ms,
+        "error_category": job.error_category,
+        "created_at": job.created_at,
+        "completed_at": job.completed_at,
+    }
+
+
+def _serialize_artifact_response(
+    artifact: TranslationArtifact,
+    *,
+    cache_hit: bool,
+    job: TranslationJob | None = None,
+    after_segment_index: int | None = None,
+) -> dict[str, Any]:
+    blocks = _collect_all_translated_blocks(artifact, after_segment_index=after_segment_index)
+    return {
+        "article_id": artifact.article_id,
+        "content_version": artifact.content_version,
+        "source_lang": artifact.source_lang,
+        "target_lang": artifact.target_lang,
+        "visibility_zone": artifact.visibility_zone,
+        "cache_hit": cache_hit,
+        "status": artifact.status,
+        "completed_segments": artifact.completed_segments,
+        "total_segments": artifact.total_segments,
+        "failed_segment_indices": list(artifact.failed_segment_indices or []),
+        "disclosure_label": build_disclosure_label(artifact.source_lang),
+        "job": _serialize_job(job, artifact) if job is not None else None,
+        "blocks": blocks,
+    }
+
+
+def request_article_translation(
+    *,
+    user: UserProfile,
+    article_id: UUID,
+    target_lang: str,
+    idempotency_key: str,
+    priority_locator_id: str | None = None,
+    retry_failed_only: bool = False,
+    client: TranslationClient | None = None,
+    segment_size: int = DEFAULT_SEGMENT_SIZE,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Start, resume, or retry segmented full-text translation.
+    Returns (ArticleTranslationResponse dict, is_full_cache_hit).
+    """
+    validated_lang = validate_bcp47_tag(target_lang)
+    article = CanonicalArticle.objects.get(id=article_id)
+
+    # Strict Zone C tenant isolation guard
+    assert_can_read_article(
+        visibility_zone=article.visibility_zone,
+        owner_user_id=article.owner_user_id,
+        requesting_user_id=user.id,
+    )
+
+    effective_zone = resolve_effective_visibility_zone(article)
+    owner = user if effective_zone == CanonicalArticle.VisibilityZone.PRIVATE else None
+    r2_key = build_r2_translation_key(
+        article_id=article.id,
+        content_version=article.content_version,
+        target_lang=validated_lang,
+        prompt_version=prompt_version,
+        visibility_zone=effective_zone,
+        owner_user_id=owner.id if owner else None,
+    )
+
+    # 1. Check permission-scoped cache first (0 provider calls on full cache hit)
+    existing_artifact = TranslationArtifact.objects.filter(
+        article=article,
+        content_version=article.content_version,
+        target_lang=validated_lang,
+        prompt_version=prompt_version,
+        visibility_zone=effective_zone,
+        owner_user=owner,
+    ).first()
+
+    if (
+        existing_artifact is not None
+        and existing_artifact.status == TranslationArtifact.Status.COMPLETED
+        and content_store.get_json(existing_artifact.r2_translation_key) is not None
+    ):
+        return _serialize_artifact_response(existing_artifact, cache_hit=True, job=None), True
+
+    # 2. Check idempotency key for existing job
+    existing_job = TranslationJob.objects.select_related("artifact").filter(
+        user=user, idempotency_key=idempotency_key
+    ).first()
+    if existing_job is not None:
+        return (
+            _serialize_artifact_response(
+                existing_job.artifact, cache_hit=False, job=existing_job
+            ),
+            False,
+        )
+
+    _check_and_record_quota(user)
+    provider = client or get_default_translation_client()
+
+    source_blocks = _load_source_blocks(article)
+    partitions = _partition_blocks(source_blocks, segment_size=segment_size)
+    total_segments = len(partitions)
+
+    with transaction.atomic():
+        if existing_artifact is None:
+            artifact = TranslationArtifact.objects.create(
+                article=article,
+                content_version=article.content_version,
+                source_lang=article.detected_language or "en",
+                target_lang=validated_lang,
+                visibility_zone=effective_zone,
+                owner_user=owner,
+                prompt_version=prompt_version,
+                status=TranslationArtifact.Status.IN_PROGRESS,
+                total_segments=total_segments,
+                completed_segments=0,
+                failed_segment_indices=[],
+                glossary_json={},
+                r2_translation_key=r2_key,
+            )
+            for idx, seg_blocks in enumerate(partitions):
+                TranslationSegment.objects.create(
+                    artifact=artifact,
+                    segment_index=idx,
+                    locator_ids=[b["locator_id"] for b in seg_blocks],
+                    status=TranslationSegment.Status.PENDING,
+                    translated_blocks=[
+                        {
+                            "locator_id": b["locator_id"],
+                            "segment_index": idx,
+                            "status": "pending",
+                            "is_passthrough": b.get("block_type") in PASSTHROUGH_BLOCK_TYPES,
+                            "translated_text": None,
+                            "translated_rich_spans": [],
+                        }
+                        for b in seg_blocks
+                    ],
+                )
+        else:
+            artifact = existing_artifact
+            artifact.status = TranslationArtifact.Status.IN_PROGRESS
+            artifact.total_segments = total_segments
+            artifact.save(update_fields=["status", "total_segments", "updated_at"])
+
+        job = TranslationJob.objects.create(
+            idempotency_key=idempotency_key,
+            user=user,
+            article=article,
+            artifact=artifact,
+            target_lang=validated_lang,
+            priority_locator_id=priority_locator_id,
+            status=TranslationArtifact.Status.IN_PROGRESS,
+        )
+
+    # Determine which segment indices to process
+    existing_segments = {
+        seg.segment_index: seg for seg in artifact.segments.all().order_by("segment_index")
+    }
+    if retry_failed_only:
+        target_indices = [
+            idx
+            for idx in range(total_segments)
+            if existing_segments[idx].status == TranslationSegment.Status.FAILED
+        ]
+    else:
+        target_indices = [
+            idx
+            for idx in range(total_segments)
+            if existing_segments[idx].status
+            not in {
+                TranslationSegment.Status.COMPLETED,
+                TranslationSegment.Status.SKIPPED_PASSTHROUGH,
+            }
+        ]
+
+    # Prioritize the segment containing priority_locator_id if specified
+    if priority_locator_id:
+        for idx in list(target_indices):
+            if priority_locator_id in (existing_segments[idx].locator_ids or []):
+                target_indices.remove(idx)
+                target_indices.insert(0, idx)
+                break
+
+    glossary = dict(artifact.glossary_json or {})
+    total_start = time.monotonic()
+    first_seg_latency: int | None = None
+    last_error_category: str | None = None
+
+    for seg_idx in target_indices:
+        seg = existing_segments[seg_idx]
+        raw_blocks = partitions[seg_idx]
+        translatable = [
+            b for b in raw_blocks if b.get("block_type") not in PASSTHROUGH_BLOCK_TYPES
+        ]
+
+        seg_start = time.monotonic()
+        if not translatable:
+            # All blocks in this segment are passthrough (code/formula/divider/image)
+            out_blocks = [
+                {
+                    "locator_id": b["locator_id"],
+                    "segment_index": seg_idx,
+                    "status": "skipped_passthrough",
+                    "is_passthrough": True,
+                    "translated_text": b.get("plain_text", ""),
+                    "translated_rich_spans": [],
+                }
+                for b in raw_blocks
+            ]
+            seg.status = TranslationSegment.Status.SKIPPED_PASSTHROUGH
+            seg.translated_blocks = out_blocks
+            seg.error_category = None
+            seg.latency_ms = int((time.monotonic() - seg_start) * 1000)
+            seg.save(
+                update_fields=["status", "translated_blocks", "error_category", "latency_ms", "updated_at"]
+            )
+            if first_seg_latency is None:
+                first_seg_latency = seg.latency_ms
+            continue
+
+        try:
+            res = provider.translate_blocks(
+                blocks=translatable,
+                source_lang=artifact.source_lang,
+                target_lang=validated_lang,
+                glossary=glossary,
+                segment_index=seg_idx,
+            )
+            elapsed_ms = int((time.monotonic() - seg_start) * 1000)
+            if first_seg_latency is None:
+                first_seg_latency = elapsed_ms
+
+            if res.glossary_updates:
+                glossary.update(res.glossary_updates)
+
+            # Verify 1:1 locator_id preservation for every translatable block
+            out_blocks = []
+            for b in raw_blocks:
+                loc_id = b["locator_id"]
+                if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES:
+                    out_blocks.append(
+                        {
+                            "locator_id": loc_id,
+                            "segment_index": seg_idx,
+                            "status": "skipped_passthrough",
+                            "is_passthrough": True,
+                            "translated_text": b.get("plain_text", ""),
+                            "translated_rich_spans": [],
+                        }
+                    )
+                else:
+                    if loc_id not in res.translations_by_locator:
+                        raise TranslationProviderError(
+                            f"Provider omitted locator_id {loc_id}",
+                            error_category="validation_failed",
+                        )
+                    out_blocks.append(
+                        {
+                            "locator_id": loc_id,
+                            "segment_index": seg_idx,
+                            "status": "completed",
+                            "is_passthrough": False,
+                            "translated_text": res.translations_by_locator[loc_id],
+                            "translated_rich_spans": [],
+                        }
+                    )
+
+            seg.status = TranslationSegment.Status.COMPLETED
+            seg.translated_blocks = out_blocks
+            seg.error_category = None
+            seg.latency_ms = elapsed_ms
+            seg.input_tokens = res.input_tokens
+            seg.output_tokens = res.output_tokens
+            seg.save(
+                update_fields=[
+                    "status",
+                    "translated_blocks",
+                    "error_category",
+                    "latency_ms",
+                    "input_tokens",
+                    "output_tokens",
+                    "updated_at",
+                ]
+            )
+            artifact.provider_model = res.provider_model
+            job.input_tokens += res.input_tokens
+            job.output_tokens += res.output_tokens
+            job.estimated_cost_microusd += int((res.input_tokens * 0.3) + (res.output_tokens * 1.2))
+            _check_and_record_quota(
+                user,
+                add_input_tokens=res.input_tokens,
+                add_output_tokens=res.output_tokens,
+            )
+        except TranslationProviderError as exc:
+            last_error_category = exc.error_category
+            seg.status = TranslationSegment.Status.FAILED
+            seg.error_category = exc.error_category
+            seg.translated_blocks = [
+                {
+                    "locator_id": b["locator_id"],
+                    "segment_index": seg_idx,
+                    "status": (
+                        "skipped_passthrough"
+                        if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES
+                        else "failed"
+                    ),
+                    "is_passthrough": b.get("block_type") in PASSTHROUGH_BLOCK_TYPES,
+                    "translated_text": (
+                        b.get("plain_text", "")
+                        if b.get("block_type") in PASSTHROUGH_BLOCK_TYPES
+                        else None
+                    ),
+                    "translated_rich_spans": [],
+                }
+                for b in raw_blocks
+            ]
+            seg.save(update_fields=["status", "error_category", "translated_blocks", "updated_at"])
+
+    # Summarize final artifact & job state
+    all_segs = list(artifact.segments.all().order_by("segment_index"))
+    completed_count = sum(
+        1
+        for s in all_segs
+        if s.status
+        in {TranslationSegment.Status.COMPLETED, TranslationSegment.Status.SKIPPED_PASSTHROUGH}
+    )
+    failed_indices = [s.segment_index for s in all_segs if s.status == TranslationSegment.Status.FAILED]
+
+    if failed_indices and completed_count > 0:
+        final_status = TranslationArtifact.Status.PARTIAL_FAILED
+    elif failed_indices and completed_count == 0:
+        final_status = TranslationArtifact.Status.FAILED
+    else:
+        final_status = TranslationArtifact.Status.COMPLETED
+
+    artifact.status = final_status
+    artifact.completed_segments = completed_count
+    artifact.failed_segment_indices = failed_indices
+    artifact.glossary_json = glossary
+    artifact.save(
+        update_fields=[
+            "status",
+            "completed_segments",
+            "failed_segment_indices",
+            "glossary_json",
+            "provider_model",
+            "updated_at",
+        ]
+    )
+
+    _write_artifact_to_r2(artifact)
+
+    job.status = final_status
+    job.first_segment_latency_ms = first_seg_latency
+    job.total_latency_ms = int((time.monotonic() - total_start) * 1000)
+    job.error_category = last_error_category if failed_indices else None
+    job.completed_at = timezone.now()
+    job.save(
+        update_fields=[
+            "status",
+            "first_segment_latency_ms",
+            "total_latency_ms",
+            "input_tokens",
+            "output_tokens",
+            "estimated_cost_microusd",
+            "error_category",
+            "completed_at",
+        ]
+    )
+
+    return _serialize_artifact_response(artifact, cache_hit=False, job=job), False
+
+
+def get_article_translation(
+    *,
+    user: UserProfile,
+    article_id: UUID,
+    target_lang: str,
+    content_version: int | None = None,
+    after_segment_index: int | None = None,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+) -> dict[str, Any] | None:
+    """Fetch current translated blocks for an article, enforcing Zone C tenant isolation."""
+    validated_lang = validate_bcp47_tag(target_lang)
+    article = CanonicalArticle.objects.get(id=article_id)
+
+    assert_can_read_article(
+        visibility_zone=article.visibility_zone,
+        owner_user_id=article.owner_user_id,
+        requesting_user_id=user.id,
+    )
+
+    effective_zone = resolve_effective_visibility_zone(article)
+    owner = user if effective_zone == CanonicalArticle.VisibilityZone.PRIVATE else None
+    cv = content_version or article.content_version
+
+    artifact = TranslationArtifact.objects.filter(
+        article=article,
+        content_version=cv,
+        target_lang=validated_lang,
+        prompt_version=prompt_version,
+        visibility_zone=effective_zone,
+        owner_user=owner,
+    ).first()
+    if artifact is None:
+        return None
+
+    latest_job = artifact.jobs.filter(user=user).order_by("-created_at").first()
+    return _serialize_artifact_response(
+        artifact,
+        cache_hit=artifact.status == TranslationArtifact.Status.COMPLETED,
+        job=latest_job,
+        after_segment_index=after_segment_index,
+    )
+
+
+def get_translation_job_status(*, user: UserProfile, job_id: UUID) -> dict[str, Any] | None:
+    job = TranslationJob.objects.select_related("artifact").filter(id=job_id, user=user).first()
+    if job is None:
+        return None
+    return _serialize_job(job, job.artifact)
+
+
+def cancel_translation_job(*, user: UserProfile, job_id: UUID) -> dict[str, Any] | None:
+    """Cancel an in-progress/queued TranslationJob while preserving completed segments."""
+    job = TranslationJob.objects.select_related("artifact").filter(id=job_id, user=user).first()
+    if job is None:
+        return None
+    if job.status in {
+        TranslationArtifact.Status.QUEUED,
+        TranslationArtifact.Status.IN_PROGRESS,
+        TranslationArtifact.Status.PARTIAL_FAILED,
+    }:
+        job.status = TranslationArtifact.Status.CANCELLED
+        job.error_category = "cancelled"
+        job.completed_at = timezone.now()
+        job.save(update_fields=["status", "error_category", "completed_at"])
+        if job.artifact.status != TranslationArtifact.Status.COMPLETED:
+            job.artifact.status = TranslationArtifact.Status.CANCELLED
+            job.artifact.save(update_fields=["status", "updated_at"])
+    return _serialize_job(job, job.artifact)
