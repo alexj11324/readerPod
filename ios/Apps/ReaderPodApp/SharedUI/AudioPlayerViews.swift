@@ -48,12 +48,7 @@ public struct AudioMiniPlayerView: View {
                                 Text(String(format: "%.2gx", controller.playbackRate))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                if let loc = controller.activeLocatorID {
-                                    Text("· \(loc.prefix(11))")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
+                                    .lineLimit(1)
                             }
                         }
                     }
@@ -187,8 +182,12 @@ public struct FullAudioPlayerSheet: View {
                             Text(formatTime(controller.elapsedSeconds))
                             Spacer()
                             if let loc = controller.activeLocatorID {
-                                Text(loc)
-                                    .font(.caption2.monospaced())
+                                let parts = loc.split(separator: "_")
+                                let label = (parts.count >= 3 && Int(parts[2]) != nil)
+                                    ? "Paragraph \((Int(parts[2]) ?? 0) + 1)"
+                                    : "Synced"
+                                Text(label)
+                                    .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()

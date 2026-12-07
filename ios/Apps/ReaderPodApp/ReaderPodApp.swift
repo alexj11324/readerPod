@@ -60,24 +60,133 @@ private struct AdaptiveRootView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
+    #if DEBUG
+    private var acceptanceScreen: String? {
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--acceptance-screen"), idx + 1 < args.count {
+            return args[idx + 1]
+        }
+        return nil
+    }
+    #endif
+
     var body: some View {
         Group {
-            if !store.hasCompletedOnboarding {
-                OnboardingView(
-                    onContinue: {
-                        store.completeOnboarding()
-                    },
-                    onExplorePro: {
-                        store.isPresentingProPaywall = true
-                    }
-                )
-            } else if horizontalSizeClass == .regular {
-                iPadRootSplitView(store: store)
+            #if DEBUG
+            if let screen = acceptanceScreen {
+                debugAcceptanceView(for: screen)
             } else {
-                MainTabView(store: store)
+                standardRootView
             }
+            #else
+            standardRootView
+            #endif
         }
     }
+
+    @ViewBuilder
+    private var standardRootView: some View {
+        if !store.hasCompletedOnboarding {
+            OnboardingView(
+                onContinue: {
+                    store.completeOnboarding()
+                },
+                onExplorePro: {
+                    store.isPresentingProPaywall = true
+                }
+            )
+        } else if horizontalSizeClass == .regular {
+            iPadRootSplitView(store: store)
+        } else {
+            MainTabView(store: store)
+        }
+    }
+
+    #if DEBUG
+    @ViewBuilder
+    private func debugAcceptanceView(for screen: String) -> some View {
+        let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first
+        switch screen {
+        case "onboarding":
+            OnboardingView(onContinue: { store.completeOnboarding() }, onExplorePro: { store.isPresentingProPaywall = true })
+        case "queue", "discover", "inbox", "search", "profile":
+            Group {
+                if horizontalSizeClass == .regular {
+                    iPadRootSplitView(store: store)
+                } else {
+                    MainTabView(store: store)
+                }
+            }
+            .onAppear {
+                store.hasCompletedOnboarding = true
+                switch screen {
+                case "discover":
+                    store.selectedPrimaryTab = .discover
+                    store.selectedSidebarDestination = .primary(.discover)
+                case "inbox":
+                    store.selectedPrimaryTab = .inbox
+                    store.selectedSidebarDestination = .primary(.inbox)
+                case "search":
+                    store.selectedPrimaryTab = .search
+                    store.selectedSidebarDestination = .primary(.search)
+                case "profile":
+                    store.selectedPrimaryTab = .queue
+                    store.selectedSidebarDestination = .primary(.queue)
+                    store.isPresentingProfileSheet = true
+                default:
+                    store.selectedPrimaryTab = .queue
+                    store.selectedSidebarDestination = .primary(.queue)
+                    if let firstItem {
+                        store.selectedArticleID = firstItem.id
+                    }
+                }
+            }
+        case "reader_original":
+            if let firstItem {
+                NavigationStack {
+                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original)
+                }
+            }
+        case "reader_bilingual":
+            if let firstItem {
+                NavigationStack {
+                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .bilingual)
+                }
+            }
+        case "reader_audio":
+            if let firstItem {
+                NavigationStack {
+                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original)
+                        .onAppear {
+                            store.audioPlayer.startListening(
+                                item: firstItem,
+                                mode: .original,
+                                targetLanguage: .zhHans
+                            )
+                        }
+                }
+            }
+        case "reader_appearance":
+            if let firstItem {
+                NavigationStack {
+                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original, initialShowAppearance: true)
+                }
+            }
+        case "reader_coreader":
+            if let firstItem {
+                NavigationStack {
+                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original, initialShowCoReader: true)
+                }
+            }
+        case "notebook":
+            NavigationStack {
+                NotebookView(store: store)
+            }
+        default:
+            standardRootView
+        }
+    }
+    #endif
 }
 
 private struct ReaderPodCommands: Commands {

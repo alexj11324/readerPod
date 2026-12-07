@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -63,6 +65,17 @@ class ContentStore:
             region_name="auto",
         )
 
+    def _local_dir(self) -> Path | None:
+        raw = os.environ.get("LOCAL_R2_DIR", "").strip()
+        return Path(raw) if raw else None
+
+    def _local_path(self, base: Path, key: str) -> Path:
+        safe = base.resolve()
+        target = (safe / key).resolve()
+        if not str(target).startswith(str(safe)):
+            raise ValueError(f"Invalid R2 key path: {key}")
+        return target
+
     def put_json(self, key: str, payload: dict[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False)
         if self._r2_enabled():
@@ -72,6 +85,12 @@ class ContentStore:
                 Body=body.encode("utf-8"),
                 ContentType="application/json",
             )
+            return
+        local_dir = self._local_dir()
+        if local_dir is not None:
+            p = self._local_path(local_dir, key)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
             return
         self._memory[key] = body
 
@@ -86,6 +105,12 @@ class ContentStore:
                 if code in {"NoSuchKey", "404"}:
                     return None
                 raise
+        local_dir = self._local_dir()
+        if local_dir is not None:
+            p = self._local_path(local_dir, key)
+            if not p.exists():
+                return None
+            return json.loads(p.read_text(encoding="utf-8"))
         raw = self._memory.get(key)
         if raw is None:
             return None
@@ -94,6 +119,12 @@ class ContentStore:
     def delete_object(self, key: str) -> None:
         if self._r2_enabled():
             self._client().delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+            return
+        local_dir = self._local_dir()
+        if local_dir is not None:
+            p = self._local_path(local_dir, key)
+            if p.exists():
+                p.unlink()
             return
         self._memory.pop(key, None)
 

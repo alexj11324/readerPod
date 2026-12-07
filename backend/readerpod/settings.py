@@ -67,8 +67,13 @@ ASGI_APPLICATION = "readerpod.asgi.application"
 # PlanetScale for Postgres via DATABASE_URL (ADR 0004); local SQLite fallback for offline tests
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 if DATABASE_URL:
+    is_sqlite = DATABASE_URL.startswith("sqlite:")
     DATABASES = {
-        "default": dj_database_url.parse(DATABASE_URL, conn_max_age=60, ssl_require=True),
+        "default": dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=0 if is_sqlite else 60,
+            ssl_require=not is_sqlite,
+        ),
     }
 else:
     DATABASES = {

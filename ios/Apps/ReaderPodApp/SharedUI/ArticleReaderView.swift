@@ -26,13 +26,33 @@ public struct ArticleReaderView: View {
     @State private var inArticleSearchQuery: String = ""
     @State private var currentSearchMatchIndex: Int = 0
 
-    public init(item: LibraryItemViewModel, store: ReaderPodAppStore) {
+    public init(
+        item: LibraryItemViewModel,
+        store: ReaderPodAppStore,
+        initialLanguageMode: ReaderLanguageMode = .original,
+        initialShowAppearance: Bool = false,
+        initialShowCoReader: Bool = false
+    ) {
         self.item = item
         self.store = store
+        self._languageMode = State(initialValue: initialLanguageMode)
+        self._isPresentingAppearance = State(initialValue: initialShowAppearance)
+        self._isPresentingCoReader = State(initialValue: initialShowCoReader)
     }
 
     private var theme: ReaderTheme {
         store.appearance.theme
+    }
+
+    private var displayBlocks: [ContentBlock] {
+        guard let first = item.blocks.first else { return [] }
+        if first.blockType == "heading",
+           first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(item.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+        {
+            return Array(item.blocks.dropFirst())
+        }
+        return item.blocks
     }
 
     private var targetLanguage: SupportedLanguage {
@@ -89,7 +109,7 @@ public struct ArticleReaderView: View {
                                 }
                                 .padding(.vertical, 24)
                             } else {
-                                ForEach(item.blocks) { block in
+                                ForEach(displayBlocks) { block in
                                     let annotation = store.annotation(for: item.id, locatorID: block.locatorID)
                                     let isAudioActive = store.audioPlayer.activeItem?.id == item.id
                                         && store.audioPlayer.activeLocatorID == block.locatorID
@@ -407,14 +427,6 @@ public struct ArticleReaderView: View {
                 Text("·")
                     .accessibilityHidden(true)
                 Text("\(item.estimatedMinutes) min read")
-                if let activeLocatorID {
-                    Text("·")
-                        .accessibilityHidden(true)
-                    Text(activeLocatorID)
-                        .font(.caption2.monospaced())
-                        .lineLimit(1)
-                        .accessibilityHidden(true)
-                }
             }
             .font(.subheadline)
             .foregroundStyle(theme.secondaryTextColor)
@@ -437,7 +449,7 @@ public struct ArticleReaderView: View {
                 Button {
                     isPresentingAppearance = true
                 } label: {
-                    Label("Aa · \(theme.label)", systemImage: "textformat.size")
+                    Label(theme.label, systemImage: "textformat.size")
                         .font(.caption.weight(.medium))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)

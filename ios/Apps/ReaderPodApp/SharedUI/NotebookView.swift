@@ -171,8 +171,8 @@ public struct NotebookView: View {
             }
 
             HStack {
-                Text(ann.locatorID)
-                    .font(.caption2.monospaced())
+                Text(humanReadablePassageLabel(for: ann.locatorID))
+                    .font(.caption)
                     .foregroundStyle(.secondary)
 
                 Spacer()
@@ -201,6 +201,14 @@ public struct NotebookView: View {
             }
             .tint(.blue)
         }
+    }
+
+    private func humanReadablePassageLabel(for locatorID: String) -> String {
+        let parts = locatorID.split(separator: "_")
+        if parts.count >= 3, let idx = Int(parts[2]) {
+            return "Paragraph \(idx + 1)"
+        }
+        return "Saved passage"
     }
 
     private func jumpToSource(_ ann: ReaderAnnotation) {

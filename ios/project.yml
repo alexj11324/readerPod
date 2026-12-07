@@ -28,6 +28,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios
         PRODUCT_NAME: ReaderPod
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0.0"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
@@ -37,7 +39,8 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         CODE_SIGN_STYLE: Automatic
-        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: YES
 
   ShareExtension:
     type: app-extension
@@ -52,6 +55,8 @@ targets:
       path: Apps/ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: Save to ReaderPod
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionAttributes:
             NSExtensionActivationRule:
@@ -62,11 +67,32 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.share
+        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "1.0.0"
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
-        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: YES
         APPLICATION_EXTENSION_API_ONLY: YES
+
+  ReaderPodUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: ReaderPodApp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.uitests
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: ReaderPodApp
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: YES
 
 schemes:
   ReaderPodApp:
@@ -74,5 +100,10 @@ schemes:
       targets:
         ReaderPodApp: all
         ShareExtension: all
+        ReaderPodUITests: [test]
     run:
       config: Debug
+    test:
+      config: Debug
+      targets:
+        - ReaderPodUITests
