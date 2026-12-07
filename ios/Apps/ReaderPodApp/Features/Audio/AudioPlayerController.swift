@@ -117,6 +117,10 @@ public final class AudioPlayerController: NSObject {
     }
 
     private let synthesizer = AVSpeechSynthesizer()
+    private var cloudAudioPlayer: AVAudioPlayer?
+    private var activeSynthTask: Task<Void, Never>?
+    private var cloudWordTimer: Timer?
+    private var currentSpokenText: String = ""
     private var progressTimer: Timer?
     private var blockDurations: [Double] = []
     private var sleepDeadline: Date?
@@ -182,7 +186,14 @@ public final class AudioPlayerController: NSObject {
         if isPlaying {
             pause()
         } else {
-            if synthesizer.isPaused {
+            if let player = cloudAudioPlayer, !player.isPlaying, player.currentTime > 0, player.currentTime < player.duration {
+                player.rate = Float(playbackRate)
+                player.play()
+                isPlaying = true
+                startCloudWordTimer()
+                startProgressTimer()
+                updateNowPlayingInfo()
+            } else if synthesizer.isPaused {
                 synthesizer.continueSpeaking()
                 isPlaying = true
                 startProgressTimer()
@@ -198,6 +209,12 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func pause() {
+        activeSynthTask?.cancel()
+        activeSynthTask = nil
+        if let player = cloudAudioPlayer, player.isPlaying {
+            player.pause()
+        }
+        stopCloudWordTimer()
         if synthesizer.isSpeaking {
             synthesizer.pauseSpeaking(at: .word)
         }
@@ -207,6 +224,11 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func stop() {
+        activeSynthTask?.cancel()
+        activeSynthTask = nil
+        cloudAudioPlayer?.stop()
+        cloudAudioPlayer = nil
+        stopCloudWordTimer()
         synthesizer.stopSpeaking(at: .immediate)
         isPlaying = false
         stopProgressTimer()
@@ -275,6 +297,12 @@ public final class AudioPlayerController: NSObject {
 
     public func setPlaybackRate(_ newRate: Double) {
         playbackRate = min(max(newRate, 0.5), 3.0)
+        if let player = cloudAudioPlayer {
+            player.enableRate = true
+            player.rate = Float(playbackRate)
+            updateNowPlayingInfo()
+            return
+        }
         if isPlaying {
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentBlock()
@@ -418,12 +446,86 @@ public final class AudioPlayerController: NSObject {
             stopProgressTimer()
             return
         }
+        activeSynthTask?.cancel()
+        activeSynthTask = nil
+        cloudAudioPlayer?.stop()
+        cloudAudioPlayer = nil
+        stopCloudWordTimer()
+        synthesizer.stopSpeaking(at: .immediate)
+
         let block = spokenBlocks[currentBlockIndex]
+        let blockIdx = currentBlockIndex
         activeLocatorID = block.locatorID
         activeSpokenRange = nil
-        elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
+        elapsedSeconds = cumulativeDuration(before: blockIdx)
 
         let text = textToSpeak(for: block)
+        currentSpokenText = text
+        isPlaying = true
+        updateNowPlayingInfo()
+
+        let selectedVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
+        activeSynthTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let mp3Data = await self.fetchCloudTTSAudio(text: text, voice: selectedVoice),
+               !Task.isCancelled,
+               self.isPlaying,
+               self.currentBlockIndex == blockIdx {
+                do {
+                    let player = try AVAudioPlayer(data: mp3Data)
+                    player.delegate = self
+                    player.enableRate = true
+                    player.rate = Float(self.playbackRate)
+                    player.prepareToPlay()
+                    self.cloudAudioPlayer = player
+                    self.isOfflinePreviewFallback = false
+                    if blockIdx < self.blockDurations.count, player.duration > 0.5 {
+                        self.blockDurations[blockIdx] = player.duration
+                        self.totalSeconds = max(1, self.blockDurations.reduce(0, +))
+                    }
+                    player.play()
+                    self.startCloudWordTimer()
+                    self.startProgressTimer()
+                    self.updateNowPlayingInfo()
+                    return
+                } catch {
+                    // Fall through to clean human offline fallback below
+                }
+            }
+            guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+            self.speakWithLocalFallback(text: text)
+        }
+    }
+
+    private func fetchCloudTTSAudio(text: String, voice: TTSVoiceOption) async -> Data? {
+        guard let url = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/reader-audio/audio/synthesize") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 25
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: String] = [
+            "text": String(text.prefix(3800)),
+            "provider": voice.provider.rawValue,
+            "voice_id": voice.providerVoiceID
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  data.count > 256 else {
+                return nil
+            }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    private func speakWithLocalFallback(text: String) {
+        isOfflinePreviewFallback = true
         let utterance = AVSpeechUtterance(string: text)
         let localeID = audioMode == .translated ? targetLanguage.speechLocaleIdentifier : "en-US"
         let (voice, pitch) = resolvedVoiceAndPitch(for: localeID)
@@ -446,9 +548,60 @@ public final class AudioPlayerController: NSObject {
 
         synthesizer.stopSpeaking(at: .immediate)
         synthesizer.speak(utterance)
-        isPlaying = true
         startProgressTimer()
         updateNowPlayingInfo()
+    }
+
+    private func startCloudWordTimer() {
+        stopCloudWordTimer()
+        cloudWordTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let player = self.cloudAudioPlayer, player.isPlaying, player.duration > 0 else { return }
+                let fraction = min(1.0, max(0.0, player.currentTime / player.duration))
+                let nsText = self.currentSpokenText as NSString
+                let totalLen = nsText.length
+                if totalLen > 0 {
+                    let targetChar = min(totalLen - 1, Int(Double(totalLen) * fraction))
+                    // Snap to word end so progressive highlighting moves cleanly word-by-word
+                    var wordEnd = targetChar
+                    while wordEnd < totalLen && !CharacterSet.whitespacesAndNewlines.contains(UnicodeScalar(nsText.character(at: wordEnd)) ?? " ") {
+                        wordEnd += 1
+                    }
+                    self.activeSpokenRange = NSRange(location: 0, length: max(1, wordEnd))
+                }
+                let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
+                self.elapsedSeconds = min(self.totalSeconds, blockStart + player.currentTime)
+            }
+        }
+    }
+
+    private func stopCloudWordTimer() {
+        cloudWordTimer?.invalidate()
+        cloudWordTimer = nil
+    }
+
+    private func advanceAfterBlockFinished() {
+        activeSpokenRange = nil
+        if currentBlockIndex + 1 < spokenBlocks.count {
+            let nextIndex = currentBlockIndex + 1
+            if sleepTimerOption == .endOfSection,
+               spokenBlocks[nextIndex].blockType == "heading" {
+                sleepTimerOption = .off
+                pause()
+                return
+            }
+            currentBlockIndex = nextIndex
+            speakCurrentBlock()
+        } else {
+            if sleepTimerOption == .endOfArticle || sleepTimerOption == .endOfSection {
+                sleepTimerOption = .off
+            }
+            isPlaying = false
+            elapsedSeconds = totalSeconds
+            stopCloudWordTimer()
+            stopProgressTimer()
+            updateNowPlayingInfo()
+        }
     }
 
     private func configureAudioSession() {
@@ -604,3 +757,14 @@ public enum SpokenTextHighlighter {
     }
 }
 
+
+
+extension AudioPlayerController: AVAudioPlayerDelegate {
+    nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            guard self.isPlaying, self.cloudAudioPlayer === player else { return }
+            self.stopCloudWordTimer()
+            self.advanceAfterBlockFinished()
+        }
+    }
+}

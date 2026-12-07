@@ -751,7 +751,7 @@ def get_audio_quota(request: Any):
     return Status(200, AudioQuotaSnapshotSchema(**get_audio_quota_snapshot(user)))
 
 
-@router.get("/audio/voices", auth=None)
+@router.get("/audio/voices", auth=[])
 def list_official_tts_voices(request: Any) -> dict[str, Any]:
     """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway STT/TTS status."""
     from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
@@ -810,7 +810,7 @@ class SynthesizeRequestSchema(Schema):
     voice_id: str = "en-US-AriaNeural"
 
 
-@router.post("/audio/synthesize", auth=None)
+@router.post("/audio/synthesize", auth=[])
 def synthesize_speech_clip(request: Any, payload: SynthesizeRequestSchema) -> Any:
     """Synthesize a paragraph via Fish Audio / Xiaomi MiMo (through Cloudflare AI Gateway) or Edge TTS."""
     from django.http import HttpResponse
