@@ -701,6 +701,7 @@ public final class AudioPlayerController: NSObject {
     public var isExpandedPlayerPresented: Bool = false
     public var selectedVoiceName: String = "Natural"
     public var sleepTimerMinutes: Int? = nil
+    public var activeSpokenRange: NSRange? = nil
 
     public static let availableRates: [Double] = [0.5, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.5, 3.0]
     public static let availableVoices: [String] = ["Natural", "Aria", "Marcus", "Clara"]
@@ -813,6 +814,7 @@ public final class AudioPlayerController: NSObject {
         sleepTimerMinutes = nil
         activeItem = nil
         activeLocatorID = nil
+        activeSpokenRange = nil
         currentBlockIndex = 0
         elapsedSeconds = 0
         totalSeconds = 0
@@ -981,6 +983,7 @@ public final class AudioPlayerController: NSObject {
         }
         let block = spokenBlocks[currentBlockIndex]
         activeLocatorID = block.locatorID
+        activeSpokenRange = nil
         elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
 
         let text = textToSpeak(for: block)
@@ -1080,10 +1083,29 @@ public final class AudioPlayerController: NSObject {
 extension AudioPlayerController: AVSpeechSynthesizerDelegate {
     nonisolated public func speechSynthesizer(
         _ synthesizer: AVSpeechSynthesizer,
+        willSpeakRangeOfSpeechString characterRange: NSRange,
+        utterance: AVSpeechUtterance
+    ) {
+        let totalLength = max(1, (utterance.speechString as NSString).length)
+        Task { @MainActor in
+            guard self.isPlaying else { return }
+            self.activeSpokenRange = characterRange
+            if self.currentBlockIndex < self.blockDurations.count {
+                let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
+                let blockDur = self.blockDurations[self.currentBlockIndex]
+                let fraction = min(1.0, max(0.0, Double(characterRange.location) / Double(totalLength)))
+                self.elapsedSeconds = min(self.totalSeconds, blockStart + blockDur * fraction)
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
         Task { @MainActor in
             guard self.isPlaying else { return }
+            self.activeSpokenRange = nil
             if self.currentBlockIndex + 1 < self.spokenBlocks.count {
                 self.currentBlockIndex += 1
                 self.speakCurrentBlock()
@@ -1093,6 +1115,44 @@ extension AudioPlayerController: AVSpeechSynthesizerDelegate {
                 self.stopProgressTimer()
                 self.updateNowPlayingInfo()
             }
+        }
+    }
+}
+
+/// Apple Podcasts-style progressive word-by-word highlighter for spoken passages.
+public enum SpokenTextHighlighter {
+    public static func attributedText(
+        _ text: String,
+        spokenRange: NSRange?,
+        primaryColor: Color,
+        dimmedColor: Color
+    ) -> AttributedString {
+        var attr = AttributedString(text)
+        apply(to: &attr, sourceText: text, spokenRange: spokenRange, primaryColor: primaryColor, dimmedColor: dimmedColor)
+        return attr
+    }
+
+    public static func apply(
+        to attr: inout AttributedString,
+        sourceText: String,
+        spokenRange: NSRange?,
+        primaryColor: Color,
+        dimmedColor: Color
+    ) {
+        guard let spokenRange, spokenRange.location != NSNotFound else {
+            attr.foregroundColor = primaryColor
+            return
+        }
+        let nsText = sourceText as NSString
+        let safeUpper = min(nsText.length, max(0, spokenRange.location + spokenRange.length))
+        guard let swiftRange = Range(NSRange(location: 0, length: safeUpper), in: sourceText),
+              let attrSplit = AttributedString.Index(swiftRange.upperBound, within: attr) else {
+            attr.foregroundColor = primaryColor
+            return
+        }
+        attr.foregroundColor = dimmedColor
+        if attr.startIndex < attrSplit {
+            attr[attr.startIndex..<attrSplit].foregroundColor = primaryColor
         }
     }
 }

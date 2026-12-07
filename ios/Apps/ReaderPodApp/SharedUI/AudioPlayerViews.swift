@@ -112,6 +112,7 @@ public struct FullAudioPlayerSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
+    @State private var isShowingLiveTranscript: Bool = false
 
     private var playerBackground: Color {
         colorScheme == .dark
@@ -161,13 +162,20 @@ public struct FullAudioPlayerSheet: View {
 
             if let item = controller.activeItem {
                 VStack(spacing: 0) {
-                    Spacer(minLength: 20)
+                    // Toggle between Editorial Artwork and Apple Podcasts-style Live Word-by-Word Transcript
+                    if isShowingLiveTranscript {
+                        liveTranscriptView
+                            .padding(.horizontal, 24)
+                            .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    } else {
+                        Spacer(minLength: 20)
 
-                    // Large White Rounded-Square Editorial Artwork (Figma 03E_audio_player_full)
-                    editorialArtwork(for: item)
-                        .padding(.horizontal, 28)
+                        editorialArtwork(for: item)
+                            .padding(.horizontal, 28)
+                            .transition(.opacity.combined(with: .scale(scale: 0.98)))
 
-                    Spacer(minLength: 28)
+                        Spacer(minLength: 28)
+                    }
 
                     // Bold Title + Publication Subtitle
                     VStack(alignment: .leading, spacing: 6) {
@@ -285,7 +293,23 @@ public struct FullAudioPlayerSheet: View {
 
                         Spacer()
 
-                        // 2. Voice Picker + Track Language
+                        // 2. Live Word-by-Word Transcript Toggle (Apple Podcasts style)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                isShowingLiveTranscript.toggle()
+                            }
+                        } label: {
+                            Image(systemName: isShowingLiveTranscript ? "quote.bubble.fill" : "quote.bubble")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(isShowingLiveTranscript ? Color.accentColor : controlInk)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isShowingLiveTranscript ? "Show artwork" : "Show live transcript")
+
+                        Spacer()
+
+                        // 3. Voice Picker + Track Language
                         Menu {
                             Section("Voice") {
                                 ForEach(AudioPlayerController.availableVoices, id: \.self) { voice in
@@ -388,6 +412,74 @@ public struct FullAudioPlayerSheet: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(playerBackground)
+    }
+
+    private var liveTranscriptView: some View {
+        ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    Spacer(minLength: 18)
+                    ForEach(Array(controller.spokenBlocks.enumerated()), id: \.element.locatorID) { index, block in
+                        let isCurrent = controller.activeLocatorID == block.locatorID
+                        let spokenText = controller.textToSpeak(for: block)
+                        Button {
+                            controller.seekToLocator(block.locatorID)
+                            if !controller.isPlaying {
+                                controller.togglePlayPause()
+                            }
+                        } label: {
+                            Group {
+                                if isCurrent {
+                                    Text(
+                                        SpokenTextHighlighter.attributedText(
+                                            spokenText,
+                                            spokenRange: controller.activeSpokenRange,
+                                            primaryColor: primaryInk,
+                                            dimmedColor: primaryInk.opacity(0.36)
+                                        )
+                                    )
+                                } else {
+                                    Text(spokenText)
+                                        .foregroundStyle(primaryInk.opacity(index < controller.currentBlockIndex ? 0.34 : 0.42))
+                                }
+                            }
+                            .font(.system(.title3, design: .serif).weight(isCurrent ? .medium : .regular))
+                            .lineSpacing(5)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .animation(.easeInOut(duration: 0.22), value: isCurrent)
+                        }
+                        .buttonStyle(.plain)
+                        .id(block.locatorID)
+                    }
+                    Spacer(minLength: 28)
+                }
+            }
+            .frame(maxHeight: 360)
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: .black, location: 0.10),
+                        .init(color: .black, location: 0.88),
+                        .init(color: .clear, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .onAppear {
+                if let activeID = controller.activeLocatorID {
+                    proxy.scrollTo(activeID, anchor: .center)
+                }
+            }
+            .onChange(of: controller.activeLocatorID) { _, newID in
+                guard let newID else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
     }
 
     private func editorialArtwork(for item: LibraryItemViewModel) -> some View {

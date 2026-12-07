@@ -231,6 +231,7 @@ public struct ArticleReaderView: View {
                                     appearance: store.appearance,
                                     annotation: annotation,
                                     isAudioPlayingBlock: isAudioActive,
+                                    activeSpokenRange: isAudioActive ? store.audioPlayer.activeSpokenRange : nil,
                                     isCenteredAudioPreview: isCenteredAudioPreview,
                                     searchQuery: isShowingSearchBar ? inArticleSearchQuery : "",
                                     isCitationFlash: isCitationFlash,
@@ -1156,6 +1157,7 @@ private struct ReaderContentBlockView: View {
     let appearance: ReaderAppearanceSettings
     let annotation: ReaderAnnotation?
     let isAudioPlayingBlock: Bool
+    let activeSpokenRange: NSRange?
     let isCenteredAudioPreview: Bool
     let searchQuery: String
     let isCitationFlash: Bool
@@ -1354,6 +1356,16 @@ private struct ReaderContentBlockView: View {
 
     private func highlightedAttributedString(_ text: String) -> AttributedString {
         var attr = AttributedString(text)
+        if isAudioPlayingBlock {
+            let primary = theme.primaryTextColor(for: systemColorScheme)
+            SpokenTextHighlighter.apply(
+                to: &attr,
+                sourceText: text,
+                spokenRange: activeSpokenRange,
+                primaryColor: primary,
+                dimmedColor: primary.opacity(0.36)
+            )
+        }
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
             var searchRange = attr.startIndex..<attr.endIndex
