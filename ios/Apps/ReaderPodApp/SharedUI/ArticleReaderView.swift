@@ -1,22 +1,28 @@
 import ReaderPodCore
 import SafariServices
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// Upgraded Matter-style native long-form Reader:
-/// - Top-right Liquid Glass pill (`▶` Listen | `🌐` Language Toggle | `↑` Share | `•••` More)
-/// - Seamless Original / Full Translation / Paragraph-by-Paragraph Bilingual toggle preserving exact `locatorID`
-/// - Live 4-theme Appearance Sheet (Light, Dark, Sepia, Pure Black), font/size/spacing/margin, in-article search
-/// - Sentence/block highlight & note creation bound to `locatorID`
-/// - Synchronized Audio Mini Player + Full Audio Player + Grounded AI Co-Reader citation jump
+/// Matter-style native long-form Reader:
+/// - Single native iOS 26 Liquid Glass toolbar pill (`▶` Listen | `🌐` Language Toggle | `↑` Share | `•••` More)
+/// - System-adaptive Dark Mode (`Match System` default) + live Appearance Sheet
+/// - Seamless Original / Full Translation / Bilingual toggle
+/// - Inline Liquid Glass highlight action bar (`Note | Copy | Co-Reader | Remove`)
+/// - Synchronized Audio Mini Player + Full Audio Player + AI Co-Reader
 public struct ArticleReaderView: View {
     public let item: LibraryItemViewModel
     @Bindable var store: ReaderPodAppStore
+
+    @Environment(\.colorScheme) private var systemColorScheme
 
     @State private var isPresentingSafari: Bool = false
     @State private var isPresentingAppearance: Bool = false
     @State private var isPresentingCoReader: Bool = false
     @State private var coReaderSelectedBlock: ContentBlock? = nil
     @State private var editingAnnotationBlock: ContentBlock? = nil
+    @State private var activeHighlightPopoverLocatorID: String? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
     @State private var activeLocatorID: String?
@@ -73,7 +79,7 @@ public struct ArticleReaderView: View {
     public var body: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
-                theme.backgroundColor.ignoresSafeArea()
+                theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
                 VStack(spacing: 0) {
                     if isShowingSearchBar {
@@ -116,6 +122,7 @@ public struct ArticleReaderView: View {
                                     let isSearchHit = !inArticleSearchQuery.isEmpty
                                         && searchMatchingBlocks.contains(where: { $0.locatorID == block.locatorID })
                                     let isCitationFlash = citationFlashLocatorID == block.locatorID
+                                    let isHighlightPopoverVisible = activeHighlightPopoverLocatorID == block.locatorID && annotation != nil
 
                                     ReaderContentBlockView(
                                         block: block,
@@ -127,6 +134,18 @@ public struct ArticleReaderView: View {
                                         isAudioPlayingBlock: isAudioActive,
                                         isSearchHit: isSearchHit,
                                         isCitationFlash: isCitationFlash,
+                                        isHighlightPopoverVisible: isHighlightPopoverVisible,
+                                        onToggleHighlightPopover: {
+                                            withAnimation(.snappy(duration: 0.2)) {
+                                                if annotation != nil {
+                                                    activeHighlightPopoverLocatorID = (activeHighlightPopoverLocatorID == block.locatorID)
+                                                        ? nil
+                                                        : block.locatorID
+                                                } else {
+                                                    activeHighlightPopoverLocatorID = nil
+                                                }
+                                            }
+                                        },
                                         onQuickHighlight: { color in
                                             _ = store.upsertAnnotation(
                                                 item: item,
@@ -136,13 +155,34 @@ public struct ArticleReaderView: View {
                                                 color: color,
                                                 viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue
                                             )
+                                            withAnimation(.snappy(duration: 0.2)) {
+                                                activeHighlightPopoverLocatorID = block.locatorID
+                                            }
                                         },
                                         onEditNote: {
+                                            activeHighlightPopoverLocatorID = nil
                                             editingAnnotationBlock = block
                                         },
+                                        onCopyText: {
+                                            #if canImport(UIKit)
+                                            UIPasteboard.general.string = block.plainText
+                                            #endif
+                                            withAnimation(.snappy(duration: 0.2)) {
+                                                activeHighlightPopoverLocatorID = nil
+                                            }
+                                        },
                                         onAskCoReader: {
+                                            activeHighlightPopoverLocatorID = nil
                                             coReaderSelectedBlock = block
                                             isPresentingCoReader = true
+                                        },
+                                        onRemoveHighlight: {
+                                            if let annotation {
+                                                store.deleteAnnotation(id: annotation.id)
+                                            }
+                                            withAnimation(.snappy(duration: 0.2)) {
+                                                activeHighlightPopoverLocatorID = nil
+                                            }
                                         },
                                         onListenFromHere: {
                                             startAudio(startingAt: block.locatorID)
@@ -156,10 +196,17 @@ public struct ArticleReaderView: View {
                             }
                         }
                         .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
-                        .padding(.top, 20)
+                        .padding(.top, 12)
                         .padding(.bottom, store.audioPlayer.hasActiveSession ? 110 : 40)
                         .frame(maxWidth: 740, alignment: .leading)
                         .frame(maxWidth: .infinity)
+                    }
+                    .onTapGesture {
+                        if activeHighlightPopoverLocatorID != nil {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                activeHighlightPopoverLocatorID = nil
+                            }
+                        }
                     }
                 }
 
@@ -237,7 +284,7 @@ public struct ArticleReaderView: View {
             }
         }
         .preferredColorScheme(theme.preferredColorScheme)
-        .navigationTitle(item.sourceDomain)
+        .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $isPresentingAppearance) {
             AppearanceSheetView(
@@ -396,77 +443,92 @@ public struct ArticleReaderView: View {
             }
             .accessibilityLabel("More reading options")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .modifier(LiquidGlassCapsuleModifier())
     }
 
     // MARK: - Subviews
 
+    private var publicationEyebrow: String {
+        let cleaned = item.sourceDomain
+            .replacingOccurrences(of: "www.", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
+    }
+
+    private var publicationMonogram: String {
+        let cleaned = item.sourceDomain
+            .replacingOccurrences(of: "www.", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(1)).uppercased()
+    }
+
     private var articleHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
+            // Crisp small-caps publication eyebrow above article title
+            Text(publicationEyebrow)
+                .font(.caption.weight(.semibold))
+                .tracking(1.1)
+                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+
             Text(
                 languageMode == .fullTranslation
                     ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
                     : item.title
             )
             .font(store.appearance.fontFamily.headingFont(level: 1, baseSize: CGFloat(store.appearance.fontSize)))
-            .foregroundStyle(theme.primaryTextColor)
+            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
 
             if languageMode == .bilingual && targetLanguage != .en {
                 Text(ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage))
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(theme.secondaryTextColor)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 8) {
                 Text(item.authorsDisplay)
+                    .fontWeight(.medium)
                 Text("·")
                     .accessibilityHidden(true)
                 Text("\(item.estimatedMinutes) min read")
             }
             .font(.subheadline)
-            .foregroundStyle(theme.secondaryTextColor)
+            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
 
-            // Quick inline action chips (Co-Reader & Appearance)
-            HStack(spacing: 8) {
-                Button {
-                    coReaderSelectedBlock = nil
-                    isPresentingCoReader = true
-                } label: {
-                    Label("AI Co-Reader", systemImage: "sparkles")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(theme.secondarySurfaceColor, in: Capsule())
-                        .foregroundStyle(theme.primaryTextColor)
+            // Subtle editorial hero cover strip
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.primaryTextColor(for: systemColorScheme).opacity(0.08))
+                        .frame(width: 38, height: 38)
+                    Text(publicationMonogram)
+                        .font(.system(.headline, design: .serif).weight(.bold))
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 }
-                .buttonStyle(.plain)
 
-                Button {
-                    isPresentingAppearance = true
-                } label: {
-                    Label(theme.label, systemImage: "textformat.size")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(theme.secondarySurfaceColor, in: Capsule())
-                        .foregroundStyle(theme.primaryTextColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.sourceDomain.replacingOccurrences(of: "www.", with: ""))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                    if !item.summary.isEmpty {
+                        Text(item.summary)
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                    }
                 }
-                .buttonStyle(.plain)
 
-                if !store.annotations(for: item.id).isEmpty {
-                    Label("\(store.annotations(for: item.id).count)", systemImage: "highlighter")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Color.yellow.opacity(0.22), in: Capsule())
-                        .foregroundStyle(theme.primaryTextColor)
-                }
+                Spacer(minLength: 0)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                theme.secondarySurfaceColor(for: systemColorScheme).opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .padding(.top, 2)
 
             Divider()
                 .padding(.top, 4)
@@ -477,11 +539,11 @@ public struct ArticleReaderView: View {
         HStack(spacing: 8) {
             Image(systemName: "globe")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
-            Text("Machine-translated (\(targetLanguage.rawValue)) · \(languageMode.fullLabel) · Locator-aligned")
-                .font(.caption)
-                .foregroundStyle(theme.secondaryTextColor)
-                .lineLimit(2)
+                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            Text("Translated to \(targetLanguage.humanName)")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                .lineLimit(1)
             Spacer()
             Button("Original") {
                 languageMode = .original
@@ -493,7 +555,7 @@ public struct ArticleReaderView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(theme.secondarySurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func inArticleSearchBar(proxy: ScrollViewProxy) -> some View {
@@ -539,7 +601,7 @@ public struct ArticleReaderView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(theme.secondarySurfaceColor)
+        .background(theme.secondarySurfaceColor(for: systemColorScheme))
     }
 
     // MARK: - Helpers
@@ -594,10 +656,16 @@ private struct ReaderContentBlockView: View {
     let isAudioPlayingBlock: Bool
     let isSearchHit: Bool
     let isCitationFlash: Bool
+    let isHighlightPopoverVisible: Bool
+    let onToggleHighlightPopover: () -> Void
     let onQuickHighlight: (HighlightColor) -> Void
     let onEditNote: () -> Void
+    let onCopyText: () -> Void
     let onAskCoReader: () -> Void
+    let onRemoveHighlight: () -> Void
     let onListenFromHere: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
 
     private var theme: ReaderTheme { appearance.theme }
     private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
@@ -624,6 +692,11 @@ private struct ReaderContentBlockView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if isHighlightPopoverVisible {
+                highlightActionPopover
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+
             primaryBlockBody
 
             if languageMode == .bilingual
@@ -633,7 +706,7 @@ private struct ReaderContentBlockView: View {
                 && block.blockType != "image" {
                 Text(translatedText)
                     .font(appearance.fontFamily.bodyFont(size: max(14, fontSize - 1)))
-                    .foregroundStyle(theme.secondaryTextColor)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
@@ -645,23 +718,33 @@ private struct ReaderContentBlockView: View {
             }
 
             if let annotation, !annotation.noteBody.isEmpty {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "note.text")
-                        .font(.caption2)
-                        .foregroundStyle(annotation.color.tintColor)
-                    Text(annotation.noteBody)
-                        .font(.caption)
-                        .foregroundStyle(theme.secondaryTextColor)
-                        .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    onEditNote()
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(annotation.color.tintColor)
+                            .frame(width: 2.5)
+                        Text(annotation.noteBody)
+                            .font(.footnote.italic())
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(theme.secondarySurfaceColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .buttonStyle(.plain)
             }
         }
         .padding(.vertical, blockBackgroundColor == .clear ? 0 : 6)
         .padding(.horizontal, blockBackgroundColor == .clear ? 0 : 8)
         .background(blockBackgroundColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if annotation != nil {
+                onToggleHighlightPopover()
+            }
+        }
         .overlay(alignment: .leading) {
             if isAudioPlayingBlock {
                 RoundedRectangle(cornerRadius: 2)
@@ -695,17 +778,76 @@ private struct ReaderContentBlockView: View {
             }
 
             Button {
+                onCopyText()
+            } label: {
+                Label("Copy Passage", systemImage: "doc.on.doc")
+            }
+
+            Button {
                 onAskCoReader()
             } label: {
-                Label("Ask AI Co-Reader", systemImage: "sparkles")
+                Label("Ask Co-Reader", systemImage: "sparkles")
             }
 
             Button {
                 onListenFromHere()
             } label: {
-                Label("Listen from This Paragraph", systemImage: "play.circle")
+                Label("Listen from Here", systemImage: "play.circle")
+            }
+
+            if annotation != nil {
+                Divider()
+                Button(role: .destructive) {
+                    onRemoveHighlight()
+                } label: {
+                    Label("Remove Highlight", systemImage: "trash")
+                }
             }
         }
+    }
+
+    /// Matter / Figma inline Liquid Glass floating action bar above a highlighted block.
+    private var highlightActionPopover: some View {
+        HStack(spacing: 0) {
+            popoverActionButton(title: "Note", systemImage: "square.and.pencil", action: onEditNote)
+            popoverDivider
+            popoverActionButton(title: "Copy", systemImage: "doc.on.doc", action: onCopyText)
+            popoverDivider
+            popoverActionButton(title: "Co-Reader", systemImage: "sparkles", action: onAskCoReader)
+            popoverDivider
+            popoverActionButton(title: "Remove", systemImage: "trash", isDestructive: true, action: onRemoveHighlight)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .modifier(LiquidGlassCapsuleModifier())
+        .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
+        .padding(.bottom, 2)
+    }
+
+    private func popoverActionButton(
+        title: String,
+        systemImage: String,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(isDestructive ? Color.red : theme.primaryTextColor(for: systemColorScheme))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var popoverDivider: some View {
+        Rectangle()
+            .fill(theme.secondaryTextColor(for: systemColorScheme).opacity(0.25))
+            .frame(width: 0.75, height: 16)
     }
 
     @ViewBuilder
@@ -718,7 +860,7 @@ private struct ReaderContentBlockView: View {
         case "heading":
             Text(displayText)
                 .font(appearance.fontFamily.headingFont(level: block.level ?? 2, baseSize: fontSize))
-                .foregroundStyle(theme.primaryTextColor)
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
 
@@ -729,7 +871,7 @@ private struct ReaderContentBlockView: View {
                     .frame(width: 3)
                 Text(displayText)
                     .font(appearance.fontFamily.bodyFont(size: fontSize).italic())
-                    .foregroundStyle(theme.secondaryTextColor)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -739,20 +881,20 @@ private struct ReaderContentBlockView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(block.plainText)
                     .font(.footnote.monospaced())
-                    .foregroundStyle(theme.primaryTextColor)
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .padding(12)
             }
-            .background(theme.secondarySurfaceColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
         case "list_item":
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("•")
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(theme.secondaryTextColor)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .accessibilityHidden(true)
                 Text(displayText)
                     .font(appearance.fontFamily.bodyFont(size: fontSize))
-                    .foregroundStyle(theme.primaryTextColor)
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -774,7 +916,7 @@ private struct ReaderContentBlockView: View {
                         case .failure:
                             Label("Image unavailable offline", systemImage: "photo")
                                 .font(.footnote)
-                                .foregroundStyle(theme.secondaryTextColor)
+                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         case .empty:
                             ProgressView()
                         @unknown default:
@@ -785,14 +927,14 @@ private struct ReaderContentBlockView: View {
                 if !displayText.isEmpty {
                     Text(displayText)
                         .font(.caption)
-                        .foregroundStyle(theme.secondaryTextColor)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                 }
             }
 
         default:
             Text(displayText)
                 .font(appearance.fontFamily.bodyFont(size: fontSize))
-                .foregroundStyle(theme.primaryTextColor)
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .lineSpacing(CGFloat(appearance.lineSpacing))
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -834,7 +976,7 @@ private struct BlockAnnotationEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Anchored Passage (\(block.locatorID))") {
+                Section("Highlighted Passage") {
                     Text(block.plainText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -968,7 +1110,7 @@ public struct AccessStateBannerView: View {
         case .paywallPreview: return "Publisher Paywall — Preview Only"
         case .partialExtraction: return "Partial Extraction Detected"
         case .fetchFailed: return "Could Not Extract Full Text"
-        case .unsupportedFormat: return "Format Not Yet Supported in P0"
+        case .unsupportedFormat: return "Unsupported Format"
         case .publicFull, .authorizedFull: return "Full Text Available"
         }
     }

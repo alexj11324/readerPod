@@ -228,12 +228,23 @@ public enum SupportedLanguage: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .zhHans: return "简体中文 (zh-Hans)"
-        case .en: return "English (en)"
-        case .ja: return "日本語 (ja)"
-        case .ko: return "한국어 (ko)"
-        case .es: return "Español (es)"
-        case .fr: return "Français (fr)"
+        case .zhHans: return "简体中文"
+        case .en: return "English"
+        case .ja: return "日本語"
+        case .ko: return "한국어"
+        case .es: return "Español"
+        case .fr: return "Français"
+        }
+    }
+
+    public var humanName: String {
+        switch self {
+        case .zhHans: return "Chinese"
+        case .en: return "English"
+        case .ja: return "Japanese"
+        case .ko: return "Korean"
+        case .es: return "Spanish"
+        case .fr: return "French"
         }
     }
 
@@ -271,62 +282,98 @@ public struct LanguageAudioPreferences: Equatable, Sendable {
 // MARK: - 004 Reader Appearance & Annotations
 
 public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
+    case matchSystem = "match_system"
     case light
-    case dark
     case sepia
+    case dawn
+    case paper
+    case carbon
+    case dark
     case pureBlack = "pure_black"
+
+    public static let lightSwatches: [ReaderTheme] = [.light, .sepia, .dawn, .paper]
+    public static let darkSwatches: [ReaderTheme] = [.carbon, .pureBlack]
 
     public var id: String { rawValue }
 
     public var label: String {
         switch self {
-        case .light: return "Light"
-        case .dark: return "Dark"
+        case .matchSystem: return "Match System"
+        case .light: return "White"
         case .sepia: return "Sepia"
-        case .pureBlack: return "Pure Black"
+        case .dawn: return "Dawn"
+        case .paper: return "Paper"
+        case .carbon: return "Carbon"
+        case .dark: return "Dark"
+        case .pureBlack: return "Black"
         }
     }
 
-    public var backgroundColor: Color {
-        switch self {
-        case .light: return Color(red: 0.99, green: 0.99, blue: 0.99)
-        case .dark: return Color(red: 0.11, green: 0.11, blue: 0.12)
+    private func resolved(for systemScheme: ColorScheme) -> ReaderTheme {
+        if self == .matchSystem {
+            return systemScheme == .dark ? .carbon : .light
+        }
+        return self
+    }
+
+    public func backgroundColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.99, green: 0.99, blue: 0.99)
         case .sepia: return Color(red: 0.96, green: 0.93, blue: 0.86)
+        case .dawn: return Color(red: 0.97, green: 0.94, blue: 0.91)
+        case .paper: return Color(red: 0.94, green: 0.94, blue: 0.92)
+        case .carbon: return Color(red: 0.11, green: 0.11, blue: 0.12)
+        case .dark: return Color(red: 0.13, green: 0.13, blue: 0.15)
         case .pureBlack: return Color.black
         }
     }
 
-    public var secondarySurfaceColor: Color {
-        switch self {
-        case .light: return Color(red: 0.94, green: 0.94, blue: 0.96)
-        case .dark: return Color(red: 0.17, green: 0.17, blue: 0.19)
+    public func secondarySurfaceColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.94, green: 0.94, blue: 0.96)
         case .sepia: return Color(red: 0.91, green: 0.87, blue: 0.78)
+        case .dawn: return Color(red: 0.93, green: 0.89, blue: 0.85)
+        case .paper: return Color(red: 0.89, green: 0.89, blue: 0.86)
+        case .carbon: return Color(red: 0.17, green: 0.17, blue: 0.19)
+        case .dark: return Color(red: 0.19, green: 0.19, blue: 0.21)
         case .pureBlack: return Color(red: 0.10, green: 0.10, blue: 0.11)
         }
     }
 
-    public var primaryTextColor: Color {
-        switch self {
-        case .light: return Color(red: 0.11, green: 0.11, blue: 0.13)
-        case .dark: return Color(red: 0.93, green: 0.93, blue: 0.95)
+    public func primaryTextColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.11, green: 0.11, blue: 0.13)
         case .sepia: return Color(red: 0.24, green: 0.19, blue: 0.14)
+        case .dawn: return Color(red: 0.22, green: 0.17, blue: 0.16)
+        case .paper: return Color(red: 0.15, green: 0.15, blue: 0.14)
+        case .carbon: return Color(red: 0.93, green: 0.93, blue: 0.95)
+        case .dark: return Color(red: 0.93, green: 0.93, blue: 0.95)
         case .pureBlack: return Color(red: 0.95, green: 0.95, blue: 0.96)
         }
     }
 
-    public var secondaryTextColor: Color {
-        switch self {
-        case .light: return Color(red: 0.42, green: 0.43, blue: 0.47)
-        case .dark: return Color(red: 0.64, green: 0.65, blue: 0.69)
+    public func secondaryTextColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.42, green: 0.43, blue: 0.47)
         case .sepia: return Color(red: 0.46, green: 0.39, blue: 0.31)
+        case .dawn: return Color(red: 0.47, green: 0.39, blue: 0.37)
+        case .paper: return Color(red: 0.42, green: 0.42, blue: 0.40)
+        case .carbon: return Color(red: 0.64, green: 0.65, blue: 0.69)
+        case .dark: return Color(red: 0.64, green: 0.65, blue: 0.69)
         case .pureBlack: return Color(red: 0.62, green: 0.62, blue: 0.66)
         }
     }
 
-    public var preferredColorScheme: ColorScheme {
+    public var backgroundColor: Color { backgroundColor(for: .light) }
+    public var secondarySurfaceColor: Color { secondarySurfaceColor(for: .light) }
+    public var primaryTextColor: Color { primaryTextColor(for: .light) }
+    public var secondaryTextColor: Color { secondaryTextColor(for: .light) }
+
+    public var preferredColorScheme: ColorScheme? {
         switch self {
-        case .light, .sepia: return .light
-        case .dark, .pureBlack: return .dark
+        case .matchSystem: return nil
+        case .light, .sepia, .dawn, .paper: return .light
+        case .carbon, .dark, .pureBlack: return .dark
         }
     }
 }
@@ -401,7 +448,8 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct ReaderAppearanceSettings: Equatable, Sendable {
-    public var theme: ReaderTheme = .light
+    public var theme: ReaderTheme = .matchSystem
+    public var brightness: Double = 0.7
     public var fontFamily: ReaderFontFamily = .newYork
     public var fontSize: Double = 18
     public var lineSpacing: Double = 7
@@ -498,7 +546,7 @@ public enum ArticleTranslationHelper {
         // Language-agnostic fallback prefix for uncached/newly pasted articles when offline.
         switch targetLanguage {
         case .zhHans:
-            return "【机器翻译 · zh-Hans】\(block.plainText)"
+            return "【译文】\(block.plainText)"
         case .ja:
             return "【機械翻訳 · ja】\(block.plainText)"
         case .ko:
@@ -553,7 +601,7 @@ public enum ArticleTranslationHelper {
         "Local-first tools keep your library readable on flights, subways, and slow networks without sacrificing cross-device sync.":
             "本地优先的工具让你的阅读库在航班、地铁和弱网环境下依然完整可读，同时不牺牲跨设备同步体验。",
         "When every paragraph carries a deterministic locator ID, highlights, translations, and audio playback remain permanently aligned.":
-            "当每一个段落都拥有确定性的定位 ID（locator_id）时，高亮、译文与音频朗读就能始终保持精确对齐。",
+            "当每一个段落都拥有稳定的锚点时，高亮、译文与音频朗读就能始终保持精确对齐。",
         "Good typography disappears so the author's argument can take center stage without visual fatigue.":
             "优秀的排版会隐身于文字之后，让作者的论述成为焦点，而不带来视觉疲劳。",
         "Separating discovery carousels from a quiet vertical reading queue prevents algorithmic fatigue while encouraging serendipity.":
@@ -575,8 +623,8 @@ public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .original: return "Original TTS"
-        case .translated: return "Translated TTS"
+        case .original: return "Original"
+        case .translated: return "Translated"
         }
     }
 
@@ -602,8 +650,12 @@ public final class AudioPlayerController: NSObject {
     public var totalSeconds: Double = 0
     public var isOfflinePreviewFallback: Bool = true
     public var isExpandedPlayerPresented: Bool = false
+    public var selectedVoiceName: String = "Natural"
+    public var sleepTimerMinutes: Int? = nil
 
     public static let availableRates: [Double] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5]
+    public static let availableVoices: [String] = ["Natural", "Aria", "Marcus", "Clara"]
+    public static let availableSleepTimers: [Int] = [15, 30, 45, 60]
 
     private let synthesizer = AVSpeechSynthesizer()
     private var progressTimer: Timer?
@@ -741,8 +793,12 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func skip(seconds delta: Double) {
+        seek(to: elapsedSeconds + delta)
+    }
+
+    public func seek(to targetSeconds: Double) {
         guard !spokenBlocks.isEmpty else { return }
-        let targetTime = min(max(elapsedSeconds + delta, 0), max(totalSeconds - 1, 0))
+        let targetTime = min(max(targetSeconds, 0), max(totalSeconds - 1, 0))
         var running: Double = 0
         var targetIndex = 0
         for (idx, dur) in blockDurations.enumerated() {

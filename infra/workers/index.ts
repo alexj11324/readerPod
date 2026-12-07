@@ -12,6 +12,8 @@ export interface Env extends IngestionEnv {
   CLERK_JWKS_URL?: string;
   CLOUDFLARE_R2_BUCKET?: string;
   DATABASE_URL?: string;
+  POSTHOG_PROJECT_TOKEN?: string;
+  POSTHOG_HOST?: string;
 }
 
 export class DjangoBackendContainer extends Container<Env> {
@@ -25,6 +27,8 @@ export class DjangoBackendContainer extends Container<Env> {
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
+      ...(env.POSTHOG_PROJECT_TOKEN ? { POSTHOG_PROJECT_TOKEN: env.POSTHOG_PROJECT_TOKEN } : {}),
+      ...(env.POSTHOG_HOST ? { POSTHOG_HOST: env.POSTHOG_HOST } : {}),
     };
   }
 }

@@ -448,7 +448,7 @@ public final class ReaderPodAppStore {
         database: ReaderPodDatabase? = nil,
         seedItems: [LibraryItemViewModel] = ReaderPodAppStore.sampleItems,
         subscriptions: [FeedSubscriptionItem] = ReaderPodAppStore.sampleSubscriptions,
-        apiBaseURL: URL? = URL(string: "https://api.readerpod.app/v1"),
+        apiBaseURL: URL? = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"),
         authTokenProvider: (any AuthTokenProvider)? = nil,
         overrideOnboardingCompleted: Bool? = nil
     ) {

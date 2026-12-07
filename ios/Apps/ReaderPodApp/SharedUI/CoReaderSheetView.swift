@@ -1,10 +1,11 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Grounded AI Co-Reader sheet bound to the current article or selected `ContentBlock`.
-/// Features suggested prompts, verifiable inline `[Citation]` pills bound to `locatorID`
-/// (tapping jumps directly to the paragraph in Reader), explicit In-Article Evidence vs.
-/// External Context distinction, and graceful offline degradation.
+/// Matter / Figma `07 · Asking Co-Reader` & `08 · Co-Reader Answer`:
+/// - Clean entity chips at top
+/// - Stacked suggested-question list (tapping asks immediately)
+/// - Crisp Q&A bubbles with clean "Passage N" jump pills
+/// - Glowing gradient-bordered bottom input pill with circular monochrome ↑ send button
 public struct CoReaderSheetView: View {
     public let item: LibraryItemViewModel
     @Bindable var store: ReaderPodAppStore
@@ -13,13 +14,12 @@ public struct CoReaderSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var promptText: String = ""
-    @State private var allowExternalContext: Bool = true
 
-    private let suggestedPrompts: [(title: String, prompt: String)] = [
-        ("Explain Key Term", "Explain the key terminology in this passage."),
-        ("Core Argument", "What is the author's main argument in this section?"),
-        ("Background Context", "Provide brief background context for this topic."),
-        ("Check Assumptions", "What assumptions does the author make here?")
+    private let suggestedQuestions: [String] = [
+        "What is the author's core argument in this piece?",
+        "Explain the key concepts and terminology here.",
+        "What background context helps understand this topic?",
+        "What assumptions or counterpoints stand out?"
     ]
 
     public init(
@@ -38,250 +38,234 @@ public struct CoReaderSheetView: View {
         store.coReaderMessages(for: item.id)
     }
 
+    private var entityChips: [String] {
+        var chips: [String] = []
+        for author in item.authors where !author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !chips.contains(author) {
+                chips.append(author)
+            }
+        }
+        let source = item.sourceDomain
+            .replacingOccurrences(of: "www.", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !source.isEmpty && !chips.contains(source) {
+            chips.append(source)
+        }
+        for tag in item.tags.prefix(3) {
+            let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !chips.contains(clean) {
+                chips.append(clean)
+            }
+        }
+        return Array(chips.prefix(5))
+    }
+
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                // Offline Banner
-                if store.isOfflineMode {
-                    HStack(spacing: 10) {
-                        Image(systemName: "wifi.slash")
-                            .foregroundStyle(.orange)
-                        Text("Co-Reader requires an internet connection for new questions. Previously cached messages remain readable.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.10))
+        VStack(spacing: 0) {
+            // Compact Sheet Header
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Co-Reader")
+                        .font(.headline.weight(.semibold))
                 }
 
-                // Selected Passage Context Banner
-                if let selectedBlock {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Label("Selected Passage", systemImage: "text.quote")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                            Spacer()
-                            Text(selectedBlock.locatorID)
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(selectedBlock.plainText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
+                Spacer()
+
+                if !messages.isEmpty {
+                    Button("Clear") {
+                        store.clearCoReaderThread(for: item.id)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.trailing, 8)
                 }
 
-                // Evidence Mode Bar
-                HStack {
-                    Toggle(isOn: $allowExternalContext) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Allow External Context")
-                                .font(.caption.weight(.semibold))
-                            Text(allowExternalContext ? "Separates In-Article Evidence from External Context" : "Article-Only Mode — declines outside claims")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color(.secondarySystemFill), in: Circle())
                 }
-                .padding(.horizontal, 16)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close Co-Reader")
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            // Offline Banner
+            if store.isOfflineMode {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.slash")
+                        .foregroundStyle(.orange)
+                    Text("Connect to the internet to ask new questions.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(Color(.systemGroupedBackground))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10))
+            }
 
-                Divider()
-
-                // Conversation Feed
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if messages.isEmpty {
-                            emptyStateView
-                        } else {
-                            ForEach(messages) { message in
-                                messageBubble(message)
-                            }
-                        }
-                    }
-                    .padding(16)
+            // Selected Passage Preview (clean, zero locatorID)
+            if let selectedBlock {
+                HStack(alignment: .top, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.yellow)
+                        .frame(width: 3)
+                    Text("“\(selectedBlock.plainText)”")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-                Divider()
-
-                // Suggested Prompts Strip
+            // Entity Chips Strip
+            if !entityChips.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        ForEach(suggestedPrompts, id: \.title) { suggestion in
+                        ForEach(entityChips, id: \.self) { entity in
                             Button {
-                                submit(suggestion.prompt)
+                                submit("Tell me more about \(entity) in the context of this article.")
                             } label: {
-                                Text(suggestion.title)
+                                Text(entity)
                                     .font(.caption.weight(.medium))
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(Color(.secondarySystemBackground), in: Capsule())
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color(.secondarySystemFill), in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .disabled(store.isOfflineMode)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 6)
                 }
-
-                // Composer
-                HStack(spacing: 10) {
-                    TextField(
-                        store.isOfflineMode ? "Offline — new questions disabled" : "Ask Co-Reader about this article…",
-                        text: $promptText,
-                        axis: .vertical
-                    )
-                    .lineLimit(1...4)
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(store.isOfflineMode)
-
-                    Button {
-                        submit(promptText)
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.title2)
-                    }
-                    .disabled(store.isOfflineMode || promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("Send question")
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(Color(.systemBackground))
             }
-            .navigationTitle("AI Co-Reader")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if !messages.isEmpty {
-                        Button("Clear") {
-                            store.clearCoReaderThread(for: item.id)
+
+            // Main Content: Suggested Questions (Empty) or Q&A Conversation Feed
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if messages.isEmpty {
+                        suggestedQuestionsList
+                    } else {
+                        ForEach(messages) { message in
+                            messageBubble(message)
                         }
-                        .font(.subheadline)
                     }
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
             }
+
+            // Glowing Gradient-Bordered Bottom Input Pill
+            composerPill
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
-    private var emptyStateView: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Grounded in Canonical Locators", systemImage: "checkmark.shield")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
+    // MARK: - Stacked Suggested Questions (Figma `07 · Asking Co-Reader`)
 
-            Text("Every in-article answer is verified against this article's canonical paragraphs (`locator_id`). Tap any citation pill to jump back to the exact source passage.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    private var suggestedQuestionsList: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(suggestedQuestions, id: \.self) { question in
+                Button {
+                    submit(question)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        Text(question)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Color(.secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isOfflineMode)
+            }
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
+
+    // MARK: - Q&A Bubbles (Figma `08 · Co-Reader Answer`)
 
     private func messageBubble(_ message: CoReaderMessage) -> some View {
-        VStack(alignment: message.isUser ? .trailing : .leading, spacing: 8) {
-            if !message.isUser {
-                // Explicit In-Article Evidence vs. External Context Badge
-                HStack(spacing: 6) {
-                    Label(message.evidenceKind.badgeLabel, systemImage: message.evidenceKind.iconName)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            message.evidenceKind == .inArticle
-                                ? Color.green.opacity(0.14)
-                                : Color.orange.opacity(0.16),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(message.evidenceKind == .inArticle ? .green : .orange)
-
-                    if message.strippedCitationCount > 0 {
-                        Text("\(message.strippedCitationCount) unverified citation stripped")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
+        VStack(alignment: message.isUser ? .trailing : .leading, spacing: 10) {
             Text(message.text)
                 .font(.subheadline)
-                .foregroundStyle(message.isUser ? Color.white : .primary)
-                .padding(12)
+                .lineSpacing(3)
+                .foregroundStyle(message.isUser ? Color(.systemBackground) : Color.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
                 .background(
                     message.isUser
-                        ? Color.accentColor
+                        ? Color.primary
                         : Color(.secondarySystemBackground),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
                 )
 
-            // Verifiable Inline Citation Pills bound to locatorID
+            // Clean "Passage N" Jump Pills (zero raw locator hash)
             if !message.citations.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Verified In-Article Citations")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    ForEach(message.citations) { citation in
-                        Button {
-                            dismiss()
-                            onJumpToLocator(citation.locatorID)
-                        } label: {
-                            HStack(alignment: .top, spacing: 8) {
-                                Text("[\(citation.index)]")
-                                    .font(.caption.monospaced().weight(.bold))
-                                    .foregroundStyle(Color.accentColor)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("“\(citation.quotedSnippet)”")
-                                        .font(.caption)
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                    Text(citation.locatorID)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(message.citations) { citation in
+                            Button {
+                                dismiss()
+                                onJumpToLocator(citation.locatorID)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "text.quote")
+                                        .font(.caption2.weight(.semibold))
+                                    Text("Passage \(citation.index)")
+                                        .font(.caption.weight(.semibold))
                                 }
-
-                                Spacer()
-
-                                Image(systemName: "arrow.turn.up.right")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.accentColor)
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(Color(.secondarySystemFill), in: Capsule())
                             }
-                            .padding(10)
-                            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Jump to Passage \(citation.index)")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Jump to citation \(citation.index) in article")
                     }
                 }
             }
 
-            // Clearly Separated External Context Cards
+            // Subtle External Context Cards (if present)
             if !message.externalSources.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("External Context (Outside Article)")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
-
                     ForEach(message.externalSources) { source in
-                        VStack(alignment: .leading, spacing: 3) {
+                        VStack(alignment: .leading, spacing: 2) {
                             Text(source.title)
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.primary)
@@ -291,12 +275,72 @@ public struct CoReaderSheetView: View {
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(
+                            Color(.secondarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
+    }
+
+    // MARK: - Glowing Gradient-Bordered Input Pill
+
+    private var composerPill: some View {
+        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !store.isOfflineMode && !trimmed.isEmpty
+
+        return HStack(spacing: 10) {
+            TextField(
+                store.isOfflineMode ? "Offline" : "Ask anything about this article…",
+                text: $promptText,
+                axis: .vertical
+            )
+            .font(.subheadline)
+            .lineLimit(1...4)
+            .disabled(store.isOfflineMode)
+            .onSubmit {
+                submit(promptText)
+            }
+
+            Button {
+                submit(promptText)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(canSend ? Color.primary : Color(.tertiarySystemFill))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "arrow.up")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(canSend ? Color(.systemBackground) : Color.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .accessibilityLabel("Send question")
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemBackground), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.48, green: 0.44, blue: 0.98),
+                            Color(red: 0.78, green: 0.42, blue: 0.92),
+                            Color(red: 0.36, green: 0.72, blue: 0.98)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.5
+                )
+        )
+        .shadow(color: Color(red: 0.56, green: 0.44, blue: 0.96).opacity(0.22), radius: 10, y: 2)
     }
 
     private func submit(_ text: String) {
@@ -306,7 +350,7 @@ public struct CoReaderSheetView: View {
             clean,
             for: item,
             selectedBlock: selectedBlock,
-            allowExternalContext: allowExternalContext
+            allowExternalContext: true
         )
         promptText = ""
     }

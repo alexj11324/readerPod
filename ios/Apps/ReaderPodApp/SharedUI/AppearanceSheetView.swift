@@ -1,171 +1,320 @@
 import SwiftUI
 
-/// Matter-style Appearance Sheet: 4 live themes (Light, Dark, Sepia, Pure Black),
-/// font family picker, font size, line spacing, margin controls, and in-article search trigger.
+/// Matter / Figma `06 · Reader Appearance` compact floating sheet:
+/// - Theme: Match System toggle pill + swatch pills (White, Sepia, Dawn, Paper in Light; Carbon, Black in Dark)
+/// - Brightness: native Slider with sun icons
+/// - Font: dropdown menu pill (New York, SF Pro, PingFang, SF Mono)
+/// - Font Size: [A ▾] [A ▴] pill buttons
+/// - Spacing: [≡ ▾] [≡ ▴] pill buttons
+/// - Width: [Narrow] [Wide] pill buttons
 public struct AppearanceSheetView: View {
     @Binding var settings: ReaderAppearanceSettings
     @Binding var searchQuery: String
     public let onActivateSearch: () -> Void
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var systemColorScheme
 
     public init(
         settings: Binding<ReaderAppearanceSettings>,
-        searchQuery: Binding<String>,
-        onActivateSearch: @escaping () -> Void
+        searchQuery: Binding<String> = .constant(""),
+        onActivateSearch: @escaping () -> Void = {}
     ) {
         self._settings = settings
         self._searchQuery = searchQuery
         self.onActivateSearch = onActivateSearch
     }
 
+    private var activeSwatches: [ReaderTheme] {
+        switch settings.theme {
+        case .carbon, .dark, .pureBlack:
+            return ReaderTheme.darkSwatches + ReaderTheme.lightSwatches
+        case .light, .sepia, .dawn, .paper:
+            return ReaderTheme.lightSwatches + ReaderTheme.darkSwatches
+        case .matchSystem:
+            return systemColorScheme == .dark
+                ? ReaderTheme.darkSwatches + ReaderTheme.lightSwatches
+                : ReaderTheme.lightSwatches + ReaderTheme.darkSwatches
+        }
+    }
+
     public var body: some View {
-        NavigationStack {
-            List {
-                // Live 4-Theme Swatch Picker
-                Section("Theme") {
-                    HStack(spacing: 10) {
-                        ForEach(ReaderTheme.allCases) { theme in
-                            themeButton(theme)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                }
+        VStack(alignment: .leading, spacing: 18) {
+            // 1. Theme Row
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Theme")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
 
-                // Font Family Picker
-                Section("Typography") {
-                    Picker("Font Family", selection: $settings.fontFamily) {
-                        ForEach(ReaderFontFamily.allCases) { family in
-                            Text(family.label)
-                                .font(family.bodyFont(size: 16))
-                                .tag(family)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.vertical, 4)
-
-                    // Font Size Controls
-                    HStack {
-                        Label("Font Size", systemImage: "textformat.size")
-                        Spacer()
-                        Text("\(Int(settings.fontSize)) pt")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        Stepper(
-                            "Font Size",
-                            value: $settings.fontSize,
-                            in: 14...28,
-                            step: 1
-                        )
-                        .labelsHidden()
-                    }
-
-                    // Line Spacing Controls
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Label("Line Spacing", systemImage: "text.alignleft")
-                            Spacer()
-                            Text(String(format: "%.0f pt", settings.lineSpacing))
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $settings.lineSpacing, in: 2...14, step: 1)
-                    }
-
-                    // Margin Width Controls
-                    Picker("Margins", selection: $settings.marginWidth) {
-                        ForEach(ReaderMarginWidth.allCases) { margin in
-                            Text(margin.label).tag(margin)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                // In-Article Search
-                Section("In-Article Search") {
-                    HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        TextField("Find word or phrase in article…", text: $searchQuery)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.search)
-                            .onSubmit {
-                                dismiss()
-                                onActivateSearch()
-                            }
-                        if !searchQuery.isEmpty {
-                            Button {
-                                searchQuery = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
+                    Spacer()
 
                     Button {
-                        dismiss()
-                        onActivateSearch()
+                        settings.theme = (settings.theme == .matchSystem)
+                            ? (systemColorScheme == .dark ? .carbon : .light)
+                            : .matchSystem
                     } label: {
-                        Label("Show Search Bar in Reader", systemImage: "doc.text.magnifyingglass")
+                        HStack(spacing: 5) {
+                            Image(systemName: "circle.lefthalf.filled")
+                                .font(.caption.weight(.semibold))
+                            Text("Match System")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            settings.theme == .matchSystem
+                                ? Color.primary
+                                : Color(.secondarySystemFill),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(
+                            settings.theme == .matchSystem
+                                ? Color(.systemBackground)
+                                : Color.primary
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(settings.theme == .matchSystem ? .isSelected : [])
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(activeSwatches) { theme in
+                            swatchPill(theme)
+                        }
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Appearance")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        dismiss()
+
+            // 2. Brightness Row
+            HStack(spacing: 12) {
+                Image(systemName: "sun.min")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                Slider(value: $settings.brightness, in: 0.1...1.0)
+                    .accessibilityLabel("Brightness")
+
+                Image(systemName: "sun.max")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            // 3. Font Row
+            HStack {
+                Text("Font")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Menu {
+                    ForEach(ReaderFontFamily.allCases) { family in
+                        Button {
+                            settings.fontFamily = family
+                        } label: {
+                            HStack {
+                                Text(family.label)
+                                if settings.fontFamily == family {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
                     }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(settings.fontFamily.label)
+                            .font(.subheadline.weight(.medium))
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color(.secondarySystemFill), in: Capsule())
+                }
+                .accessibilityLabel("Font family: \(settings.fontFamily.label)")
+            }
+
+            // 4. Font Size Row
+            HStack {
+                Text("Font Size")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    stepperPill(
+                        enabled: settings.fontSize > 14,
+                        accessibilityLabel: "Decrease font size"
+                    ) {
+                        settings.fontSize = max(14, settings.fontSize - 1)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("A")
+                                .font(.footnote.weight(.semibold))
+                            Image(systemName: "arrowtriangle.down.fill")
+                                .font(.system(size: 8))
+                        }
+                    }
+
+                    stepperPill(
+                        enabled: settings.fontSize < 28,
+                        accessibilityLabel: "Increase font size"
+                    ) {
+                        settings.fontSize = min(28, settings.fontSize + 1)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("A")
+                                .font(.callout.weight(.semibold))
+                            Image(systemName: "arrowtriangle.up.fill")
+                                .font(.system(size: 8))
+                        }
+                    }
+                }
+            }
+
+            // 5. Spacing Row
+            HStack {
+                Text("Spacing")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    stepperPill(
+                        enabled: settings.lineSpacing > 2,
+                        accessibilityLabel: "Decrease line spacing"
+                    ) {
+                        settings.lineSpacing = max(2, settings.lineSpacing - 1)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "arrowtriangle.down.fill")
+                                .font(.system(size: 8))
+                        }
+                    }
+
+                    stepperPill(
+                        enabled: settings.lineSpacing < 14,
+                        accessibilityLabel: "Increase line spacing"
+                    ) {
+                        settings.lineSpacing = min(14, settings.lineSpacing + 1)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "arrowtriangle.up.fill")
+                                .font(.system(size: 8))
+                        }
+                    }
+                }
+            }
+
+            // 6. Width Row
+            HStack {
+                Text("Width")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    widthPill(
+                        title: "Narrow",
+                        isSelected: settings.marginWidth == .wide,
+                        action: { settings.marginWidth = .wide }
+                    )
+
+                    widthPill(
+                        title: "Wide",
+                        isSelected: settings.marginWidth == .compact || settings.marginWidth == .standard,
+                        action: {
+                            settings.marginWidth = (settings.marginWidth == .wide) ? .standard : .compact
+                        }
+                    )
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .padding(.horizontal, 20)
+        .padding(.top, 22)
+        .padding(.bottom, 18)
+        .presentationDetents([.height(370), .medium])
+        .presentationDragIndicator(.visible)
     }
 
-    private func themeButton(_ theme: ReaderTheme) -> some View {
+    private func swatchPill(_ theme: ReaderTheme) -> some View {
         let isSelected = settings.theme == theme
         return Button {
             settings.theme = theme
         } label: {
-            VStack(spacing: 6) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(theme.backgroundColor)
-                        .frame(height: 44)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(
-                                    isSelected ? Color.accentColor : Color.primary.opacity(0.18),
-                                    lineWidth: isSelected ? 2.5 : 1
-                                )
+            Text(theme.label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(
+                    theme.backgroundColor(for: systemColorScheme),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isSelected ? Color.accentColor : Color.primary.opacity(0.16),
+                            lineWidth: isSelected ? 2 : 1
                         )
-                    Text("Aa")
-                        .font(.system(.callout, design: settings.fontFamily.design).weight(.semibold))
-                        .foregroundStyle(theme.primaryTextColor)
-                }
-
-                Text(theme.label)
-                    .font(.caption2.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
+                )
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(theme.label) theme")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func stepperPill<Content: View>(
+        enabled: Bool,
+        accessibilityLabel: String,
+        action: @escaping () -> Void,
+        @ViewBuilder label: () -> Content
+    ) -> some View {
+        Button(action: action) {
+            label()
+                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.45))
+                .frame(width: 68, height: 34)
+                .background(Color(.secondarySystemFill), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func widthPill(
+        title: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? Color(.systemBackground) : Color.primary)
+                .frame(width: 68, height: 34)
+                .background(
+                    isSelected ? Color.primary : Color(.secondarySystemFill),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
 #Preview {
     AppearanceSheetView(
-        settings: .constant(ReaderAppearanceSettings()),
-        searchQuery: .constant(""),
-        onActivateSearch: {}
+        settings: .constant(ReaderAppearanceSettings())
     )
 }

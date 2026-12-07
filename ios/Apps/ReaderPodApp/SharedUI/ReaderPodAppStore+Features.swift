@@ -307,7 +307,7 @@ public extension ReaderPodAppStore {
         selectedArticleID = nil
         isProEntitled = false
         isAuthenticated = false
-        bannerMessage = "Account erasure queued & local GRDB data wiped."
+        bannerMessage = "Account deletion scheduled and local data cleared."
     }
 
     // MARK: - 007 P1 Newsletter & EPUB/PDF Import
@@ -325,8 +325,8 @@ public extension ReaderPodAppStore {
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
         let articleID = "p1-\(kind.rawValue.lowercased())-\(UUID().uuidString.prefix(8))"
         let introText = kind == .epub
-            ? "Imported DRM-free EPUB into Zone C private library with bidirectional CFI <-> locator_id mapping."
-            : "Imported DRM-free PDF into Zone C private library with native PDFKit + reflowable text support."
+            ? "Imported EPUB into your private library."
+            : "Imported PDF into your private library."
         let locatorPrefix = kind == .epub ? "epub_v1_00_0000" : "pdf_v1_p1_0000"
         let blocks = [
             ContentBlock(

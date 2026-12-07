@@ -36,7 +36,7 @@ public struct QueueListView: View {
             Group {
                 if visibleItems.isEmpty {
                     ContentUnavailableView {
-                        Label("Your Queue is Clear", systemImage: "books.vertical")
+                        Label("Your Queue is Clear", systemImage: "square.3.layers.3d")
                     } description: {
                         Text(store.queueFilter.isActive
                              ? "No items match your active filters."
@@ -99,7 +99,7 @@ public struct QueueListView: View {
                     .fontWeight(.semibold)
                 }
             } else {
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
                     MatterOverflowMenu(
                         store: store,
                         filter: $store.queueFilter,
@@ -108,13 +108,19 @@ public struct QueueListView: View {
                         onOpenMoreFilters: { isShowingFilterPopover = true },
                         onStartSelect: { isBulkSelecting = true }
                     )
+                }
 
+                if #available(iOS 26.0, *) {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         store.isPresentingProfileSheet = true
                     } label: {
                         Label("Profile", systemImage: "person")
                     }
-                    .accessibilityLabel("Profile, subscriptions, and settings")
+                    .accessibilityLabel("Profile and settings")
                 }
             }
         }
@@ -150,7 +156,7 @@ public struct QueueListView: View {
             ForEach(visibleItems) { item in
                 rowContainer(for: item)
                     .listRowBackground(surfaceBackground)
-                    .listRowSeparatorTint(Color.primary.opacity(0.08))
+                    .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         Button {
@@ -735,7 +741,7 @@ public struct BulkActionToolbar: View {
             Spacer()
 
             if showMoveToQueue {
-                Button("Queue", systemImage: "books.vertical", action: onMoveToQueue)
+                Button("Queue", systemImage: "square.3.layers.3d.top.filled", action: onMoveToQueue)
                     .disabled(selectedCount == 0)
             }
 
@@ -849,13 +855,13 @@ public struct ArchiveListView: View {
                             }
                         }
                         .listRowBackground(surfaceBackground)
-                        .listRowSeparatorTint(Color.primary.opacity(0.08))
+                        .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             Button {
                                 store.moveItem(item.id, to: .queue)
                             } label: {
-                                Label("Move to Queue", systemImage: "books.vertical")
+                                Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
                             }
                             .tint(.blue)
                         }

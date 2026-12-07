@@ -33,7 +33,7 @@ public struct MainTabView: View {
 
             Tab(
                 PrimaryDestination.queue.title,
-                systemImage: PrimaryDestination.queue.systemImage,
+                systemImage: "square.3.layers.3d.top.filled",
                 value: PrimaryDestination.queue
             ) {
                 NavigationStack {
@@ -47,6 +47,7 @@ public struct MainTabView: View {
                 }
             }
         }
+        .tint(.primary)
     }
 }
 

@@ -48,7 +48,7 @@ public struct NotebookView: View {
                 } description: {
                     Text(
                         store.annotations.isEmpty
-                            ? "Long-press any paragraph while reading an article to create a highlight or note bound to its locator ID."
+                            ? "Saved highlights and notes from your reading."
                             : "No highlights match your current search or color filter."
                     )
                 } actions: {
@@ -238,10 +238,18 @@ private struct NotebookNoteEditSheet: View {
         self._noteText = State(initialValue: annotation.noteBody)
     }
 
+    private var passageLabel: String {
+        let parts = annotation.locatorID.split(separator: "_")
+        if parts.count >= 3, let idx = Int(parts[2]) {
+            return "Paragraph \(idx + 1)"
+        }
+        return "Saved Passage"
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Passage (\(annotation.locatorID))") {
+                Section(passageLabel) {
                     Text(annotation.quotedText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
