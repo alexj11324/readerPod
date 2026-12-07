@@ -766,11 +766,17 @@ public final class AudioPlayerController: NSObject {
             currentBlockIndex = idx
         } else if !isSameItem {
             if let saved = item.progressLocatorID,
+               item.progressRatio > 0.01,
+               item.progressRatio < 0.95,
                let idx = spokenBlocks.firstIndex(where: { $0.locatorID == saved }) {
                 currentBlockIndex = idx
             } else {
                 currentBlockIndex = 0
             }
+        } else if elapsedSeconds >= max(totalSeconds - 1.5, 0) || currentBlockIndex >= max(spokenBlocks.count - 1, 0) {
+            // Restart from the beginning if previous playback already reached the end.
+            currentBlockIndex = 0
+            elapsedSeconds = 0
         }
 
         if currentBlockIndex < spokenBlocks.count {
@@ -792,6 +798,10 @@ public final class AudioPlayerController: NSObject {
                 startProgressTimer()
                 updateNowPlayingInfo()
             } else {
+                if elapsedSeconds >= max(totalSeconds - 1.5, 0) || currentBlockIndex >= spokenBlocks.count {
+                    currentBlockIndex = 0
+                    elapsedSeconds = 0
+                }
                 speakCurrentBlock()
             }
         }

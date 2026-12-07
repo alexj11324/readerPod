@@ -297,6 +297,7 @@ public struct ArticleReaderView: View {
                     inArticleBottomSearchBar(proxy: proxy)
                 }
             }
+            .toolbar(.hidden, for: .tabBar)
             .onAppear {
                 isBookmarked = store.items.contains(where: { $0.id == item.id })
                 if store.languagePreferences.autoTranslateArticles && targetLanguage != .en {
@@ -832,14 +833,17 @@ public struct ArticleReaderView: View {
 
             // Hero Editorial Artwork + Italic Credit Caption (Zero gray domain preview box!)
             VStack(alignment: .leading, spacing: 10) {
-                EditorialCardArtworkView(
-                    coverImageURL: ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
-                    tone: .navy,
-                    seed: liveItem.id
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 230)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                Color.clear
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 220)
+                    .overlay {
+                        EditorialCardArtworkView(
+                            coverImageURL: ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
+                            tone: .navy,
+                            seed: liveItem.id
+                        )
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 Text(ArticleEditorialMetadata.heroCaption(for: liveItem))
                     .font(.system(size: 14, weight: .regular, design: .serif).italic())

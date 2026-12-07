@@ -97,6 +97,9 @@ private struct AdaptiveRootView: View {
         #if DEBUG
         .onAppear {
             DebugNavigationBridge.shared.onRouteChange = { target in
+                if target != "reader_audio" {
+                    store.audioPlayer.stop()
+                }
                 store.isPresentingProfileSheet = false
                 store.isPresentingProPaywall = false
                 store.isPresentingSubscriptions = false

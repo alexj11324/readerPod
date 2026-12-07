@@ -409,7 +409,7 @@ public final class ReaderPodAppStore {
     public static let appGroupIdentifier = "group.app.readerpod.shared"
     private static let onboardingDefaultsKey = "readerpod.hasCompletedOnboarding"
     private static let seedVersionKey = "readerpod.seedVersion"
-    private static let currentSeedVersion = 2
+    private static let currentSeedVersion = 3
 
     public var isAuthenticated: Bool = true
     public var hasCompletedOnboarding: Bool {
@@ -1152,8 +1152,8 @@ public extension ReaderPodAppStore {
             estimatedMinutes: 45,
             publishedAt: makeDate(year: 2023, month: 7, day: 1),
             savedAt: Date().addingTimeInterval(-3_600 * 9),
-            progressLocatorID: LocatorBuilder.blockLocator(position: 4, plainText: "Four steps: choose a field, learn enough to get to the frontier, notice gaps, explore promising ones. This is how practically everyone who's done great work has done it, from painters to physicists."),
-            progressRatio: 0.35,
+            progressLocatorID: nil,
+            progressRatio: 0,
             blocks: makeBlocks(
                 title: "How to Do Great Work",
                 paragraphs: [

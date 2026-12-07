@@ -107,10 +107,27 @@ public struct FullAudioPlayerSheet: View {
     public let onSelectLocator: ((String) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
 
-    private static let playerBackground = Color(red: 0.118, green: 0.118, blue: 0.118) // #1E1E1E
+    private var playerBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.118, green: 0.118, blue: 0.118)
+            : Color(red: 0.965, green: 0.965, blue: 0.972)
+    }
+
+    private var primaryInk: Color {
+        colorScheme == .dark ? .white : Color(red: 0.08, green: 0.08, blue: 0.10)
+    }
+
+    private var secondaryInk: Color {
+        colorScheme == .dark ? .white.opacity(0.55) : Color.secondary
+    }
+
+    private var controlInk: Color {
+        colorScheme == .dark ? .white.opacity(0.88) : Color(red: 0.15, green: 0.15, blue: 0.18)
+    }
 
     public init(
         controller: AudioPlayerController,
@@ -137,7 +154,7 @@ public struct FullAudioPlayerSheet: View {
 
     public var body: some View {
         ZStack {
-            Self.playerBackground
+            playerBackground
                 .ignoresSafeArea()
 
             if let item = controller.activeItem {
@@ -150,17 +167,17 @@ public struct FullAudioPlayerSheet: View {
 
                     Spacer(minLength: 28)
 
-                    // Bold White Title + Publication Subtitle
+                    // Bold Title + Publication Subtitle
                     VStack(alignment: .leading, spacing: 6) {
                         Text(item.title)
                             .font(.title3.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(primaryInk)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
 
                         Text(publicationName(for: item.sourceDomain))
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(secondaryInk)
                             .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -185,7 +202,7 @@ public struct FullAudioPlayerSheet: View {
                                 }
                             }
                         )
-                        .tint(.white)
+                        .tint(primaryInk)
 
                         HStack {
                             Text(formatTime(isScrubbing ? scrubbedSeconds : controller.elapsedSeconds))
@@ -193,7 +210,7 @@ public struct FullAudioPlayerSheet: View {
                             Text("- \(formatTime(max(0, controller.totalSeconds - (isScrubbing ? scrubbedSeconds : controller.elapsedSeconds))))")
                         }
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.52))
+                        .foregroundStyle(secondaryInk)
                     }
                     .padding(.horizontal, 28)
 
@@ -206,7 +223,7 @@ public struct FullAudioPlayerSheet: View {
                         } label: {
                             Image(systemName: "gobackward.15")
                                 .font(.system(size: 28, weight: .regular))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(primaryInk)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Skip back 15 seconds")
@@ -216,7 +233,7 @@ public struct FullAudioPlayerSheet: View {
                         } label: {
                             Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                                 .font(.system(size: 38, weight: .semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(primaryInk)
                                 .frame(width: 56, height: 56)
                         }
                         .buttonStyle(.plain)
@@ -227,7 +244,7 @@ public struct FullAudioPlayerSheet: View {
                         } label: {
                             Image(systemName: "goforward.15")
                                 .font(.system(size: 28, weight: .regular))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(primaryInk)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Skip forward 15 seconds")
@@ -254,7 +271,7 @@ public struct FullAudioPlayerSheet: View {
                         } label: {
                             Text(String(format: "%.1fx", controller.playbackRate))
                                 .font(.subheadline.monospacedDigit().weight(.medium))
-                                .foregroundStyle(.white.opacity(0.88))
+                                .foregroundStyle(controlInk)
                                 .frame(width: 54, height: 40)
                         }
                         .accessibilityLabel("Playback speed \(String(format: "%.1fx", controller.playbackRate))")
@@ -294,7 +311,7 @@ public struct FullAudioPlayerSheet: View {
                         } label: {
                             Image(systemName: "person.wave.2.fill")
                                 .font(.body.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.88))
+                                .foregroundStyle(controlInk)
                                 .frame(width: 48, height: 40)
                         }
                         .accessibilityLabel("Voice: \(controller.selectedVoiceName)")
@@ -342,7 +359,7 @@ public struct FullAudioPlayerSheet: View {
                                         .font(.caption2.monospacedDigit().weight(.semibold))
                                 }
                             }
-                            .foregroundStyle(.white.opacity(0.88))
+                            .foregroundStyle(controlInk)
                             .frame(width: 54, height: 40)
                         }
                         .accessibilityLabel(
@@ -358,19 +375,22 @@ public struct FullAudioPlayerSheet: View {
                     systemImage: "headphones",
                     description: Text("Tap play inside any article to start listening.")
                 )
-                .foregroundStyle(.white)
+                .foregroundStyle(primaryInk)
             }
         }
-        .preferredColorScheme(.dark)
         .presentationDetents([.large])
-        .presentationDragIndicator(.hidden)
-        .presentationBackground(Self.playerBackground)
+        .presentationDragIndicator(.visible)
+        .presentationBackground(playerBackground)
     }
 
     private func editorialArtwork(for item: LibraryItemViewModel) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color(red: 0.96, green: 0.96, blue: 0.97))
+                .fill(colorScheme == .dark ? Color(red: 0.96, green: 0.96, blue: 0.97) : Color.white)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.0 : 0.08), lineWidth: 0.5)
+                )
 
             Text(publicationMonogram(for: item.sourceDomain))
                 .font(.system(size: 132, weight: .bold, design: .serif))
@@ -378,7 +398,7 @@ public struct FullAudioPlayerSheet: View {
         }
         .aspectRatio(1, contentMode: .fit)
         .frame(maxWidth: 320)
-        .shadow(color: Color.black.opacity(0.32), radius: 20, y: 10)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.10), radius: 20, y: 10)
     }
 
     private func formatTime(_ seconds: Double) -> String {

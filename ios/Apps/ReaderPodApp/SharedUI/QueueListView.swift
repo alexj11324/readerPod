@@ -89,7 +89,7 @@ public struct QueueListView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.bottom, 84)
+            .padding(.bottom, 12)
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
