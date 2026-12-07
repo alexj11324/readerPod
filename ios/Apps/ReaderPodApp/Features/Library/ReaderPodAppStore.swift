@@ -546,6 +546,25 @@ public final class ReaderPodAppStore {
         return (newItem, false)
     }
 
+    /// Automatically re-extracts an item when opened in Reader if it is still holding a queued placeholder
+    /// (for example, saved offline, saved from Share Extension, or saved before extraction finished).
+    @MainActor
+    public func ensureExtractedIfPlaceholder(for itemID: String) async {
+        guard let item = items.first(where: { $0.id == itemID }) else { return }
+        let isPlaceholder = item.importStatus == "queued"
+            || item.blocks.isEmpty
+            || (item.blocks.count == 1 && item.blocks[0].plainText.hasPrefix("Queued for extraction from "))
+        guard isPlaceholder,
+              let url = URL(string: item.canonicalURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return
+        }
+        if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url) {
+            applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID)
+        }
+    }
+
     private func applyExtractedWebArticle(
         _ extracted: ExtractedWebArticle,
         targetID: String,

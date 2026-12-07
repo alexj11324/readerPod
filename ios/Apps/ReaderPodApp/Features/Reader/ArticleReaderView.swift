@@ -404,6 +404,12 @@ public struct ArticleReaderView: View {
                 }
             }
             .toolbar(.hidden, for: .tabBar)
+            .task(id: liveItem.id) {
+                await store.ensureExtractedIfPlaceholder(for: liveItem.id)
+                if languageMode == .bilingual || languageMode == .fullTranslation {
+                    await requestLiveTranslationsIfNeeded()
+                }
+            }
             .onAppear {
                 if !didApplyDefaultReaderMode {
                     didApplyDefaultReaderMode = true
