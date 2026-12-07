@@ -32,28 +32,34 @@ public struct DiscoverView: View {
             && store.languagePreferences.preferredReadLanguage != .en
     }
 
+    private var cloudAllCards: [DiscoverCardItem] {
+        var seen: Set<String> = []
+        return store.discoverCatalog
+            .flatMap(\.items)
+            .filter { seen.insert($0.id).inserted }
+    }
+
     private var visibleTopPicks: [DiscoverCardItem] {
-        DiscoverCuratedCatalog.topPicksCards.filter { !store.isCardDismissed($0) }
+        let topSection = store.discoverCatalog.first(where: { $0.key == .topPicks })?.items ?? cloudAllCards
+        return topSection.filter { !store.isCardDismissed($0) }
     }
 
     private var visibleStaffPick: DiscoverCardItem? {
-        let pick = DiscoverCuratedCatalog.staffPickCard
-        if !store.isCardDismissed(pick) {
-            return pick
-        }
-        return visibleTopPicks.first
+        visibleTopPicks.first(where: { $0.coverImageURL != nil }) ?? visibleTopPicks.first
     }
 
     private var visibleBecauseYouRead: [DiscoverCardItem] {
-        DiscoverCuratedCatalog.becauseYouReadCards.filter { !store.isCardDismissed($0) }
+        let classics = store.discoverCatalog.first(where: { $0.key == .timelessClassics })?.items ?? []
+        let source = classics.isEmpty ? Array(visibleTopPicks.dropFirst()) : classics
+        return source.filter { !store.isCardDismissed($0) }
     }
 
     private var allVisibleCards: [DiscoverCardItem] {
-        DiscoverCuratedCatalog.allCards.filter { !store.isCardDismissed($0) }
+        cloudAllCards.filter { !store.isCardDismissed($0) }
     }
 
     private var recentlyReadTitle: String {
-        store.items.first(where: { !$0.isTranscriptItem })?.title ?? "Why Books Don't Work"
+        store.items.first(where: { !$0.isTranscriptItem })?.title ?? "your reading"
     }
 
     public var body: some View {
@@ -370,7 +376,7 @@ public struct DiscoverView: View {
 
     private func similarCards(for seed: DiscoverCardItem) -> [DiscoverCardItem] {
         let seedTopics = Set(seed.topics.map { $0.lowercased() })
-        return DiscoverCuratedCatalog.allCards
+        return cloudAllCards
             .filter { $0.id != seed.id }
             .sorted { lhs, rhs in
                 let lhsOverlap = Set(lhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
