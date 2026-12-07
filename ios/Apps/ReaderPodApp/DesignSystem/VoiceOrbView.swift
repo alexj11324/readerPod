@@ -1,16 +1,12 @@
 import SwiftUI
 
-/// 2026 iOS 18+ fluid animated Orb sphere for TTS voices (inspired by ElevenLabs `OrbView`
-/// and Fish Audio's colorful gradient voice spheres, implemented natively with SwiftUI
-/// `MeshGradient` for 120fps zero-dependency performance).
+/// Clean static colorful gradient orb icon for each TTS voice (iOS 18+ native `MeshGradient`).
+/// Zero continuous rotation or animation — calm, crisp, and zero GPU churn.
 public struct VoiceOrbView: View {
     public let primaryColor: Color
     public let secondaryColor: Color
     public let accentColor: Color
     public let size: CGFloat
-    public let isAnimating: Bool
-
-    @State private var phase: Double = 0
 
     public init(
         primaryColor: Color,
@@ -23,7 +19,6 @@ public struct VoiceOrbView: View {
         self.secondaryColor = secondaryColor
         self.accentColor = accentColor
         self.size = size
-        self.isAnimating = isAnimating
     }
 
     public var body: some View {
@@ -33,19 +28,18 @@ public struct VoiceOrbView: View {
                 height: 3,
                 points: [
                     [0.0, 0.0], [0.5, 0.0], [1.0, 0.0],
-                    [0.0, 0.5], [Float(0.5 + 0.14 * sin(phase)), Float(0.5 + 0.14 * cos(phase))], [1.0, 0.5],
+                    [0.0, 0.5], [0.46, 0.44], [1.0, 0.5],
                     [0.0, 1.0], [0.5, 1.0], [1.0, 1.0]
                 ],
                 colors: [
-                    primaryColor, accentColor.opacity(0.9), secondaryColor,
+                    primaryColor, accentColor.opacity(0.92), secondaryColor,
                     secondaryColor.opacity(0.85), .white.opacity(0.92), primaryColor,
-                    accentColor, primaryColor.opacity(0.9), secondaryColor
+                    accentColor, primaryColor.opacity(0.90), secondaryColor
                 ]
             )
-            .rotationEffect(.degrees(isAnimating ? phase * 28 : 0))
             .clipShape(Circle())
 
-            // Subtle specular glass rim for 3D orb depth
+            // Soft specular highlight for subtle spherical depth
             Circle()
                 .fill(
                     RadialGradient(
@@ -64,26 +58,6 @@ public struct VoiceOrbView: View {
                 .strokeBorder(Color.white.opacity(0.35), lineWidth: 0.75)
         }
         .frame(width: size, height: size)
-        .shadow(color: primaryColor.opacity(0.28), radius: size * 0.18, y: size * 0.06)
-        .onAppear {
-            if isAnimating {
-                startOrbMotion()
-            }
-        }
-        .onChange(of: isAnimating) { _, active in
-            if active {
-                startOrbMotion()
-            } else {
-                withAnimation(.easeOut(duration: 0.3)) {
-                    phase = 0
-                }
-            }
-        }
-    }
-
-    private func startOrbMotion() {
-        withAnimation(.linear(duration: 4.5).repeatForever(autoreverses: false)) {
-            phase = .pi * 2
-        }
+        .shadow(color: primaryColor.opacity(0.22), radius: size * 0.14, y: size * 0.04)
     }
 }
