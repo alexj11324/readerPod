@@ -1,0 +1,839 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Native Reader, Annotations & Audio TTS API
+  version: 0.1.0
+  description: >
+    Django Ninja OpenAPI 3.1 contract for feature 004-native-reader-audio-and-locator.
+    Authenticated via Clerk Bearer JWTs (ADR 0003). Covers locator-bound highlights,
+    notes, bookmarks, Notebook queries, honest "More Like This" recommendations,
+    pluggable Original/Translated TTS synthesis, authorized R2 audio segment delivery,
+    bidirectional locator_id timestamp cues, playback queue, and quota/cost telemetry.
+servers:
+  - url: https://api.readerpod.example/v1
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (PlanetScale Postgres)
+security:
+  - clerkBearerAuth: []
+
+paths:
+  /library/items/{item_id}/annotations:
+    get:
+      operationId: listItemAnnotations
+      summary: List highlights, notes, and bookmarks for a user's library item
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [highlight, note, bookmark]
+      responses:
+        '200':
+          description: Annotations bound to canonical locator_id anchors
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Annotation'
+        '404':
+          description: Library item not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createItemAnnotation
+      summary: Create or idempotently upsert a highlight, note, or bookmark
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnnotationCreateRequest'
+      responses:
+        '201':
+          description: Annotation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Annotation'
+        '200':
+          description: Existing annotation returned idempotently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Annotation'
+        '400':
+          description: Invalid locator_id or offset bounds
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /library/items/{item_id}/annotations/{annotation_id}:
+    patch:
+      operationId: updateItemAnnotation
+      summary: Update note body, highlight color, or bookmark metadata
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: annotation_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note_body:
+                  type: string
+                  maxLength: 16000
+                color:
+                  type: string
+                  enum: [yellow, blue, green, pink, purple]
+      responses:
+        '200':
+          description: Updated annotation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Annotation'
+        '404':
+          description: Annotation not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteItemAnnotation
+      summary: Soft-delete an annotation (tombstoned for cross-device sync)
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: annotation_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Annotation deleted
+
+  /notebook/annotations:
+    get:
+      operationId: listNotebookAnnotations
+      summary: Browse and search all user highlights, notes, and bookmarks (Notebook secondary entrypoint)
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [highlight, note, bookmark]
+        - name: color
+          in: query
+          schema:
+            type: string
+            enum: [yellow, blue, green, pink, purple]
+        - name: tag
+          in: query
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated Notebook entries with source article metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/NotebookEntry'
+                  next_cursor:
+                    type: string
+                    nullable: true
+
+  /library/items/{item_id}/progress:
+    patch:
+      operationId: updateReadingListeningProgress
+      summary: Persist unified reading and audio listening position bound to locator_id
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [progress_locator_id, progress_ratio]
+              properties:
+                progress_locator_id:
+                  type: string
+                  pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+                progress_ratio:
+                  type: number
+                  minimum: 0.0
+                  maximum: 1.0
+                audio_track_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+                audio_offset_ms:
+                  type: integer
+                  minimum: 0
+                  nullable: true
+      responses:
+        '200':
+          description: Progress updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [progress_locator_id, progress_ratio, updated_at]
+                properties:
+                  progress_locator_id:
+                    type: string
+                  progress_ratio:
+                    type: number
+                  audio_offset_ms:
+                    type: integer
+                    nullable: true
+                  updated_at:
+                    type: string
+                    format: date-time
+
+  /articles/{article_id}/related:
+    get:
+      operationId: getMoreLikeThis
+      summary: Return honest "More Like This" candidates for the reader footer (empty if none exist)
+      parameters:
+        - name: article_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10
+            default: 5
+      responses:
+        '200':
+          description: Real related candidates with transparent reason labels
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RelatedArticleCard'
+
+  /audio/voices:
+    get:
+      operationId: listAudioVoices
+      summary: List available TTS voices grouped by BCP-47 language from the active TTSProvider
+      parameters:
+        - name: language
+          in: query
+          description: Optional BCP-47 language filter (e.g., en, zh-Hans)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Available TTS voices
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [voices]
+                properties:
+                  voices:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TTSVoice'
+
+  /audio/tracks:
+    post:
+      operationId: requestAudioTrack
+      summary: Request on-demand Original or Translated TTS synthesis (returns R2 cache hit or queues segmented synthesis)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [library_item_id, audio_mode, language]
+              properties:
+                library_item_id:
+                  type: string
+                  format: uuid
+                audio_mode:
+                  type: string
+                  enum: [original, translated]
+                language:
+                  type: string
+                  description: Target BCP-47 audio language (e.g., en, zh-Hans, ja)
+                voice_id:
+                  type: string
+                  nullable: true
+                start_locator_id:
+                  type: string
+                  pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+                  nullable: true
+                  description: Prioritize synthesis starting at this locator_id for fast first-segment playback
+      responses:
+        '200':
+          description: Existing authorized cached AudioTrack returned immediately
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioTrackResponse'
+        '202':
+          description: Segmented TTS synthesis queued/in-progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioTrackResponse'
+        '429':
+          description: User TTS quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotaExceededError'
+
+  /audio/tracks/{track_id}:
+    get:
+      operationId: getAudioTrack
+      summary: Fetch AudioTrack status, short-lived signed R2 segment URLs, and locator_id timestamp cues
+      parameters:
+        - name: track_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: AudioTrack with ordered segments and signed R2 URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioTrackResponse'
+        '404':
+          description: Track not found or not authorized for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /audio/tracks/{track_id}/segments/{segment_index}/retry:
+    post:
+      operationId: retryAudioSegment
+      summary: Retry synthesis for a single failed AudioSegment without restarting completed segments
+      parameters:
+        - name: track_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: segment_index
+          in: path
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '202':
+          description: Segment retry queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioSegment'
+        '429':
+          description: User TTS quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotaExceededError'
+
+  /audio/tracks/{track_id}/cancel:
+    post:
+      operationId: cancelAudioTrackSynthesis
+      summary: Cancel remaining queued/in-flight synthesis segments while preserving already-ready segments
+      parameters:
+        - name: track_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Track synthesis cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioTrackResponse'
+
+  /audio/queue:
+    get:
+      operationId: getAudioPlaybackQueue
+      summary: Get user's ordered audio playback queue and resume positions
+      responses:
+        '200':
+          description: Ordered playback queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AudioPlaybackQueueItem'
+    put:
+      operationId: replaceAudioPlaybackQueue
+      summary: Replace or reorder the user's audio playback queue idempotently
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [library_item_id, audio_mode, language, queue_order]
+                    properties:
+                      library_item_id:
+                        type: string
+                        format: uuid
+                      audio_mode:
+                        type: string
+                        enum: [original, translated]
+                      language:
+                        type: string
+                      voice_id:
+                        type: string
+                        nullable: true
+                      queue_order:
+                        type: number
+      responses:
+        '200':
+          description: Updated playback queue
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AudioPlaybackQueueItem'
+
+  /audio/quota:
+    get:
+      operationId: getAudioQuota
+      summary: Retrieve user's current billing-period TTS quota and cost/usage summary
+      responses:
+        '200':
+          description: TTS quota snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioQuotaSnapshot'
+
+components:
+  securitySchemes:
+    clerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk-issued JWT verified via Clerk JWKS
+
+  schemas:
+    AnnotationCreateRequest:
+      type: object
+      required: [id, kind, content_version, start_locator_id, end_locator_id, start_offset, end_offset, view_language]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [highlight, note, bookmark]
+        content_version:
+          type: integer
+          minimum: 1
+        start_locator_id:
+          type: string
+          pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        end_locator_id:
+          type: string
+          pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        start_offset:
+          type: integer
+          minimum: 0
+        end_offset:
+          type: integer
+          minimum: 0
+        quoted_text:
+          type: string
+          maxLength: 8000
+        note_body:
+          type: string
+          maxLength: 16000
+        color:
+          type: string
+          enum: [yellow, blue, green, pink, purple]
+          default: yellow
+        view_language:
+          type: string
+        view_mode:
+          type: string
+          enum: [original, translated, bilingual]
+          default: original
+
+    Annotation:
+      type: object
+      required: [id, library_item_id, article_id, content_version, kind, start_locator_id, end_locator_id, start_offset, end_offset, color, view_language, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        content_version:
+          type: integer
+        kind:
+          type: string
+          enum: [highlight, note, bookmark]
+        start_locator_id:
+          type: string
+        end_locator_id:
+          type: string
+        start_offset:
+          type: integer
+        end_offset:
+          type: integer
+        quoted_text:
+          type: string
+        note_body:
+          type: string
+        color:
+          type: string
+          enum: [yellow, blue, green, pink, purple]
+        view_language:
+          type: string
+        view_mode:
+          type: string
+          enum: [original, translated, bilingual]
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    NotebookEntry:
+      type: object
+      required: [annotation, article_title, source_domain]
+      properties:
+        annotation:
+          $ref: '#/components/schemas/Annotation'
+        article_title:
+          type: string
+        source_domain:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+
+    RelatedArticleCard:
+      type: object
+      required: [article_id, title, source_domain, reason_label, in_user_library]
+      properties:
+        article_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        translated_title:
+          type: string
+          nullable: true
+        source_domain:
+          type: string
+        author_name:
+          type: string
+          nullable: true
+        reason_label:
+          type: string
+          description: Honest provenance label (e.g., "Same Author", "Related Topic")
+        in_user_library:
+          type: boolean
+
+    TTSVoice:
+      type: object
+      required: [voice_id, display_name, language, provider_name, supports_word_timestamps]
+      properties:
+        voice_id:
+          type: string
+        display_name:
+          type: string
+        language:
+          type: string
+        provider_name:
+          type: string
+        supports_word_timestamps:
+          type: boolean
+        preview_url:
+          type: string
+          format: uri
+          nullable: true
+
+    AudioTrackResponse:
+      type: object
+      required: [id, article_id, content_version, audio_mode, language, voice_id, visibility_zone, status, total_segments, ready_segments, total_duration_ms, cache_hit, segments]
+      properties:
+        id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        content_version:
+          type: integer
+        translation_version:
+          type: integer
+          nullable: true
+        audio_mode:
+          type: string
+          enum: [original, translated]
+        language:
+          type: string
+        voice_id:
+          type: string
+        provider_name:
+          type: string
+        visibility_zone:
+          type: string
+          enum: [public, private]
+        status:
+          type: string
+          enum: [queued, synthesizing, partial, ready, failed, cancelled]
+        total_segments:
+          type: integer
+        ready_segments:
+          type: integer
+        total_duration_ms:
+          type: integer
+        cache_hit:
+          type: boolean
+        segments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AudioSegment'
+
+    AudioSegment:
+      type: object
+      required: [segment_index, locator_ids, status, duration_ms, timestamp_cues]
+      properties:
+        segment_index:
+          type: integer
+        locator_ids:
+          type: array
+          items:
+            type: string
+            pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        status:
+          type: string
+          enum: [queued, synthesizing, ready, failed, cancelled]
+        audio_format:
+          type: string
+          enum: [aac, mp3, opus]
+        duration_ms:
+          type: integer
+        signed_audio_url:
+          type: string
+          format: uri
+          nullable: true
+          description: Short-lived user-authorized R2 signed URL when status is ready
+        signed_url_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        error_code:
+          type: string
+          nullable: true
+        timestamp_cues:
+          type: array
+          items:
+            $ref: '#/components/schemas/AudioTimestampCue'
+
+    AudioTimestampCue:
+      type: object
+      required: [locator_id, start_ms, end_ms]
+      properties:
+        locator_id:
+          type: string
+          pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        start_ms:
+          type: integer
+          minimum: 0
+        end_ms:
+          type: integer
+          minimum: 0
+
+    AudioPlaybackQueueItem:
+      type: object
+      required: [library_item_id, article_title, audio_mode, language, queue_order]
+      properties:
+        library_item_id:
+          type: string
+          format: uuid
+        article_title:
+          type: string
+        audio_mode:
+          type: string
+          enum: [original, translated]
+        language:
+          type: string
+        voice_id:
+          type: string
+          nullable: true
+        queue_order:
+          type: number
+        last_locator_id:
+          type: string
+          nullable: true
+        last_offset_ms:
+          type: integer
+
+    AudioQuotaSnapshot:
+      type: object
+      required: [billing_period, tier, chars_used, chars_limit, remaining_chars, reset_at]
+      properties:
+        billing_period:
+          type: string
+        tier:
+          type: string
+          enum: [free, pro]
+        chars_used:
+          type: integer
+        chars_limit:
+          type: integer
+        remaining_chars:
+          type: integer
+        reset_at:
+          type: string
+          format: date-time
+
+    QuotaExceededError:
+      type: object
+      required: [code, message, quota]
+      properties:
+        code:
+          type: string
+          enum: [quota_exceeded]
+        message:
+          type: string
+        quota:
+          $ref: '#/components/schemas/AudioQuotaSnapshot'
+        request_id:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
