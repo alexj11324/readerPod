@@ -1,17 +1,21 @@
 import ReaderPodCore
 import SwiftUI
 
-/// ReaderPod Design System — Borderless Tab Bar with Pill Selection Indicator.
+/// ReaderPod Design System — Borderless Interactive Liquid Glass Tab Bar.
 /// Decouples navigation state (managed by SwiftUI `TabView` + per-tab `NavigationStack`)
 /// from the visual presentation layer:
-/// - Transparent outer container: no background box, no border, no shadow, no outer Liquid Glass.
-/// - Only the active tab renders a `64×40pt` capsule pill (`#1C1C1C` in dark mode) animated via `matchedGeometryEffect`.
-/// - Equal-width slots (`>= 44×44pt`, `52pt` height) with `21pt` icons (`#F8F8F8` active, `#838383` inactive) and Reduce Motion support.
+/// - Transparent outer container: no background box, no border, no shadow, no outer Liquid Glass track.
+/// - Floating interactive Liquid Glass selection pill (`64×40pt` at rest, expanding to a `78×48pt`
+///   refractive `.clear.interactive()` Liquid Glass lens while dragging).
+/// - Continuous horizontal drag-to-scrub gesture + instant tap switching + haptic selection feedback.
 public struct BorderlessTabBar: View {
     @Binding var selection: PrimaryDestination
-    @Namespace private var indicator
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var barWidth: CGFloat = 344
+    @State private var dragCenterX: CGFloat?
+    @State private var isDragging: Bool = false
 
     private struct TabSpec: Identifiable {
         let destination: PrimaryDestination
@@ -31,7 +35,23 @@ public struct BorderlessTabBar: View {
         self._selection = selection
     }
 
-    private var selectedPillFill: Color {
+    private var selectedIndex: Int {
+        Self.tabs.firstIndex(where: { $0.destination == selection }) ?? 0
+    }
+
+    private var slotWidth: CGFloat {
+        max(barWidth / CGFloat(Self.tabs.count), 44)
+    }
+
+    private var restingCenterX: CGFloat {
+        slotWidth * (CGFloat(selectedIndex) + 0.5)
+    }
+
+    private var currentPillCenterX: CGFloat {
+        dragCenterX ?? restingCenterX
+    }
+
+    private var restingPillTint: Color {
         colorScheme == .dark
             ? Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 28.0 / 255.0)
             : Color.black.opacity(0.08)
@@ -50,50 +70,112 @@ public struct BorderlessTabBar: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            ForEach(Self.tabs) { tab in
-                tabButton(for: tab)
+        ZStack(alignment: .leading) {
+            // Resting Liquid Glass pill behind the active icon (razor-sharp icon legibility)
+            if !isDragging {
+                Color.clear
+                    .frame(width: 64, height: 40)
+                    .readerPodTabPillGlass(isDragging: false, restingTint: restingPillTint)
+                    .offset(x: restingCenterX - 32)
+                    .zIndex(0)
+                    .allowsHitTesting(false)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80), value: selectedIndex)
+            }
+
+            HStack(spacing: 0) {
+                ForEach(Array(Self.tabs.enumerated()), id: \.element.id) { index, tab in
+                    tabSlot(for: tab, index: index)
+                }
+            }
+            .zIndex(1)
+
+            // Active dragging refractive Liquid Glass lens above icons (crystal-clear optical refraction)
+            if isDragging {
+                Color.clear
+                    .frame(width: 78, height: 48)
+                    .readerPodTabPillGlass(isDragging: true, restingTint: .clear)
+                    .offset(x: currentPillCenterX - 39)
+                    .zIndex(2)
+                    .allowsHitTesting(false)
             }
         }
         .frame(maxWidth: 344)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            if newWidth > 0 {
+                barWidth = newWidth
+            }
+        }
+        .gesture(scrubGesture)
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity)
         .sensoryFeedback(.selection, trigger: selection)
     }
 
-    @ViewBuilder
-    private func tabButton(for tab: TabSpec) -> some View {
-        let isSelected = selection == tab.destination
-        Button {
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
-                selection = tab.destination
+    private var scrubGesture: some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { value in
+                let distance = hypot(value.translation.width, value.translation.height)
+                if distance > 6 && !isDragging {
+                    isDragging = true
+                }
+                if isDragging {
+                    dragCenterX = rubberBandedCenterX(for: value.location.x)
+                    let target = targetDestination(for: value.location.x)
+                    if selection != target {
+                        selection = target
+                    }
+                }
             }
-        } label: {
-            tabIcon(for: tab, isSelected: isSelected)
-                .frame(maxWidth: .infinity)
-                .frame(minWidth: 44, minHeight: 44)
-                .frame(height: 52)
-                .contentShape(Rectangle())
+            .onEnded { value in
+                let target = targetDestination(for: value.location.x)
+                withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
+                    selection = target
+                    isDragging = false
+                    dragCenterX = nil
+                }
+            }
+    }
+
+    private func rubberBandedCenterX(for rawX: CGFloat) -> CGFloat {
+        let minCenter = slotWidth * 0.5
+        let maxCenter = barWidth - slotWidth * 0.5
+        if rawX < minCenter {
+            return minCenter - (minCenter - rawX) * 0.22
+        } else if rawX > maxCenter {
+            return maxCenter + (rawX - maxCenter) * 0.22
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(tab.destination.title)
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        return rawX
+    }
+
+    private func targetDestination(for x: CGFloat) -> PrimaryDestination {
+        let clampedIndex = min(max(Int(floor(x / slotWidth)), 0), Self.tabs.count - 1)
+        return Self.tabs[clampedIndex].destination
     }
 
     @ViewBuilder
-    private func tabIcon(for tab: TabSpec, isSelected: Bool) -> some View {
-        ZStack {
-            if isSelected {
-                Capsule()
-                    .fill(selectedPillFill)
-                    .frame(width: 64, height: 40)
-                    .matchedGeometryEffect(id: "selection", in: indicator)
+    private func tabSlot(for tab: TabSpec, index: Int) -> some View {
+        let isSelected = selection == tab.destination
+        Image(systemName: isSelected ? tab.selectedIcon : tab.icon)
+            .font(.system(size: 21, weight: .medium))
+            .foregroundStyle(isSelected ? selectedIconColor : unselectedIconColor)
+            .symbolRenderingMode(.monochrome)
+            .scaleEffect(isDragging && isSelected ? 1.08 : 1.0)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
+            .frame(maxWidth: .infinity)
+            .frame(minWidth: 44, minHeight: 44)
+            .frame(height: 52)
+            .contentShape(Rectangle())
+            .accessibilityElement()
+            .accessibilityLabel(tab.destination.title)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityAction {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
+                    selection = tab.destination
+                }
             }
-
-            Image(systemName: isSelected ? tab.selectedIcon : tab.icon)
-                .font(.system(size: 21, weight: .medium))
-                .foregroundStyle(isSelected ? selectedIconColor : unselectedIconColor)
-                .symbolRenderingMode(.monochrome)
-        }
     }
 }
