@@ -23,6 +23,18 @@ public struct iPadRootSplitView: View {
                 }
 
                 Section("Library") {
+                    NavigationLink(value: SidebarDestination.notebook) {
+                        HStack {
+                            Label(SidebarDestination.notebook.title, systemImage: SidebarDestination.notebook.systemImage)
+                            Spacer()
+                            if !store.annotations.isEmpty {
+                                Text("\(store.annotations.count)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
                     NavigationLink(value: SidebarDestination.archive) {
                         Label(SidebarDestination.archive.title, systemImage: SidebarDestination.archive.systemImage)
                     }
@@ -82,13 +94,15 @@ public struct iPadRootSplitView: View {
     private var contentColumn: some View {
         switch store.selectedSidebarDestination ?? .primary(.queue) {
         case .primary(.discover):
-            DiscoverPlaceholderView(store: store)
+            DiscoverView(store: store, usesSplitDetailSelection: true)
         case .primary(.inbox):
             InboxListView(store: store, usesSplitDetailSelection: true)
         case .primary(.queue):
             QueueListView(store: store, usesSplitDetailSelection: true)
         case .primary(.search):
             LibrarySearchView(store: store, usesSplitDetailSelection: true)
+        case .notebook:
+            NotebookView(store: store, usesSplitDetailSelection: true)
         case .archive:
             ArchiveListView(store: store, usesSplitDetailSelection: true)
         case .subscriptions:

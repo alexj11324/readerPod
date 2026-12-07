@@ -461,10 +461,13 @@ public final class ReaderPodDatabase: Sendable {
                 t.add(column: "detectedLanguage", .text).notNull().defaults(to: "en")
                 t.add(column: "contentVersion", .integer).notNull().defaults(to: 1)
                 t.add(column: "publishedAt", .datetime)
-                t.add(column: "savedAt", .datetime).notNull().defaults(sql: "CURRENT_TIMESTAMP")
+                t.add(column: "savedAt", .datetime).notNull().defaults(to: "1970-01-01 00:00:00")
                 t.add(column: "archivedAt", .datetime)
                 t.add(column: "cachedContentText", .text).notNull().defaults(to: "")
             }
+            try db.execute(
+                sql: "UPDATE local_library_items SET savedAt = CURRENT_TIMESTAMP WHERE savedAt = '1970-01-01 00:00:00'"
+            )
 
             try db.alter(table: "pending_import_queue") { t in
                 t.add(column: "savedVia", .text).notNull().defaults(to: "share_extension")
@@ -517,6 +520,70 @@ public final class ReaderPodDatabase: Sendable {
                 t.column("cachedContentText")
             }
             try db.execute(sql: "INSERT INTO local_search_fts(local_search_fts) VALUES('rebuild')")
+        }
+
+        migrator.registerMigration("v2_highlights_translations_sync") { db in
+            try db.create(table: "local_highlights") { t in
+                t.primaryKey("id", .text)
+                t.column("libraryItemID", .text).notNull().indexed()
+                t.column("articleID", .text).notNull().indexed()
+                t.column("contentVersion", .integer).notNull().defaults(to: 1)
+                t.column("kind", .text).notNull().defaults(to: "highlight")
+                t.column("startLocatorID", .text).notNull()
+                t.column("endLocatorID", .text).notNull()
+                t.column("startOffset", .integer).notNull().defaults(to: 0)
+                t.column("endOffset", .integer).notNull().defaults(to: 0)
+                t.column("quotedText", .text).notNull().defaults(to: "")
+                t.column("noteBody", .text).notNull().defaults(to: "")
+                t.column("color", .text).notNull().defaults(to: "yellow")
+                t.column("viewLanguage", .text).notNull().defaults(to: "en")
+                t.column("viewMode", .text).notNull().defaults(to: "original")
+                t.column("version", .integer).notNull().defaults(to: 1)
+                t.column("hasConflict", .boolean).notNull().defaults(to: false)
+                t.column("syncStatus", .text).notNull().defaults(to: "pending_upsert")
+                t.column("createdAt", .datetime).notNull()
+                t.column("updatedAt", .datetime).notNull()
+                t.column("deletedAt", .datetime)
+            }
+            try db.create(
+                index: "idx_local_highlights_item_locator",
+                on: "local_highlights",
+                columns: ["libraryItemID", "startLocatorID"]
+            )
+            try db.create(
+                index: "idx_local_highlights_article_updated",
+                on: "local_highlights",
+                columns: ["articleID", "updatedAt"]
+            )
+
+            try db.create(table: "local_translations") { t in
+                t.column("articleID", .text).notNull()
+                t.column("contentVersion", .integer).notNull()
+                t.column("targetLanguage", .text).notNull()
+                t.column("locatorID", .text).notNull()
+                t.column("segmentIndex", .integer).notNull().defaults(to: 0)
+                t.column("status", .text).notNull().defaults(to: "pending")
+                t.column("isPassthrough", .boolean).notNull().defaults(to: false)
+                t.column("translatedText", .text)
+                t.column("translatedRichSpansJSON", .text).notNull().defaults(to: "[]")
+                t.column("updatedAt", .datetime).notNull()
+                t.primaryKey(["articleID", "contentVersion", "targetLanguage", "locatorID"])
+            }
+            try db.create(
+                index: "idx_local_translations_article_lang_segment",
+                on: "local_translations",
+                columns: ["articleID", "targetLanguage", "segmentIndex"]
+            )
+
+            try db.create(table: "local_sync_cursor") { t in
+                t.primaryKey("id", .text)
+                t.column("deviceID", .text).notNull()
+                t.column("lastSyncedCursor", .integer).notNull().defaults(to: 0)
+                t.column("minValidCursor", .integer).notNull().defaults(to: 0)
+                t.column("resyncRequired", .boolean).notNull().defaults(to: false)
+                t.column("lastSyncedAt", .datetime)
+                t.column("updatedAt", .datetime).notNull()
+            }
         }
         return migrator
     }
@@ -663,6 +730,93 @@ public final class ReaderPodDatabase: Sendable {
                 sql: "UPDATE pending_import_queue SET retryCount = retryCount + 1, lastError = ? WHERE idempotencyKey = ?",
                 arguments: [error, idempotencyKey]
             )
+        }
+    }
+
+    // MARK: - Highlights, Translations & Sync Cursor (v2)
+
+    public func upsertHighlight(_ highlight: HighlightRecord) throws {
+        try dbWriter.write { db in
+            try highlight.save(db)
+        }
+    }
+
+    public func fetchHighlights(libraryItemID: String, includeDeleted: Bool = false) throws -> [HighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM local_highlights WHERE libraryItemID = ? ORDER BY createdAt ASC"
+                : "SELECT * FROM local_highlights WHERE libraryItemID = ? AND deletedAt IS NULL ORDER BY createdAt ASC"
+            return try HighlightRecord.fetchAll(db, sql: sql, arguments: [libraryItemID])
+        }
+    }
+
+    public func fetchAllHighlights(includeDeleted: Bool = false) throws -> [HighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM local_highlights ORDER BY createdAt ASC"
+                : "SELECT * FROM local_highlights WHERE deletedAt IS NULL ORDER BY createdAt ASC"
+            return try HighlightRecord.fetchAll(db, sql: sql)
+        }
+    }
+
+    public func softDeleteHighlight(id: String, at deletedAt: Date = Date()) throws {
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE local_highlights SET deletedAt = ?, updatedAt = ?, syncStatus = 'pending_delete' WHERE id = ?",
+                arguments: [deletedAt, deletedAt, id]
+            )
+        }
+    }
+
+    public func saveTranslatedBlocks(
+        articleID: String,
+        contentVersion: Int,
+        targetLanguage: String,
+        blocks: [TranslatedBlock]
+    ) throws {
+        try dbWriter.write { db in
+            let now = Date()
+            for block in blocks {
+                let record = LocalTranslationRecord(
+                    articleID: articleID,
+                    contentVersion: contentVersion,
+                    targetLanguage: targetLanguage,
+                    block: block,
+                    updatedAt: now
+                )
+                try record.save(db)
+            }
+        }
+    }
+
+    public func fetchTranslatedBlocks(
+        articleID: String,
+        contentVersion: Int,
+        targetLanguage: String
+    ) throws -> [TranslatedBlock] {
+        try dbWriter.read { db in
+            let records = try LocalTranslationRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM local_translations
+                    WHERE articleID = ? AND contentVersion = ? AND targetLanguage = ?
+                    ORDER BY segmentIndex ASC, locatorID ASC
+                """,
+                arguments: [articleID, contentVersion, targetLanguage]
+            )
+            return records.map { $0.toTranslatedBlock() }
+        }
+    }
+
+    public func saveSyncCursor(_ cursor: LocalSyncCursorRecord) throws {
+        try dbWriter.write { db in
+            try cursor.save(db)
+        }
+    }
+
+    public func fetchSyncCursor(id: String = "singleton") throws -> LocalSyncCursorRecord? {
+        try dbWriter.read { db in
+            try LocalSyncCursorRecord.fetchOne(db, key: id)
         }
     }
 

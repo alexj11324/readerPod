@@ -1,0 +1,268 @@
+import Foundation
+
+public enum DiscoverSectionKey: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case topPicks = "top_picks"
+    case forYou = "for_you"
+    case becauseYouRead = "because_you_read"
+    case trending
+    case favoriteAuthors = "favorite_authors"
+    case timelessClassics = "timeless_classics"
+}
+
+public enum DiscoverSectionLayout: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case carouselHero = "carousel_hero"
+    case carouselStandard = "carousel_standard"
+    case carouselCompact = "carousel_compact"
+}
+
+public enum DiscoverPersonalizationState: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case personalized
+    case coldStartAnonymous = "cold_start_anonymous"
+    case coldStartNewUser = "cold_start_new_user"
+    case personalizationDisabled = "personalization_disabled"
+}
+
+public enum DiscoverReasonType: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case editorialPick = "editorial_pick"
+    case externalTrending = "external_trending"
+    case platformTrending = "platform_trending"
+    case becauseYouRead = "because_you_read"
+    case favoriteAuthor = "favorite_author"
+    case topicMatch = "topic_match"
+    case timelessClassic = "timeless_classic"
+}
+
+public struct DiscoverReasonLabel: Codable, Equatable, Hashable, Sendable {
+    public let reasonType: DiscoverReasonType
+    public let label: String
+    public let isExternalSignal: Bool
+    public let anchorArticleID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case reasonType = "reason_type"
+        case label
+        case isExternalSignal = "is_external_signal"
+        case anchorArticleID = "anchor_article_id"
+    }
+
+    public init(
+        reasonType: DiscoverReasonType,
+        label: String,
+        isExternalSignal: Bool = false,
+        anchorArticleID: String? = nil
+    ) {
+        self.reasonType = reasonType
+        self.label = label
+        self.isExternalSignal = isExternalSignal
+        self.anchorArticleID = anchorArticleID
+    }
+
+    public static var editorialPick: DiscoverReasonLabel {
+        DiscoverReasonLabel(reasonType: .editorialPick, label: "Editorial Pick", isExternalSignal: false)
+    }
+
+    public static func externalTrending(source: String? = nil) -> DiscoverReasonLabel {
+        let text = source.map { "External Trending · \($0)" } ?? "External Trending"
+        return DiscoverReasonLabel(reasonType: .externalTrending, label: text, isExternalSignal: true)
+    }
+
+    public static var platformTrending: DiscoverReasonLabel {
+        DiscoverReasonLabel(reasonType: .platformTrending, label: "Trending on ReaderPod", isExternalSignal: false)
+    }
+
+    public static func becauseYouRead(articleTitle: String? = nil, anchorArticleID: String? = nil) -> DiscoverReasonLabel {
+        let text = articleTitle.map { "Because you read \($0)" } ?? "Because you read..."
+        return DiscoverReasonLabel(
+            reasonType: .becauseYouRead,
+            label: text,
+            isExternalSignal: false,
+            anchorArticleID: anchorArticleID
+        )
+    }
+
+    public static func favoriteAuthor(name: String? = nil) -> DiscoverReasonLabel {
+        let text = name.map { "Favorite Author · \($0)" } ?? "Favorite Author"
+        return DiscoverReasonLabel(reasonType: .favoriteAuthor, label: text, isExternalSignal: false)
+    }
+
+    public static func topicMatch(topic: String? = nil) -> DiscoverReasonLabel {
+        let text = topic.map { "Topic · \($0)" } ?? "Topic Match"
+        return DiscoverReasonLabel(reasonType: .topicMatch, label: text, isExternalSignal: false)
+    }
+
+    public static var timelessClassic: DiscoverReasonLabel {
+        DiscoverReasonLabel(reasonType: .timelessClassic, label: "Timeless Classic", isExternalSignal: false)
+    }
+}
+
+public struct DiscoverAuthor: Codable, Equatable, Hashable, Sendable {
+    public let name: String
+    public let slug: String
+
+    public init(name: String, slug: String) {
+        self.name = name
+        self.slug = slug
+    }
+}
+
+public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { catalogItemID }
+    public let catalogItemID: String
+    public let articleID: String
+    public let canonicalURL: String
+    public let title: String
+    public let summary: String
+    public let translatedTitle: String?
+    public let translatedSummary: String?
+    public let translationDisclosure: String?
+    public let authors: [DiscoverAuthor]
+    public let sourceName: String
+    public let sourceDomain: String
+    public let coverImageURL: String?
+    public let detectedLanguage: String
+    public let topics: [String]
+    public let readingTimeMinutes: Int
+    public let publishedAt: Date
+    public let reason: DiscoverReasonLabel
+    public let isSaved: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case catalogItemID = "catalog_item_id"
+        case articleID = "article_id"
+        case canonicalURL = "canonical_url"
+        case title
+        case summary
+        case translatedTitle = "translated_title"
+        case translatedSummary = "translated_summary"
+        case translationDisclosure = "translation_disclosure"
+        case authors
+        case sourceName = "source_name"
+        case sourceDomain = "source_domain"
+        case coverImageURL = "cover_image_url"
+        case detectedLanguage = "detected_language"
+        case topics
+        case readingTimeMinutes = "reading_time_minutes"
+        case publishedAt = "published_at"
+        case reason
+        case isSaved = "is_saved"
+    }
+
+    public init(
+        catalogItemID: String,
+        articleID: String,
+        canonicalURL: String,
+        title: String,
+        summary: String,
+        translatedTitle: String? = nil,
+        translatedSummary: String? = nil,
+        translationDisclosure: String? = nil,
+        authors: [DiscoverAuthor] = [],
+        sourceName: String,
+        sourceDomain: String,
+        coverImageURL: String? = nil,
+        detectedLanguage: String = "en",
+        topics: [String] = [],
+        readingTimeMinutes: Int = 5,
+        publishedAt: Date = Date(),
+        reason: DiscoverReasonLabel,
+        isSaved: Bool = false
+    ) {
+        self.catalogItemID = catalogItemID
+        self.articleID = articleID
+        self.canonicalURL = canonicalURL
+        self.title = title
+        self.summary = summary
+        self.translatedTitle = translatedTitle
+        self.translatedSummary = translatedSummary
+        self.translationDisclosure = translationDisclosure
+        self.authors = authors
+        self.sourceName = sourceName
+        self.sourceDomain = sourceDomain
+        self.coverImageURL = coverImageURL
+        self.detectedLanguage = detectedLanguage
+        self.topics = topics
+        self.readingTimeMinutes = max(1, readingTimeMinutes)
+        self.publishedAt = publishedAt
+        self.reason = reason
+        self.isSaved = isSaved
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.catalogItemID = try container.decode(String.self, forKey: .catalogItemID)
+        self.articleID = try container.decode(String.self, forKey: .articleID)
+        self.canonicalURL = try container.decode(String.self, forKey: .canonicalURL)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.summary = try container.decode(String.self, forKey: .summary)
+        self.translatedTitle = try container.decodeIfPresent(String.self, forKey: .translatedTitle)
+        self.translatedSummary = try container.decodeIfPresent(String.self, forKey: .translatedSummary)
+        self.translationDisclosure = try container.decodeIfPresent(String.self, forKey: .translationDisclosure)
+        self.authors = try container.decodeIfPresent([DiscoverAuthor].self, forKey: .authors) ?? []
+        self.sourceName = try container.decode(String.self, forKey: .sourceName)
+        self.sourceDomain = try container.decode(String.self, forKey: .sourceDomain)
+        self.coverImageURL = try container.decodeIfPresent(String.self, forKey: .coverImageURL)
+        self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
+        self.topics = try container.decodeIfPresent([String].self, forKey: .topics) ?? []
+        self.readingTimeMinutes = try container.decode(Int.self, forKey: .readingTimeMinutes)
+        self.publishedAt = try container.decode(Date.self, forKey: .publishedAt)
+        self.reason = try container.decode(DiscoverReasonLabel.self, forKey: .reason)
+        self.isSaved = try container.decode(Bool.self, forKey: .isSaved)
+    }
+}
+
+public struct DiscoverSection: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { sectionKey.rawValue }
+    public let sectionKey: DiscoverSectionKey
+    public let title: String
+    public let subtitle: String?
+    public let layout: DiscoverSectionLayout
+    public let hasMore: Bool
+    public let cards: [DiscoverCard]
+
+    enum CodingKeys: String, CodingKey {
+        case sectionKey = "section_key"
+        case title
+        case subtitle
+        case layout
+        case hasMore = "has_more"
+        case cards
+    }
+
+    public init(
+        sectionKey: DiscoverSectionKey,
+        title: String,
+        subtitle: String? = nil,
+        layout: DiscoverSectionLayout = .carouselStandard,
+        hasMore: Bool = false,
+        cards: [DiscoverCard]
+    ) {
+        self.sectionKey = sectionKey
+        self.title = title
+        self.subtitle = subtitle
+        self.layout = layout
+        self.hasMore = hasMore
+        self.cards = cards
+    }
+}
+
+public struct DiscoverFeedResponse: Codable, Equatable, Sendable {
+    public let personalizationState: DiscoverPersonalizationState
+    public let generatedAt: Date
+    public let sections: [DiscoverSection]
+
+    enum CodingKeys: String, CodingKey {
+        case personalizationState = "personalization_state"
+        case generatedAt = "generated_at"
+        case sections
+    }
+
+    public init(
+        personalizationState: DiscoverPersonalizationState,
+        generatedAt: Date = Date(),
+        sections: [DiscoverSection]
+    ) {
+        self.personalizationState = personalizationState
+        self.generatedAt = generatedAt
+        self.sections = sections
+    }
+}

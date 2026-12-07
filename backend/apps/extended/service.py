@@ -1,0 +1,1261 @@
+import hashlib
+import io
+import json
+import os
+import posixpath
+import re
+import secrets
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Callable
+from datetime import timedelta
+from typing import Any
+from urllib.parse import quote, urlsplit
+from uuid import UUID, uuid4
+
+import boto3
+from botocore.exceptions import ClientError
+from bs4 import BeautifulSoup
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+
+from apps.accounts.models import UserProfile
+from apps.extended.models import (
+    AI_PODCAST_DISCLOSURE_LABEL,
+    AiPodcastEpisode,
+    BrowserExtensionToken,
+    ExportDeliveryLog,
+    ExportIntegration,
+    ExtendedDocument,
+    GmailConnection,
+    NewsletterAlias,
+)
+from apps.extraction.locators import build_content_blocks
+from apps.extraction.security import assert_safe_public_url, canonicalize_url
+from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.storage import build_r2_content_key, content_store
+
+PDF_MAX_BYTES = 50 * 1024 * 1024
+EPUB_MAX_BYTES = 100 * 1024 * 1024
+AI_PODCAST_MONTHLY_LIMIT = 20
+NEWSLETTER_DOMAIN = os.environ.get("READERPOD_NEWSLETTER_DOMAIN", "mail.readerpod.example")
+
+
+class DocumentSizeLimitError(ValueError):
+    """Raised when a PDF or EPUB exceeds the allowed upload size ceiling."""
+
+
+class DrmRejectedError(ValueError):
+    """Raised when a DRM-encrypted PDF or EPUB is rejected."""
+
+
+class DocumentBinaryStore:
+    """Zone C binary R2 store for PDFs, EPUBs, and AI podcasts with in-memory test fallback."""
+
+    def __init__(self) -> None:
+        self._memory: dict[str, bytes] = {}
+
+    def _r2_enabled(self) -> bool:
+        return bool(
+            settings.CLOUDFLARE_R2_ENDPOINT
+            and settings.CLOUDFLARE_R2_ACCESS_KEY_ID
+            and settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY
+        )
+
+    def _client(self) -> Any:
+        return boto3.client(
+            "s3",
+            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
+            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
+            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
+            region_name="auto",
+        )
+
+    def put_bytes(
+        self, key: str, data: bytes, content_type: str = "application/octet-stream"
+    ) -> None:
+        if self._r2_enabled():
+            self._client().put_object(
+                Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                Key=key,
+                Body=data,
+                ContentType=content_type,
+            )
+            return
+        self._memory[key] = data
+
+    def get_bytes(self, key: str) -> bytes | None:
+        if self._r2_enabled():
+            try:
+                resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+                return resp["Body"].read()
+            except ClientError:
+                return None
+        return self._memory.get(key)
+
+    def delete_object(self, key: str) -> None:
+        if self._r2_enabled():
+            self._client().delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+            return
+        self._memory.pop(key, None)
+
+    def build_signed_url(self, key: str, method: str = "get_object", expires_in: int = 900) -> str:
+        if self._r2_enabled():
+            return self._client().generate_presigned_url(
+                method,
+                Params={"Bucket": settings.CLOUDFLARE_R2_BUCKET, "Key": key},
+                ExpiresIn=expires_in,
+            )
+        op = "put" if method == "put_object" else "get"
+        return f"https://r2.readerpod.example/{quote(key)}?op={op}&expires_in={expires_in}"
+
+    def clear_memory(self) -> None:
+        self._memory.clear()
+
+
+document_binary_store = DocumentBinaryStore()
+
+
+def _normalize_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
+
+
+def _normalize_tags(tags: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in tags:
+        clean = str(raw).strip().lower()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Newsletter Alias & Inbound Cloudflare Email Routing Webhook
+# ---------------------------------------------------------------------------
+
+
+def _generate_local_part() -> str:
+    return f"rp-{secrets.token_hex(5)}"
+
+
+def get_or_provision_newsletter_alias(user: UserProfile) -> NewsletterAlias:
+    active = (
+        NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.ACTIVE)
+        .order_by("-created_at")
+        .first()
+    )
+    if active is not None:
+        return active
+    return NewsletterAlias.objects.create(
+        user=user,
+        local_part=_generate_local_part(),
+        domain=NEWSLETTER_DOMAIN,
+        status=NewsletterAlias.Status.ACTIVE,
+    )
+
+
+def rotate_newsletter_alias(user: UserProfile) -> NewsletterAlias:
+    now = timezone.now()
+    with transaction.atomic():
+        previous = (
+            NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.ACTIVE)
+            .order_by("-created_at")
+            .first()
+        )
+        inherited_blocked = list(previous.blocked_senders) if previous else []
+        inherited_forward = previous.forward_confirmations if previous else True
+        NewsletterAlias.objects.filter(user=user, status=NewsletterAlias.Status.ACTIVE).update(
+            status=NewsletterAlias.Status.ROTATED,
+            rotated_at=now,
+        )
+        return NewsletterAlias.objects.create(
+            user=user,
+            local_part=_generate_local_part(),
+            domain=NEWSLETTER_DOMAIN,
+            status=NewsletterAlias.Status.ACTIVE,
+            blocked_senders=inherited_blocked,
+            forward_confirmations=inherited_forward,
+        )
+
+
+def update_blocked_newsletter_senders(
+    *, user: UserProfile, action: str, sender: str
+) -> NewsletterAlias:
+    alias = get_or_provision_newsletter_alias(user)
+    normalized = sender.strip().lower()
+    current = [str(s).strip().lower() for s in (alias.blocked_senders or [])]
+    if action == "block":
+        if normalized and normalized not in current:
+            current.append(normalized)
+    elif action == "unblock":
+        current = [s for s in current if s != normalized]
+    alias.blocked_senders = current
+    alias.save(update_fields=["blocked_senders"])
+    return alias
+
+
+def _is_sender_blocked(sender_email: str, blocked_senders: list[str]) -> bool:
+    sender_lower = sender_email.strip().lower()
+    domain = sender_lower.split("@", 1)[1] if "@" in sender_lower else ""
+    for entry in blocked_senders:
+        rule = entry.strip().lower()
+        if not rule:
+            continue
+        if rule == sender_lower or (domain and (rule == domain or rule == f"@{domain}")):
+            return True
+    return False
+
+
+def _extract_newsletter_blocks(html_body: str | None, text_body: str | None) -> list[dict[str, Any]]:
+    raw_blocks: list[dict[str, Any]] = []
+    if html_body:
+        soup = BeautifulSoup(html_body, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        for el in soup.find_all(["h1", "h2", "h3", "p", "blockquote", "li"]):
+            text = _normalize_text(el.get_text(" ", strip=True))
+            if not text:
+                continue
+            if el.name in {"h1", "h2", "h3"}:
+                raw_blocks.append(
+                    {"block_type": "heading", "level": int(el.name[1]), "plain_text": text}
+                )
+            elif el.name == "blockquote":
+                raw_blocks.append({"block_type": "blockquote", "plain_text": text})
+            elif el.name == "li":
+                raw_blocks.append({"block_type": "list_item", "plain_text": text})
+            else:
+                raw_blocks.append({"block_type": "paragraph", "plain_text": text})
+    if not raw_blocks and text_body:
+        for para in re.split(r"\n\s*\n", text_body):
+            text = _normalize_text(para)
+            if text:
+                raw_blocks.append({"block_type": "paragraph", "plain_text": text})
+    return [blk.to_dict() for blk in build_content_blocks(raw_blocks)]
+
+
+def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
+    """Parse Cloudflare Email Routing inbound webhook into a Zone C private newsletter item."""
+    local_part = str(payload["recipient_local_part"]).strip().lower()
+    sender_email = str(payload["sender_email"]).strip().lower()
+    message_id = str(payload["message_id"]).strip()
+    subject = str(payload.get("subject") or "Untitled Newsletter").strip()
+
+    alias = (
+        NewsletterAlias.objects.select_related("user")
+        .filter(local_part=local_part, status=NewsletterAlias.Status.ACTIVE)
+        .first()
+    )
+    if alias is None:
+        return {"status": "rejected_blocked_sender", "job_id": None}
+
+    if not payload.get("spf_pass") and not payload.get("dkim_pass"):
+        return {"status": "rejected_blocked_sender", "job_id": None}
+
+    if _is_sender_blocked(sender_email, list(alias.blocked_senders or [])):
+        return {"status": "rejected_blocked_sender", "job_id": None}
+
+    user = alias.user
+    url_hash = hashlib.sha256(f"newsletter:{user.id}:{message_id}".encode()).hexdigest()
+    existing = CanonicalArticle.objects.filter(
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner_user=user,
+        url_hash=url_hash,
+    ).first()
+    if existing is not None:
+        return {"status": "ignored_duplicate", "job_id": None}
+
+    blocks = _extract_newsletter_blocks(payload.get("html_body"), payload.get("text_body"))
+    word_count = sum(len(b["plain_text"].split()) for b in blocks)
+    sender_domain = sender_email.split("@", 1)[1] if "@" in sender_email else "newsletter.local"
+    author_name = str(payload.get("sender_name") or sender_email)
+
+    with transaction.atomic():
+        article = CanonicalArticle.objects.create(
+            source_type="newsletter",
+            canonical_url=f"newsletter://{sender_domain}/{quote(message_id)}",
+            url_hash=url_hash,
+            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+            owner_user=user,
+            source_domain=sender_domain,
+            title=subject,
+            authors=[author_name],
+            detected_language="en",
+            access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+            word_count=word_count,
+        )
+        r2_key = build_r2_content_key(
+            article_id=article.id,
+            content_version=1,
+            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+            owner_user_id=user.id,
+        )
+        article.r2_content_key = r2_key
+        article.save(update_fields=["r2_content_key"])
+
+        content_store.put_json(
+            r2_key,
+            {
+                "schema_version": 1,
+                "content_version": 1,
+                "detected_language": "en",
+                "blocks": blocks,
+            },
+        )
+        LibraryItem.objects.create(
+            user=user,
+            article=article,
+            state=LibraryItem.State.INBOX,
+            saved_via="newsletter_forwarding",
+            import_status=LibraryItem.ImportStatus.READY,
+        )
+
+    return {"status": "queued", "job_id": article.id}
+
+
+# ---------------------------------------------------------------------------
+# 2. Gmail OAuth & Desktop Browser Extension Import-Only Tokens
+# ---------------------------------------------------------------------------
+
+
+def get_gmail_status(user: UserProfile) -> dict[str, Any]:
+    conn = GmailConnection.objects.filter(user=user).first()
+    if conn is None:
+        return {
+            "gmail_address": None,
+            "status": "disconnected",
+            "selected_senders": [],
+            "selected_labels": [],
+            "last_synced_at": None,
+            "last_error_code": None,
+        }
+    return {
+        "gmail_address": conn.gmail_address or None,
+        "status": conn.status,
+        "selected_senders": list(conn.selected_senders or []),
+        "selected_labels": list(conn.selected_labels or []),
+        "last_synced_at": conn.last_synced_at,
+        "last_error_code": conn.last_error_code,
+    }
+
+
+def connect_gmail_oauth(
+    *,
+    user: UserProfile,
+    authorization_code: str,
+    selected_senders: list[str],
+    selected_labels: list[str],
+) -> dict[str, Any]:
+    encrypted = hashlib.sha256(authorization_code.encode("utf-8")).digest()
+    conn, _ = GmailConnection.objects.update_or_create(
+        user=user,
+        defaults={
+            "gmail_address": user.email or f"{user.clerk_user_id}@gmail.com",
+            "encrypted_refresh_token": encrypted,
+            "selected_senders": [s.strip().lower() for s in selected_senders if s.strip()],
+            "selected_labels": [lb.strip() for lb in selected_labels if lb.strip()],
+            "status": GmailConnection.Status.ACTIVE,
+            "last_error_code": None,
+            "last_synced_at": timezone.now(),
+        },
+    )
+    return {
+        "gmail_address": conn.gmail_address or None,
+        "status": conn.status,
+        "selected_senders": list(conn.selected_senders or []),
+        "selected_labels": list(conn.selected_labels or []),
+        "last_synced_at": conn.last_synced_at,
+        "last_error_code": conn.last_error_code,
+    }
+
+
+def disconnect_gmail_oauth(user: UserProfile) -> None:
+    conn = GmailConnection.objects.filter(user=user).first()
+    if conn is not None:
+        conn.encrypted_refresh_token = None
+        conn.status = GmailConnection.Status.REVOKED
+        conn.save(update_fields=["encrypted_refresh_token", "status"])
+
+
+def issue_browser_extension_token(
+    *, user: UserProfile, browser: str, label: str
+) -> tuple[BrowserExtensionToken, str]:
+    plaintext = f"rp_ext_{secrets.token_urlsafe(32)}"
+    token_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
+    token_obj = BrowserExtensionToken.objects.create(
+        user=user,
+        browser=browser,
+        label=label.strip(),
+        token_hash=token_hash,
+        scopes=["import:write"],
+    )
+    return token_obj, plaintext
+
+
+def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
+    token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+    token_obj = (
+        BrowserExtensionToken.objects.select_related("user")
+        .filter(token_hash=token_hash, revoked_at__isnull=True)
+        .first()
+    )
+    if token_obj is None:
+        return None
+    token_obj.last_used_at = timezone.now()
+    token_obj.save(update_fields=["last_used_at"])
+    return token_obj.user
+
+
+def import_from_browser_extension(
+    *,
+    user: UserProfile,
+    url: str,
+    capture_mode: str,
+    page_title: str | None,
+    dom_html: str | None,
+    tags: list[str],
+    note: str,
+    idempotency_key: str,
+) -> tuple[LibraryItem, bool]:
+    safe_url = assert_safe_public_url(url, resolve_dns=False)
+    canonical_url, url_hash = canonicalize_url(safe_url)
+
+    existing_item = (
+        LibraryItem.objects.select_related("article")
+        .filter(user=user, idempotency_key=idempotency_key)
+        .first()
+    )
+    if existing_item is not None:
+        return existing_item, True
+
+    is_private = capture_mode == "authorized_dom"
+    visibility = (
+        CanonicalArticle.VisibilityZone.PRIVATE
+        if is_private
+        else CanonicalArticle.VisibilityZone.PUBLIC
+    )
+    with transaction.atomic():
+        if is_private:
+            article, _ = CanonicalArticle.objects.get_or_create(
+                visibility_zone=visibility,
+                owner_user=user,
+                url_hash=url_hash,
+                defaults={
+                    "source_type": CanonicalArticle.SourceType.WEB,
+                    "canonical_url": canonical_url,
+                    "source_domain": urlsplit(canonical_url).hostname or "",
+                    "title": page_title or canonical_url,
+                    "access_state": CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                },
+            )
+            if dom_html:
+                blocks = _extract_newsletter_blocks(dom_html, None)
+                r2_key = build_r2_content_key(
+                    article_id=article.id,
+                    content_version=1,
+                    visibility_zone=visibility,
+                    owner_user_id=user.id,
+                )
+                article.r2_content_key = r2_key
+                article.word_count = sum(len(b["plain_text"].split()) for b in blocks)
+                article.save(update_fields=["r2_content_key", "word_count"])
+                content_store.put_json(
+                    r2_key,
+                    {
+                        "schema_version": 1,
+                        "content_version": 1,
+                        "detected_language": article.detected_language,
+                        "blocks": blocks,
+                    },
+                )
+        else:
+            article, _ = CanonicalArticle.objects.get_or_create(
+                visibility_zone=visibility,
+                url_hash=url_hash,
+                defaults={
+                    "source_type": CanonicalArticle.SourceType.WEB,
+                    "canonical_url": canonical_url,
+                    "owner_user": None,
+                    "source_domain": urlsplit(canonical_url).hostname or "",
+                    "title": page_title or canonical_url,
+                    "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                },
+            )
+
+        item, created = LibraryItem.objects.get_or_create(
+            user=user,
+            article=article,
+            defaults={
+                "state": LibraryItem.State.QUEUE,
+                "tags": _normalize_tags(tags),
+                "note": note,
+                "saved_via": "browser_extension",
+                "import_status": LibraryItem.ImportStatus.READY
+                if dom_html
+                else LibraryItem.ImportStatus.QUEUED,
+                "idempotency_key": idempotency_key,
+            },
+        )
+        return item, (not created)
+
+
+# ---------------------------------------------------------------------------
+# 3. DRM-Free PDF & EPUB Metadata / TOC / CFI <-> locator_id Bridge
+# ---------------------------------------------------------------------------
+
+
+def make_epub_locator(spine_index: int, position: int, plain_text: str) -> str:
+    digest = hashlib.sha256(_normalize_text(plain_text).encode("utf-8")).hexdigest()[:8]
+    return f"epub_v1_s{spine_index:03d}_{position:04d}_{digest}"
+
+
+def make_pdf_locator(page_number: int, position: int, plain_text: str) -> str:
+    digest = hashlib.sha256(_normalize_text(plain_text).encode("utf-8")).hexdigest()[:8]
+    return f"pdf_v1_p{page_number:04d}_{position:04d}_{digest}"
+
+
+def make_epub_cfi(spine_index: int, element_position: int) -> str:
+    spine_step = (spine_index + 1) * 2
+    elem_step = (element_position + 1) * 2
+    return f"epubcfi(/6/{spine_step}!/4/{elem_step}/1:0)"
+
+
+def resolve_cfi_to_locator(mappings: list[dict[str, Any]], cfi: str) -> str | None:
+    for entry in mappings:
+        if entry.get("cfi") == cfi:
+            return str(entry["locator_id"])
+    return None
+
+
+def resolve_locator_to_cfi(mappings: list[dict[str, Any]], locator_id: str) -> str | None:
+    for entry in mappings:
+        if entry.get("locator_id") == locator_id:
+            return str(entry["cfi"])
+    return None
+
+
+def _detect_epub_drm(zf: zipfile.ZipFile) -> bool:
+    names_lower = {name.lower() for name in zf.namelist()}
+    if "meta-inf/rights.xml" in names_lower:
+        return True
+    if "meta-inf/encryption.xml" in names_lower:
+        enc_xml = zf.read(
+            next(n for n in zf.namelist() if n.lower() == "meta-inf/encryption.xml")
+        ).decode("utf-8", errors="ignore")
+        # Font obfuscation (idpf/adobe font mangling) is allowed; content encryption / DRM is rejected.
+        lower_xml = enc_xml.lower()
+        drm_markers = (
+            "xmlenc#aes",
+            "ns.adobe.com/adept",
+            "fairplay",
+            "lcp",
+            "encryptedkey",
+            "cipherdata",
+        )
+        if any(m in lower_xml for m in drm_markers):
+            return True
+    return False
+
+
+def _detect_pdf_drm(raw_bytes: bytes) -> bool:
+    return b"/Encrypt" in raw_bytes
+
+
+def _parse_epub_bytes(raw_bytes: bytes) -> dict[str, Any]:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), mode="r") as zf:
+        if _detect_epub_drm(zf):
+            raise DrmRejectedError("DRM-encrypted EPUB files are not supported.")
+
+        container_xml = zf.read("META-INF/container.xml")
+        c_root = ET.fromstring(container_xml)
+        rootfile_el = c_root.find(".//{*}rootfile")
+        if rootfile_el is None or not rootfile_el.attrib.get("full-path"):
+            raise ValueError("Invalid EPUB: missing rootfile in container.xml")
+
+        opf_path = rootfile_el.attrib["full-path"]
+        opf_dir = posixpath.dirname(opf_path)
+        opf_root = ET.fromstring(zf.read(opf_path))
+
+        title_el = opf_root.find(".//{*}metadata/{*}title")
+        title = title_el.text.strip() if title_el is not None and title_el.text else "Untitled EPUB"
+        authors = [
+            el.text.strip()
+            for el in opf_root.findall(".//{*}metadata/{*}creator")
+            if el.text and el.text.strip()
+        ]
+        lang_el = opf_root.find(".//{*}metadata/{*}language")
+        language = lang_el.text.strip() if lang_el is not None and lang_el.text else "en"
+
+        manifest: dict[str, str] = {}
+        for item in opf_root.findall(".//{*}manifest/{*}item"):
+            item_id = item.attrib.get("id")
+            href = item.attrib.get("href")
+            if item_id and href:
+                manifest[item_id] = posixpath.normpath(posixpath.join(opf_dir, href))
+
+        spine_hrefs: list[str] = []
+        for itemref in opf_root.findall(".//{*}spine/{*}itemref"):
+            idref = itemref.attrib.get("idref")
+            if idref and idref in manifest:
+                spine_hrefs.append(manifest[idref])
+
+        blocks: list[dict[str, Any]] = []
+        mappings: list[dict[str, Any]] = []
+        toc: list[dict[str, Any]] = []
+        global_pos = 0
+
+        for spine_idx, href in enumerate(spine_hrefs):
+            if href not in zf.namelist():
+                continue
+            html = zf.read(href).decode("utf-8", errors="ignore")
+            soup = BeautifulSoup(html, "html.parser")
+            chapter_title = None
+            first_locator: str | None = None
+            first_cfi: str | None = None
+
+            elem_idx = 0
+            for el in soup.find_all(["h1", "h2", "h3", "p", "blockquote", "li"]):
+                text = _normalize_text(el.get_text(" ", strip=True))
+                if not text:
+                    continue
+                locator_id = make_epub_locator(spine_idx, elem_idx, text)
+                cfi = make_epub_cfi(spine_idx, elem_idx)
+                block_type = "paragraph"
+                level = None
+                if el.name in {"h1", "h2", "h3"}:
+                    block_type = "heading"
+                    level = int(el.name[1])
+                    if chapter_title is None:
+                        chapter_title = text
+                elif el.name == "blockquote":
+                    block_type = "blockquote"
+                elif el.name == "li":
+                    block_type = "list_item"
+
+                if first_locator is None:
+                    first_locator = locator_id
+                    first_cfi = cfi
+
+                blocks.append(
+                    {
+                        "locator_id": locator_id,
+                        "position": global_pos,
+                        "block_type": block_type,
+                        "level": level,
+                        "plain_text": text,
+                        "spine_index": spine_idx,
+                        "cfi": cfi,
+                    }
+                )
+                mappings.append(
+                    {
+                        "locator_id": locator_id,
+                        "spine_index": spine_idx,
+                        "href": href,
+                        "cfi": cfi,
+                    }
+                )
+                elem_idx += 1
+                global_pos += 1
+
+            toc.append(
+                {
+                    "title": chapter_title or f"Chapter {spine_idx + 1}",
+                    "spine_index": spine_idx,
+                    "href": href,
+                    "locator_id": first_locator,
+                    "cfi": first_cfi,
+                }
+            )
+
+        return {
+            "title": title,
+            "authors": authors,
+            "language": language,
+            "page_or_spine_count": len(spine_hrefs),
+            "has_text_layer": bool(blocks),
+            "toc": toc,
+            "blocks": blocks,
+            "mappings": mappings,
+        }
+
+
+def _parse_pdf_bytes(raw_bytes: bytes, fallback_title: str) -> dict[str, Any]:
+    if _detect_pdf_drm(raw_bytes):
+        raise DrmRejectedError("DRM-encrypted or password-protected PDF files are not supported.")
+
+    text_blob = raw_bytes.decode("latin-1", errors="ignore")
+    page_matches = re.findall(r"/Type\s*/Page\b(?!s)", text_blob)
+    page_count = max(1, len(page_matches))
+
+    # Extract text literals from PDF Tj / TJ operators.
+    extracted_lines: list[str] = []
+    for m in re.finditer(r"\(([^()]{2,})\)\s*Tj", text_blob):
+        cleaned = _normalize_text(m.group(1))
+        if cleaned:
+            extracted_lines.append(cleaned)
+
+    blocks: list[dict[str, Any]] = []
+    toc: list[dict[str, Any]] = []
+    for idx, line in enumerate(extracted_lines):
+        page_num = min(page_count, (idx // 10) + 1)
+        loc = make_pdf_locator(page_num, idx, line)
+        blocks.append(
+            {
+                "locator_id": loc,
+                "position": idx,
+                "block_type": "paragraph",
+                "level": None,
+                "plain_text": line,
+                "page_number": page_num,
+            }
+        )
+        if idx == 0:
+            toc.append({"title": f"Page {page_num}", "page_number": page_num, "locator_id": loc})
+
+    return {
+        "title": fallback_title,
+        "authors": [],
+        "language": "en",
+        "page_or_spine_count": page_count,
+        "has_text_layer": bool(blocks),
+        "toc": toc,
+        "blocks": blocks,
+        "mappings": [],
+    }
+
+
+def create_document_upload(
+    *,
+    user: UserProfile,
+    asset_kind: str,
+    filename: str,
+    file_size_bytes: int,
+    sha256: str,
+    idempotency_key: str,
+    tags: list[str] | None = None,
+) -> dict[str, Any]:
+    max_bytes = PDF_MAX_BYTES if asset_kind == "pdf" else EPUB_MAX_BYTES
+    if file_size_bytes > max_bytes:
+        raise DocumentSizeLimitError(
+            f"{asset_kind.upper()} exceeds maximum size limit ({max_bytes // (1024 * 1024)} MB)."
+        )
+
+    existing = ExtendedDocument.objects.filter(user=user, sha256=sha256.lower()).first()
+    if existing is not None:
+        return {
+            "document_id": existing.id,
+            "upload_url": document_binary_store.build_signed_url(
+                existing.r2_binary_key, method="put_object"
+            ),
+            "expires_at": timezone.now() + timedelta(minutes=15),
+        }
+
+    doc_id = uuid4()
+    folder = "pdfs" if asset_kind == "pdf" else "epubs"
+    r2_key = f"private/{user.id}/{folder}/{doc_id}.{asset_kind}"
+    doc = ExtendedDocument.objects.create(
+        id=doc_id,
+        user=user,
+        asset_kind=asset_kind,
+        original_filename=os.path.basename(filename)[:255],
+        r2_binary_key=r2_key,
+        file_size_bytes=file_size_bytes,
+        sha256=sha256.lower(),
+        status=ExtendedDocument.Status.UPLOADING,
+        drm_status=ExtendedDocument.DrmStatus.PENDING,
+        tags=_normalize_tags(tags or []),
+        idempotency_key=idempotency_key,
+    )
+    return {
+        "document_id": doc.id,
+        "upload_url": document_binary_store.build_signed_url(r2_key, method="put_object"),
+        "expires_at": timezone.now() + timedelta(minutes=15),
+    }
+
+
+def complete_document_upload(
+    *, user: UserProfile, document_id: UUID, raw_bytes: bytes | None = None
+) -> ExtendedDocument | None:
+    doc = ExtendedDocument.objects.filter(id=document_id, user=user).first()
+    if doc is None:
+        return None
+
+    data = raw_bytes if raw_bytes is not None else document_binary_store.get_bytes(doc.r2_binary_key)
+    if data is None:
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = "binary_not_uploaded"
+        doc.save(update_fields=["status", "error_code", "updated_at"])
+        return doc
+
+    base_title = os.path.splitext(doc.original_filename)[0] or "Uploaded Document"
+    try:
+        if doc.asset_kind == ExtendedDocument.AssetKind.EPUB:
+            parsed = _parse_epub_bytes(data)
+        else:
+            parsed = _parse_pdf_bytes(data, fallback_title=base_title)
+    except DrmRejectedError:
+        document_binary_store.delete_object(doc.r2_binary_key)
+        doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = "drm_encrypted_rejected"
+        doc.save(update_fields=["drm_status", "status", "error_code", "updated_at"])
+        return doc
+    except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = "document_parse_failed"
+        doc.save(update_fields=["status", "error_code", "updated_at"])
+        return doc
+
+    with transaction.atomic():
+        article = CanonicalArticle.objects.create(
+            source_type=doc.asset_kind,
+            canonical_url=f"document://{doc.asset_kind}/{doc.id}",
+            url_hash=hashlib.sha256(f"doc:{user.id}:{doc.sha256}".encode()).hexdigest(),
+            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+            owner_user=user,
+            source_domain="local-document",
+            title=parsed["title"],
+            authors=parsed["authors"],
+            detected_language=parsed["language"],
+            access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+            word_count=sum(len(b["plain_text"].split()) for b in parsed["blocks"]),
+        )
+        r2_content_key = build_r2_content_key(
+            article_id=article.id,
+            content_version=1,
+            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+            owner_user_id=user.id,
+        )
+        article.r2_content_key = r2_content_key
+        article.save(update_fields=["r2_content_key"])
+
+        content_store.put_json(
+            r2_content_key,
+            {
+                "schema_version": 1,
+                "content_version": 1,
+                "detected_language": parsed["language"],
+                "blocks": parsed["blocks"],
+            },
+        )
+
+        r2_loc_key: str | None = None
+        if doc.asset_kind == ExtendedDocument.AssetKind.EPUB:
+            r2_loc_key = f"private/{user.id}/epubs/{doc.id}/locators-v1.json"
+            content_store.put_json(
+                r2_loc_key,
+                {
+                    "schema_version": 1,
+                    "article_id": str(article.id),
+                    "epub_version": "3.0",
+                    "mappings": parsed["mappings"],
+                },
+            )
+
+        LibraryItem.objects.get_or_create(
+            user=user,
+            article=article,
+            defaults={
+                "state": LibraryItem.State.QUEUE,
+                "tags": list(doc.tags or []),
+                "saved_via": "file_import",
+                "import_status": LibraryItem.ImportStatus.READY
+                if parsed["has_text_layer"]
+                else LibraryItem.ImportStatus.FALLBACK,
+            },
+        )
+
+        doc.article = article
+        doc.drm_status = ExtendedDocument.DrmStatus.DRM_FREE
+        doc.has_text_layer = bool(parsed["has_text_layer"])
+        doc.page_or_spine_count = int(parsed["page_or_spine_count"])
+        doc.toc_json = parsed["toc"]
+        doc.locator_mappings_json = parsed["mappings"]
+        doc.r2_locator_map_key = r2_loc_key
+        doc.error_code = None
+        doc.status = (
+            ExtendedDocument.Status.READY
+            if parsed["has_text_layer"]
+            else ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY
+        )
+        doc.save()
+
+    return doc
+
+
+def serialize_document_status(doc: ExtendedDocument) -> dict[str, Any]:
+    signed_bin = (
+        document_binary_store.build_signed_url(doc.r2_binary_key, method="get_object")
+        if doc.drm_status == ExtendedDocument.DrmStatus.DRM_FREE
+        else None
+    )
+    signed_loc = (
+        document_binary_store.build_signed_url(doc.r2_locator_map_key, method="get_object")
+        if doc.r2_locator_map_key
+        else None
+    )
+    return {
+        "document_id": doc.id,
+        "article_id": doc.article_id,
+        "asset_kind": doc.asset_kind,
+        "status": doc.status,
+        "drm_status": doc.drm_status,
+        "has_text_layer": doc.has_text_layer,
+        "page_or_spine_count": doc.page_or_spine_count,
+        "toc": list(doc.toc_json or []),
+        "signed_binary_url": signed_bin,
+        "signed_locator_map_url": signed_loc,
+        "error_code": doc.error_code,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 4. Pluggable Export Formatters (Markdown, Obsidian, Notion, Readwise, Quote Card, Kindle)
+# ---------------------------------------------------------------------------
+
+
+def format_markdown_export(bundle: dict[str, Any]) -> dict[str, Any]:
+    title = bundle["title"]
+    url = bundle["url"]
+    tags = bundle.get("tags", [])
+    highlights = bundle.get("highlights", [])
+    notes = bundle.get("notes", [])
+    lines = [
+        "---",
+        f"title: {json.dumps(title)}",
+        f"source: {json.dumps(url)}",
+        f"tags: {json.dumps(tags)}",
+        "---",
+        "",
+        f"# {title}",
+        "",
+    ]
+    for hl in highlights:
+        lines.append(f"> {hl['quoted_text']}")
+        if hl.get("note"):
+            lines.append(f"\nNote: {hl['note']}")
+        lines.append("")
+    for n in notes:
+        lines.append(f"- {n['body']}")
+    return {"format": "markdown", "content": "\n".join(lines).strip() + "\n"}
+
+
+def format_obsidian_export(bundle: dict[str, Any]) -> dict[str, Any]:
+    title = bundle["title"]
+    url = bundle["url"]
+    authors = bundle.get("authors", [])
+    tags = bundle.get("tags", [])
+    highlights = bundle.get("highlights", [])
+    notes = bundle.get("notes", [])
+
+    author_links = ", ".join(f"[[{a}]]" for a in authors) or "Unknown"
+    tag_line = " ".join(f"#{re.sub(r'[^a-zA-Z0-9_-]', '', t)}" for t in tags if t)
+    lines = [
+        "---",
+        f"title: {json.dumps(title)}",
+        f"url: {json.dumps(url)}",
+        f"authors: {json.dumps(authors)}",
+        f"tags: {json.dumps(tags)}",
+        "---",
+        "",
+        f"# {title}",
+        f"Authors: {author_links}",
+    ]
+    if tag_line:
+        lines.append(tag_line)
+    lines.append("")
+    for hl in highlights:
+        lines.append("> [!quote]")
+        lines.append(f"> {hl['quoted_text']}")
+        if hl.get("note"):
+            lines.append(f"> — *{hl['note']}*")
+        lines.append("")
+    for n in notes:
+        lines.append(f"- {n['body']}")
+    return {"format": "obsidian", "content": "\n".join(lines).strip() + "\n"}
+
+
+def format_notion_export(bundle: dict[str, Any], database_id: str = "") -> dict[str, Any]:
+    children: list[dict[str, Any]] = [
+        {
+            "object": "block",
+            "type": "heading_2",
+            "heading_2": {
+                "rich_text": [{"type": "text", "text": {"content": "Highlights & Notes"}}]
+            },
+        }
+    ]
+    for hl in bundle.get("highlights", []):
+        children.append(
+            {
+                "object": "block",
+                "type": "quote",
+                "quote": {
+                    "rich_text": [{"type": "text", "text": {"content": hl["quoted_text"]}}]
+                },
+            }
+        )
+    for n in bundle.get("notes", []):
+        children.append(
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [{"type": "text", "text": {"content": n["body"]}}]
+                },
+            }
+        )
+    return {
+        "format": "notion",
+        "parent": {"database_id": database_id},
+        "properties": {
+            "Title": {"title": [{"text": {"content": bundle["title"]}}]},
+            "URL": {"url": bundle["url"]},
+            "Tags": {"multi_select": [{"name": t} for t in bundle.get("tags", [])]},
+        },
+        "children": children,
+    }
+
+
+def format_readwise_export(bundle: dict[str, Any]) -> dict[str, Any]:
+    authors = ", ".join(bundle.get("authors", [])) or None
+    payload_highlights = []
+    for idx, hl in enumerate(bundle.get("highlights", []), start=1):
+        payload_highlights.append(
+            {
+                "text": hl["quoted_text"],
+                "title": bundle["title"],
+                "author": authors,
+                "source_url": bundle["url"],
+                "source_type": "readerpod",
+                "note": hl.get("note") or None,
+                "location": idx,
+                "location_type": "order",
+                "locator_id": hl.get("locator_id"),
+            }
+        )
+    return {"format": "readwise", "highlights": payload_highlights}
+
+
+def format_quote_card_export(
+    bundle: dict[str, Any], theme: str = "paper", aspect_ratio: str = "4:5"
+) -> dict[str, Any]:
+    highlights = bundle.get("highlights", [])
+    primary_quote = highlights[0]["quoted_text"] if highlights else bundle["title"]
+    locator_id = highlights[0].get("locator_id") if highlights else None
+    authors = bundle.get("authors", [])
+    return {
+        "format": "quote_card",
+        "quote": primary_quote,
+        "title": bundle["title"],
+        "author": authors[0] if authors else bundle.get("source_domain", ""),
+        "source_domain": bundle.get("source_domain", ""),
+        "citation_url": bundle["url"],
+        "locator_id": locator_id,
+        "theme": theme,
+        "aspect_ratio": aspect_ratio,
+    }
+
+
+def format_kindle_export(bundle: dict[str, Any], kindle_email: str = "") -> dict[str, Any]:
+    safe_slug = re.sub(r"[^a-z0-9]+", "-", bundle["title"].lower()).strip("-")[:50] or "article"
+    body_paragraphs = "".join(
+        f"<p>{hl['quoted_text']}</p>" for hl in bundle.get("highlights", [])
+    ) or f"<p>{bundle['title']}</p>"
+    html_doc = (
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        f"<title>{bundle['title']}</title></head>"
+        f"<body><h1>{bundle['title']}</h1>{body_paragraphs}</body></html>"
+    )
+    return {
+        "format": "kindle",
+        "to_email": kindle_email,
+        "subject": f"ReaderPod: {bundle['title']}",
+        "filename": f"{safe_slug}.html",
+        "content_type": "text/html",
+        "html_document": html_doc,
+    }
+
+
+EXPORT_FORMATTERS: dict[str, Callable[..., dict[str, Any]]] = {
+    "markdown": format_markdown_export,
+    "obsidian": format_obsidian_export,
+    "notion": format_notion_export,
+    "readwise": format_readwise_export,
+    "quote_card": format_quote_card_export,
+    "kindle": format_kindle_export,
+}
+
+
+def format_export_payload(provider: str, bundle: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    formatter = EXPORT_FORMATTERS.get(provider)
+    if formatter is None:
+        raise ValueError(f"Unsupported export formatter: {provider}")
+    return formatter(bundle, **kwargs)
+
+
+def configure_export_integration(
+    *,
+    user: UserProfile,
+    provider: str,
+    oauth_code: str | None = None,
+    api_token: str | None = None,
+    auto_sync_enabled: bool | None = None,
+    config: dict[str, Any] | None = None,
+) -> ExportIntegration:
+    cred_source = oauth_code or api_token
+    defaults: dict[str, Any] = {
+        "status": ExportIntegration.Status.ACTIVE,
+        "last_error_code": None,
+    }
+    if auto_sync_enabled is not None:
+        defaults["auto_sync_enabled"] = auto_sync_enabled
+    if config is not None:
+        defaults["config_json"] = config
+    if cred_source:
+        defaults["encrypted_credentials"] = hashlib.sha256(cred_source.encode("utf-8")).digest()
+
+    integration, _ = ExportIntegration.objects.update_or_create(
+        user=user,
+        provider=provider,
+        defaults=defaults,
+    )
+    return integration
+
+
+def disconnect_export_integration(*, user: UserProfile, provider: str) -> None:
+    integration = ExportIntegration.objects.filter(user=user, provider=provider).first()
+    if integration is not None:
+        integration.encrypted_credentials = None
+        integration.auto_sync_enabled = False
+        integration.status = ExportIntegration.Status.REVOKED
+        integration.save(update_fields=["encrypted_credentials", "auto_sync_enabled", "status"])
+
+
+def trigger_export_sync(
+    *, user: UserProfile, provider: str, library_item_ids: list[UUID] | None = None
+) -> dict[str, Any]:
+    integration = ExportIntegration.objects.filter(
+        user=user, provider=provider, status=ExportIntegration.Status.ACTIVE
+    ).first()
+    if integration is None:
+        raise ValueError(f"Export integration '{provider}' is not active.")
+
+    qs = LibraryItem.objects.select_related("article").filter(user=user)
+    if library_item_ids:
+        qs = qs.filter(id__in=library_item_ids)
+
+    job_id = uuid4()
+    for item in qs:
+        bundle = {
+            "title": item.article.title,
+            "url": item.article.canonical_url,
+            "source_domain": item.article.source_domain,
+            "authors": list(item.article.authors or []),
+            "tags": list(item.tags or []),
+            "highlights": [],
+            "notes": [{"body": item.note}] if item.note else [],
+        }
+        kwargs: dict[str, Any] = {}
+        if provider == "notion":
+            kwargs["database_id"] = str((integration.config_json or {}).get("database_id", ""))
+        elif provider == "kindle":
+            kwargs["kindle_email"] = str((integration.config_json or {}).get("email", ""))
+        formatted = format_export_payload(provider, bundle, **kwargs)
+        content_hash = hashlib.sha256(
+            json.dumps(formatted, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        ExportDeliveryLog.objects.update_or_create(
+            integration=integration,
+            entity_type="library_item",
+            entity_id=item.id,
+            defaults={
+                "content_hash": content_hash,
+                "external_id": f"{provider}:{item.id}",
+                "status": "synced",
+            },
+        )
+
+    integration.last_synced_at = timezone.now()
+    integration.save(update_fields=["last_synced_at", "updated_at"])
+    return {"job_id": job_id, "status": "queued"}
+
+
+# ---------------------------------------------------------------------------
+# 5. Pro-Gated AI Dual-Host Podcast
+# ---------------------------------------------------------------------------
+
+
+class ProEntitlementRequiredError(PermissionError):
+    """Raised when a non-Pro user attempts to generate an AI Dual-Host Podcast."""
+
+
+class AiPodcastQuotaExceededError(RuntimeError):
+    """Raised when a Pro user exceeds the monthly AI Dual-Host Podcast quota."""
+
+
+def create_ai_podcast_episode(
+    *,
+    user: UserProfile,
+    article_id: UUID,
+    target_language: str,
+    idempotency_key: str,
+) -> AiPodcastEpisode:
+    if not user.pro_entitlement_active:
+        raise ProEntitlementRequiredError("Pro entitlement is required for AI Dual-Host Podcasts.")
+
+    existing = AiPodcastEpisode.objects.filter(user=user, idempotency_key=idempotency_key).first()
+    if existing is not None:
+        return existing
+
+    month_start = timezone.now().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    monthly_count = AiPodcastEpisode.objects.filter(
+        user=user, created_at__gte=month_start
+    ).count()
+    if monthly_count >= AI_PODCAST_MONTHLY_LIMIT:
+        raise AiPodcastQuotaExceededError("Monthly AI Dual-Host Podcast quota exceeded.")
+
+    article = CanonicalArticle.objects.filter(id=article_id).first()
+    if article is None:
+        raise ValueError("Article not found.")
+
+    ep_id = uuid4()
+    return AiPodcastEpisode.objects.create(
+        id=ep_id,
+        user=user,
+        article=article,
+        target_language=target_language,
+        status=AiPodcastEpisode.Status.QUEUED,
+        disclosure_label=AI_PODCAST_DISCLOSURE_LABEL,
+        r2_audio_key=f"private/{user.id}/ai-podcasts/{ep_id}.m4a",
+        r2_script_key=f"private/{user.id}/ai-podcasts/{ep_id}-script.json",
+        idempotency_key=idempotency_key,
+    )
+
+
+def serialize_ai_podcast(ep: AiPodcastEpisode) -> dict[str, Any]:
+    signed_audio = (
+        document_binary_store.build_signed_url(ep.r2_audio_key)
+        if ep.status == AiPodcastEpisode.Status.READY and ep.r2_audio_key
+        else None
+    )
+    signed_script = (
+        document_binary_store.build_signed_url(ep.r2_script_key)
+        if ep.status == AiPodcastEpisode.Status.READY and ep.r2_script_key
+        else None
+    )
+    return {
+        "id": ep.id,
+        "article_id": ep.article_id,
+        "target_language": ep.target_language,
+        "status": ep.status,
+        "disclosure_label": ep.disclosure_label,
+        "signed_audio_url": signed_audio,
+        "signed_script_url": signed_script,
+        "duration_seconds": ep.duration_seconds,
+        "created_at": ep.created_at,
+    }

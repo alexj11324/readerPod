@@ -1,0 +1,704 @@
+import os
+import secrets
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from django.conf import settings
+from django.utils import timezone
+from ninja import Header, Router, Schema, Status
+from ninja.security import HttpBearer
+from pydantic import Field
+
+from apps.accounts.models import UserProfile
+from apps.extended.models import (
+    AiPodcastEpisode,
+    BrowserExtensionToken,
+    ExportIntegration,
+    ExtendedDocument,
+    NewsletterAlias,
+)
+from apps.extended.service import (
+    AiPodcastQuotaExceededError,
+    DocumentSizeLimitError,
+    ProEntitlementRequiredError,
+    authenticate_browser_extension_token,
+    complete_document_upload,
+    configure_export_integration,
+    connect_gmail_oauth,
+    create_ai_podcast_episode,
+    create_document_upload,
+    disconnect_export_integration,
+    disconnect_gmail_oauth,
+    get_gmail_status,
+    get_or_provision_newsletter_alias,
+    import_from_browser_extension,
+    ingest_inbound_newsletter,
+    issue_browser_extension_token,
+    rotate_newsletter_alias,
+    serialize_ai_podcast,
+    serialize_document_status,
+    trigger_export_sync,
+    update_blocked_newsletter_senders,
+)
+from apps.extraction.security import UnsafeURLError
+
+router = Router(tags=["extended"])
+
+ProviderLiteral = Literal["notion", "readwise", "obsidian", "kindle"]
+TriggerProviderLiteral = Literal["notion", "readwise", "kindle"]
+BrowserLiteral = Literal["safari", "chrome", "firefox"]
+
+
+class ExtensionImportAuth(HttpBearer):
+    """Authenticates import-only desktop browser extension opaque bearer tokens."""
+
+    def authenticate(self, request: Any, token: str) -> UserProfile | None:
+        return authenticate_browser_extension_token(token)
+
+
+extension_import_auth = ExtensionImportAuth()
+
+
+class ErrorResponseSchema(Schema):
+    error_code: str
+    message: str
+    request_id: str | None = None
+
+
+class NewsletterAliasSchema(Schema):
+    id: UUID
+    address: str
+    status: Literal["active", "rotated", "disabled"]
+    blocked_senders: list[str]
+    forward_confirmations: bool
+    created_at: datetime
+
+
+class UpdateBlockedSenderRequestSchema(Schema):
+    action: Literal["block", "unblock"]
+    sender: str = Field(max_length=255)
+
+
+class InboundNewsletterPayloadSchema(Schema):
+    recipient_local_part: str
+    sender_email: str
+    sender_name: str | None = None
+    message_id: str
+    subject: str
+    html_body: str | None = None
+    text_body: str | None = None
+    spf_pass: bool
+    dkim_pass: bool
+    received_at: datetime | None = None
+
+
+class InboundNewsletterResponseSchema(Schema):
+    status: Literal["queued", "rejected_blocked_sender", "ignored_duplicate"]
+    job_id: UUID | None = None
+
+
+class GmailConnectionSchema(Schema):
+    gmail_address: str | None = None
+    status: Literal["disconnected", "active", "revoked", "error"]
+    selected_senders: list[str]
+    selected_labels: list[str]
+    last_synced_at: datetime | None = None
+    last_error_code: str | None = None
+
+
+class ConnectGmailRequestSchema(Schema):
+    authorization_code: str
+    redirect_uri: str
+    selected_senders: list[str] = Field(default_factory=list)
+    selected_labels: list[str] = Field(default_factory=list)
+
+
+class BrowserExtensionTokenInfoSchema(Schema):
+    id: UUID
+    browser: BrowserLiteral
+    label: str
+    scopes: list[str]
+    last_used_at: datetime | None = None
+    created_at: datetime
+
+
+class BrowserExtensionTokenListSchema(Schema):
+    tokens: list[BrowserExtensionTokenInfoSchema]
+
+
+class IssueExtensionTokenRequestSchema(Schema):
+    browser: BrowserLiteral
+    label: str = Field(max_length=128)
+
+
+class IssueExtensionTokenResponseSchema(Schema):
+    token_info: BrowserExtensionTokenInfoSchema
+    access_token: str
+
+
+class BrowserExtensionImportRequestSchema(Schema):
+    url: str
+    capture_mode: Literal["url_only", "authorized_dom"]
+    page_title: str | None = None
+    dom_html: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    note: str = Field(default="", max_length=4000)
+
+
+class DocumentImportResponseSchema(Schema):
+    library_item_id: UUID
+    article_id: UUID
+    import_status: Literal["queued", "processing", "ready", "fallback", "failed"]
+    visibility_zone: Literal["public", "private"]
+
+
+class CreateDocumentUploadRequestSchema(Schema):
+    asset_kind: Literal["pdf", "epub"]
+    filename: str = Field(max_length=255)
+    file_size_bytes: int = Field(ge=1)
+    sha256: str = Field(min_length=64, max_length=64)
+    tags: list[str] = Field(default_factory=list)
+
+
+class DocumentUploadSessionSchema(Schema):
+    document_id: UUID
+    upload_url: str
+    expires_at: datetime
+
+
+class DocumentAssetStatusSchema(Schema):
+    document_id: UUID
+    article_id: UUID | None = None
+    asset_kind: Literal["pdf", "epub"]
+    status: Literal["uploading", "processing", "ready", "fallback_original_only", "failed"]
+    drm_status: Literal["pending", "drm_free", "drm_rejected"]
+    has_text_layer: bool
+    page_or_spine_count: int
+    toc: list[dict[str, Any]]
+    signed_binary_url: str | None = None
+    signed_locator_map_url: str | None = None
+    error_code: str | None = None
+
+
+class ExportIntegrationSchema(Schema):
+    provider: ProviderLiteral
+    status: Literal["disconnected", "active", "paused", "revoked", "error"]
+    auto_sync_enabled: bool
+    config: dict[str, Any] = Field(default_factory=dict)
+    last_synced_at: datetime | None = None
+    last_error_code: str | None = None
+
+
+class ExportIntegrationListSchema(Schema):
+    integrations: list[ExportIntegrationSchema]
+
+
+class ConfigureExportIntegrationRequestSchema(Schema):
+    oauth_code: str | None = None
+    api_token: str | None = None
+    auto_sync_enabled: bool | None = None
+    config: dict[str, Any] | None = None
+
+
+class TriggerExportRequestSchema(Schema):
+    library_item_ids: list[UUID] | None = None
+
+
+class TriggerExportResponseSchema(Schema):
+    job_id: UUID
+    status: Literal["queued"]
+
+
+class GenerateAiPodcastRequestSchema(Schema):
+    article_id: UUID
+    target_language: str = Field(min_length=2, max_length=16)
+
+
+class AiPodcastEpisodeSchema(Schema):
+    id: UUID
+    article_id: UUID
+    target_language: str
+    status: Literal["queued", "scripting", "synthesizing", "ready", "failed"]
+    disclosure_label: str
+    signed_audio_url: str | None = None
+    signed_script_url: str | None = None
+    duration_seconds: int | None = None
+    created_at: datetime
+
+
+def _get_current_user(request: Any) -> UserProfile:
+    user = getattr(request, "auth", None)
+    if not isinstance(user, UserProfile):
+        raise PermissionError("Authenticated UserProfile required")
+    return user
+
+
+def _verify_email_worker_auth(request: Any) -> bool:
+    expected = getattr(
+        settings,
+        "EMAIL_WORKER_SECRET",
+        os.environ.get("EMAIL_WORKER_SECRET", "dev-email-worker-secret"),
+    )
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return False
+    provided = auth_header[len("Bearer ") :].strip()
+    return bool(expected) and secrets.compare_digest(provided, expected)
+
+
+def _serialize_alias(alias: NewsletterAlias) -> NewsletterAliasSchema:
+    return NewsletterAliasSchema(
+        id=alias.id,
+        address=alias.address,
+        status=alias.status,  # type: ignore[arg-type]
+        blocked_senders=list(alias.blocked_senders or []),
+        forward_confirmations=alias.forward_confirmations,
+        created_at=alias.created_at,
+    )
+
+
+def _serialize_token(token: BrowserExtensionToken) -> BrowserExtensionTokenInfoSchema:
+    return BrowserExtensionTokenInfoSchema(
+        id=token.id,
+        browser=token.browser,  # type: ignore[arg-type]
+        label=token.label,
+        scopes=list(token.scopes or []),
+        last_used_at=token.last_used_at,
+        created_at=token.created_at,
+    )
+
+
+def _serialize_integration(integration: ExportIntegration) -> ExportIntegrationSchema:
+    return ExportIntegrationSchema(
+        provider=integration.provider,  # type: ignore[arg-type]
+        status=integration.status,  # type: ignore[arg-type]
+        auto_sync_enabled=integration.auto_sync_enabled,
+        config=dict(integration.config_json or {}),
+        last_synced_at=integration.last_synced_at,
+        last_error_code=integration.last_error_code,
+    )
+
+
+# --- Newsletters ---
+
+
+@router.get(
+    "/newsletters/alias",
+    response={200: NewsletterAliasSchema},
+    operation_id="getNewsletterAlias",
+)
+def get_newsletter_alias(request: Any):
+    user = _get_current_user(request)
+    alias = get_or_provision_newsletter_alias(user)
+    return Status(200, _serialize_alias(alias))
+
+
+@router.post(
+    "/newsletters/alias",
+    response={201: NewsletterAliasSchema},
+    operation_id="rotateNewsletterAlias",
+)
+def rotate_newsletter_alias_endpoint(request: Any):
+    user = _get_current_user(request)
+    alias = rotate_newsletter_alias(user)
+    return Status(201, _serialize_alias(alias))
+
+
+@router.post(
+    "/newsletters/alias/blocked-senders",
+    response={200: NewsletterAliasSchema},
+    operation_id="updateBlockedNewsletterSenders",
+)
+def update_blocked_newsletter_senders_endpoint(
+    request: Any, payload: UpdateBlockedSenderRequestSchema
+):
+    user = _get_current_user(request)
+    alias = update_blocked_newsletter_senders(
+        user=user, action=payload.action, sender=payload.sender
+    )
+    return Status(200, _serialize_alias(alias))
+
+
+@router.post(
+    "/internal/newsletters/inbound",
+    auth=None,
+    response={202: InboundNewsletterResponseSchema, 401: ErrorResponseSchema},
+    operation_id="ingestInboundNewsletterEmail",
+)
+def ingest_inbound_newsletter_email(request: Any, payload: InboundNewsletterPayloadSchema):
+    if not _verify_email_worker_auth(request):
+        return Status(
+            401,
+            ErrorResponseSchema(
+                error_code="invalid_worker_secret",
+                message="Invalid Cloudflare Email Routing Worker secret.",
+            ),
+        )
+    res = ingest_inbound_newsletter(payload.model_dump())
+    return Status(202, InboundNewsletterResponseSchema(**res))
+
+
+# --- Gmail OAuth ---
+
+
+@router.get(
+    "/newsletters/gmail",
+    response={200: GmailConnectionSchema},
+    operation_id="getGmailConnectionStatus",
+)
+def get_gmail_connection_status(request: Any):
+    user = _get_current_user(request)
+    return Status(200, GmailConnectionSchema(**get_gmail_status(user)))
+
+
+@router.post(
+    "/newsletters/gmail",
+    response={200: GmailConnectionSchema},
+    operation_id="connectGmailOAuth",
+)
+def connect_gmail_oauth_endpoint(request: Any, payload: ConnectGmailRequestSchema):
+    user = _get_current_user(request)
+    res = connect_gmail_oauth(
+        user=user,
+        authorization_code=payload.authorization_code,
+        selected_senders=payload.selected_senders,
+        selected_labels=payload.selected_labels,
+    )
+    return Status(200, GmailConnectionSchema(**res))
+
+
+@router.delete(
+    "/newsletters/gmail",
+    response={204: None},
+    operation_id="disconnectGmailOAuth",
+)
+def disconnect_gmail_oauth_endpoint(request: Any):
+    user = _get_current_user(request)
+    disconnect_gmail_oauth(user)
+    return Status(204, None)
+
+
+# --- Browser Extension Tokens & Imports ---
+
+
+@router.get(
+    "/extensions/tokens",
+    response={200: BrowserExtensionTokenListSchema},
+    operation_id="listBrowserExtensionTokens",
+)
+def list_browser_extension_tokens(request: Any):
+    user = _get_current_user(request)
+    tokens = BrowserExtensionToken.objects.filter(user=user, revoked_at__isnull=True).order_by(
+        "-created_at"
+    )
+    return Status(
+        200,
+        BrowserExtensionTokenListSchema(tokens=[_serialize_token(t) for t in tokens]),
+    )
+
+
+@router.post(
+    "/extensions/tokens",
+    response={201: IssueExtensionTokenResponseSchema},
+    operation_id="issueBrowserExtensionToken",
+)
+def issue_browser_extension_token_endpoint(
+    request: Any, payload: IssueExtensionTokenRequestSchema
+):
+    user = _get_current_user(request)
+    token_obj, plaintext = issue_browser_extension_token(
+        user=user, browser=payload.browser, label=payload.label
+    )
+    return Status(
+        201,
+        IssueExtensionTokenResponseSchema(
+            token_info=_serialize_token(token_obj),
+            access_token=plaintext,
+        ),
+    )
+
+
+@router.delete(
+    "/extensions/tokens/{token_id}",
+    response={204: None},
+    operation_id="revokeBrowserExtensionToken",
+)
+def revoke_browser_extension_token(request: Any, token_id: UUID):
+    user = _get_current_user(request)
+    BrowserExtensionToken.objects.filter(
+        id=token_id, user=user, revoked_at__isnull=True
+    ).update(revoked_at=timezone.now())
+    return Status(204, None)
+
+
+@router.post(
+    "/extensions/imports",
+    auth=extension_import_auth,
+    response={
+        200: DocumentImportResponseSchema,
+        201: DocumentImportResponseSchema,
+        400: ErrorResponseSchema,
+    },
+    operation_id="importFromBrowserExtension",
+)
+def import_from_browser_extension_endpoint(
+    request: Any,
+    payload: BrowserExtensionImportRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return Status(
+            400,
+            ErrorResponseSchema(
+                error_code="invalid_idempotency_key",
+                message="Idempotency-Key header is required (8-128 chars).",
+            ),
+        )
+    try:
+        item, deduplicated = import_from_browser_extension(
+            user=user,
+            url=payload.url,
+            capture_mode=payload.capture_mode,
+            page_title=payload.page_title,
+            dom_html=payload.dom_html,
+            tags=payload.tags,
+            note=payload.note,
+            idempotency_key=idempotency_key.strip(),
+        )
+    except UnsafeURLError as exc:
+        return Status(400, ErrorResponseSchema(error_code="invalid_url", message=str(exc)))
+
+    return Status(
+        200 if deduplicated else 201,
+        DocumentImportResponseSchema(
+            library_item_id=item.id,
+            article_id=item.article_id,
+            import_status=item.import_status,  # type: ignore[arg-type]
+            visibility_zone=item.article.visibility_zone,  # type: ignore[arg-type]
+        ),
+    )
+
+
+# --- DRM-Free PDF & EPUB Documents ---
+
+
+@router.post(
+    "/documents/uploads",
+    response={
+        201: DocumentUploadSessionSchema,
+        400: ErrorResponseSchema,
+        413: ErrorResponseSchema,
+    },
+    operation_id="createDocumentUpload",
+)
+def create_document_upload_endpoint(
+    request: Any,
+    payload: CreateDocumentUploadRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return Status(
+            400,
+            ErrorResponseSchema(
+                error_code="invalid_idempotency_key",
+                message="Idempotency-Key header is required (8-128 chars).",
+            ),
+        )
+    try:
+        session = create_document_upload(
+            user=user,
+            asset_kind=payload.asset_kind,
+            filename=payload.filename,
+            file_size_bytes=payload.file_size_bytes,
+            sha256=payload.sha256,
+            idempotency_key=idempotency_key.strip(),
+            tags=payload.tags,
+        )
+    except DocumentSizeLimitError as exc:
+        return Status(
+            413,
+            ErrorResponseSchema(error_code="file_too_large", message=str(exc)),
+        )
+    return Status(201, DocumentUploadSessionSchema(**session))
+
+
+@router.post(
+    "/documents/{document_id}/complete",
+    response={202: DocumentAssetStatusSchema, 404: ErrorResponseSchema},
+    operation_id="completeDocumentUpload",
+)
+def complete_document_upload_endpoint(request: Any, document_id: UUID):
+    user = _get_current_user(request)
+    doc = complete_document_upload(user=user, document_id=document_id)
+    if doc is None:
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="Document not found."),
+        )
+    return Status(202, DocumentAssetStatusSchema(**serialize_document_status(doc)))
+
+
+@router.get(
+    "/documents/{document_id}",
+    response={200: DocumentAssetStatusSchema, 404: ErrorResponseSchema},
+    operation_id="getDocumentAsset",
+)
+def get_document_asset(request: Any, document_id: UUID):
+    user = _get_current_user(request)
+    doc = ExtendedDocument.objects.filter(id=document_id, user=user).first()
+    if doc is None:
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="Document not found."),
+        )
+    return Status(200, DocumentAssetStatusSchema(**serialize_document_status(doc)))
+
+
+# --- Export Integrations ---
+
+
+@router.get(
+    "/exports/integrations",
+    response={200: ExportIntegrationListSchema},
+    operation_id="listExportIntegrations",
+)
+def list_export_integrations(request: Any):
+    user = _get_current_user(request)
+    integrations = ExportIntegration.objects.filter(user=user).order_by("provider")
+    return Status(
+        200,
+        ExportIntegrationListSchema(
+            integrations=[_serialize_integration(i) for i in integrations]
+        ),
+    )
+
+
+@router.put(
+    "/exports/integrations/{provider}",
+    response={200: ExportIntegrationSchema},
+    operation_id="configureExportIntegration",
+)
+def configure_export_integration_endpoint(
+    request: Any,
+    provider: ProviderLiteral,
+    payload: ConfigureExportIntegrationRequestSchema,
+):
+    user = _get_current_user(request)
+    integration = configure_export_integration(
+        user=user,
+        provider=provider,
+        oauth_code=payload.oauth_code,
+        api_token=payload.api_token,
+        auto_sync_enabled=payload.auto_sync_enabled,
+        config=payload.config,
+    )
+    return Status(200, _serialize_integration(integration))
+
+
+@router.delete(
+    "/exports/integrations/{provider}",
+    response={204: None},
+    operation_id="disconnectExportIntegration",
+)
+def disconnect_export_integration_endpoint(request: Any, provider: ProviderLiteral):
+    user = _get_current_user(request)
+    disconnect_export_integration(user=user, provider=provider)
+    return Status(204, None)
+
+
+@router.post(
+    "/exports/integrations/{provider}/trigger",
+    response={202: TriggerExportResponseSchema, 400: ErrorResponseSchema},
+    operation_id="triggerExportSync",
+)
+def trigger_export_sync_endpoint(
+    request: Any,
+    provider: TriggerProviderLiteral,
+    payload: TriggerExportRequestSchema | None = None,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return Status(
+            400,
+            ErrorResponseSchema(
+                error_code="invalid_idempotency_key",
+                message="Idempotency-Key header is required (8-128 chars).",
+            ),
+        )
+    try:
+        res = trigger_export_sync(
+            user=user,
+            provider=provider,
+            library_item_ids=payload.library_item_ids if payload else None,
+        )
+    except ValueError as exc:
+        return Status(
+            400,
+            ErrorResponseSchema(error_code="integration_not_active", message=str(exc)),
+        )
+    return Status(202, TriggerExportResponseSchema(**res))
+
+
+# --- Pro-Gated AI Dual-Host Podcasts ---
+
+
+@router.post(
+    "/audio/ai-podcasts",
+    response={
+        202: AiPodcastEpisodeSchema,
+        400: ErrorResponseSchema,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        429: ErrorResponseSchema,
+    },
+    operation_id="generateAiDualHostPodcast",
+)
+def generate_ai_dual_host_podcast(
+    request: Any,
+    payload: GenerateAiPodcastRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return Status(
+            400,
+            ErrorResponseSchema(
+                error_code="invalid_idempotency_key",
+                message="Idempotency-Key header is required (8-128 chars).",
+            ),
+        )
+    try:
+        ep = create_ai_podcast_episode(
+            user=user,
+            article_id=payload.article_id,
+            target_language=payload.target_language,
+            idempotency_key=idempotency_key.strip(),
+        )
+    except ProEntitlementRequiredError as exc:
+        return Status(403, ErrorResponseSchema(error_code="pro_required", message=str(exc)))
+    except AiPodcastQuotaExceededError as exc:
+        return Status(429, ErrorResponseSchema(error_code="quota_exceeded", message=str(exc)))
+    except ValueError as exc:
+        return Status(404, ErrorResponseSchema(error_code="not_found", message=str(exc)))
+
+    return Status(202, AiPodcastEpisodeSchema(**serialize_ai_podcast(ep)))
+
+
+@router.get(
+    "/audio/ai-podcasts/{episode_id}",
+    response={200: AiPodcastEpisodeSchema, 404: ErrorResponseSchema},
+    operation_id="getAiDualHostPodcast",
+)
+def get_ai_dual_host_podcast(request: Any, episode_id: UUID):
+    user = _get_current_user(request)
+    ep = AiPodcastEpisode.objects.filter(id=episode_id, user=user).first()
+    if ep is None:
+        return Status(
+            404,
+            ErrorResponseSchema(error_code="not_found", message="AI podcast episode not found."),
+        )
+    return Status(200, AiPodcastEpisodeSchema(**serialize_ai_podcast(ep)))

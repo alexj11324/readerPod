@@ -1,0 +1,1123 @@
+import base64
+import hashlib
+import hmac
+import json
+import re
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Protocol
+from uuid import UUID
+
+import boto3
+from botocore.exceptions import ClientError
+from django.conf import settings
+from django.db import transaction
+from django.db.models import Sum
+from django.utils import timezone
+
+from apps.accounts.models import UserProfile
+from apps.audio.models import (
+    AnnotationNote,
+    AudioPlaybackQueueItem,
+    AudioQuotaLedger,
+    AudioSegment,
+    AudioTrack,
+    Highlight,
+)
+from apps.extraction.models import TranscriptDocument
+from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+
+LOCATOR_ID_RE = re.compile(r"^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$")
+
+FREE_TTS_CHAR_LIMIT = 50_000
+PRO_TTS_CHAR_LIMIT = 500_000
+DEFAULT_MAX_CHARS_PER_SEGMENT = 1200
+SIGNED_URL_TTL_SECONDS = 900
+
+AUDIO_FORMAT_EXTENSIONS = {
+    "aac": "m4a",
+    "mp3": "mp3",
+    "opus": "opus",
+}
+
+
+class AudioValidationError(ValueError):
+    """Raised when locator_id, offsets, or request parameters are invalid."""
+
+
+class AudioNotFoundError(LookupError):
+    """Raised when a resource does not exist or is outside the user's tenant boundary."""
+
+
+class AudioQuotaExceededError(Exception):
+    """Raised when a user's billing-period TTS character quota would be exceeded."""
+
+    def __init__(self, snapshot: dict[str, Any], message: str = "TTS quota exceeded.") -> None:
+        super().__init__(message)
+        self.snapshot = snapshot
+        self.message = message
+
+
+class TTSSynthesisError(RuntimeError):
+    """Raised by a TTSProvider when synthesis fails for a segment."""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class TTSVoiceInfo:
+    voice_id: str
+    display_name: str
+    language: str
+    provider_name: str
+    supports_word_timestamps: bool = True
+    preview_url: str | None = None
+
+
+@dataclass(frozen=True)
+class TTSSynthesisBlock:
+    locator_id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class TTSSynthesisResult:
+    audio_bytes: bytes
+    audio_format: str
+    duration_ms: int
+    char_count: int
+    timestamp_cues: list[dict[str, Any]]
+    estimated_cost_usd: Decimal
+    provider_name: str
+    provider_version: str
+    latency_ms: int
+
+
+class TTSProvider(Protocol):
+    """Narrow pluggable TTS provider interface (FR-007, Constitution-compliant)."""
+
+    provider_name: str
+    provider_version: str
+    supports_word_timestamps: bool
+
+    def list_voices(self, language: str | None = None) -> list[TTSVoiceInfo]: ...
+
+    def synthesize_segment(
+        self,
+        *,
+        blocks: list[TTSSynthesisBlock],
+        language: str,
+        voice_id: str,
+        audio_format: str = "aac",
+    ) -> TTSSynthesisResult: ...
+
+
+class DeterministicMockTTSProvider:
+    """Offline/local deterministic TTS provider with exact locator_id <-> ms alignment."""
+
+    provider_name = "deterministic_tts"
+    provider_version = "v1"
+    supports_word_timestamps = True
+    cost_per_1k_chars = Decimal("0.015000")
+
+    _VOICES: tuple[TTSVoiceInfo, ...] = (
+        TTSVoiceInfo(
+            voice_id="voice_en_01",
+            display_name="Aria (English)",
+            language="en",
+            provider_name="deterministic_tts",
+            supports_word_timestamps=True,
+        ),
+        TTSVoiceInfo(
+            voice_id="voice_en_02",
+            display_name="Orion (English)",
+            language="en",
+            provider_name="deterministic_tts",
+            supports_word_timestamps=True,
+        ),
+        TTSVoiceInfo(
+            voice_id="voice_zh_01",
+            display_name="Xiaoxiao (Simplified Chinese)",
+            language="zh-Hans",
+            provider_name="deterministic_tts",
+            supports_word_timestamps=True,
+        ),
+        TTSVoiceInfo(
+            voice_id="voice_zh_02",
+            display_name="Yunxi (Simplified Chinese)",
+            language="zh-Hans",
+            provider_name="deterministic_tts",
+            supports_word_timestamps=True,
+        ),
+        TTSVoiceInfo(
+            voice_id="voice_ja_01",
+            display_name="Nanami (Japanese)",
+            language="ja",
+            provider_name="deterministic_tts",
+            supports_word_timestamps=True,
+        ),
+    )
+
+    def list_voices(self, language: str | None = None) -> list[TTSVoiceInfo]:
+        if not language:
+            return list(self._VOICES)
+        lang_norm = language.strip().lower()
+        return [v for v in self._VOICES if v.language.lower() == lang_norm]
+
+    def synthesize_segment(
+        self,
+        *,
+        blocks: list[TTSSynthesisBlock],
+        language: str,
+        voice_id: str,
+        audio_format: str = "aac",
+    ) -> TTSSynthesisResult:
+        started = time.monotonic()
+        cues: list[dict[str, Any]] = []
+        cursor_ms = 0
+        total_chars = 0
+
+        for block in blocks:
+            clean_text = block.text.strip()
+            char_len = max(len(clean_text), 1)
+            total_chars += len(clean_text)
+            # ~65ms per character (approx 15 chars/sec spoken audio), minimum 400ms per block
+            block_duration_ms = max(400, char_len * 65)
+            cues.append(
+                {
+                    "locator_id": block.locator_id,
+                    "start_ms": cursor_ms,
+                    "end_ms": cursor_ms + block_duration_ms,
+                }
+            )
+            cursor_ms += block_duration_ms
+
+        digest = hashlib.sha256(
+            f"{language}:{voice_id}:{audio_format}:{','.join(b.locator_id for b in blocks)}".encode()
+        ).digest()
+        audio_bytes = b"RPOD_AUDIO_" + digest
+        cost = (Decimal(total_chars) / Decimal(1000)) * self.cost_per_1k_chars
+        latency_ms = max(1, int((time.monotonic() - started) * 1000))
+        return TTSSynthesisResult(
+            audio_bytes=audio_bytes,
+            audio_format=audio_format,
+            duration_ms=cursor_ms,
+            char_count=total_chars,
+            timestamp_cues=cues,
+            estimated_cost_usd=cost.quantize(Decimal("0.000001")),
+            provider_name=self.provider_name,
+            provider_version=self.provider_version,
+            latency_ms=latency_ms,
+        )
+
+
+_active_tts_provider: TTSProvider = DeterministicMockTTSProvider()
+
+
+def get_tts_provider() -> TTSProvider:
+    return _active_tts_provider
+
+
+def set_tts_provider(provider: TTSProvider) -> None:
+    global _active_tts_provider
+    _active_tts_provider = provider
+
+
+def build_r2_audio_key(
+    *,
+    track_id: UUID | str,
+    segment_index: int,
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+    audio_format: str = "aac",
+) -> str:
+    """Generate strict Zone A vs. Zone C Cloudflare R2 audio object keys."""
+    ext = AUDIO_FORMAT_EXTENSIONS.get(audio_format, "m4a")
+    if visibility_zone == AudioTrack.VisibilityZone.PUBLIC:
+        return f"public-audio/{track_id}/{segment_index}.{ext}"
+    if visibility_zone == AudioTrack.VisibilityZone.PRIVATE:
+        if not owner_user_id:
+            raise TenantIsolationError("Zone C private audio requires owner_user_id")
+        return f"private/{owner_user_id}/audio/{track_id}/{segment_index}.{ext}"
+    raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+class AudioBinaryStore:
+    """Cloudflare R2 binary audio store with in-memory fallback for local/offline tests."""
+
+    def __init__(self) -> None:
+        self._memory: dict[str, bytes] = {}
+
+    def _r2_enabled(self) -> bool:
+        return bool(
+            settings.CLOUDFLARE_R2_ENDPOINT
+            and settings.CLOUDFLARE_R2_ACCESS_KEY_ID
+            and settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY
+        )
+
+    def _client(self) -> Any:
+        return boto3.client(
+            "s3",
+            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
+            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
+            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
+            region_name="auto",
+        )
+
+    def put_bytes(self, key: str, data: bytes, content_type: str = "audio/mp4") -> None:
+        if self._r2_enabled():
+            self._client().put_object(
+                Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                Key=key,
+                Body=data,
+                ContentType=content_type,
+            )
+            return
+        self._memory[key] = data
+
+    def get_bytes(self, key: str) -> bytes | None:
+        if self._r2_enabled():
+            try:
+                resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+                return resp["Body"].read()
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code in {"NoSuchKey", "404"}:
+                    return None
+                raise
+        return self._memory.get(key)
+
+    def delete_object(self, key: str) -> None:
+        if self._r2_enabled():
+            self._client().delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+            return
+        self._memory.pop(key, None)
+
+    def generate_signed_url(
+        self,
+        key: str,
+        *,
+        user_id: UUID | str,
+        ttl_seconds: int = SIGNED_URL_TTL_SECONDS,
+    ) -> tuple[str, datetime]:
+        expires_at = timezone.now() + timedelta(seconds=ttl_seconds)
+        if self._r2_enabled():
+            url = self._client().generate_presigned_url(
+                "get_object",
+                Params={"Bucket": settings.CLOUDFLARE_R2_BUCKET, "Key": key},
+                ExpiresIn=ttl_seconds,
+            )
+            return url, expires_at
+        exp_ts = int(expires_at.timestamp())
+        sig = hmac.new(
+            settings.SECRET_KEY.encode("utf-8"),
+            f"{key}:{user_id}:{exp_ts}".encode(),
+            hashlib.sha256,
+        ).hexdigest()[:24]
+        return f"https://r2.readerpod.local/{key}?uid={user_id}&exp={exp_ts}&sig={sig}", expires_at
+
+    def clear_memory(self) -> None:
+        self._memory.clear()
+
+
+audio_store = AudioBinaryStore()
+
+
+def _current_billing_period(now: datetime | None = None) -> tuple[str, datetime]:
+    current = now or timezone.now()
+    period = current.strftime("%Y-%m")
+    if current.month == 12:
+        reset_at = datetime(current.year + 1, 1, 1, tzinfo=UTC)
+    else:
+        reset_at = datetime(current.year, current.month + 1, 1, tzinfo=UTC)
+    return period, reset_at
+
+
+def get_audio_quota_snapshot(user: UserProfile) -> dict[str, Any]:
+    period, reset_at = _current_billing_period()
+    tier = "pro" if user.pro_entitlement_active else "free"
+    chars_limit = PRO_TTS_CHAR_LIMIT if user.pro_entitlement_active else FREE_TTS_CHAR_LIMIT
+    chars_used = (
+        AudioQuotaLedger.objects.filter(
+            user=user, billing_period=period, cache_hit=False
+        ).aggregate(total=Sum("char_count"))["total"]
+        or 0
+    )
+    remaining = max(0, chars_limit - int(chars_used))
+    return {
+        "billing_period": period,
+        "tier": tier,
+        "chars_used": int(chars_used),
+        "chars_limit": chars_limit,
+        "remaining_chars": remaining,
+        "reset_at": reset_at,
+    }
+
+
+def check_audio_quota(user: UserProfile, required_chars: int) -> dict[str, Any]:
+    snapshot = get_audio_quota_snapshot(user)
+    if required_chars > 0 and snapshot["chars_used"] + required_chars > snapshot["chars_limit"]:
+        raise AudioQuotaExceededError(snapshot)
+    return snapshot
+
+
+def validate_locator_id(locator_id: str) -> str:
+    if not LOCATOR_ID_RE.match(locator_id):
+        raise AudioValidationError(f"Invalid locator_id format: {locator_id}")
+    return locator_id
+
+
+def load_article_blocks(
+    article: CanonicalArticle,
+    *,
+    user: UserProfile,
+    audio_mode: str = "original",
+    language: str | None = None,
+) -> tuple[list[TTSSynthesisBlock], int | None]:
+    """Load canonical blocks (or translated blocks if available) for an article."""
+    assert_can_read_article(
+        visibility_zone=article.visibility_zone,
+        owner_user_id=article.owner_user_id,
+        requesting_user_id=user.id,
+    )
+
+    translation_version: int | None = None
+    if audio_mode == AudioTrack.AudioMode.TRANSLATED and language:
+        # Check optional 003 translation cache key in content_store
+        translation_key = (
+            f"translations/{article.id}/v{article.content_version}/{language}.json"
+            if article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+            else f"private/{user.id}/translations/{article.id}/v{article.content_version}/{language}.json"
+        )
+        translated_payload = content_store.get_json(translation_key)
+        if translated_payload and translated_payload.get("segments"):
+            translation_version = int(translated_payload.get("translation_version", 1))
+            blocks = [
+                TTSSynthesisBlock(
+                    locator_id=seg["locator_id"],
+                    text=str(seg.get("translated_text") or seg.get("text") or ""),
+                )
+                for seg in translated_payload["segments"]
+                if seg.get("locator_id") and (seg.get("translated_text") or seg.get("text"))
+            ]
+            if blocks:
+                return blocks, translation_version
+        translation_version = 1
+
+    blocks: list[TTSSynthesisBlock] = []
+    if article.r2_content_key:
+        raw = content_store.get_json(article.r2_content_key)
+        if raw and raw.get("blocks"):
+            for blk in raw["blocks"]:
+                loc = blk.get("locator_id")
+                text = str(blk.get("plain_text") or "").strip()
+                if loc and text:
+                    blocks.append(TTSSynthesisBlock(locator_id=loc, text=text))
+
+    if not blocks:
+        transcript_doc = (
+            TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
+        )
+        if transcript_doc is not None:
+            assert_can_read_article(
+                visibility_zone=transcript_doc.visibility_zone,
+                owner_user_id=transcript_doc.owner_user_id,
+                requesting_user_id=user.id,
+            )
+            raw_transcript = content_store.get_json(transcript_doc.r2_transcript_key)
+            if raw_transcript and raw_transcript.get("segments"):
+                for seg in raw_transcript["segments"]:
+                    loc = seg.get("locator_id")
+                    text = str(seg.get("text") or "").strip()
+                    if loc and text:
+                        blocks.append(TTSSynthesisBlock(locator_id=loc, text=text))
+
+    return blocks, translation_version
+
+
+def get_valid_article_locators(article: CanonicalArticle, user: UserProfile) -> set[str]:
+    blocks, _ = load_article_blocks(article, user=user, audio_mode="original")
+    return {b.locator_id for b in blocks}
+
+
+def chunk_blocks_for_tts(
+    blocks: list[TTSSynthesisBlock],
+    *,
+    max_chars_per_segment: int = DEFAULT_MAX_CHARS_PER_SEGMENT,
+    start_locator_id: str | None = None,
+) -> list[list[TTSSynthesisBlock]]:
+    """Group ordered blocks into deterministic segments, optionally prioritizing start_locator_id."""
+    if not blocks:
+        return []
+
+    chunks: list[list[TTSSynthesisBlock]] = []
+    current: list[TTSSynthesisBlock] = []
+    current_chars = 0
+
+    for block in blocks:
+        block_len = len(block.text)
+        if current and current_chars + block_len > max_chars_per_segment:
+            chunks.append(current)
+            current = [block]
+            current_chars = block_len
+        else:
+            current.append(block)
+            current_chars += block_len
+
+    if current:
+        chunks.append(current)
+
+    if start_locator_id:
+        for idx, chunk in enumerate(chunks):
+            if any(b.locator_id == start_locator_id for b in chunk):
+                # Keep logical segment order intact, but return chunks so synthesis can start here
+                # Caller synthesizes starting at target_idx if desired.
+                return chunks[idx:] + chunks[:idx]
+
+    return chunks
+
+
+def _resolve_default_voice(provider: TTSProvider, language: str, voice_id: str | None) -> str:
+    if voice_id and voice_id.strip():
+        return voice_id.strip()
+    voices = provider.list_voices(language=language)
+    if voices:
+        return voices[0].voice_id
+    all_voices = provider.list_voices()
+    if all_voices:
+        return all_voices[0].voice_id
+    return f"voice_{language}_default"
+
+
+def _synthesize_single_segment(
+    *,
+    user: UserProfile,
+    track: AudioTrack,
+    segment: AudioSegment,
+    blocks: list[TTSSynthesisBlock],
+    provider: TTSProvider,
+) -> AudioSegment:
+    period, _ = _current_billing_period()
+    segment.status = AudioSegment.Status.SYNTHESIZING
+    segment.save(update_fields=["status", "updated_at"])
+
+    try:
+        result = provider.synthesize_segment(
+            blocks=blocks,
+            language=track.language,
+            voice_id=track.voice_id,
+            audio_format=segment.audio_format,
+        )
+    except TTSSynthesisError as exc:
+        segment.status = AudioSegment.Status.FAILED
+        segment.retry_count += 1
+        segment.error_code = exc.error_code
+        segment.save(update_fields=["status", "retry_count", "error_code", "updated_at"])
+        return segment
+    except Exception:  # noqa: BLE001
+        segment.status = AudioSegment.Status.FAILED
+        segment.retry_count += 1
+        segment.error_code = "provider_error"
+        segment.save(update_fields=["status", "retry_count", "error_code", "updated_at"])
+        return segment
+
+    r2_key = build_r2_audio_key(
+        track_id=track.id,
+        segment_index=segment.segment_index,
+        visibility_zone=track.visibility_zone,
+        owner_user_id=track.owner_user_id,
+        audio_format=result.audio_format,
+    )
+    audio_store.put_bytes(r2_key, result.audio_bytes)
+
+    segment.r2_audio_key = r2_key
+    segment.audio_format = result.audio_format
+    segment.duration_ms = result.duration_ms
+    segment.char_count = result.char_count
+    segment.timestamp_cues = result.timestamp_cues
+    segment.status = AudioSegment.Status.READY
+    segment.error_code = None
+    segment.save(
+        update_fields=[
+            "r2_audio_key",
+            "audio_format",
+            "duration_ms",
+            "char_count",
+            "timestamp_cues",
+            "status",
+            "error_code",
+            "updated_at",
+        ]
+    )
+
+    AudioQuotaLedger.objects.create(
+        user=user,
+        track=track,
+        segment=segment,
+        provider_name=result.provider_name,
+        language=track.language,
+        char_count=result.char_count,
+        duration_ms=result.duration_ms,
+        cache_hit=False,
+        latency_ms=result.latency_ms,
+        estimated_cost_usd=result.estimated_cost_usd,
+        billing_period=period,
+    )
+    return segment
+
+
+def _recompute_track_status(track: AudioTrack) -> AudioTrack:
+    segments = list(track.segments.all().order_by("segment_index"))
+    total = len(segments)
+    ready = [s for s in segments if s.status == AudioSegment.Status.READY]
+    failed = [s for s in segments if s.status == AudioSegment.Status.FAILED]
+    cancelled = [s for s in segments if s.status == AudioSegment.Status.CANCELLED]
+    in_flight = [
+        s for s in segments if s.status in {AudioSegment.Status.QUEUED, AudioSegment.Status.SYNTHESIZING}
+    ]
+
+    track.total_segments = total
+    track.ready_segments = len(ready)
+    track.total_duration_ms = sum(s.duration_ms for s in ready)
+
+    if total > 0 and len(ready) == total:
+        track.status = AudioTrack.Status.READY
+    elif cancelled and not in_flight:
+        track.status = AudioTrack.Status.CANCELLED
+    elif failed and ready:
+        track.status = AudioTrack.Status.PARTIAL
+    elif failed and not ready and not in_flight:
+        track.status = AudioTrack.Status.FAILED
+    elif ready and in_flight:
+        track.status = AudioTrack.Status.PARTIAL
+    elif in_flight:
+        track.status = AudioTrack.Status.SYNTHESIZING
+    else:
+        track.status = AudioTrack.Status.READY
+
+    track.save(
+        update_fields=["total_segments", "ready_segments", "total_duration_ms", "status", "updated_at"]
+    )
+    return track
+
+
+def request_audio_track(
+    *,
+    user: UserProfile,
+    library_item_id: UUID,
+    audio_mode: str,
+    language: str,
+    voice_id: str | None = None,
+    start_locator_id: str | None = None,
+    idempotency_key: str | None = None,
+    max_chars_per_segment: int = DEFAULT_MAX_CHARS_PER_SEGMENT,
+    provider: TTSProvider | None = None,
+) -> tuple[AudioTrack, bool]:
+    """Request Original or Translated TTS track; serves R2 cache hit or synthesizes segments."""
+    if start_locator_id is not None:
+        validate_locator_id(start_locator_id)
+
+    item = (
+        LibraryItem.objects.select_related("article")
+        .filter(id=library_item_id, user=user)
+        .first()
+    )
+    if item is None:
+        raise AudioNotFoundError("Library item not found.")
+
+    article = item.article
+    try:
+        assert_can_read_article(
+            visibility_zone=article.visibility_zone,
+            owner_user_id=article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError as exc:
+        raise AudioNotFoundError("Article not accessible.") from exc
+
+    tts = provider or get_tts_provider()
+    resolved_voice = _resolve_default_voice(tts, language, voice_id)
+    blocks, translation_version = load_article_blocks(
+        article, user=user, audio_mode=audio_mode, language=language
+    )
+    if not blocks:
+        raise AudioValidationError("Article has no extractable text blocks for TTS synthesis.")
+
+    visibility_zone = article.visibility_zone
+    owner_user = user if visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE else None
+
+    lookup_kwargs: dict[str, Any] = {
+        "article": article,
+        "content_version": article.content_version,
+        "translation_version": translation_version,
+        "audio_mode": audio_mode,
+        "language": language,
+        "voice_id": resolved_voice,
+        "provider_version": tts.provider_version,
+        "visibility_zone": visibility_zone,
+    }
+    if visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE:
+        lookup_kwargs["owner_user"] = owner_user
+
+    existing = AudioTrack.objects.filter(**lookup_kwargs).first()
+    if existing is not None and existing.status == AudioTrack.Status.READY:
+        period, _ = _current_billing_period()
+        AudioQuotaLedger.objects.create(
+            user=user,
+            track=existing,
+            segment=None,
+            provider_name=existing.provider_name,
+            language=existing.language,
+            char_count=0,
+            duration_ms=existing.total_duration_ms,
+            cache_hit=True,
+            latency_ms=1,
+            estimated_cost_usd=Decimal("0.000000"),
+            billing_period=period,
+        )
+        return existing, True
+
+    total_chars = sum(len(b.text) for b in blocks)
+    check_audio_quota(user, total_chars)
+
+    chunks = chunk_blocks_for_tts(
+        blocks,
+        max_chars_per_segment=max_chars_per_segment,
+        start_locator_id=start_locator_id,
+    )
+
+    if existing is None:
+        track = AudioTrack.objects.create(
+            article=article,
+            content_version=article.content_version,
+            translation_version=translation_version,
+            audio_mode=audio_mode,
+            language=language,
+            voice_id=resolved_voice,
+            provider_name=tts.provider_name,
+            provider_version=tts.provider_version,
+            visibility_zone=visibility_zone,
+            owner_user=owner_user,
+            status=AudioTrack.Status.SYNTHESIZING,
+            total_segments=len(chunks),
+            ready_segments=0,
+            total_duration_ms=0,
+            idempotency_key=idempotency_key,
+        )
+        segments: list[tuple[AudioSegment, list[TTSSynthesisBlock]]] = []
+        for idx, chunk_blocks in enumerate(chunks):
+            seg = AudioSegment.objects.create(
+                track=track,
+                segment_index=idx,
+                locator_ids=[b.locator_id for b in chunk_blocks],
+                audio_format=AudioSegment.AudioFormat.AAC,
+                char_count=sum(len(b.text) for b in chunk_blocks),
+                status=AudioSegment.Status.QUEUED,
+            )
+            segments.append((seg, chunk_blocks))
+    else:
+        track = existing
+        track.status = AudioTrack.Status.SYNTHESIZING
+        track.save(update_fields=["status", "updated_at"])
+        existing_segs = {s.segment_index: s for s in track.segments.all()}
+        segments = []
+        for idx, chunk_blocks in enumerate(chunks):
+            seg = existing_segs.get(idx)
+            if seg is None:
+                seg = AudioSegment.objects.create(
+                    track=track,
+                    segment_index=idx,
+                    locator_ids=[b.locator_id for b in chunk_blocks],
+                    audio_format=AudioSegment.AudioFormat.AAC,
+                    char_count=sum(len(b.text) for b in chunk_blocks),
+                    status=AudioSegment.Status.QUEUED,
+                )
+            if seg.status != AudioSegment.Status.READY:
+                segments.append((seg, chunk_blocks))
+
+    for seg, chunk_blocks in segments:
+        _synthesize_single_segment(
+            user=user,
+            track=track,
+            segment=seg,
+            blocks=chunk_blocks,
+            provider=tts,
+        )
+
+    track = _recompute_track_status(track)
+    return track, False
+
+
+def get_authorized_audio_track(user: UserProfile, track_id: UUID) -> AudioTrack:
+    track = AudioTrack.objects.select_related("article").filter(id=track_id).first()
+    if track is None:
+        raise AudioNotFoundError("Audio track not found.")
+    try:
+        assert_can_read_article(
+            visibility_zone=track.visibility_zone,
+            owner_user_id=track.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError as exc:
+        raise AudioNotFoundError("Audio track not found.") from exc
+    return track
+
+
+def retry_audio_segment(
+    *,
+    user: UserProfile,
+    track_id: UUID,
+    segment_index: int,
+    provider: TTSProvider | None = None,
+) -> AudioSegment:
+    track = get_authorized_audio_track(user, track_id)
+    segment = track.segments.filter(segment_index=segment_index).first()
+    if segment is None:
+        raise AudioNotFoundError("Audio segment not found.")
+
+    if segment.status == AudioSegment.Status.READY:
+        return segment
+
+    blocks, _ = load_article_blocks(
+        track.article, user=user, audio_mode=track.audio_mode, language=track.language
+    )
+    block_map = {b.locator_id: b for b in blocks}
+    seg_blocks = [block_map[loc] for loc in segment.locator_ids if loc in block_map]
+    if not seg_blocks:
+        raise AudioValidationError("Cannot resolve blocks for segment retry.")
+
+    required_chars = sum(len(b.text) for b in seg_blocks)
+    check_audio_quota(user, required_chars)
+
+    tts = provider or get_tts_provider()
+    segment = _synthesize_single_segment(
+        user=user,
+        track=track,
+        segment=segment,
+        blocks=seg_blocks,
+        provider=tts,
+    )
+    _recompute_track_status(track)
+    return segment
+
+
+def cancel_audio_track(*, user: UserProfile, track_id: UUID) -> AudioTrack:
+    track = get_authorized_audio_track(user, track_id)
+    with transaction.atomic():
+        track.segments.filter(
+            status__in=[AudioSegment.Status.QUEUED, AudioSegment.Status.SYNTHESIZING]
+        ).update(status=AudioSegment.Status.CANCELLED, updated_at=timezone.now())
+        track.status = AudioTrack.Status.CANCELLED
+        ready_segs = list(track.segments.filter(status=AudioSegment.Status.READY))
+        track.ready_segments = len(ready_segs)
+        track.total_duration_ms = sum(s.duration_ms for s in ready_segs)
+        track.save(
+            update_fields=["status", "ready_segments", "total_duration_ms", "updated_at"]
+        )
+    return track
+
+
+def create_or_upsert_highlight(
+    *,
+    user: UserProfile,
+    library_item_id: UUID,
+    annotation_id: UUID,
+    kind: str,
+    content_version: int,
+    start_locator_id: str,
+    end_locator_id: str,
+    start_offset: int,
+    end_offset: int,
+    quoted_text: str,
+    note_body: str,
+    color: str,
+    view_language: str,
+    view_mode: str,
+    idempotency_key: str,
+) -> tuple[Highlight, bool]:
+    validate_locator_id(start_locator_id)
+    validate_locator_id(end_locator_id)
+    if start_offset < 0 or end_offset < 0:
+        raise AudioValidationError("Offsets must be non-negative.")
+    if start_locator_id == end_locator_id and kind != Highlight.Kind.BOOKMARK and end_offset < start_offset:
+        raise AudioValidationError("end_offset must be >= start_offset within the same block.")
+
+    item = (
+        LibraryItem.objects.select_related("article")
+        .filter(id=library_item_id, user=user)
+        .first()
+    )
+    if item is None:
+        raise AudioNotFoundError("Library item not found.")
+
+    valid_locators = get_valid_article_locators(item.article, user)
+    if valid_locators and (
+        start_locator_id not in valid_locators or end_locator_id not in valid_locators
+    ):
+        raise AudioValidationError("Locator ID does not belong to the target article.")
+
+    with transaction.atomic():
+        existing = Highlight.objects.filter(
+            user=user, idempotency_key=idempotency_key, deleted_at__isnull=True
+        ).first()
+        if existing is not None:
+            return existing, False
+
+        existing_by_id = Highlight.objects.filter(id=annotation_id, user=user).first()
+        if existing_by_id is not None:
+            return existing_by_id, False
+
+        highlight = Highlight.objects.create(
+            id=annotation_id,
+            user=user,
+            library_item=item,
+            article=item.article,
+            content_version=content_version,
+            kind=kind,
+            start_locator_id=start_locator_id,
+            end_locator_id=end_locator_id,
+            start_offset=start_offset,
+            end_offset=end_offset,
+            quoted_text=quoted_text,
+            note_body=note_body,
+            color=color,
+            view_language=view_language,
+            view_mode=view_mode,
+            idempotency_key=idempotency_key,
+        )
+        if note_body.strip() or kind == Highlight.Kind.NOTE:
+            AnnotationNote.objects.create(
+                highlight=highlight,
+                user=user,
+                library_item=item,
+                body=note_body,
+            )
+    return highlight, True
+
+
+def update_highlight(
+    *,
+    user: UserProfile,
+    library_item_id: UUID,
+    annotation_id: UUID,
+    note_body: str | None = None,
+    color: str | None = None,
+) -> Highlight:
+    highlight = Highlight.objects.filter(
+        id=annotation_id,
+        library_item_id=library_item_id,
+        user=user,
+        deleted_at__isnull=True,
+    ).first()
+    if highlight is None:
+        raise AudioNotFoundError("Annotation not found.")
+
+    update_fields: list[str] = []
+    if note_body is not None:
+        highlight.note_body = note_body
+        update_fields.append("note_body")
+        note = highlight.notes.filter(deleted_at__isnull=True).order_by("-created_at").first()
+        if note is not None:
+            note.body = note_body
+            note.save(update_fields=["body", "updated_at"])
+        else:
+            AnnotationNote.objects.create(
+                highlight=highlight,
+                user=user,
+                library_item_id=library_item_id,
+                body=note_body,
+            )
+    if color is not None:
+        highlight.color = color
+        update_fields.append("color")
+
+    if update_fields:
+        update_fields.append("updated_at")
+        highlight.save(update_fields=update_fields)
+    return highlight
+
+
+def soft_delete_highlight(
+    *, user: UserProfile, library_item_id: UUID, annotation_id: UUID
+) -> None:
+    highlight = Highlight.objects.filter(
+        id=annotation_id,
+        library_item_id=library_item_id,
+        user=user,
+        deleted_at__isnull=True,
+    ).first()
+    if highlight is None:
+        raise AudioNotFoundError("Annotation not found.")
+    now = timezone.now()
+    highlight.deleted_at = now
+    highlight.save(update_fields=["deleted_at", "updated_at"])
+    highlight.notes.filter(deleted_at__isnull=True).update(deleted_at=now, updated_at=now)
+
+
+def encode_cursor(offset: int) -> str:
+    raw = json.dumps({"o": offset}).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def decode_cursor(cursor: str | None) -> int:
+    if not cursor:
+        return 0
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+        data = json.loads(raw.decode("utf-8"))
+        offset = int(data["o"])
+        if offset < 0:
+            raise ValueError("negative offset")
+        return offset
+    except Exception as exc:
+        raise AudioValidationError("Invalid pagination cursor.") from exc
+
+
+def list_notebook_entries(
+    *,
+    user: UserProfile,
+    q: str | None = None,
+    kind: str | None = None,
+    color: str | None = None,
+    tag: str | None = None,
+    cursor: str | None = None,
+    limit: int = 20,
+) -> tuple[list[Highlight], str | None]:
+    offset = decode_cursor(cursor)
+    qs = (
+        Highlight.objects.select_related("article", "library_item")
+        .filter(user=user, deleted_at__isnull=True)
+        .order_by("-updated_at")
+    )
+    if kind:
+        qs = qs.filter(kind=kind)
+    if color:
+        qs = qs.filter(color=color)
+
+    rows = list(qs)
+    if tag and tag.strip():
+        target_tag = tag.strip().lower()
+        rows = [
+            h
+            for h in rows
+            if target_tag in [t.lower() for t in (h.library_item.tags or [])]
+        ]
+
+    if q and q.strip():
+        needle = q.strip().lower()
+        rows = [
+            h
+            for h in rows
+            if needle in (h.quoted_text or "").lower()
+            or needle in (h.note_body or "").lower()
+            or needle in (h.article.title or "").lower()
+            or needle in (h.article.source_domain or "").lower()
+        ]
+
+    page = rows[offset : offset + limit]
+    next_cursor = encode_cursor(offset + limit) if (offset + limit) < len(rows) else None
+    return page, next_cursor
+
+
+def update_reading_progress(
+    *,
+    user: UserProfile,
+    library_item_id: UUID,
+    progress_locator_id: str,
+    progress_ratio: float,
+    audio_track_id: UUID | None = None,
+    audio_offset_ms: int | None = None,
+) -> tuple[LibraryItem, int | None]:
+    validate_locator_id(progress_locator_id)
+    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    if item is None:
+        raise AudioNotFoundError("Library item not found.")
+
+    item.progress_locator_id = progress_locator_id
+    item.progress_ratio = progress_ratio
+    item.save(update_fields=["progress_locator_id", "progress_ratio"])
+
+    if audio_offset_ms is not None or audio_track_id is not None:
+        queue_item = AudioPlaybackQueueItem.objects.filter(user=user, library_item=item).first()
+        if queue_item is not None:
+            queue_item.last_locator_id = progress_locator_id
+            if audio_offset_ms is not None:
+                queue_item.last_offset_ms = audio_offset_ms
+            queue_item.save(update_fields=["last_locator_id", "last_offset_ms", "updated_at"])
+
+    return item, audio_offset_ms
+
+
+def get_related_articles(
+    *, user: UserProfile, article_id: UUID, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Return honest 'More Like This' candidates backed strictly by real catalog/library items."""
+    source = CanonicalArticle.objects.filter(id=article_id).first()
+    if source is None:
+        return []
+    try:
+        assert_can_read_article(
+            visibility_zone=source.visibility_zone,
+            owner_user_id=source.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
+        return []
+
+    user_library_article_ids = set(
+        LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
+    )
+    source_authors = {
+        (a.get("name", "") if isinstance(a, dict) else str(a)).strip().lower()
+        for a in (source.authors or [])
+        if a
+    }
+    source_authors.discard("")
+
+    candidates = (
+        CanonicalArticle.objects.filter(visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+        .exclude(id=source.id)
+        .order_by("-created_at")[:50]
+    )
+
+    results: list[dict[str, Any]] = []
+    for cand in candidates:
+        cand_authors = {
+            (a.get("name", "") if isinstance(a, dict) else str(a)).strip().lower()
+            for a in (cand.authors or [])
+            if a
+        }
+        cand_authors.discard("")
+
+        reason_label: str | None = None
+        if source_authors and cand_authors.intersection(source_authors):
+            reason_label = "Same Author"
+        elif source.source_domain and cand.source_domain == source.source_domain:
+            reason_label = "Same Publication"
+
+        if reason_label:
+            first_author = None
+            if cand.authors:
+                entry = cand.authors[0]
+                first_author = entry.get("name") if isinstance(entry, dict) else str(entry)
+            results.append(
+                {
+                    "article_id": cand.id,
+                    "title": cand.title,
+                    "translated_title": None,
+                    "source_domain": cand.source_domain,
+                    "author_name": first_author,
+                    "reason_label": reason_label,
+                    "in_user_library": cand.id in user_library_article_ids,
+                }
+            )
+            if len(results) >= limit:
+                break
+
+    return results
