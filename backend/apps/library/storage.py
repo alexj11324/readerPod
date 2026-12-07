@@ -1,4 +1,10 @@
+import json
+from typing import Any
 from uuid import UUID
+
+import boto3
+from botocore.exceptions import ClientError
+from django.conf import settings
 
 
 class TenantIsolationError(PermissionError):
@@ -33,3 +39,66 @@ def assert_can_read_article(
         return
     if not owner_user_id or str(owner_user_id) != str(requesting_user_id):
         raise TenantIsolationError("Unauthorized access to Zone C private article")
+
+
+class ContentStore:
+    """Cloudflare R2 JSON content store with an in-memory fallback for local/offline tests."""
+
+    def __init__(self) -> None:
+        self._memory: dict[str, str] = {}
+
+    def _r2_enabled(self) -> bool:
+        return bool(
+            settings.CLOUDFLARE_R2_ENDPOINT
+            and settings.CLOUDFLARE_R2_ACCESS_KEY_ID
+            and settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY
+        )
+
+    def _client(self) -> Any:
+        return boto3.client(
+            "s3",
+            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
+            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
+            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
+            region_name="auto",
+        )
+
+    def put_json(self, key: str, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False)
+        if self._r2_enabled():
+            self._client().put_object(
+                Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                Key=key,
+                Body=body.encode("utf-8"),
+                ContentType="application/json",
+            )
+            return
+        self._memory[key] = body
+
+    def get_json(self, key: str) -> dict[str, Any] | None:
+        if self._r2_enabled():
+            try:
+                resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+                raw = resp["Body"].read().decode("utf-8")
+                return json.loads(raw)
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code in {"NoSuchKey", "404"}:
+                    return None
+                raise
+        raw = self._memory.get(key)
+        if raw is None:
+            return None
+        return json.loads(raw)
+
+    def delete_object(self, key: str) -> None:
+        if self._r2_enabled():
+            self._client().delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+            return
+        self._memory.pop(key, None)
+
+    def clear_memory(self) -> None:
+        self._memory.clear()
+
+
+content_store = ContentStore()
