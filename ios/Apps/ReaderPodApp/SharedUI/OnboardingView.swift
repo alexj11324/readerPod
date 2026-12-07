@@ -11,6 +11,7 @@ public struct OnboardingView: View {
 
     public let onContinue: () -> Void
     public let onExplorePro: () -> Void
+    public let onDismiss: (() -> Void)?
 
     @State private var currentSlide: Int = 0
     @State private var isShowingAuthOverlay: Bool = false
@@ -42,10 +43,12 @@ public struct OnboardingView: View {
 
     public init(
         onContinue: @escaping () -> Void,
-        onExplorePro: @escaping () -> Void
+        onExplorePro: @escaping () -> Void,
+        onDismiss: (() -> Void)? = nil
     ) {
         self.onContinue = onContinue
         self.onExplorePro = onExplorePro
+        self.onDismiss = onDismiss
     }
 
     public var body: some View {
@@ -68,6 +71,22 @@ public struct OnboardingView: View {
                 .transition(.move(edge: .trailing))
             } else {
                 carouselScreen
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .background(Color.white.opacity(0.12), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 12)
+                .padding(.trailing, 16)
+                .accessibilityLabel("Dismiss onboarding")
             }
         }
         .preferredColorScheme(.dark)
@@ -429,12 +448,21 @@ private enum OnboardingFlowStep: Equatable, Sendable {
 // MARK: - Compact 3-Pill Auth Method Card (Figma 29:556 & 30:3369)
 
 private struct OnboardingAuthMethodCard: View {
+    private enum OAuthProvider {
+        case apple
+        case google
+    }
+
     let mode: OnboardingAuthMode
     let onSuccessOAuth: () -> Void
     let onSelectEmail: () -> Void
 
-    @State private var isLoading: Bool = false
+    @State private var loadingProvider: OAuthProvider? = nil
     @State private var errorMessage: String? = nil
+
+    private var isLoading: Bool {
+        loadingProvider != nil
+    }
 
     var body: some View {
         VStack(spacing: 12) {
@@ -448,7 +476,7 @@ private struct OnboardingAuthMethodCard: View {
 
             Button {
                 Task {
-                    isLoading = true
+                    loadingProvider = .apple
                     errorMessage = nil
                     do {
                         try await LiveServicesManager.signInWithApple()
@@ -456,14 +484,19 @@ private struct OnboardingAuthMethodCard: View {
                     } catch {
                         errorMessage = error.localizedDescription
                     }
-                    isLoading = false
+                    loadingProvider = nil
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "apple.logo")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text(mode.appleLabel)
-                        .font(.system(size: 16, weight: .semibold))
+                    if loadingProvider == .apple {
+                        ProgressView()
+                            .tint(Color(red: 0.08, green: 0.08, blue: 0.09))
+                    } else {
+                        Image(systemName: "apple.logo")
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(mode.appleLabel)
+                            .font(.system(size: 16, weight: .semibold))
+                    }
                 }
                 .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                 .frame(maxWidth: .infinity)
@@ -475,7 +508,7 @@ private struct OnboardingAuthMethodCard: View {
 
             Button {
                 Task {
-                    isLoading = true
+                    loadingProvider = .google
                     errorMessage = nil
                     do {
                         try await LiveServicesManager.signInWithGoogle()
@@ -483,15 +516,22 @@ private struct OnboardingAuthMethodCard: View {
                     } catch {
                         errorMessage = error.localizedDescription
                     }
-                    isLoading = false
+                    loadingProvider = nil
                 }
             } label: {
-                Text(mode.googleLabel)
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                HStack(spacing: 8) {
+                    if loadingProvider == .google {
+                        ProgressView()
+                            .tint(.white)
+                    } else {
+                        Text(mode.googleLabel)
+                            .font(.system(size: 16, weight: .medium))
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(Color.white.opacity(0.14), in: Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
@@ -557,6 +597,7 @@ private struct OnboardingPostCarouselFlow: View {
     @State private var errorMessage: String? = nil
     @State private var emailFlow: ClerkEmailFlow? = nil
     @State private var resendSeconds: Int = 60
+    @State private var resendTrigger: Int = 0
     @State private var selectedUseCases: Set<String> = []
     @State private var hasSentImportInstructions: Bool = false
     @FocusState private var isEmailFocused: Bool
@@ -581,9 +622,7 @@ private struct OnboardingPostCarouselFlow: View {
         String(otpCode.filter(\.isNumber).prefix(6))
     }
 
-    private var visibleOTPBoxCount: Int {
-        sanitizedOTP.count > 4 ? 6 : 4
-    }
+    private let otpBoxCount: Int = 6
 
     var body: some View {
         ZStack {
@@ -613,14 +652,13 @@ private struct OnboardingPostCarouselFlow: View {
                 proWelcomeGiftScreen
             }
         }
-        .task(id: step) {
-            if step == .otp {
-                resendSeconds = 60
-                while resendSeconds > 0 && !Task.isCancelled && step == .otp {
-                    try? await Task.sleep(for: .seconds(1))
-                    if resendSeconds > 0 {
-                        resendSeconds -= 1
-                    }
+        .task(id: resendTrigger) {
+            guard resendTrigger > 0 else { return }
+            resendSeconds = 60
+            while resendSeconds > 0 && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                if resendSeconds > 0 {
+                    resendSeconds -= 1
                 }
             }
         }
@@ -734,7 +772,7 @@ private struct OnboardingPostCarouselFlow: View {
             .buttonStyle(.plain)
             .padding(.top, 10)
 
-            // 4-box (adapts to 6 if pasted) OTP visual field
+            // 6-box OTP visual field matching Clerk's 6-digit codes
             ZStack {
                 TextField("", text: $otpCode)
                     .keyboardType(.numberPad)
@@ -752,9 +790,9 @@ private struct OnboardingPostCarouselFlow: View {
                         }
                     }
 
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     let digits = Array(sanitizedOTP)
-                    ForEach(0..<visibleOTPBoxCount, id: \.self) { index in
+                    ForEach(0..<otpBoxCount, id: \.self) { index in
                         let char = index < digits.count ? String(digits[index]) : ""
                         let isActive = index == digits.count
                         ZStack {
@@ -798,13 +836,13 @@ private struct OnboardingPostCarouselFlow: View {
 
             VStack(spacing: 12) {
                 Button {
-                    if sanitizedOTP.count >= 4 {
+                    if sanitizedOTP.count == 6 {
                         verifyOTP(code: sanitizedOTP)
                     } else if let mailURL = URL(string: "message://") {
                         openURL(mailURL)
                     }
                 } label: {
-                    Text(sanitizedOTP.count >= 4 ? "Continue" : "Open email app")
+                    Text(sanitizedOTP.count == 6 ? "Continue" : "Open email app")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .frame(maxWidth: .infinity)
@@ -815,7 +853,6 @@ private struct OnboardingPostCarouselFlow: View {
 
                 Button {
                     guard resendSeconds == 0 else { return }
-                    resendSeconds = 60
                     submitEmail()
                 } label: {
                     Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
@@ -1194,18 +1231,32 @@ private struct OnboardingPostCarouselFlow: View {
 
                 Spacer()
 
-                Button {
-                    step = .proReminder
-                } label: {
-                    Text("Get 7 Days Free")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                VStack(spacing: 12) {
+                    Button {
+                        step = .proReminder
+                    } label: {
+                        Text("Get 7 Days Free")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 54)
+                            .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onComplete()
+                    } label: {
+                        Text("Continue Free")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .padding(.bottom, 22)
+                .padding(.bottom, 16)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 460)
@@ -1254,8 +1305,21 @@ private struct OnboardingPostCarouselFlow: View {
                     }
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(.white.opacity(0.60))
+                    .frame(minHeight: 36)
+
+                    Button {
+                        onComplete()
+                    } label: {
+                        Text("Continue Free")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.65))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.bottom, 22)
+                .padding(.bottom, 16)
             }
             .padding(.horizontal, 20)
             .frame(maxWidth: 460)
@@ -1384,6 +1448,7 @@ private struct OnboardingPostCarouselFlow: View {
             do {
                 emailFlow = try await LiveServicesManager.sendEmailCode(to: targetEmail)
                 otpCode = ""
+                resendTrigger += 1
                 step = .otp
             } catch {
                 errorMessage = error.localizedDescription
@@ -1393,14 +1458,16 @@ private struct OnboardingPostCarouselFlow: View {
     }
 
     private func verifyOTP(code: String) {
+        guard let flow = emailFlow else {
+            errorMessage = "Verification session expired. Please request a new code."
+            return
+        }
         Task {
             isLoading = true
             errorMessage = nil
             step = .verifying
             do {
-                if let flow = emailFlow {
-                    try await LiveServicesManager.verifyEmailCode(code, flow: flow)
-                }
+                try await LiveServicesManager.verifyEmailCode(code, flow: flow)
                 if mode == .logIn {
                     onComplete()
                 } else {

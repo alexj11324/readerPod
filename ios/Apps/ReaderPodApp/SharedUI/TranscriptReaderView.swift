@@ -8,7 +8,16 @@ public struct TranscriptReaderView: View {
     @Bindable var store: ReaderPodAppStore
 
     @State private var activeLocatorID: String?
-    @State private var isPresentingSafari: Bool = false
+    @State private var safariSheetTarget: TranscriptSafariTarget? = nil
+
+    private struct TranscriptSafariTarget: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
+    private var liveItem: LibraryItemViewModel {
+        store.items.first(where: { $0.id == item.id }) ?? item
+    }
 
     public init(item: LibraryItemViewModel, store: ReaderPodAppStore) {
         self.item = item
@@ -21,32 +30,32 @@ public struct TranscriptReaderView: View {
                 LazyVStack(alignment: .leading, spacing: 16) {
                     transcriptHeader
 
-                    if item.accessState != .publicFull && item.accessState != .authorizedFull {
+                    if liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull {
                         AccessStateBannerView(
-                            accessState: item.accessState,
-                            fallbackReason: item.fallbackReason,
-                            onOpenOriginal: { isPresentingSafari = true }
+                            accessState: liveItem.accessState,
+                            fallbackReason: liveItem.fallbackReason,
+                            onOpenOriginal: { openOriginalInSafari() }
                         )
                     }
 
-                    if let metadata = item.transcriptMetadata, metadata.isTranslatedTrack {
+                    if let metadata = liveItem.transcriptMetadata, metadata.isTranslatedTrack {
                         translatedTrackNotice(metadata: metadata)
                     }
 
-                    if item.transcriptSegments.isEmpty {
+                    if liveItem.transcriptSegments.isEmpty {
                         ContentUnavailableView {
                             Label("Transcript Unavailable", systemImage: "captions.bubble")
                         } description: {
                             Text("No lawful captions or transcript segments are cached yet for this media item.")
                         } actions: {
                             Button("Open Original in Safari") {
-                                isPresentingSafari = true
+                                openOriginalInSafari()
                             }
                             .buttonStyle(.borderedProminent)
                         }
                         .padding(.vertical, 24)
                     } else {
-                        ForEach(item.transcriptSegments) { segment in
+                        ForEach(liveItem.transcriptSegments) { segment in
                             TranscriptSegmentRow(
                                 segment: segment,
                                 isSelected: activeLocatorID == segment.locatorID,
@@ -67,69 +76,76 @@ public struct TranscriptReaderView: View {
                 .frame(maxWidth: .infinity)
             }
             .onAppear {
-                if let savedLocator = item.progressLocatorID {
+                if let savedLocator = liveItem.progressLocatorID {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
                 }
             }
         }
         .background(Color(.systemBackground))
-        .navigationTitle(item.sourceType == .podcast ? "Podcast Transcript" : "Video Transcript")
+        .navigationTitle(liveItem.sourceType == .podcast ? "Podcast Transcript" : "Video Transcript")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
-                    store.toggleFavorite(item.id)
+                    store.toggleFavorite(liveItem.id)
                 } label: {
                     Label(
-                        item.isFavorite ? "Remove Favorite" : "Favorite",
-                        systemImage: item.isFavorite ? "star.fill" : "star"
+                        liveItem.isFavorite ? "Remove Favorite" : "Favorite",
+                        systemImage: liveItem.isFavorite ? "star.fill" : "star"
                     )
                 }
 
                 Button {
-                    isPresentingSafari = true
+                    openOriginalInSafari()
                 } label: {
                     Label("Open Original", systemImage: "safari")
                 }
 
                 Button {
-                    store.moveItem(item.id, to: item.state == .archive ? .queue : .archive)
+                    store.moveItem(liveItem.id, to: liveItem.state == .archive ? .queue : .archive)
                 } label: {
                     Label(
-                        item.state == .archive ? "Move to Queue" : "Archive",
-                        systemImage: item.state == .archive ? "books.vertical" : "archivebox"
+                        liveItem.state == .archive ? "Move to Queue" : "Archive",
+                        systemImage: liveItem.state == .archive ? "books.vertical" : "archivebox"
                     )
                 }
             }
         }
-        .sheet(isPresented: $isPresentingSafari) {
-            if let url = URL(string: item.canonicalURL) {
-                SafariFallbackView(url: url)
-                    .ignoresSafeArea()
-            }
+        .sheet(item: $safariSheetTarget) { target in
+            SafariFallbackView(url: target.url)
+                .ignoresSafeArea()
         }
+    }
+
+    private func openOriginalInSafari() {
+        guard let url = URL(string: liveItem.canonicalURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return
+        }
+        safariSheetTarget = TranscriptSafariTarget(url: url)
     }
 
     private var transcriptHeader: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(item.title)
+            Text(liveItem.title)
                 .font(.title2.weight(.bold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
 
             HStack(spacing: 8) {
-                Text(item.authorsDisplay)
+                Text(liveItem.authorsDisplay)
                 Text("·")
                     .accessibilityHidden(true)
-                Text("\(item.estimatedMinutes) min")
+                Text("\(liveItem.estimatedMinutes) min")
             }
             .font(.subheadline)
             .foregroundStyle(.secondary)
 
-            if let metadata = item.transcriptMetadata {
+            if let metadata = liveItem.transcriptMetadata {
                 HStack(spacing: 8) {
                     Label(metadata.sourceKind.badgeLabel, systemImage: "captions.bubble")
                         .font(.caption.weight(.semibold))
@@ -170,18 +186,18 @@ public struct TranscriptReaderView: View {
 
     private func selectSegment(_ segment: TranscriptSegment) {
         activeLocatorID = segment.locatorID
-        if let index = item.transcriptSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
-            let ratio = Double(index + 1) / Double(max(item.transcriptSegments.count, 1))
-            store.updateReadingProgress(itemID: item.id, locatorID: segment.locatorID, ratio: ratio)
+        if let index = liveItem.transcriptSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
+            let ratio = Double(index + 1) / Double(max(liveItem.transcriptSegments.count, 1))
+            store.updateReadingProgress(itemID: liveItem.id, locatorID: segment.locatorID, ratio: ratio)
         }
     }
 
     private func recordScrollProgress(for segment: TranscriptSegment) {
-        if let index = item.transcriptSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
-            let ratio = Double(index + 1) / Double(max(item.transcriptSegments.count, 1))
-            if ratio > item.progressRatio {
+        if let index = liveItem.transcriptSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
+            let ratio = Double(index + 1) / Double(max(liveItem.transcriptSegments.count, 1))
+            if ratio > liveItem.progressRatio {
                 activeLocatorID = segment.locatorID
-                store.updateReadingProgress(itemID: item.id, locatorID: segment.locatorID, ratio: ratio)
+                store.updateReadingProgress(itemID: liveItem.id, locatorID: segment.locatorID, ratio: ratio)
             }
         }
     }

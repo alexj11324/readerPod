@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>API_BASE_URL</key>
+	<string>https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleExecutable</key>
@@ -29,5 +31,13 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>CLERK_PUBLISHABLE_KEY</key>
+	<string>pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk</string>
+	<key>POSTHOG_HOST</key>
+	<string>https://us.i.posthog.com</string>
+	<key>POSTHOG_PROJECT_TOKEN</key>
+	<string>phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL</string>
+	<key>REVENUECAT_PUBLIC_API_KEY</key>
+	<string>appl_VNnegAOmHeEzbElZkhsihvhtafT</string>
 </dict>
 </plist>

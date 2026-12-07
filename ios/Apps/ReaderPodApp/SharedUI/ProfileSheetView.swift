@@ -1,4 +1,5 @@
 import ReaderPodCore
+import StoreKit
 import SwiftUI
 import UIKit
 
@@ -12,13 +13,24 @@ import UIKit
 public struct ProfileSheetView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.requestReview) private var requestReview
 
-    @AppStorage("readerpod.account.email") private var userEmail: String = "alex@readerpod.app"
+    @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var isPresentingFeedbackSheet: Bool = false
     @State private var isPresentingReviewAlert: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
+    }
+
+    private var displayedEmail: String {
+        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !liveEmail.isEmpty
+        {
+            return liveEmail
+        }
+        let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return stored.isEmpty ? "Not signed in" : stored
     }
 
     private var todayReadMinutes: Int {
@@ -78,7 +90,7 @@ public struct ProfileSheetView: View {
                             icon: "person.fill",
                             iconColor: Color(red: 0.28, green: 0.64, blue: 0.96),
                             title: "Account",
-                            subtitle: userEmail
+                            subtitle: displayedEmail
                         )
                     }
                 }
@@ -191,15 +203,27 @@ public struct ProfileSheetView: View {
                             .foregroundStyle(.secondary)
                             .frame(width: 30, height: 30)
                             .background(Color(.tertiarySystemFill), in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Close")
+                }
+            }
+            .onAppear {
+                if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !liveEmail.isEmpty,
+                   userEmail != liveEmail
+                {
+                    userEmail = liveEmail
                 }
             }
             .sheet(isPresented: $isPresentingFeedbackSheet) {
                 SendFeedbackSheet()
             }
             .alert("Enjoying ReaderPod?", isPresented: $isPresentingReviewAlert) {
-                Button("Rate on App Store") {}
+                Button("Rate on App Store") {
+                    requestReview()
+                }
                 Button("Not Now", role: .cancel) {}
             } message: {
                 Text("Your review helps more readers discover ReaderPod.")
@@ -358,18 +382,29 @@ struct AccountSettingsView: View {
 
     @State private var isPresentingChangeEmailAlert: Bool = false
     @State private var pendingEmailInput: String = ""
+    @State private var isPresentingInvalidEmailAlert: Bool = false
     @State private var isPresentingCheckEmailAlert: Bool = false
     @State private var sentMagicLinkEmail: String = ""
     @State private var isPresentingExportSheet: Bool = false
     @State private var isPresentingDeleteAlert: Bool = false
     @State private var isPresentingSignOutAlert: Bool = false
 
+    private var displayedEmail: String {
+        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !liveEmail.isEmpty
+        {
+            return liveEmail
+        }
+        let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return stored.isEmpty ? "Not signed in" : stored
+    }
+
     var body: some View {
         List {
             Section("Account Email") {
-                Text(userEmail)
+                Text(displayedEmail)
                     .font(.body)
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(displayedEmail == "Not signed in" ? .secondary : .primary)
 
                 Button("Change email") {
                     pendingEmailInput = ""
@@ -384,7 +419,7 @@ struct AccountSettingsView: View {
                 }
                 .foregroundStyle(Color.accentColor)
             } footer: {
-                Text("Receive an email with a CSV of your ReaderPod library.")
+                Text("Export your library, highlights, notes, and subscriptions as JSON or Markdown.")
             }
 
             Section {
@@ -419,15 +454,22 @@ struct AccountSettingsView: View {
                 .autocorrectionDisabled()
             Button("Email me a magic link") {
                 let trimmed = pendingEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.contains("@") && trimmed.contains(".") {
+                if isValidEmailAddress(trimmed) {
                     userEmail = trimmed
                     sentMagicLinkEmail = trimmed
                     isPresentingCheckEmailAlert = true
+                } else {
+                    isPresentingInvalidEmailAlert = true
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("We'll send you a magic sign-in link to confirm your email")
+        }
+        .alert("Invalid Email Address", isPresented: $isPresentingInvalidEmailAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Please enter a valid email address such as name@example.com.")
         }
         .alert("Next, check your email", isPresented: $isPresentingCheckEmailAlert) {
             Button("Okay", role: .cancel) {}
@@ -438,7 +480,10 @@ struct AccountSettingsView: View {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
                 store.deleteAccountAndWipeLocalData()
-                onAccountClosed()
+                Task {
+                    await store.signOut()
+                    onAccountClosed()
+                }
             }
         } message: {
             Text("This action cannot be undone")
@@ -446,13 +491,29 @@ struct AccountSettingsView: View {
         .alert("Sign out of ReaderPod?", isPresented: $isPresentingSignOutAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Sign Out", role: .destructive) {
-                store.isAuthenticated = false
-                onAccountClosed()
+                Task {
+                    await store.signOut()
+                    onAccountClosed()
+                }
             }
         } message: {
             Text("You can sign back in anytime to access your library and highlights.")
         }
     }
+}
+
+private func isValidEmailAddress(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
+    let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+    guard parts.count == 2, !parts[0].isEmpty else { return false }
+    let domain = parts[1]
+    guard let dotIndex = domain.lastIndex(of: "."),
+          dotIndex > domain.startIndex,
+          domain.distance(from: domain.index(after: dotIndex), to: domain.endIndex) >= 2 else {
+        return false
+    }
+    return true
 }
 
 // MARK: - 06C · Connections, Import a library & API and CLI (`33:422`–`33:1163`)
@@ -463,6 +524,7 @@ struct ConnectionsSettingsView: View {
     @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
     @State private var copiedSaveAddress: Bool = false
     @State private var copiedSubsAddress: Bool = false
+    @State private var isPresentingInboxForwardingInfo: Bool = false
 
     private var addressPrefix: String {
         let raw = store.newsletterForwardingAddress
@@ -548,14 +610,19 @@ struct ConnectionsSettingsView: View {
                     }
                 }
             } footer: {
-                Text("As an alternative to connecting Gmail, you can forward newsletters to this address to sync them to your Inbox. ")
-                    + Text("Learn More.").underline()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("As an alternative to connecting Gmail, you can forward newsletters to this address to sync them to your Inbox.")
+                    Button("Learn More") {
+                        isPresentingInboxForwardingInfo = true
+                    }
+                    .font(.footnote.weight(.medium))
+                }
             }
 
             // Section 3: Send to Kindle
             Section("Send to Kindle") {
                 NavigationLink("Send to Kindle") {
-                    SendToKindleDetailView()
+                    SendToKindleDetailView(store: store)
                 }
             }
 
@@ -572,6 +639,14 @@ struct ConnectionsSettingsView: View {
         .listSectionSpacing(12)
         .navigationTitle("Connections")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Newsletter Forwarding", isPresented: $isPresentingInboxForwardingInfo) {
+            Button("Copy Address") {
+                UIPasteboard.general.string = inboxSubsAddress
+            }
+            Button("Done", role: .cancel) {}
+        } message: {
+            Text("Set up an auto-forwarding rule in your email client to send newsletters to \(inboxSubsAddress). ReaderPod will parse new issues and deliver them directly to your Inbox.")
+        }
     }
 }
 
@@ -626,41 +701,86 @@ private struct GmailConnectionDetailView: View {
 }
 
 private struct SendToKindleDetailView: View {
-    @AppStorage("readerpod.connections.kindleEmail") private var kindleEmail: String = ""
+    @Bindable var store: ReaderPodAppStore
+    @State private var draftKindleEmail: String = ""
     @State private var savedConfirmation: Bool = false
+    @State private var copiedSender: Bool = false
+
+    private var trimmedDraft: String {
+        draftKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isDraftValid: Bool {
+        isValidEmailAddress(trimmedDraft)
+    }
 
     var body: some View {
         List {
             Section {
-                TextField("yourname@kindle.com", text: $kindleEmail)
+                TextField("yourname@kindle.com", text: $draftKindleEmail)
                     .textContentType(.emailAddress)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
+                if !trimmedDraft.isEmpty && !isDraftValid {
+                    Text("Enter a valid Kindle email address (for example, yourname@kindle.com).")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
                 Button(savedConfirmation ? "Saved" : "Save Kindle Email") {
+                    store.userKindleEmail = trimmedDraft
                     savedConfirmation = true
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(2))
                         savedConfirmation = false
                     }
                 }
-                .disabled(kindleEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!isDraftValid)
             } header: {
                 Text("Kindle Email Address")
             } footer: {
-                Text("Add send@readerpod.app to your Amazon Approved Personal Document E-mail List to send long-form articles to Kindle.")
+                Text("Add \(store.kindleDeliveryEmail) to your Amazon Approved Personal Document E-mail List to send long-form articles to Kindle.")
+            }
+
+            Section("Approved Sender Address") {
+                CopyableAddressRow(
+                    address: store.kindleDeliveryEmail,
+                    isCopied: copiedSender
+                ) {
+                    UIPasteboard.general.string = store.kindleDeliveryEmail
+                    copiedSender = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedSender = false
+                    }
+                }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Send to Kindle")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            draftKindleEmail = store.userKindleEmail
+        }
     }
 }
 
 private struct HighlightSyncProviderView: View {
     let providerName: String
-    @State private var isEnabled: Bool = false
+    @State private var isEnabled: Bool
+
+    private static func storageKey(for providerName: String) -> String {
+        let slug = providerName.lowercased().replacingOccurrences(of: " ", with: "_")
+        return "readerpod.connections.highlightSync.\(slug)"
+    }
+
+    init(providerName: String) {
+        self.providerName = providerName
+        let saved = UserDefaults.standard.bool(forKey: Self.storageKey(for: providerName))
+        _isEnabled = State(initialValue: saved)
+    }
 
     var body: some View {
         List {
@@ -673,6 +793,9 @@ private struct HighlightSyncProviderView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(providerName)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: isEnabled) { _, newValue in
+            UserDefaults.standard.set(newValue, forKey: Self.storageKey(for: providerName))
+        }
     }
 }
 
@@ -785,6 +908,7 @@ struct APIAndCLISettingsView: View {
     @State private var isTokenVisible: Bool = true
     @State private var copiedToken: Bool = false
     @State private var copiedCLI: Bool = false
+    @State private var isConfirmingRegenerate: Bool = false
 
     private let cliInstallCommand = "curl -fsSL https://cli.readerpod.app/install.sh | sh"
 
@@ -843,9 +967,7 @@ struct APIAndCLISettingsView: View {
                     .foregroundStyle(Color.accentColor)
 
                     Button("Regenerate Token") {
-                        storedToken = Self.makeToken()
-                        isTokenVisible = true
-                        copiedToken = false
+                        isConfirmingRegenerate = true
                     }
                     .foregroundStyle(Color.accentColor)
                 }
@@ -912,6 +1034,20 @@ struct APIAndCLISettingsView: View {
         .listSectionSpacing(12)
         .navigationTitle("API and CLI")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "Regenerate API Token?",
+            isPresented: $isConfirmingRegenerate,
+            titleVisibility: .visible
+        ) {
+            Button("Regenerate Token", role: .destructive) {
+                storedToken = Self.makeToken()
+                isTokenVisible = true
+                copiedToken = false
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Your previous token will stop working immediately for all API and CLI clients.")
+        }
     }
 
     private static func makeToken() -> String {
@@ -927,6 +1063,7 @@ struct LanguageAudioSettingsView: View {
 
     @AppStorage("readerpod.reader.defaultMode") private var defaultReaderModeRaw: String = ReaderLanguageMode.original.rawValue
     @AppStorage("readerpod.audio.voice") private var selectedVoice: String = "Elena (Natural)"
+    @State private var selectedPlaybackRate: Double = 1.0
 
     private let availableVoices: [String] = [
         "Elena (Natural)",
@@ -937,13 +1074,6 @@ struct LanguageAudioSettingsView: View {
 
     private let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
-    private var defaultReaderMode: Binding<ReaderLanguageMode> {
-        Binding(
-            get: { ReaderLanguageMode(rawValue: defaultReaderModeRaw) ?? .original },
-            set: { defaultReaderModeRaw = $0.rawValue }
-        )
-    }
-
     var body: some View {
         List {
             Section("Reading Language") {
@@ -953,9 +1083,9 @@ struct LanguageAudioSettingsView: View {
                     }
                 }
 
-                Picker("Default Reader Mode", selection: defaultReaderMode) {
+                Picker("Default Reader Mode", selection: $defaultReaderModeRaw) {
                     ForEach(ReaderLanguageMode.allCases) { mode in
-                        Text(mode.fullLabel).tag(mode)
+                        Text(mode.fullLabel).tag(mode.rawValue)
                     }
                 }
 
@@ -982,10 +1112,7 @@ struct LanguageAudioSettingsView: View {
             }
 
             Section("Playback Speed") {
-                Picker("Default Speed", selection: Binding(
-                    get: { store.audioPlayer.playbackRate },
-                    set: { store.audioPlayer.setPlaybackRate($0) }
-                )) {
+                Picker("Default Speed", selection: $selectedPlaybackRate) {
                     ForEach(speedPresets, id: \.self) { rate in
                         Text(formatPlaybackSpeed(rate)).tag(rate)
                     }
@@ -996,6 +1123,14 @@ struct LanguageAudioSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Language & Audio")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            selectedPlaybackRate = store.audioPlayer.playbackRate
+        }
+        .onChange(of: selectedPlaybackRate) { _, newValue in
+            if store.audioPlayer.playbackRate != newValue {
+                store.audioPlayer.setPlaybackRate(newValue)
+            }
+        }
     }
 
     private func cleanLanguageName(_ language: SupportedLanguage) -> String {
@@ -1020,10 +1155,11 @@ struct AppAppearanceSettingsView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.colorScheme) private var systemColorScheme
 
-    @AppStorage("readerpod.appearance.appTheme") private var selectedThemeMode: String = "light"
+    @AppStorage("readerpod.appearance.appTheme") private var selectedThemeMode: String = "system"
     @AppStorage("readerpod.appearance.lightInterfaceColor") private var lightInterfaceColor: String = "white"
     @AppStorage("readerpod.appearance.darkInterfaceColor") private var darkInterfaceColor: String = "carbon"
     @AppStorage("readerpod.appearance.appIcon") private var selectedAppIcon: String = "classic"
+    private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
 
     private struct InterfaceSwatch: Identifiable {
         let id: String
@@ -1057,8 +1193,8 @@ struct AppAppearanceSettingsView: View {
     private let darkSwatches: [InterfaceSwatch] = [
         InterfaceSwatch(id: "carbon", label: "Carbon", fill: Color(red: 0.15, green: 0.15, blue: 0.16), textColor: .white, readerTheme: .carbon),
         InterfaceSwatch(id: "black", label: "Black", fill: Color(red: 0.05, green: 0.05, blue: 0.06), textColor: .white, readerTheme: .pureBlack),
-        InterfaceSwatch(id: "winter", label: "Winter", fill: Color(red: 0.14, green: 0.16, blue: 0.22), textColor: .white, readerTheme: .dark),
-        InterfaceSwatch(id: "forest", label: "Forest", fill: Color(red: 0.13, green: 0.15, blue: 0.13), textColor: .white, readerTheme: .dark)
+        InterfaceSwatch(id: "winter", label: "Winter", fill: Color(red: 0.14, green: 0.16, blue: 0.22), textColor: .white, readerTheme: .winter),
+        InterfaceSwatch(id: "forest", label: "Forest", fill: Color(red: 0.13, green: 0.15, blue: 0.13), textColor: .white, readerTheme: .forest)
     ]
 
     private let appIcons: [AppIconChoice] = [
@@ -1104,7 +1240,7 @@ struct AppAppearanceSettingsView: View {
                         isSelected: selectedThemeMode == "system"
                     ) {
                         selectedThemeMode = "system"
-                        store.appearance.theme = .matchSystem
+                        setReaderTheme(.matchSystem)
                     }
 
                     ThemeModePreviewCard(
@@ -1147,7 +1283,7 @@ struct AppAppearanceSettingsView: View {
                                 } else {
                                     lightInterfaceColor = swatch.id
                                 }
-                                store.appearance.theme = swatch.readerTheme
+                                setReaderTheme(swatch.readerTheme)
                             } label: {
                                 Text(swatch.label)
                                     .font(.subheadline.weight(.medium))
@@ -1219,9 +1355,14 @@ struct AppAppearanceSettingsView: View {
         .preferredColorScheme(forcedColorScheme)
     }
 
+    private func setReaderTheme(_ theme: ReaderTheme) {
+        store.appearance.theme = theme
+        UserDefaults.standard.set(theme.rawValue, forKey: Self.readerThemeDefaultsKey)
+    }
+
     private func applyCurrentSwatchTheme() {
         if let match = activeSwatches.first(where: { $0.id == activeInterfaceColorID }) {
-            store.appearance.theme = match.readerTheme
+            setReaderTheme(match.readerTheme)
         }
     }
 
@@ -1434,6 +1575,7 @@ struct CustomizeSettingsView: View {
     @AppStorage("readerpod.customize.ttsVoice") private var ttsVoice: String = "Yichen · Chinese"
     @AppStorage("readerpod.customize.headphoneDouble") private var doubleSqueezeAction: String = "Highlight text"
     @AppStorage("readerpod.customize.headphoneTriple") private var tripleSqueezeAction: String = "Jump back"
+    @State private var selectedPlaybackRate: Double = 1.0
 
     private let startTabOptions: [PrimaryDestination] = [.queue, .inbox, .discover]
     private let lengthOptions: [String] = ["Reading time", "Word count"]
@@ -1502,10 +1644,7 @@ struct CustomizeSettingsView: View {
                 }
                 .pickerStyle(.menu)
 
-                Picker("Speed", selection: Binding(
-                    get: { store.audioPlayer.playbackRate },
-                    set: { store.audioPlayer.setPlaybackRate($0) }
-                )) {
+                Picker("Speed", selection: $selectedPlaybackRate) {
                     ForEach(speedPresets, id: \.self) { rate in
                         Text(formatPlaybackSpeed(rate)).tag(rate)
                     }
@@ -1535,6 +1674,12 @@ struct CustomizeSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+            selectedPlaybackRate = store.audioPlayer.playbackRate
+        }
+        .onChange(of: selectedPlaybackRate) { _, newValue in
+            if store.audioPlayer.playbackRate != newValue {
+                store.audioPlayer.setPlaybackRate(newValue)
+            }
         }
     }
 }
@@ -1614,53 +1759,67 @@ struct WriterNotificationsListView: View {
     @State private var selectedCategory: FeedCategory? = nil
     @State private var searchText: String = ""
     @State private var toastMessage: String? = nil
-    @State private var writers: [FollowedWriterNotification] = [
-        FollowedWriterNotification(
-            id: "tiago-forte",
-            name: "Tiago Forte",
-            subtitle: "Writer Feed · Apr 07",
-            category: .writerFeeds,
-            avatarColor: Color(red: 0.16, green: 0.16, blue: 0.18),
-            initials: "TF",
-            isEnabled: true
-        ),
-        FollowedWriterNotification(
-            id: "tim-urban",
-            name: "Tim Urban",
-            subtitle: "Writer Feed · Nov 2025",
-            category: .writerFeeds,
-            avatarColor: Color(red: 0.85, green: 0.65, blue: 0.16),
-            initials: "TU",
-            isEnabled: false
-        ),
-        FollowedWriterNotification(
-            id: "esther-perel",
-            name: "Esther Perel",
-            subtitle: "Writer Feed",
-            category: .writerFeeds,
-            avatarColor: Color(red: 0.78, green: 0.73, blue: 0.66),
-            initials: "EP",
-            isEnabled: true
-        ),
-        FollowedWriterNotification(
-            id: "nytimes-rss",
-            name: "www.nytimes.com",
-            subtitle: "RSS Feed",
-            category: .rssFeeds,
-            avatarColor: Color(.systemGray4),
-            initials: "NY",
-            isEnabled: false
-        ),
-        FollowedWriterNotification(
-            id: "stratechery-newsletter",
-            name: "updates@stratechery.com",
-            subtitle: "Newsletter",
-            category: .newsletters,
-            avatarColor: Color(.systemGray4),
-            initials: "ST",
-            isEnabled: false
-        )
-    ]
+    @State private var enabledByFeedID: [String: Bool] = [:]
+
+    private static func notificationStorageKey(for feedID: String) -> String {
+        "readerpod.notifications.feed.\(feedID)"
+    }
+
+    private var writers: [FollowedWriterNotification] {
+        store.subscriptions.map { sub in
+            let category = Self.classifyCategory(for: sub)
+            let subtitle: String = {
+                switch category {
+                case .newsletters: return "Newsletter · \(sub.siteDomain)"
+                case .writerFeeds: return "Writer Feed · \(sub.siteDomain)"
+                case .rssFeeds: return "RSS Feed · \(sub.siteDomain)"
+                }
+            }()
+            let isEnabled = enabledByFeedID[sub.id]
+                ?? UserDefaults.standard.bool(forKey: Self.notificationStorageKey(for: sub.id))
+            return FollowedWriterNotification(
+                id: sub.id,
+                name: sub.title,
+                subtitle: subtitle,
+                category: category,
+                avatarColor: Self.avatarColor(for: sub.id),
+                initials: Self.initials(for: sub.title),
+                isEnabled: isEnabled
+            )
+        }
+    }
+
+    private static func classifyCategory(for sub: FeedSubscriptionItem) -> FeedCategory {
+        let lowerURL = sub.feedURL.lowercased()
+        let lowerDomain = sub.siteDomain.lowercased()
+        if lowerURL.contains("newsletter") || lowerDomain.contains("substack") || lowerDomain.contains("stratechery") {
+            return .newsletters
+        }
+        if lowerURL.contains("rss") || lowerURL.contains("atom") || lowerURL.contains("feed") {
+            return .rssFeeds
+        }
+        return .writerFeeds
+    }
+
+    private static func avatarColor(for id: String) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.16, green: 0.16, blue: 0.18),
+            Color(red: 0.85, green: 0.65, blue: 0.16),
+            Color(red: 0.28, green: 0.52, blue: 0.82),
+            Color(red: 0.42, green: 0.58, blue: 0.46),
+            Color(red: 0.62, green: 0.36, blue: 0.66)
+        ]
+        let hash = id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return palette[abs(hash) % palette.count]
+    }
+
+    private static func initials(for title: String) -> String {
+        let words = title
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .prefix(2)
+        let joined = words.compactMap { $0.first.map(String.init) }.joined().uppercased()
+        return joined.isEmpty ? "RP" : joined
+    }
 
     private var filteredWriters: [FollowedWriterNotification] {
         writers.filter { writer in
@@ -1733,7 +1892,8 @@ struct WriterNotificationsListView: View {
                                     Image(systemName: writer.isEnabled ? "bell.fill" : "bell")
                                         .font(.body)
                                         .foregroundStyle(writer.isEnabled ? .primary : .secondary)
-                                        .frame(width: 36, height: 36)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(writer.isEnabled ? "Disable notifications for \(writer.name)" : "Enable notifications for \(writer.name)")
@@ -1783,12 +1943,19 @@ struct WriterNotificationsListView: View {
         }
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            for sub in store.subscriptions {
+                enabledByFeedID[sub.id] = UserDefaults.standard.bool(forKey: Self.notificationStorageKey(for: sub.id))
+            }
+        }
     }
 
     private func toggleWriterNotification(id: String) {
-        guard let index = writers.firstIndex(where: { $0.id == id }) else { return }
-        writers[index].isEnabled.toggle()
-        let enabled = writers[index].isEnabled
+        let key = Self.notificationStorageKey(for: id)
+        let current = enabledByFeedID[id] ?? UserDefaults.standard.bool(forKey: key)
+        let enabled = !current
+        enabledByFeedID[id] = enabled
+        UserDefaults.standard.set(enabled, forKey: key)
         withAnimation(.easeInOut(duration: 0.2)) {
             toastMessage = enabled ? "Notifications turned on" : "Notifications turned off"
         }

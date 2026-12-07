@@ -12,6 +12,15 @@ public struct MainTabView: View {
     }
 
     public var body: some View {
+        if #available(iOS 26.0, *) {
+            tabViewContent
+                .tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            tabViewContent
+        }
+    }
+
+    private var tabViewContent: some View {
         TabView(selection: $store.selectedPrimaryTab) {
             Tab(PrimaryDestination.discover.title, systemImage: "safari", value: PrimaryDestination.discover) {
                 NavigationStack {

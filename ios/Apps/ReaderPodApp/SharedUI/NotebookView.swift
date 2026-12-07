@@ -110,6 +110,13 @@ private struct ArticleNotebookContentView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var articleNoteDraft: String = ""
     @State private var editingAnnotation: ReaderAnnotation? = nil
+    @State private var isConfirmingClearHighlights: Bool = false
+    @State private var copiedToastMessage: String? = nil
+
+    private var liveItem: LibraryItemViewModel? {
+        guard let item else { return nil }
+        return store.items.first(where: { $0.id == item.id }) ?? item
+    }
 
     private var surfaceBackground: Color {
         colorScheme == .dark
@@ -118,9 +125,10 @@ private struct ArticleNotebookContentView: View {
     }
 
     private var scopedAnnotations: [ReaderAnnotation] {
-        guard let item else { return store.annotations }
-        let matching = store.annotations.filter { $0.itemID == item.id || $0.articleID == item.articleID }
-        return matching.isEmpty ? store.annotations : matching
+        guard let target = liveItem else {
+            return isPresentedAsSheet ? [] : store.annotations
+        }
+        return store.annotations.filter { $0.itemID == target.id || $0.articleID == target.articleID }
     }
 
     private func readingPercent(for ann: ReaderAnnotation, index: Int) -> Int {
@@ -139,110 +147,143 @@ private struct ArticleNotebookContentView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Centered Header: Notebook + Article Title Subtitle + Top-Right Circular `...`
-            ZStack {
-                VStack(spacing: 3) {
-                    Text("Notebook")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(.primary)
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                // Centered Header: Notebook + Article Title Subtitle + Top-Right Circular `...`
+                ZStack {
+                    VStack(spacing: 3) {
+                        Text("Notebook")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.primary)
 
-                    if let item {
-                        Text(item.title)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, 54)
-
-                HStack {
-                    if isPresentedAsSheet {
-                        Button {
-                            dismiss()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption.weight(.semibold))
+                        if let current = liveItem {
+                            Text(current.title)
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                                .frame(width: 30, height: 30)
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Close Notebook")
                     }
+                    .padding(.horizontal, 54)
 
-                    Spacer()
-
-                    Menu {
-                        Button {
-                            copyAllHighlights()
-                        } label: {
-                            Label("Copy all highlights", systemImage: "doc.on.doc")
-                        }
-
-                        if !scopedAnnotations.isEmpty {
-                            Button(role: .destructive) {
-                                for ann in scopedAnnotations {
-                                    store.deleteAnnotation(id: ann.id)
-                                }
+                    HStack {
+                        if isPresentedAsSheet {
+                            Button {
+                                dismiss()
                             } label: {
-                                Label("Clear all highlights", systemImage: "trash")
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 30, height: 30)
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Close Notebook")
                         }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1.4)
-                            )
-                    }
-                    .accessibilityLabel("Notebook options")
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 16)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
-                    // Top Article-Level Note Field (`| Take a note...`)
-                    HStack(alignment: .center, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.secondary.opacity(0.65))
-                            .frame(width: 2.5, height: 20)
+                        Spacer()
 
-                        TextField("Take a note...", text: $articleNoteDraft, axis: .vertical)
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1...4)
-                    }
+                        Menu {
+                            Button {
+                                copyAllHighlights()
+                            } label: {
+                                Label("Copy all highlights", systemImage: "doc.on.doc")
+                            }
+                            .disabled(scopedAnnotations.isEmpty)
 
-                    if scopedAnnotations.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("No highlights yet")
-                                .font(.subheadline.weight(.semibold))
+                            if !scopedAnnotations.isEmpty {
+                                Button(role: .destructive) {
+                                    isConfirmingClearHighlights = true
+                                } label: {
+                                    Label("Clear all highlights", systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.caption.weight(.bold))
                                 .foregroundStyle(.primary)
-                            Text("Highlight any passage in the article to capture quotes and margin notes here.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1.4)
+                                )
                         }
-                        .padding(.top, 12)
-                    } else {
-                        ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
-                            highlightEntryRow(ann, percent: readingPercent(for: ann, index: index))
-                        }
+                        .accessibilityLabel("Notebook options")
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 6)
-                .padding(.bottom, 32)
+                .padding(.top, 18)
+                .padding(.bottom, 16)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        // Top Article-Level Note Field (`| Take a note...`)
+                        HStack(alignment: .center, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(Color.secondary.opacity(0.65))
+                                .frame(width: 2.5, height: 20)
+
+                            TextField("Take a note...", text: $articleNoteDraft, axis: .vertical)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1...4)
+                        }
+
+                        if scopedAnnotations.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("No highlights yet")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("Highlight any passage in the article to capture quotes and margin notes here.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.top, 12)
+                        } else {
+                            ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
+                                highlightEntryRow(ann, percent: readingPercent(for: ann, index: index))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+                    .padding(.bottom, 32)
+                }
+            }
+
+            if let toast = copiedToastMessage {
+                DiscoverDarkToastBar(systemImage: "doc.on.doc", message: toast)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .background(surfaceBackground.ignoresSafeArea())
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            articleNoteDraft = liveItem?.note ?? ""
+        }
+        .onChange(of: item?.id) { _, _ in
+            articleNoteDraft = liveItem?.note ?? ""
+        }
+        .onChange(of: articleNoteDraft) { _, newValue in
+            if let itemID = liveItem?.id, newValue != liveItem?.note {
+                store.updateNote(newValue, for: itemID)
+            }
+        }
+        .confirmationDialog(
+            "Clear all highlights?",
+            isPresented: $isConfirmingClearHighlights,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All Highlights", role: .destructive) {
+                for ann in scopedAnnotations {
+                    store.deleteAnnotation(id: ann.id)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes all \(scopedAnnotations.count) highlights and notes for this article.")
+        }
         .sheet(item: $editingAnnotation) { ann in
             NotebookNoteEditSheet(
                 annotation: ann,
@@ -274,6 +315,7 @@ private struct ArticleNotebookContentView: View {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = ann.quotedText
                         #endif
+                        showCopiedToast("Copied highlight")
                     } label: {
                         Label("Copy highlight", systemImage: "doc.on.doc")
                     }
@@ -290,6 +332,7 @@ private struct ArticleNotebookContentView: View {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = ann.noteBody
                         #endif
+                        showCopiedToast("Copied note")
                     } label: {
                         Label("Copy note", systemImage: "doc.on.doc")
                     }
@@ -317,10 +360,10 @@ private struct ArticleNotebookContentView: View {
                 .accessibilityLabel("Highlight actions")
             }
 
-            // Vertical Yellow Bar Quote
+            // Vertical Highlight-Colored Bar Quote
             HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color(red: 0.90, green: 0.78, blue: 0.25))
+                    .fill(ann.color.tintColor)
                     .frame(width: 3)
 
                 Text(ann.quotedText)
@@ -365,6 +408,20 @@ private struct ArticleNotebookContentView: View {
         #if canImport(UIKit)
         UIPasteboard.general.string = joined
         #endif
+        showCopiedToast("Copied")
+    }
+
+    private func showCopiedToast(_ message: String = "Copied") {
+        withAnimation(.snappy) {
+            copiedToastMessage = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if copiedToastMessage == message {
+                withAnimation(.snappy) {
+                    copiedToastMessage = nil
+                }
+            }
+        }
     }
 }
 

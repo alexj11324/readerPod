@@ -246,6 +246,9 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
 
     public static func == (lhs: LibraryItemViewModel, rhs: LibraryItemViewModel) -> Bool {
         lhs.id == rhs.id &&
+            lhs.title == rhs.title &&
+            lhs.summary == rhs.summary &&
+            lhs.authors == rhs.authors &&
             lhs.state == rhs.state &&
             lhs.queueOrder == rhs.queueOrder &&
             lhs.isPinned == rhs.isPinned &&
@@ -253,8 +256,12 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.tags == rhs.tags &&
             lhs.note == rhs.note &&
             lhs.accessState == rhs.accessState &&
+            lhs.importStatus == rhs.importStatus &&
+            lhs.estimatedMinutes == rhs.estimatedMinutes &&
             lhs.progressLocatorID == rhs.progressLocatorID &&
-            lhs.progressRatio == rhs.progressRatio
+            lhs.progressRatio == rhs.progressRatio &&
+            lhs.blocks.count == rhs.blocks.count &&
+            lhs.transcriptSegments.count == rhs.transcriptSegments.count
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -409,6 +416,9 @@ public final class ReaderPodAppStore {
     public static let appGroupIdentifier = "group.app.readerpod.shared"
     private static let onboardingDefaultsKey = "readerpod.hasCompletedOnboarding"
     private static let seedVersionKey = "readerpod.seedVersion"
+    private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
+    private static let startTabDefaultsKey = "readerpod.customize.startTab"
+    private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
     private static let currentSeedVersion = 3
 
     public var isAuthenticated: Bool = true
@@ -424,7 +434,11 @@ public final class ReaderPodAppStore {
     public var hasEnabledSaveFromComputer: Bool = false
     public var isAddingArticleToastVisible: Bool = false
     public var kindleDeliveryEmail: String = "kindle_delivery_uySGUnlw@readerpod.app"
-    public var userKindleEmail: String = ""
+    public var userKindleEmail: String = UserDefaults.standard.string(forKey: "readerpod.connections.kindleEmail") ?? "" {
+        didSet {
+            UserDefaults.standard.set(userKindleEmail, forKey: Self.kindleEmailDefaultsKey)
+        }
+    }
     public var shuffleSeed: UInt64 = 1
 
     public var selectedPrimaryTab: PrimaryDestination = .queue
@@ -497,6 +511,15 @@ public final class ReaderPodAppStore {
             ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
         self.subscriptions = subscriptions
         self.items = []
+        if let savedStartTab = UserDefaults.standard.string(forKey: Self.startTabDefaultsKey),
+           let destination = PrimaryDestination(rawValue: savedStartTab) {
+            self.selectedPrimaryTab = destination
+            self.selectedSidebarDestination = .primary(destination)
+        }
+        if let savedThemeRaw = UserDefaults.standard.string(forKey: Self.readerThemeDefaultsKey),
+           let savedTheme = ReaderTheme(rawValue: savedThemeRaw) {
+            self.appearance.theme = savedTheme
+        }
 
         loadOrSeedFromDatabase(seedItems: seedItems)
     }
@@ -531,6 +554,13 @@ public final class ReaderPodAppStore {
         Task { [weak self] in
             await self?.refreshFromCloud()
         }
+    }
+
+    public func signOut() async {
+        await LiveServicesManager.signOut()
+        isAuthenticated = false
+        isProEntitled = false
+        hasCompletedOnboarding = false
     }
 
     private func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {
@@ -884,6 +914,22 @@ public final class ReaderPodAppStore {
         items[index].progressLocatorID = locatorID
         items[index].progressRatio = clamped
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
+    }
+
+    public func setTags(_ tags: [String], for itemID: String) {
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        var seen = Set<String>()
+        let normalized = tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        items[index].tags = normalized
+        persist(items[index])
+    }
+
+    public func updateNote(_ note: String, for itemID: String) {
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        items[index].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        persist(items[index])
     }
 
     // MARK: - Bulk Actions with Undo

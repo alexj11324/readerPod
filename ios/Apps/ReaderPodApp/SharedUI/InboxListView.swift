@@ -25,6 +25,7 @@ public struct InboxListView: View {
     @State private var isShowingSyncNewsletters: Bool = false
     @State private var isShowingManageGmail: Bool = false
     @State private var manageGmailStartsSyncing: Bool = false
+    @State private var shouldOpenManageGmailAfterSyncDismiss: Bool = false
     @State private var isShowingForwardNewsletters: Bool = false
     @State private var statusToastMessage: String?
 
@@ -66,19 +67,6 @@ public struct InboxListView: View {
             }
         }
 
-        // If all items fall outside Today/Yesterday/This week (e.g. older seeded timestamps),
-        // present Yesterday and This week cleanly so the grouping matches Figma 04A.
-        if today.isEmpty && yesterday.isEmpty && thisWeek.isEmpty && !earlier.isEmpty {
-            if earlier.count == 1 {
-                yesterday = earlier
-                earlier = []
-            } else {
-                let splitIndex = min(2, earlier.count)
-                thisWeek = Array(earlier.prefix(splitIndex))
-                earlier = Array(earlier.dropFirst(splitIndex))
-            }
-        }
-
         var buckets: [DateBucket] = []
         if !today.isEmpty {
             buckets.append(DateBucket(id: "today", title: "Today", items: today))
@@ -112,10 +100,20 @@ public struct InboxListView: View {
             surfaceBackground.ignoresSafeArea()
 
             Group {
-                if visibleItems.isEmpty && !shouldShowGmailBanner {
+                if visibleItems.isEmpty && !shouldShowGmailBanner && !store.inboxFilter.isActive {
                     minimalEmptyState
                 } else {
                     List(selection: isBulkSelecting ? $selectedIDs : nil) {
+                        if store.inboxFilter.isActive && !isBulkSelecting {
+                            Section {
+                                activeFilterChipsRow
+                                    .listRowBackground(surfaceBackground)
+                                    .listRowSeparator(.hidden)
+                                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
+                            }
+                            .listSectionSeparator(.hidden)
+                        }
+
                         if shouldShowGmailBanner {
                             Section {
                                 GmailSyncCompleteBanner(
@@ -338,16 +336,22 @@ public struct InboxListView: View {
             )
             .presentationDetents([.medium, .large])
         }
-        .fullScreenCover(isPresented: $isShowingSyncNewsletters) {
+        .fullScreenCover(
+            isPresented: $isShowingSyncNewsletters,
+            onDismiss: {
+                if shouldOpenManageGmailAfterSyncDismiss {
+                    shouldOpenManageGmailAfterSyncDismiss = false
+                    isShowingManageGmail = true
+                }
+            }
+        ) {
             SyncNewslettersView(
                 onConnectGmail: {
                     isGmailConnected = true
                     isGmailBannerDismissed = false
-                    isShowingSyncNewsletters = false
                     manageGmailStartsSyncing = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        isShowingManageGmail = true
-                    }
+                    shouldOpenManageGmailAfterSyncDismiss = true
+                    isShowingSyncNewsletters = false
                 }
             )
         }
@@ -380,6 +384,69 @@ public struct InboxListView: View {
                 bulkTagInput = ""
             }
         }
+    }
+
+    // MARK: - Active Filter Chips
+
+    private var activeFilterChipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if store.inboxFilter.readStatus != .all {
+                    removableFilterChip(store.inboxFilter.readStatus == .read ? "Read" : store.inboxFilter.readStatus.label) {
+                        store.inboxFilter.readStatus = .all
+                    }
+                }
+                if let maxMin = store.inboxFilter.maxMinutes {
+                    removableFilterChip(maxMin <= 5 ? "Quick read" : "Under \(maxMin) min") {
+                        store.inboxFilter.maxMinutes = nil
+                    }
+                }
+                if store.inboxFilter.oldieOnly {
+                    removableFilterChip("Oldie") {
+                        store.inboxFilter.oldieOnly = false
+                    }
+                }
+                if store.inboxFilter.noTagsOnly {
+                    removableFilterChip("No tags") {
+                        store.inboxFilter.noTagsOnly = false
+                    }
+                }
+                if let tag = store.inboxFilter.tag {
+                    removableFilterChip(tag) {
+                        store.inboxFilter.tag = nil
+                    }
+                }
+                if let sourceType = store.inboxFilter.sourceType {
+                    removableFilterChip(sourceType.rawValue.capitalized) {
+                        store.inboxFilter.sourceType = nil
+                    }
+                }
+                if store.inboxFilter.favoritesOnly {
+                    removableFilterChip("Favorites") {
+                        store.inboxFilter.favoritesOnly = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func removableFilterChip(_ title: String, onRemove: @escaping () -> Void) -> some View {
+        Button(action: onRemove) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.08), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Remove \(title) filter")
     }
 
     // MARK: - Minimal Empty State (Figma 32:4120)
@@ -541,9 +608,7 @@ private struct InboxArticleRowView: View {
             if days <= 30 {
                 return "\(days)d ago"
             }
-            let formatter = DateFormatter()
-            formatter.dateFormat = "MMM dd"
-            return formatter.string(from: reference)
+            return reference.formatted(.dateTime.month(.abbreviated).day(.twoDigits))
         }
     }
 
@@ -864,7 +929,6 @@ struct ManageGmailSyncView: View {
 
     @State private var syncProgress: Double
     @State private var identifiedCount: Int
-    @State private var followedSenderIDs: Set<String>
     @State private var isShowingDisconnectAlert: Bool = false
 
     private struct GmailSender: Identifiable {
@@ -874,20 +938,19 @@ struct ManageGmailSyncView: View {
         let feedURL: String
         let monogram: String
         let tint: Color
-        let defaultFollowed: Bool
     }
 
     private let senders: [GmailSender] = [
-        GmailSender(id: "gm-1", name: "Stratechery", email: "email@stratechery.com", feedURL: "https://stratechery.com/feed/", monogram: "ST", tint: Color(red: 0.16, green: 0.24, blue: 0.38), defaultFollowed: true),
-        GmailSender(id: "gm-2", name: "SemiAnalysis", email: "semianalysis@substack.com", feedURL: "https://semianalysis.com/feed", monogram: "SA", tint: Color(red: 0.24, green: 0.56, blue: 0.80), defaultFollowed: true),
-        GmailSender(id: "gm-3", name: "Works in Progress", email: "editors@worksinprogress.co", feedURL: "https://worksinprogress.co/feed/", monogram: "WP", tint: Color(red: 0.18, green: 0.44, blue: 0.36), defaultFollowed: true),
-        GmailSender(id: "gm-4", name: "Simon Willison's Newsletter", email: "simon@simonwillison.net", feedURL: "https://simonwillison.net/atom/everything/", monogram: "SW", tint: Color(red: 0.42, green: 0.28, blue: 0.68), defaultFollowed: true),
-        GmailSender(id: "gm-5", name: "Ben Evans", email: "list@ben-evans.com", feedURL: "https://www.ben-evans.com/benedictevans?format=rss", monogram: "BE", tint: Color(red: 0.14, green: 0.14, blue: 0.16), defaultFollowed: true),
-        GmailSender(id: "gm-6", name: "Import AI", email: "jack@importai.net", feedURL: "https://importai.substack.com/feed", monogram: "IA", tint: Color(red: 0.85, green: 0.44, blue: 0.18), defaultFollowed: true),
-        GmailSender(id: "gm-7", name: "Substack Reads", email: "no-reply@substack.com", feedURL: "https://read.substack.com/feed", monogram: "SR", tint: Color(red: 0.87, green: 0.42, blue: 0.20), defaultFollowed: true),
-        GmailSender(id: "gm-8", name: "The Diff", email: "byrne@thediff.co", feedURL: "https://www.thediff.co/feed", monogram: "TD", tint: Color(.systemGray4), defaultFollowed: false),
-        GmailSender(id: "gm-9", name: "Pragmatic Engineer", email: "gergely@pragmaticengineer.com", feedURL: "https://newsletter.pragmaticengineer.com/feed", monogram: "PE", tint: Color(.systemGray4), defaultFollowed: false),
-        GmailSender(id: "gm-10", name: "Asimov Press", email: "press@asimov.com", feedURL: "https://press.asimov.com/feed", monogram: "AP", tint: Color(.systemGray4), defaultFollowed: false)
+        GmailSender(id: "gm-1", name: "Stratechery", email: "email@stratechery.com", feedURL: "https://stratechery.com/feed/", monogram: "ST", tint: Color(red: 0.16, green: 0.24, blue: 0.38)),
+        GmailSender(id: "gm-2", name: "SemiAnalysis", email: "semianalysis@substack.com", feedURL: "https://semianalysis.com/feed", monogram: "SA", tint: Color(red: 0.24, green: 0.56, blue: 0.80)),
+        GmailSender(id: "gm-3", name: "Works in Progress", email: "editors@worksinprogress.co", feedURL: "https://worksinprogress.co/feed/", monogram: "WP", tint: Color(red: 0.18, green: 0.44, blue: 0.36)),
+        GmailSender(id: "gm-4", name: "Simon Willison's Newsletter", email: "simon@simonwillison.net", feedURL: "https://simonwillison.net/atom/everything/", monogram: "SW", tint: Color(red: 0.42, green: 0.28, blue: 0.68)),
+        GmailSender(id: "gm-5", name: "Ben Evans", email: "list@ben-evans.com", feedURL: "https://www.ben-evans.com/benedictevans?format=rss", monogram: "BE", tint: Color(red: 0.14, green: 0.14, blue: 0.16)),
+        GmailSender(id: "gm-6", name: "Import AI", email: "jack@importai.net", feedURL: "https://importai.substack.com/feed", monogram: "IA", tint: Color(red: 0.85, green: 0.44, blue: 0.18)),
+        GmailSender(id: "gm-7", name: "Substack Reads", email: "no-reply@substack.com", feedURL: "https://read.substack.com/feed", monogram: "SR", tint: Color(red: 0.87, green: 0.42, blue: 0.20)),
+        GmailSender(id: "gm-8", name: "The Diff", email: "byrne@thediff.co", feedURL: "https://www.thediff.co/feed", monogram: "TD", tint: Color(.systemGray4)),
+        GmailSender(id: "gm-9", name: "Pragmatic Engineer", email: "gergely@pragmaticengineer.com", feedURL: "https://newsletter.pragmaticengineer.com/feed", monogram: "PE", tint: Color(.systemGray4)),
+        GmailSender(id: "gm-10", name: "Asimov Press", email: "press@asimov.com", feedURL: "https://press.asimov.com/feed", monogram: "AP", tint: Color(.systemGray4))
     ]
 
     init(store: ReaderPodAppStore, startsSyncing: Bool = false, onDisconnected: @escaping () -> Void) {
@@ -896,7 +959,13 @@ struct ManageGmailSyncView: View {
         self.onDisconnected = onDisconnected
         _syncProgress = State(initialValue: startsSyncing ? 0.0 : 1.0)
         _identifiedCount = State(initialValue: startsSyncing ? 0 : 10)
-        _followedSenderIDs = State(initialValue: ["gm-1", "gm-2", "gm-3", "gm-4", "gm-5", "gm-6", "gm-7"])
+    }
+
+    private func matchingSubscription(for sender: GmailSender) -> FeedSubscriptionItem? {
+        store.subscriptions.first {
+            $0.feedURL.caseInsensitiveCompare(sender.feedURL) == .orderedSame
+                || $0.title.caseInsensitiveCompare(sender.name) == .orderedSame
+        }
     }
 
     private var surfaceBackground: Color {
@@ -915,7 +984,7 @@ struct ManageGmailSyncView: View {
 
                 LazyVStack(spacing: 14) {
                     ForEach(visibleSenders) { sender in
-                        let isFollowed = followedSenderIDs.contains(sender.id)
+                        let isFollowed = matchingSubscription(for: sender) != nil
                         HStack(spacing: 12) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1084,13 +1153,9 @@ struct ManageGmailSyncView: View {
     }
 
     private func toggleFollow(_ sender: GmailSender) {
-        if followedSenderIDs.contains(sender.id) {
-            followedSenderIDs.remove(sender.id)
-            if let existing = store.subscriptions.first(where: { $0.title.caseInsensitiveCompare(sender.name) == .orderedSame }) {
-                store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-            }
+        if let existing = matchingSubscription(for: sender) {
+            store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
         } else {
-            followedSenderIDs.insert(sender.id)
             _ = store.subscribeFeed(urlString: sender.feedURL, title: sender.name)
         }
     }
@@ -1218,10 +1283,12 @@ struct ForwardNewslettersView: View {
             }
             .padding(.horizontal, 24)
             .padding(.top, 28)
-            .padding(.bottom, 28)
-            .background(colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
+            .padding(.bottom, 24)
+            .background(
+                (colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
+                    .ignoresSafeArea(edges: .bottom)
+            )
         }
-        .ignoresSafeArea(edges: .bottom)
         .sheet(isPresented: $isShowingInstructions) {
             NavigationStack {
                 List {

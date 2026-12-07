@@ -232,7 +232,7 @@ public struct DiscoverView: View {
 
                 Menu {
                     Button(role: .destructive) {
-                        showFeedbackToast("Your feedback has been received")
+                        feedbackToastMessage = nil
                         withAnimation(.snappy) {
                             store.markNotInterested(.article(card.id))
                         }
@@ -721,6 +721,17 @@ public struct SimilarArticlesSheet: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("More like this")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(seedTitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 18)
+
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(Array(candidates.enumerated()), id: \.element.id) { index, card in
@@ -763,7 +774,7 @@ public struct SimilarArticlesSheet: View {
                                         .foregroundStyle(Color.white.opacity(0.82))
                                         .lineLimit(3)
 
-                                    Text("Staff Pick")
+                                    Text(card.reasonLabel)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(Color(red: 0.34, green: 0.82, blue: 0.46))
                                         .padding(.top, 2)

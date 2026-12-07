@@ -1,12 +1,20 @@
 import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @main
 struct ReaderPodApp: App {
     @State private var store: ReaderPodAppStore
+    @AppStorage("readerpod.appearance.appTheme") private var appThemeMode: String = "system"
+    @State private var shouldPresentProPaywallAfterOnboardingDismiss: Bool = false
 
     init() {
         LiveServicesManager.configureIfNeeded()
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "readerpod.customize.keepScreenAwake")
+        #endif
         _store = State(
             initialValue: ReaderPodAppStore(
                 apiBaseURL: LiveServicesManager.apiBaseURL,
@@ -15,9 +23,23 @@ struct ReaderPodApp: App {
         )
     }
 
+    private var preferredAppColorScheme: ColorScheme? {
+        switch appThemeMode {
+        case "dark": return .dark
+        case "light": return .light
+        default: return nil
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             AdaptiveRootView(store: store)
+                .preferredColorScheme(preferredAppColorScheme)
+                .onAppear {
+                    #if canImport(UIKit)
+                    UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "readerpod.customize.keepScreenAwake")
+                    #endif
+                }
                 .sheet(isPresented: $store.isPresentingSaveLinkSheet) {
                     SaveLinkSheet(store: store)
                 }
@@ -48,14 +70,25 @@ struct ReaderPodApp: App {
                 .sheet(isPresented: $store.isPresentingProfileSheet) {
                     ProfileSheetView(store: store)
                 }
-                .fullScreenCover(isPresented: $store.isPresentingOnboardingReplay) {
+                .fullScreenCover(
+                    isPresented: $store.isPresentingOnboardingReplay,
+                    onDismiss: {
+                        if shouldPresentProPaywallAfterOnboardingDismiss {
+                            shouldPresentProPaywallAfterOnboardingDismiss = false
+                            store.isPresentingProPaywall = true
+                        }
+                    }
+                ) {
                     OnboardingView(
                         onContinue: {
                             store.completeOnboarding()
                         },
                         onExplorePro: {
+                            shouldPresentProPaywallAfterOnboardingDismiss = true
                             store.isPresentingOnboardingReplay = false
-                            store.isPresentingProPaywall = true
+                        },
+                        onDismiss: {
+                            store.isPresentingOnboardingReplay = false
                         }
                     )
                 }
@@ -132,7 +165,7 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private var standardRootView: some View {
-        if !store.hasCompletedOnboarding {
+        if !store.hasCompletedOnboarding || !store.isAuthenticated {
             OnboardingView(
                 onContinue: {
                     store.completeOnboarding()
@@ -314,12 +347,17 @@ final class DebugNavigationBridge {
 private struct ReaderPodCommands: Commands {
     @Bindable var store: ReaderPodAppStore
 
+    private var commandsDisabled: Bool {
+        !store.hasCompletedOnboarding || !store.isAuthenticated
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("Save Link to Queue") {
                 store.isPresentingSaveLinkSheet = true
             }
             .keyboardShortcut("n", modifiers: .command)
+            .disabled(commandsDisabled)
         }
 
         CommandMenu("Navigate") {
@@ -328,24 +366,28 @@ private struct ReaderPodCommands: Commands {
                 store.selectedSidebarDestination = .primary(.discover)
             }
             .keyboardShortcut("1", modifiers: .command)
+            .disabled(commandsDisabled)
 
             Button("Inbox") {
                 store.selectedPrimaryTab = .inbox
                 store.selectedSidebarDestination = .primary(.inbox)
             }
             .keyboardShortcut("2", modifiers: .command)
+            .disabled(commandsDisabled)
 
             Button("Queue") {
                 store.selectedPrimaryTab = .queue
                 store.selectedSidebarDestination = .primary(.queue)
             }
             .keyboardShortcut("3", modifiers: .command)
+            .disabled(commandsDisabled)
 
             Button("Search") {
                 store.selectedPrimaryTab = .search
                 store.selectedSidebarDestination = .primary(.search)
             }
             .keyboardShortcut("4", modifiers: .command)
+            .disabled(commandsDisabled)
 
             Divider()
 
@@ -354,6 +396,7 @@ private struct ReaderPodCommands: Commands {
                 store.selectedSidebarDestination = .primary(.search)
             }
             .keyboardShortcut("f", modifiers: .command)
+            .disabled(commandsDisabled)
         }
     }
 }

@@ -13,7 +13,6 @@ public struct LibrarySearchView: View {
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @FocusState private var isSearchFieldFocused: Bool
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .queueOnly
 
@@ -45,7 +44,7 @@ public struct LibrarySearchView: View {
         }
     }
 
-    private enum ContentTypeBucket: String, CaseIterable, Identifiable {
+    fileprivate enum ContentTypeBucket: String, CaseIterable, Identifiable, Hashable {
         case pdfs
         case newsletters
         case youtube
@@ -110,14 +109,6 @@ public struct LibrarySearchView: View {
         }
     }
 
-    private var recentItems: [LibraryItemViewModel] {
-        store.items.sorted { $0.savedAt > $1.savedAt }
-    }
-
-    private var favoriteItems: [LibraryItemViewModel] {
-        store.items.filter(\.isFavorite).sorted { $0.savedAt > $1.savedAt }
-    }
-
     private var sortedTags: [TagEntry] {
         var counts: [String: Int] = [:]
         var latestDates: [String: Date] = [:]
@@ -177,9 +168,7 @@ public struct LibrarySearchView: View {
                 searchResultsContent
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            bottomFloatingSearchBar
-        }
+        .searchable(text: $store.searchQuery, placement: .automatic, prompt: "Search")
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -200,74 +189,6 @@ public struct LibrarySearchView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Bottom Floating Search Pill (Figma 33:2854 / 33:2929)
-
-    private var bottomFloatingSearchBar: some View {
-        HStack(spacing: 10) {
-            Button {
-                store.searchQuery = ""
-                isSearchFieldFocused = false
-            } label: {
-                Image(systemName: "square.3.layers.3d.top.filled")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 44, height: 44)
-                    .background(cardBackground, in: Circle())
-                    .shadow(color: cardShadowColor, radius: 8, y: 2)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Return to library")
-
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
-
-                TextField("Search", text: $store.searchQuery)
-                    .font(.body)
-                    .focused($isSearchFieldFocused)
-                    .submitLabel(.search)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                if !store.searchQuery.isEmpty {
-                    Button {
-                        store.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear search text")
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
-            .background(cardBackground, in: Capsule())
-            .shadow(color: cardShadowColor, radius: 8, y: 2)
-
-            if !trimmedQuery.isEmpty || isSearchFieldFocused {
-                Button {
-                    store.searchQuery = ""
-                    isSearchFieldFocused = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                        .background(cardBackground, in: Circle())
-                        .shadow(color: cardShadowColor, radius: 8, y: 2)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss search")
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, store.audioPlayer.hasActiveSession ? 68 : 12)
     }
 
     // MARK: - Matter Search Home (Figma 33:2854)
@@ -295,7 +216,7 @@ public struct LibrarySearchView: View {
             NavigationLink {
                 SearchCollectionListView(
                     title: "Recents",
-                    items: recentItems,
+                    kind: .recents,
                     store: store,
                     usesSplitDetailSelection: usesSplitDetailSelection
                 )
@@ -311,7 +232,7 @@ public struct LibrarySearchView: View {
             NavigationLink {
                 SearchCollectionListView(
                     title: "Favorites",
-                    items: favoriteItems,
+                    kind: .favorites,
                     store: store,
                     usesSplitDetailSelection: usesSplitDetailSelection
                 )
@@ -389,14 +310,10 @@ public struct LibrarySearchView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(ContentTypeBucket.allCases.enumerated()), id: \.element.id) { index, bucket in
-                    let matchingItems = store.items
-                        .filter { bucket.matches($0) }
-                        .sorted { $0.savedAt > $1.savedAt }
-
                     NavigationLink {
                         SearchCollectionListView(
                             title: bucket.title,
-                            items: matchingItems,
+                            kind: .contentType(bucket),
                             store: store,
                             usesSplitDetailSelection: usesSplitDetailSelection
                         )
@@ -465,14 +382,10 @@ public struct LibrarySearchView: View {
                         .padding(16)
                 } else {
                     ForEach(Array(sortedTags.enumerated()), id: \.element.id) { index, entry in
-                        let matchingItems = store.items
-                            .filter { $0.tags.contains { $0.caseInsensitiveCompare(entry.tag) == .orderedSame } }
-                            .sorted { $0.savedAt > $1.savedAt }
-
                         NavigationLink {
                             SearchCollectionListView(
                                 title: entry.tag,
-                                items: matchingItems,
+                                kind: .tag(entry.tag),
                                 store: store,
                                 usesSplitDetailSelection: usesSplitDetailSelection
                             )
@@ -604,12 +517,11 @@ private struct SearchResultRowView: View {
     let query: String
 
     private var excerptSource: String {
-        let needle = query.lowercased()
-        if let block = item.blocks.first(where: { $0.plainText.lowercased().contains(needle) }) {
-            return snippetAroundMatch(in: block.plainText, needle: needle)
+        if let block = item.blocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
+            return snippetAroundMatch(in: block.plainText, query: query)
         }
-        if let segment = item.transcriptSegments.first(where: { $0.text.lowercased().contains(needle) }) {
-            return snippetAroundMatch(in: segment.text, needle: needle)
+        if let segment = item.transcriptSegments.first(where: { $0.text.range(of: query, options: .caseInsensitive) != nil }) {
+            return snippetAroundMatch(in: segment.text, query: query)
         }
         if !item.summary.isEmpty {
             return item.summary
@@ -654,16 +566,12 @@ private struct SearchResultRowView: View {
         .contentShape(Rectangle())
     }
 
-    private func snippetAroundMatch(in text: String, needle: String) -> String {
-        let lower = text.lowercased()
-        guard let range = lower.range(of: needle) else { return text }
-        let matchIndex = lower.distance(from: lower.startIndex, to: range.lowerBound)
-        let startOffset = max(0, matchIndex - 56)
-        let startIdx = text.index(text.startIndex, offsetBy: startOffset)
-        let endOffset = min(text.count, matchIndex + needle.count + 110)
-        let endIdx = text.index(text.startIndex, offsetBy: endOffset)
-        let prefix = startOffset > 0 ? "…" : ""
-        let suffix = endOffset < text.count ? "…" : ""
+    private func snippetAroundMatch(in text: String, query: String) -> String {
+        guard let range = text.range(of: query, options: .caseInsensitive) else { return text }
+        let startIdx = text.index(range.lowerBound, offsetBy: -56, limitedBy: text.startIndex) ?? text.startIndex
+        let endIdx = text.index(range.upperBound, offsetBy: 110, limitedBy: text.endIndex) ?? text.endIndex
+        let prefix = startIdx > text.startIndex ? "…" : ""
+        let suffix = endIdx < text.endIndex ? "…" : ""
         return "\(prefix)\(text[startIdx..<endIdx])\(suffix)"
     }
 
@@ -675,7 +583,8 @@ private struct SearchResultRowView: View {
         var searchStart = attributed.startIndex
         while searchStart < attributed.endIndex,
               let range = attributed[searchStart..<attributed.endIndex].range(of: trimmed, options: .caseInsensitive) {
-            attributed[range].backgroundColor = Color.yellow.opacity(0.45)
+            attributed[range].backgroundColor = Color.yellow.opacity(0.65)
+            attributed[range].foregroundColor = .black
             searchStart = range.upperBound
         }
         return attributed
@@ -715,9 +624,16 @@ private struct ColoredTagPill: View {
 
 // MARK: - Filtered Collection Drill-Down (Figma 33:3051 & 33:3074)
 
+private enum SearchCollectionKind {
+    case recents
+    case favorites
+    case contentType(LibrarySearchView.ContentTypeBucket)
+    case tag(String)
+}
+
 private struct SearchCollectionListView: View {
     let title: String
-    let items: [LibraryItemViewModel]
+    let kind: SearchCollectionKind
     @Bindable var store: ReaderPodAppStore
     let usesSplitDetailSelection: Bool
 
@@ -737,8 +653,23 @@ private struct SearchCollectionListView: View {
         ReaderPodPalette.surfaceBackground(for: colorScheme)
     }
 
+    private var liveItems: [LibraryItemViewModel] {
+        switch kind {
+        case .recents:
+            return store.items
+        case .favorites:
+            return store.items.filter(\.isFavorite)
+        case .contentType(let bucket):
+            return store.items.filter { bucket.matches($0) }
+        case .tag(let tag):
+            return store.items.filter { item in
+                item.tags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+            }
+        }
+    }
+
     private var displayedItems: [LibraryItemViewModel] {
-        let filtered = favoritesOnly ? items.filter(\.isFavorite) : items
+        let filtered = favoritesOnly ? liveItems.filter(\.isFavorite) : liveItems
         switch sortMode {
         case .mostRecent:
             return filtered.sorted { $0.savedAt > $1.savedAt }
@@ -825,6 +756,8 @@ private struct CollectionArticleRowView: View {
     let item: LibraryItemViewModel
     let highlightCount: Int
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private var dateLabel: String {
         let reference = item.publishedAt ?? item.savedAt
         let seconds = max(0, Date().timeIntervalSince(reference))
@@ -892,10 +825,19 @@ private struct CollectionArticleRowView: View {
                                 Text("\(highlightCount)")
                                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                             }
-                            .foregroundStyle(Color(red: 0.35, green: 0.28, blue: 0.14))
+                            .foregroundStyle(
+                                colorScheme == .dark
+                                    ? Color(red: 0.98, green: 0.86, blue: 0.45)
+                                    : Color(red: 0.35, green: 0.28, blue: 0.14)
+                            )
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3)
-                            .background(Color(red: 0.94, green: 0.89, blue: 0.74), in: Capsule())
+                            .background(
+                                colorScheme == .dark
+                                    ? Color(red: 0.98, green: 0.86, blue: 0.45).opacity(0.22)
+                                    : Color(red: 0.94, green: 0.89, blue: 0.74),
+                                in: Capsule()
+                            )
                         }
 
                         ForEach(item.tags.prefix(3), id: \.self) { tag in

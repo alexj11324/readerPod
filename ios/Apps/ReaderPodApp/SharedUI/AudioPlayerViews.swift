@@ -64,7 +64,8 @@ public struct AudioMiniPlayerView: View {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(controller.isPlaying ? "Pause audio" : "Play audio")
@@ -75,13 +76,15 @@ public struct AudioMiniPlayerView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close mini player")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
             .overlay(alignment: .bottom) {
                 GeometryReader { geo in
                     Rectangle()
@@ -93,7 +96,6 @@ public struct AudioMiniPlayerView: View {
                 .padding(.horizontal, 16)
             }
             .modifier(LiquidGlassCapsuleModifier())
-            .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
         }
     }
 }
@@ -217,13 +219,15 @@ public struct FullAudioPlayerSheet: View {
                     Spacer(minLength: 28)
 
                     // Large Transport Controls: -15 | Pause/Play | +15
-                    HStack(spacing: 56) {
+                    HStack(spacing: 44) {
                         Button {
                             controller.skip(seconds: -15)
                         } label: {
                             Image(systemName: "gobackward.15")
                                 .font(.system(size: 28, weight: .regular))
                                 .foregroundStyle(primaryInk)
+                                .frame(width: 48, height: 48)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Skip back 15 seconds")
@@ -235,6 +239,7 @@ public struct FullAudioPlayerSheet: View {
                                 .font(.system(size: 38, weight: .semibold))
                                 .foregroundStyle(primaryInk)
                                 .frame(width: 56, height: 56)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
@@ -245,6 +250,8 @@ public struct FullAudioPlayerSheet: View {
                             Image(systemName: "goforward.15")
                                 .font(.system(size: 28, weight: .regular))
                                 .foregroundStyle(primaryInk)
+                                .frame(width: 48, height: 48)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Skip forward 15 seconds")
@@ -272,7 +279,7 @@ public struct FullAudioPlayerSheet: View {
                             Text(String(format: "%.1fx", controller.playbackRate))
                                 .font(.subheadline.monospacedDigit().weight(.medium))
                                 .foregroundStyle(controlInk)
-                                .frame(width: 54, height: 40)
+                                .frame(width: 54, height: 44)
                         }
                         .accessibilityLabel("Playback speed \(String(format: "%.1fx", controller.playbackRate))")
 
@@ -283,7 +290,7 @@ public struct FullAudioPlayerSheet: View {
                             Section("Voice") {
                                 ForEach(AudioPlayerController.availableVoices, id: \.self) { voice in
                                     Button {
-                                        controller.selectedVoiceName = voice
+                                        controller.selectVoice(voice)
                                     } label: {
                                         HStack {
                                             Text(voice)
@@ -312,7 +319,7 @@ public struct FullAudioPlayerSheet: View {
                             Image(systemName: "person.wave.2.fill")
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(controlInk)
-                                .frame(width: 48, height: 40)
+                                .frame(width: 48, height: 44)
                         }
                         .accessibilityLabel("Voice: \(controller.selectedVoiceName)")
 
@@ -320,7 +327,7 @@ public struct FullAudioPlayerSheet: View {
 
                         // 3. AirPlay
                         AirPlayRouteButton()
-                            .frame(width: 48, height: 40)
+                            .frame(width: 48, height: 44)
                             .accessibilityLabel("AirPlay audio output")
 
                         Spacer()
@@ -328,7 +335,7 @@ public struct FullAudioPlayerSheet: View {
                         // 4. Sleep Timer
                         Menu {
                             Button {
-                                controller.sleepTimerMinutes = nil
+                                controller.setSleepTimer(minutes: nil)
                             } label: {
                                 HStack {
                                     Text("Off")
@@ -340,7 +347,7 @@ public struct FullAudioPlayerSheet: View {
 
                             ForEach(AudioPlayerController.availableSleepTimers, id: \.self) { mins in
                                 Button {
-                                    controller.sleepTimerMinutes = mins
+                                    controller.setSleepTimer(minutes: mins)
                                 } label: {
                                     HStack {
                                         Text("\(mins) minutes")
@@ -360,7 +367,7 @@ public struct FullAudioPlayerSheet: View {
                                 }
                             }
                             .foregroundStyle(controlInk)
-                            .frame(width: 54, height: 40)
+                            .frame(width: 54, height: 44)
                         }
                         .accessibilityLabel(
                             controller.sleepTimerMinutes.map { "Sleep timer \($0) minutes" } ?? "Sleep timer off"
@@ -431,7 +438,7 @@ public struct LiquidGlassCapsuleModifier: ViewModifier {
     public func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-                .glassEffect(.regular, in: Capsule())
+                .glassEffect(.regular.interactive(), in: Capsule())
         } else {
             content
                 .background(.ultraThinMaterial, in: Capsule())
@@ -439,6 +446,7 @@ public struct LiquidGlassCapsuleModifier: ViewModifier {
                     Capsule()
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
                 )
+                .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
         }
     }
 }

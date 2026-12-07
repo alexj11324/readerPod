@@ -19,8 +19,9 @@ public struct ArticleReaderView: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
 
-    @State private var isPresentingSafari: Bool = false
+    @State private var safariSheetTarget: SafariSheetTarget? = nil
     @State private var isPresentingAppearance: Bool = false
     @State private var isPresentingCoReader: Bool = false
     @State private var isPresentingSummary: Bool = false
@@ -44,7 +45,6 @@ public struct ArticleReaderView: View {
     @State private var currentSearchMatchIndex: Int = 0
     @FocusState private var isSearchFieldFocused: Bool
 
-    @State private var isBookmarked: Bool = false
     @State private var suppressAutoExpandAudio: Bool = false
     @State private var toastState: ReaderToastState? = nil
 
@@ -62,6 +62,11 @@ public struct ArticleReaderView: View {
         self._isPresentingCoReader = State(initialValue: initialShowCoReader)
     }
 
+    private struct SafariSheetTarget: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     private struct ReaderToastState: Equatable {
         let icon: String
         let message: String
@@ -75,6 +80,10 @@ public struct ArticleReaderView: View {
 
     private var liveItem: LibraryItemViewModel {
         store.items.first(where: { $0.id == item.id }) ?? item
+    }
+
+    private var isBookmarked: Bool {
+        store.items.contains(where: { $0.id == liveItem.id && $0.state == .queue })
     }
 
     private var theme: ReaderTheme {
@@ -117,9 +126,7 @@ public struct ArticleReaderView: View {
 
     private var formattedPublishDate: String {
         let date = liveItem.publishedAt ?? liveItem.savedAt
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM d, yyyy"
-        return formatter.string(from: date)
+        return date.formatted(date: .abbreviated, time: .omitted)
     }
 
     public var body: some View {
@@ -131,7 +138,7 @@ public struct ArticleReaderView: View {
                     LazyVStack(alignment: .leading, spacing: 18) {
                         articleHeader
 
-                        if languageMode != .original {
+                        if languageMode != .original && targetLanguage != .en {
                             mtDisclosureBanner(proxy: proxy)
                         }
 
@@ -139,7 +146,7 @@ public struct ArticleReaderView: View {
                             AccessStateBannerView(
                                 accessState: liveItem.accessState,
                                 fallbackReason: liveItem.fallbackReason,
-                                onOpenOriginal: { isPresentingSafari = true }
+                                onOpenOriginal: { presentWebView() }
                             )
                         }
 
@@ -150,7 +157,7 @@ public struct ArticleReaderView: View {
                                 Text("Structured text blocks could not be extracted for this page.")
                             } actions: {
                                 Button("Open in Safari") {
-                                    isPresentingSafari = true
+                                    presentWebView()
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
@@ -291,6 +298,11 @@ public struct ArticleReaderView: View {
                     }
                 }
                 .padding(.bottom, 10)
+
+                Color.black
+                    .opacity(max(0, min(0.75, (1.0 - store.appearance.brightness) * 0.75)))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isShowingSearchBar {
@@ -299,7 +311,6 @@ public struct ArticleReaderView: View {
             }
             .toolbar(.hidden, for: .tabBar)
             .onAppear {
-                isBookmarked = store.items.contains(where: { $0.id == item.id })
                 if store.languagePreferences.autoTranslateArticles && targetLanguage != .en {
                     languageMode = .bilingual
                 }
@@ -334,16 +345,6 @@ public struct ArticleReaderView: View {
                 isPresentingAddTags = false
                 isPresentingNotebook = false
                 isPresentingSimilar = false
-            }
-            .onChange(of: store.audioPlayer.isPlaying) { _, isPlaying in
-                if isPlaying
-                    && store.audioPlayer.activeItem?.id == item.id
-                    && !suppressAutoExpandAudio
-                {
-                    isPresentingAppearance = false
-                    isPresentingCoReader = false
-                    store.audioPlayer.isExpandedPlayerPresented = true
-                }
             }
             .onChange(of: store.pendingJumpLocatorID) { _, newTarget in
                 if let newTarget {
@@ -449,12 +450,10 @@ public struct ArticleReaderView: View {
             .sheet(isPresented: $isPresentingAddTags) {
                 AddTagsSheetView(
                     existingTags: liveItem.tags,
-                    onCommit: { newTags in
-                        for tag in newTags {
-                            store.bulkAddTag(tag, to: [liveItem.id])
-                        }
-                        if !newTags.isEmpty {
-                            showToast(icon: "tag.fill", message: "Tags added")
+                    onCommit: { committedTags in
+                        if Set(committedTags) != Set(liveItem.tags) {
+                            store.setTags(committedTags, for: liveItem.id)
+                            showToast(icon: "tag.fill", message: "Tags updated")
                         }
                     }
                 )
@@ -510,11 +509,9 @@ public struct ArticleReaderView: View {
                 }
             )
         }
-        .sheet(isPresented: $isPresentingSafari) {
-            if let url = URL(string: liveItem.canonicalURL) {
-                SafariFallbackView(url: url)
-                    .ignoresSafeArea()
-            }
+        .sheet(item: $safariSheetTarget) { target in
+            SafariFallbackView(url: target.url)
+                .ignoresSafeArea()
         }
     }
 
@@ -550,17 +547,16 @@ public struct ArticleReaderView: View {
 
             // 🔖 Bookmark / Save (Figma 03B)
             Button {
+                let targetState: LibraryState = isBookmarked ? .archive : .queue
                 withAnimation(.snappy(duration: 0.2)) {
-                    isBookmarked.toggle()
+                    store.moveItem(liveItem.id, to: targetState)
                 }
-                if isBookmarked {
-                    if liveItem.state != .queue {
-                        store.moveItem(liveItem.id, to: .queue)
-                    }
-                    showToast(icon: "bookmark.fill", message: "Saved to Queue")
-                } else {
-                    showToast(icon: "bookmark.slash", message: "Removed bookmark")
-                }
+                showToast(
+                    icon: targetState == .queue ? "bookmark.fill" : "archivebox.fill",
+                    message: targetState == .queue ? "Saved to Queue" : "Archived",
+                    undoActionTitle: "Undo",
+                    undoKind: .restoreState
+                )
             } label: {
                 Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                     .font(.subheadline.weight(.medium))
@@ -572,7 +568,7 @@ public struct ArticleReaderView: View {
                 // Group 1: Web view & Report
                 Section {
                     Button {
-                        isPresentingSafari = true
+                        presentWebView()
                     } label: {
                         Label("Web view", systemImage: "safari")
                     }
@@ -593,7 +589,7 @@ public struct ArticleReaderView: View {
                     }
 
                     Button {
-                        isPresentingSafari = true
+                        openInExternalBrowser()
                     } label: {
                         Label("Open in browser", systemImage: "arrow.up.right")
                     }
@@ -711,7 +707,18 @@ public struct ArticleReaderView: View {
 
     // MARK: - Bottom Floating Controls (More like this + [Trash | Archive])
 
+    @ViewBuilder
     private var bottomFloatingPills: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 16) {
+                bottomFloatingPillsRow
+            }
+        } else {
+            bottomFloatingPillsRow
+        }
+    }
+
+    private var bottomFloatingPillsRow: some View {
         HStack {
             // Bottom-left: More like this glass pill
             Button {
@@ -727,7 +734,6 @@ public struct ArticleReaderView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
                 .modifier(LiquidGlassCapsuleModifier())
-                .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
             }
             .buttonStyle(.plain)
 
@@ -758,7 +764,6 @@ public struct ArticleReaderView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 11)
             .modifier(LiquidGlassCapsuleModifier())
-            .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
         }
         .padding(.horizontal, 16)
     }
@@ -939,11 +944,36 @@ public struct ArticleReaderView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(Color(.systemBackground))
+            .background(theme.backgroundColor(for: systemColorScheme))
         }
     }
 
     // MARK: - Helpers
+
+    private func validatedArticleURL() -> URL? {
+        guard let url = URL(string: liveItem.canonicalURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return url
+    }
+
+    private func presentWebView() {
+        guard let url = validatedArticleURL() else {
+            showToast(icon: "exclamationmark.triangle", message: "Invalid article URL")
+            return
+        }
+        safariSheetTarget = SafariSheetTarget(url: url)
+    }
+
+    private func openInExternalBrowser() {
+        guard let url = validatedArticleURL() else {
+            showToast(icon: "exclamationmark.triangle", message: "Invalid article URL")
+            return
+        }
+        openURL(url)
+    }
 
     private func archiveCurrentArticle() {
         let targetState: LibraryState = liveItem.state == .archive ? .queue : .archive
@@ -958,12 +988,7 @@ public struct ArticleReaderView: View {
 
     private func deleteCurrentArticle() {
         store.deleteItem(liveItem.id)
-        showToast(
-            icon: "trash.fill",
-            message: "Deleted",
-            undoActionTitle: "Undo",
-            undoKind: .restoreState
-        )
+        dismiss()
     }
 
     private func showToast(
@@ -1087,8 +1112,9 @@ private struct ReaderContentBlockView: View {
                 && targetLanguage != .en
                 && block.blockType != "code"
                 && block.blockType != "divider"
-                && block.blockType != "image" {
-                Text(translatedText)
+                && block.blockType != "image"
+                && translatedText != block.plainText {
+                Text(highlightedAttributedString(translatedText))
                     .font(appearance.fontFamily.bodyFont(size: max(14, fontSize - 1)))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
@@ -1179,7 +1205,6 @@ private struct ReaderContentBlockView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 6)
         .modifier(LiquidGlassCapsuleModifier())
-        .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
         .padding(.bottom, 2)
     }
 
@@ -1216,6 +1241,7 @@ private struct ReaderContentBlockView: View {
             var searchRange = attr.startIndex..<attr.endIndex
             while let range = attr[searchRange].range(of: trimmed, options: [.caseInsensitive]) {
                 attr[range].backgroundColor = Color(red: 0.96, green: 0.82, blue: 0.24)
+                attr[range].foregroundColor = .black
                 searchRange = range.upperBound..<attr.endIndex
             }
         }
@@ -1236,7 +1262,7 @@ private struct ReaderContentBlockView: View {
 
         switch block.blockType {
         case "heading":
-            Text(displayText)
+            Text(highlightedAttributedString(displayText))
                 .font(appearance.fontFamily.headingFont(level: block.level ?? 2, baseSize: fontSize))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .padding(.top, 8)
@@ -1257,7 +1283,7 @@ private struct ReaderContentBlockView: View {
 
         case "code":
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(block.plainText)
+                Text(highlightedAttributedString(block.plainText))
                     .font(.footnote.monospaced())
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .padding(12)
@@ -1448,6 +1474,7 @@ public struct AuthorDetailView: View {
         }
         .navigationBarBackButtonHidden(true)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .navigationDestination(item: $pushedArticle) { article in
             ArticleReaderView(item: article, store: store)
         }
@@ -1467,6 +1494,9 @@ public struct AuthorDetailView: View {
                 Menu {
                     Button {
                         isFollowing.toggle()
+                        if !isFollowing {
+                            notificationsEnabled = false
+                        }
                         showToast(isFollowing ? "Following \(authorName)" : "Unfollowed \(authorName)")
                     } label: {
                         Label(isFollowing ? "Unfollow" : "Follow", systemImage: isFollowing ? "person.badge.minus" : "person.badge.plus")
@@ -1550,8 +1580,7 @@ private struct AddTagsSheetView: View {
 
                 Button("Done") {
                     commitPendingInput()
-                    let newlyAdded = committedTags.filter { !existingTags.contains($0) }
-                    onCommit(newlyAdded.isEmpty ? committedTags : newlyAdded)
+                    onCommit(committedTags)
                     dismiss()
                 }
                 .font(.body.weight(.semibold))

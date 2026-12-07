@@ -8,6 +8,35 @@ import RevenueCat
 @MainActor
 public enum LiveServicesManager {
     private static var isConfigured = false
+    private static var isClerkConfigured = false
+    private static let accountEmailDefaultsKey = "readerpod.account.email"
+
+    public enum ProPurchaseError: LocalizedError {
+        case notConfigured
+        case noOfferingAvailable
+        case packageUnavailable
+
+        public var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                return "Subscriptions are not configured in this build yet."
+            case .noOfferingAvailable:
+                return "Subscription plans are currently unavailable. Please try again later."
+            case .packageUnavailable:
+                return "The selected subscription plan is not currently available."
+            }
+        }
+    }
+
+    public static var currentUserID: String? {
+        guard isClerkConfigured else { return nil }
+        return Clerk.shared.user?.id
+    }
+
+    public static var currentUserEmail: String? {
+        guard isClerkConfigured else { return nil }
+        return Clerk.shared.user?.primaryEmailAddress?.emailAddress
+    }
 
     public static var apiBaseURL: URL {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String,
@@ -27,6 +56,7 @@ public enum LiveServicesManager {
            !clerkKey.isEmpty
         {
             Clerk.configure(publishableKey: clerkKey)
+            isClerkConfigured = true
         }
 
         if let rcKey = Bundle.main.object(forInfoDictionaryKey: "REVENUECAT_PUBLIC_API_KEY") as? String,
@@ -45,12 +75,29 @@ public enum LiveServicesManager {
         }
     }
 
-    /// Starts Clerk Email OTP sign-in (falling back to sign-up for new emails).
+    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
+    public static func syncAuthenticatedIdentity() {
+        if let email = currentUserEmail, !email.isEmpty {
+            UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
+        }
+        guard let userID = currentUserID, !userID.isEmpty else { return }
+        PostHogSDK.shared.identify(userID)
+        if Purchases.isConfigured {
+            Task {
+                _ = try? await Purchases.shared.logIn(userID)
+            }
+        }
+    }
+
+    /// Starts Clerk Email OTP sign-in (falling back to sign-up only when the account does not exist yet).
     public static func sendEmailCode(to email: String) async throws -> ClerkEmailFlow {
         do {
             let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
             return .signIn(signIn)
         } catch {
+            guard isUserNotFoundError(error) else {
+                throw error
+            }
             let signUp = try await Clerk.shared.auth.signUp(emailAddress: email)
             let sent = try await signUp.sendEmailCode()
             return .signUp(sent)
@@ -64,18 +111,82 @@ public enum LiveServicesManager {
         case .signUp(let signUp):
             _ = try await signUp.verifyEmailCode(code)
         }
+        syncAuthenticatedIdentity()
     }
 
     public static func signInWithGoogle() async throws {
         _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+        syncAuthenticatedIdentity()
     }
 
     public static func signInWithApple() async throws {
         _ = try await Clerk.shared.auth.signInWithApple()
+        syncAuthenticatedIdentity()
     }
 
     public static func signOut() async {
         try? await Clerk.shared.auth.signOut()
+        if Purchases.isConfigured {
+            _ = try? await Purchases.shared.logOut()
+        }
+        PostHogSDK.shared.reset()
+        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+    }
+
+    // MARK: - RevenueCat Pro Entitlements
+
+    public static func refreshProEntitlement() async -> Bool {
+        guard Purchases.isConfigured else { return false }
+        do {
+            let info = try await Purchases.shared.customerInfo()
+            return !info.entitlements.active.isEmpty
+        } catch {
+            return false
+        }
+    }
+
+    public static func purchasePro(isAnnual: Bool) async throws -> Bool {
+        guard Purchases.isConfigured else {
+            throw ProPurchaseError.notConfigured
+        }
+        let offerings = try await Purchases.shared.offerings()
+        guard let currentOffering = offerings.current else {
+            throw ProPurchaseError.noOfferingAvailable
+        }
+        let targetPackage: Package? = isAnnual
+            ? (currentOffering.annual ?? currentOffering.availablePackages.first(where: { $0.packageType == .annual }))
+            : (currentOffering.monthly ?? currentOffering.availablePackages.first(where: { $0.packageType == .monthly }))
+        guard let package = targetPackage else {
+            throw ProPurchaseError.packageUnavailable
+        }
+        let result = try await Purchases.shared.purchase(package: package)
+        if result.userCancelled {
+            return false
+        }
+        return !result.customerInfo.entitlements.active.isEmpty
+    }
+
+    public static func restoreProPurchases() async throws -> Bool {
+        guard Purchases.isConfigured else {
+            throw ProPurchaseError.notConfigured
+        }
+        let info = try await Purchases.shared.restorePurchases()
+        return !info.entitlements.active.isEmpty
+    }
+
+    private static func isUserNotFoundError(_ error: Error) -> Bool {
+        if error is URLError {
+            return false
+        }
+        let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
+        let notFoundIndicators = [
+            "form_identifier_not_found",
+            "identifier_not_found",
+            "couldn't find your account",
+            "account not found",
+            "user not found"
+        ]
+        return notFoundIndicators.contains { combined.contains($0) }
     }
 }
 

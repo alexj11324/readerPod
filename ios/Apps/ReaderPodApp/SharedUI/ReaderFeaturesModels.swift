@@ -511,7 +511,7 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
 
 public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var theme: ReaderTheme = .matchSystem
-    public var brightness: Double = 0.7
+    public var brightness: Double = 1.0
     public var fontFamily: ReaderFontFamily = .newYork
     public var fontSize: Double = 18
     public var lineSpacing: Double = 7
@@ -605,21 +605,8 @@ public enum ArticleTranslationHelper {
         if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {
             return curated
         }
-        // Language-agnostic fallback prefix for uncached/newly pasted articles when offline.
-        switch targetLanguage {
-        case .zhHans:
-            return "【译文】\(block.plainText)"
-        case .ja:
-            return "【機械翻訳 · ja】\(block.plainText)"
-        case .ko:
-            return "【기계 번역 · ko】\(block.plainText)"
-        case .es:
-            return "[Traducción automática · es] \(block.plainText)"
-        case .fr:
-            return "[Traduction automatique · fr] \(block.plainText)"
-        case .en:
-            return block.plainText
-        }
+        // Return original text cleanly when no cached translation is available (never prepend fake prefixes).
+        return block.plainText
     }
 
     public static func translatedTitle(
@@ -630,7 +617,7 @@ public enum ArticleTranslationHelper {
         if targetLanguage == .zhHans, let curated = curatedZhHansTitles[originalTitle] {
             return curated
         }
-        return "[\(targetLanguage.shortCode)] \(originalTitle)"
+        return originalTitle
     }
 
     private static let curatedZhHansTitles: [String: String] = [
@@ -731,6 +718,7 @@ public final class AudioPlayerController: NSObject {
     private let synthesizer = AVSpeechSynthesizer()
     private var progressTimer: Timer?
     private var blockDurations: [Double] = []
+    private var sleepDeadline: Date?
 
     public override init() {
         super.init()
@@ -744,7 +732,8 @@ public final class AudioPlayerController: NSObject {
 
     public var spokenBlocks: [ContentBlock] {
         guard let item = activeItem else { return [] }
-        return item.blocks.filter { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return ArticleEditorialMetadata.enrichedBlocks(for: item)
+            .filter { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     public func startListening(
@@ -820,6 +809,8 @@ public final class AudioPlayerController: NSObject {
         synthesizer.stopSpeaking(at: .immediate)
         isPlaying = false
         stopProgressTimer()
+        sleepDeadline = nil
+        sleepTimerMinutes = nil
         activeItem = nil
         activeLocatorID = nil
         currentBlockIndex = 0
@@ -827,6 +818,23 @@ public final class AudioPlayerController: NSObject {
         totalSeconds = 0
         isExpandedPlayerPresented = false
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    public func setSleepTimer(minutes: Int?) {
+        sleepTimerMinutes = minutes
+        if let minutes, minutes > 0 {
+            sleepDeadline = Date().addingTimeInterval(Double(minutes) * 60.0)
+        } else {
+            sleepDeadline = nil
+        }
+    }
+
+    public func selectVoice(_ name: String) {
+        selectedVoiceName = name
+        if isPlaying {
+            synthesizer.stopSpeaking(at: .immediate)
+            speakCurrentBlock()
+        }
     }
 
     public func switchAudioMode(to newMode: AudioTrackMode) {
@@ -874,7 +882,24 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func skip(seconds delta: Double) {
-        seek(to: elapsedSeconds + delta)
+        guard !spokenBlocks.isEmpty else { return }
+        let targetTime = min(max(elapsedSeconds + delta, 0), max(totalSeconds - 1, 0))
+        var running: Double = 0
+        var targetIndex = 0
+        for (idx, dur) in blockDurations.enumerated() {
+            if running + dur >= targetTime {
+                targetIndex = idx
+                break
+            }
+            running += dur
+            targetIndex = idx
+        }
+        if delta > 0 && targetIndex == currentBlockIndex && currentBlockIndex + 1 < spokenBlocks.count {
+            let nextIndex = currentBlockIndex + 1
+            seek(to: cumulativeDuration(before: nextIndex))
+            return
+        }
+        seek(to: targetTime)
     }
 
     public func seek(to targetSeconds: Double) {
@@ -914,9 +939,11 @@ public final class AudioPlayerController: NSObject {
     // MARK: - Private Speech & Media Session
 
     private func recalculateDurations() {
+        let isCJK = audioMode == .translated && (targetLanguage == .zhHans || targetLanguage == .ja || targetLanguage == .ko)
+        let charsPerSecond: Double = isCJK ? 4.5 : 14.0
         blockDurations = spokenBlocks.map { block in
             let text = textToSpeak(for: block)
-            let wordEstimate = max(4.0, Double(text.count) / 14.0)
+            let wordEstimate = max(4.0, Double(text.count) / charsPerSecond)
             return wordEstimate
         }
         totalSeconds = max(1, blockDurations.reduce(0, +))
@@ -925,6 +952,25 @@ public final class AudioPlayerController: NSObject {
     private func cumulativeDuration(before index: Int) -> Double {
         guard index > 0 else { return 0 }
         return blockDurations.prefix(min(index, blockDurations.count)).reduce(0, +)
+    }
+
+    private func resolvedVoiceAndPitch(for localeID: String) -> (AVSpeechSynthesisVoice?, Float) {
+        let langPrefix = String(localeID.prefix(2)).lowercased()
+        let exactMatches = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.caseInsensitiveCompare(localeID) == .orderedSame
+        }
+        let prefixMatches = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix(langPrefix)
+        }
+        let candidates = !exactMatches.isEmpty ? exactMatches : prefixMatches
+        let voiceIndex = Self.availableVoices.firstIndex(of: selectedVoiceName) ?? 0
+
+        if candidates.count > 1 {
+            return (candidates[voiceIndex % candidates.count], 1.0)
+        }
+        let pitchVariants: [Float] = [1.0, 1.08, 0.90, 1.04]
+        let voice = candidates.first ?? AVSpeechSynthesisVoice(language: localeID)
+        return (voice, pitchVariants[voiceIndex % pitchVariants.count])
     }
 
     private func speakCurrentBlock() {
@@ -940,11 +986,23 @@ public final class AudioPlayerController: NSObject {
         let text = textToSpeak(for: block)
         let utterance = AVSpeechUtterance(string: text)
         let localeID = audioMode == .translated ? targetLanguage.speechLocaleIdentifier : "en-US"
-        utterance.voice = AVSpeechSynthesisVoice(language: localeID)
-        // Map 0.75x–2.5x onto AVSpeechUtterance rate scale.
-        let baseRate = Double(AVSpeechUtteranceDefaultSpeechRate)
-        let mapped = Float(min(max(baseRate * playbackRate, Double(AVSpeechUtteranceMinimumSpeechRate)), Double(AVSpeechUtteranceMaximumSpeechRate)))
-        utterance.rate = mapped
+        let (voice, pitch) = resolvedVoiceAndPitch(for: localeID)
+        utterance.voice = voice
+        utterance.pitchMultiplier = pitch
+
+        // Map 0.5x–3.0x piecewise across [min, default, max] so 2.0x–3.0x remain distinct.
+        let minRate = Double(AVSpeechUtteranceMinimumSpeechRate)
+        let defaultRate = Double(AVSpeechUtteranceDefaultSpeechRate)
+        let maxRate = Double(AVSpeechUtteranceMaximumSpeechRate)
+        let mappedDouble: Double
+        if playbackRate <= 1.0 {
+            let t = max(0, min(1, (playbackRate - 0.5) / 0.5))
+            mappedDouble = minRate + t * (defaultRate - minRate)
+        } else {
+            let t = max(0, min(1, (playbackRate - 1.0) / 2.0))
+            mappedDouble = defaultRate + t * (maxRate - defaultRate)
+        }
+        utterance.rate = Float(min(max(mappedDouble, minRate), maxRate))
 
         synthesizer.stopSpeaking(at: .immediate)
         synthesizer.speak(utterance)
@@ -1002,6 +1060,12 @@ public final class AudioPlayerController: NSObject {
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isPlaying else { return }
+                if let deadline = self.sleepDeadline, Date() >= deadline {
+                    self.sleepDeadline = nil
+                    self.sleepTimerMinutes = nil
+                    self.pause()
+                    return
+                }
                 self.elapsedSeconds = min(self.totalSeconds, self.elapsedSeconds + 0.5 * self.playbackRate)
             }
         }
@@ -1148,12 +1212,13 @@ public enum CoReaderGroundingGate {
         allowExternalContext: Bool,
         responseLanguage: SupportedLanguage
     ) -> CoReaderMessage {
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
         let candidateBlocks: [ContentBlock] = {
             if let selectedBlock {
-                let others = item.blocks.filter { $0.locatorID != selectedBlock.locatorID && $0.blockType != "heading" }
+                let others = blocks.filter { $0.locatorID != selectedBlock.locatorID && $0.blockType != "heading" }
                 return [selectedBlock] + Array(others.prefix(1))
             }
-            return Array(item.blocks.filter { $0.blockType != "heading" }.prefix(2))
+            return Array(blocks.filter { $0.blockType != "heading" }.prefix(2))
         }()
 
         let rawCitations = candidateBlocks.enumerated().map { idx, block in
@@ -1164,7 +1229,7 @@ public enum CoReaderGroundingGate {
                 verified: true
             )
         }
-        let (verified, stripped) = verifyCitations(rawCitations, validBlocks: item.blocks)
+        let (verified, stripped) = verifyCitations(rawCitations, validBlocks: blocks)
 
         let lowerPrompt = prompt.lowercased()
         let asksExternal = lowerPrompt.contains("background") || lowerPrompt.contains("context") || lowerPrompt.contains("external") || lowerPrompt.contains("背景")

@@ -3,7 +3,7 @@ import SwiftUI
 /// Mobbin Matter & Figma 06B Pro Paywall (`33:1326`–`33:1560`):
 /// Dark obsidian canvas with ambient purple/magenta radial glow, left-aligned ReaderPod [PRO] lockup
 /// aligned with circular close button, editorial display publication marquee, bold SF Pro headline,
-/// horizontal paging hero plan cards (~345pt wide with adjacent peek, 3 checkmark bullets, price + SAVE 62%
+/// horizontal paging hero plan cards (~345pt wide with adjacent peek, 3 checkmark bullets, price + SAVE 50%
 /// badge, in-card white Subscribe pill with processing spinner & "No payment due now" state),
 /// and full 11-row Features | Free | Pro comparison matrix (`33:1433`) with Restore · Privacy · Terms footer.
 public struct ProPaywallView: View {
@@ -47,7 +47,7 @@ public struct ProPaywallView: View {
 
         var savingsBadge: String? {
             switch self {
-            case .annual: return "SAVE 62%"
+            case .annual: return "SAVE 50%"
             case .monthly: return nil
             }
         }
@@ -74,7 +74,10 @@ public struct ProPaywallView: View {
 
     @State private var selectedPlan: PlanOption = .annual
     @State private var purchasingPlan: PlanOption? = nil
-    @State private var statusNote: String?
+    @State private var isRestoring: Bool = false
+    @State private var feedbackAlertTitle: String = ""
+    @State private var feedbackAlertMessage: String = ""
+    @State private var isPresentingFeedbackAlert: Bool = false
 
     private let marqueePublications: [(name: String, serif: Bool)] = [
         ("ACQUIRED", false),
@@ -177,7 +180,7 @@ public struct ProPaywallView: View {
                                             plan: plan,
                                             isProEntitled: isProEntitled,
                                             isPurchasing: purchasingPlan == plan,
-                                            anyPurchasing: purchasingPlan != nil,
+                                            anyPurchasing: purchasingPlan != nil || isRestoring,
                                             onSubscribe: {
                                                 selectedPlan = plan
                                                 triggerSubscribe(for: plan)
@@ -192,15 +195,6 @@ public struct ProPaywallView: View {
                             }
                             .contentMargins(.horizontal, 20, for: .scrollContent)
                             .scrollTargetBehavior(.viewAligned)
-
-                            if let statusNote {
-                                Text(statusNote)
-                                    .font(.footnote)
-                                    .foregroundStyle(.white.opacity(0.75))
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 24)
-                                    .padding(.top, 14)
-                            }
 
                             // See benefits anchor
                             Button {
@@ -307,6 +301,10 @@ public struct ProPaywallView: View {
                                     }
                                     .padding(.horizontal, 18)
                                     .padding(.vertical, 11)
+                                    .accessibilityElement(children: .ignore)
+                                    .accessibilityLabel(
+                                        "\(row.feature): \(row.inFree ? "included in Free" : "not in Free"), \(row.inPro ? "included in Pro" : "not in Pro")"
+                                    )
                                 }
                             }
                             .padding(.bottom, 10)
@@ -322,9 +320,10 @@ public struct ProPaywallView: View {
 
                             // Bottom footer: Restore Purchase · Privacy · Terms
                             HStack(spacing: 24) {
-                                Button("Restore Purchase") {
-                                    statusNote = "Checked your App Store account for active subscriptions."
+                                Button(isRestoring ? "Restoring..." : "Restore Purchase") {
+                                    triggerRestore()
                                 }
+                                .disabled(isRestoring || purchasingPlan != nil)
                                 Link("Privacy", destination: URL(string: "https://readerpod.app/privacy")!)
                                 Link("Terms", destination: URL(string: "https://readerpod.app/terms")!)
                             }
@@ -342,6 +341,11 @@ public struct ProPaywallView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .alert(feedbackAlertTitle, isPresented: $isPresentingFeedbackAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(feedbackAlertMessage)
+        }
     }
 
     private var topBar: some View {
@@ -380,13 +384,15 @@ public struct ProPaywallView: View {
 
             Spacer()
 
-            // Right-aligned circular close button
+            // Right-aligned circular close button (>= 44x44pt hit target)
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white.opacity(0.82))
                     .frame(width: 36, height: 36)
                     .background(Color.white.opacity(0.14), in: Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Close")
@@ -394,13 +400,44 @@ public struct ProPaywallView: View {
     }
 
     private func triggerSubscribe(for plan: PlanOption) {
-        guard !isProEntitled, purchasingPlan == nil else { return }
+        guard !isProEntitled, purchasingPlan == nil, !isRestoring else { return }
         purchasingPlan = plan
-        statusNote = nil
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(750))
-            purchasingPlan = nil
-            onActivatePro()
+            defer { purchasingPlan = nil }
+            do {
+                let activated = try await LiveServicesManager.purchasePro(isAnnual: plan == .annual)
+                if activated {
+                    onActivatePro()
+                }
+            } catch {
+                feedbackAlertTitle = "Purchase Failed"
+                feedbackAlertMessage = error.localizedDescription
+                isPresentingFeedbackAlert = true
+            }
+        }
+    }
+
+    private func triggerRestore() {
+        guard purchasingPlan == nil, !isRestoring else { return }
+        isRestoring = true
+        Task { @MainActor in
+            defer { isRestoring = false }
+            do {
+                let restored = try await LiveServicesManager.restoreProPurchases()
+                if restored {
+                    onActivatePro()
+                    feedbackAlertTitle = "Purchases Restored"
+                    feedbackAlertMessage = "Your ReaderPod Pro subscription is now active."
+                } else {
+                    feedbackAlertTitle = "No Active Subscription"
+                    feedbackAlertMessage = "We didn't find an active ReaderPod Pro subscription for this App Store account."
+                }
+                isPresentingFeedbackAlert = true
+            } catch {
+                feedbackAlertTitle = "Restore Failed"
+                feedbackAlertMessage = error.localizedDescription
+                isPresentingFeedbackAlert = true
+            }
         }
     }
 }

@@ -57,13 +57,20 @@ public struct iPadRootSplitView: View {
             }
             .navigationTitle("ReaderPod")
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
                     Button {
                         store.isPresentingSaveLinkSheet = true
                     } label: {
                         Label("Save Link", systemImage: "plus")
                     }
                     .help("Save a link to your Queue (⌘N)")
+
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person.fill")
+                    }
+                    .accessibilityLabel("Profile and settings")
                 }
 
                 ToolbarItem(placement: .bottomBar) {
@@ -84,6 +91,16 @@ public struct iPadRootSplitView: View {
             detailColumn
         }
         .navigationSplitViewStyle(.balanced)
+        .onChange(of: store.selectedSidebarDestination) { _, newValue in
+            if case .primary(let destination) = newValue, store.selectedPrimaryTab != destination {
+                store.selectedPrimaryTab = destination
+            }
+        }
+        .onChange(of: store.selectedPrimaryTab) { _, newValue in
+            if store.selectedSidebarDestination != .primary(newValue) {
+                store.selectedSidebarDestination = .primary(newValue)
+            }
+        }
     }
 
     private var erroredFeedCount: Int {
@@ -115,8 +132,10 @@ public struct iPadRootSplitView: View {
         if let selectedItem = store.item(for: store.selectedArticleID) {
             if selectedItem.isTranscriptItem {
                 TranscriptReaderView(item: selectedItem, store: store)
+                    .id(selectedItem.id)
             } else {
                 ArticleReaderView(item: selectedItem, store: store)
+                    .id(selectedItem.id)
             }
         } else {
             ContentUnavailableView(

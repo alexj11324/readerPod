@@ -46,50 +46,62 @@ public struct QueueListView: View {
         store.annotations.filter { $0.itemID == item.id || $0.articleID == item.articleID }.count
     }
 
+    private var hasBottomInsetContent: Bool {
+        store.isAddingArticleToastVisible
+            || statusToastMessage != nil
+            || store.undoSnapshot != nil
+            || isBulkSelecting
+            || (!store.isProEntitled && store.trialDaysRemaining > 0)
+    }
+
     public var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             surfaceBackground.ignoresSafeArea()
 
             queueListContent
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if hasBottomInsetContent {
+                VStack(spacing: 8) {
+                    if store.isAddingArticleToastVisible {
+                        DarkStatusToast(message: "Adding article to your queue...")
+                    } else if let statusToastMessage {
+                        DarkStatusToast(message: statusToastMessage)
+                    }
 
-            VStack(spacing: 8) {
-                if store.isAddingArticleToastVisible {
-                    DarkStatusToast(message: "Adding article to your queue...")
-                } else if let statusToastMessage {
-                    DarkStatusToast(message: statusToastMessage)
-                }
+                    if let undo = store.undoSnapshot {
+                        UndoToastBar(
+                            message: undo.actionLabel,
+                            onUndo: { store.performUndo() },
+                            onDismiss: { store.dismissUndo() }
+                        )
+                    }
 
-                if let undo = store.undoSnapshot {
-                    UndoToastBar(
-                        message: undo.actionLabel,
-                        onUndo: { store.performUndo() },
-                        onDismiss: { store.dismissUndo() }
-                    )
+                    if isBulkSelecting {
+                        BulkActionToolbar(
+                            selectedCount: selectedIDs.count,
+                            showMoveToQueue: false,
+                            onMoveToQueue: {},
+                            onTag: { isShowingBulkTagPrompt = true },
+                            onKindle: { handleBulkSendToKindle() },
+                            onArchive: {
+                                store.bulkArchive(selectedIDs)
+                                exitBulkSelect()
+                            },
+                            onDelete: {
+                                store.bulkDelete(selectedIDs)
+                                exitBulkSelect()
+                            },
+                            onDone: exitBulkSelect
+                        )
+                    } else if !store.isProEntitled && store.trialDaysRemaining > 0 {
+                        proTrialPill
+                    }
                 }
-
-                if isBulkSelecting {
-                    BulkActionToolbar(
-                        selectedCount: selectedIDs.count,
-                        showMoveToQueue: false,
-                        onMoveToQueue: {},
-                        onTag: { isShowingBulkTagPrompt = true },
-                        onKindle: { handleBulkSendToKindle() },
-                        onArchive: {
-                            store.bulkArchive(selectedIDs)
-                            exitBulkSelect()
-                        },
-                        onDelete: {
-                            store.bulkDelete(selectedIDs)
-                            exitBulkSelect()
-                        },
-                        onDone: exitBulkSelect
-                    )
-                } else if !store.isProEntitled && store.trialDaysRemaining > 0 {
-                    proTrialPill
-                }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -378,8 +390,11 @@ public struct QueueListView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Color.primary.opacity(0.08), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Remove \(title) filter")
     }
 
     private var proTrialPill: some View {
@@ -491,8 +506,11 @@ private struct GetStartedChecklistCard: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .padding(.vertical, -14)
                 .accessibilityLabel("Dismiss Get Started card")
             }
 
@@ -685,6 +703,16 @@ public struct MatterOverflowMenu: View {
                             Label("Oldie", systemImage: "checkmark")
                         } else {
                             Text("Oldie")
+                        }
+                    }
+
+                    Button {
+                        filter.favoritesOnly.toggle()
+                    } label: {
+                        if filter.favoritesOnly {
+                            Label("Favorites", systemImage: "checkmark")
+                        } else {
+                            Text("Favorites")
                         }
                     }
 
@@ -906,6 +934,8 @@ public struct LibraryRowView: View {
     public let previewStyle: ListPreviewStyle
     public let highlightCount: Int
 
+    @Environment(\.colorScheme) private var colorScheme
+
     public init(
         item: LibraryItemViewModel,
         previewStyle: ListPreviewStyle,
@@ -1032,10 +1062,19 @@ public struct LibraryRowView: View {
                                 Text("\(highlightCount)")
                                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                             }
-                            .foregroundStyle(Color(red: 0.62, green: 0.46, blue: 0.06))
+                            .foregroundStyle(
+                                colorScheme == .dark
+                                    ? Color(red: 0.98, green: 0.86, blue: 0.45)
+                                    : Color(red: 0.62, green: 0.46, blue: 0.06)
+                            )
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color(red: 0.98, green: 0.88, blue: 0.46).opacity(0.45), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .background(
+                                colorScheme == .dark
+                                    ? Color(red: 0.98, green: 0.86, blue: 0.45).opacity(0.22)
+                                    : Color(red: 0.98, green: 0.88, blue: 0.46).opacity(0.45),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
                         }
 
                         ForEach(item.tags.prefix(2), id: \.self) { tag in
@@ -1101,124 +1140,110 @@ public struct SaveLinkSheet: View {
     }
 
     public var body: some View {
-        ZStack {
-            Color.black.opacity(0.32)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    dismiss()
-                }
+        VStack(spacing: 16) {
+            Text("Save a link to your Queue")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
 
-            VStack(spacing: 18) {
-                Text("Save a link to your Queue")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
-
-                // Pill URL Input with inline clear × button
-                HStack(spacing: 8) {
-                    TextField("Enter or paste a URL", text: $urlInput)
-                        .keyboardType(.URL)
-                        .textContentType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($isURLFieldFocused)
-                        .submitLabel(.done)
-                        .onSubmit {
-                            attemptSave()
-                        }
-                        .accessibilityLabel("Article or media URL")
-
-                    if !urlInput.isEmpty {
-                        Button {
-                            urlInput = ""
-                            validationError = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear URL")
-                    }
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 46)
-                .background(
-                    Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
-                    in: Capsule()
-                )
-
-                if isXURL {
-                    Picker("Save Mode", selection: $xSaveMode) {
-                        ForEach(XSaveMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                if let validationError {
-                    Text(validationError)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
-                }
-
-                // Side-by-side [Cancel] & [Save Link] capsule buttons
-                HStack(spacing: 12) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text("Cancel")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 46)
-                            .background(
-                                Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09),
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
+            // Pill URL Input with inline clear × button
+            HStack(spacing: 8) {
+                TextField("Enter or paste a URL", text: $urlInput)
+                    .keyboardType(.URL)
+                    .textContentType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .focused($isURLFieldFocused)
+                    .submitLabel(.done)
+                    .onSubmit {
                         attemptSave()
+                    }
+                    .accessibilityLabel("Article or media URL")
+
+                if !urlInput.isEmpty {
+                    Button {
+                        urlInput = ""
+                        validationError = nil
                     } label: {
-                        Text("Save Link")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(
-                                trimmedURL.isEmpty
-                                    ? Color.primary.opacity(0.55)
-                                    : (colorScheme == .dark ? Color.black : Color.white)
-                            )
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 46)
-                            .background(
-                                trimmedURL.isEmpty
-                                    ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
-                                    : Color.primary,
-                                in: Capsule()
-                            )
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(trimmedURL.isEmpty)
+                    .padding(.trailing, -12)
+                    .accessibilityLabel("Clear URL")
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 22)
+            .padding(.horizontal, 16)
+            .frame(height: 46)
             .background(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(colorScheme == .dark ? Color(red: 0.15, green: 0.15, blue: 0.17) : Color(red: 0.96, green: 0.96, blue: 0.97))
+                Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
+                in: Capsule()
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.10 : 0.65), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.18), radius: 24, y: 10)
-            .padding(.horizontal, 34)
-            .frame(maxWidth: 380)
+
+            if isXURL {
+                Picker("Save Mode", selection: $xSaveMode) {
+                    ForEach(XSaveMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            if let validationError {
+                Text(validationError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            // Side-by-side [Cancel] & [Save Link] capsule buttons
+            HStack(spacing: 12) {
+                Button {
+                    dismiss()
+                } label: {
+                    Text("Cancel")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(
+                            Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    attemptSave()
+                } label: {
+                    Text("Save Link")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(
+                            trimmedURL.isEmpty
+                                ? Color.primary.opacity(0.55)
+                                : (colorScheme == .dark ? Color.black : Color.white)
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 46)
+                        .background(
+                            trimmedURL.isEmpty
+                                ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
+                                : Color.primary,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmedURL.isEmpty)
+            }
         }
-        .presentationBackground(.clear)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .presentationDetents([.height(260)])
+        .presentationDragIndicator(.visible)
         .onAppear {
             isURLFieldFocused = true
         }
@@ -1361,10 +1386,11 @@ private struct ImportLibrarySheet: View {
 private struct SetUpLinkSavingSheet: View {
     let onCompleted: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ZStack {
-            Color(red: 0.08, green: 0.08, blue: 0.09)
+            ReaderPodPalette.surfaceBackground(for: colorScheme)
                 .ignoresSafeArea()
 
             VStack(spacing: 20) {
@@ -1373,20 +1399,20 @@ private struct SetUpLinkSavingSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Apps")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.black.opacity(0.6))
+                        .foregroundStyle(.secondary)
                     ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
                         HStack(spacing: 10) {
                             RoundedRectangle(cornerRadius: 6)
-                                .fill(app == "ReaderPod" ? Color.black : Color.blue.opacity(0.18))
+                                .fill(app == "ReaderPod" ? Color.primary : Color.blue.opacity(0.18))
                                 .frame(width: 24, height: 24)
                                 .overlay(
                                     Image(systemName: app == "ReaderPod" ? "square.3.layers.3d.top.filled" : "app.fill")
                                         .font(.caption2)
-                                        .foregroundStyle(app == "ReaderPod" ? .white : .blue)
+                                        .foregroundStyle(app == "ReaderPod" ? Color(uiColor: .systemBackground) : .blue)
                                 )
                             Text(app)
                                 .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
-                                .foregroundStyle(.black)
+                                .foregroundStyle(.primary)
                             Spacer()
                             if app == "ReaderPod" {
                                 Image(systemName: "plus.circle.fill")
@@ -1397,59 +1423,63 @@ private struct SetUpLinkSavingSheet: View {
                 }
                 .padding(18)
                 .frame(width: 220)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .background(
+                    colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 14, y: 6)
 
                 Spacer()
 
                 Text("Set up link saving")
                     .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
 
                 VStack(alignment: .leading, spacing: 12) {
-                    darkStep(1, "Open the share menu")
-                    darkStep(2, "Scroll to the right and tap \"More\"")
-                    darkStep(3, "Tap edit, find \"ReaderPod\", tap the + icon")
+                    stepItem(1, "Open the share menu")
+                    stepItem(2, "Scroll to the right and tap \"More\"")
+                    stepItem(3, "Tap edit, find \"ReaderPod\", tap the + icon")
                 }
 
                 HStack(spacing: 12) {
                     ShareLink(item: URL(string: "https://paulgraham.com/read.html")!) {
                         Label("Open Share Menu", systemImage: "square.and.arrow.up")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.black)
+                            .foregroundStyle(Color(uiColor: .systemBackground))
                             .frame(maxWidth: .infinity)
                             .frame(height: 52)
-                            .background(Color.white, in: Capsule())
+                            .background(Color.primary, in: Capsule())
                     }
-                    .simultaneousGesture(TapGesture().onEnded {
-                        onCompleted()
-                    })
 
                     Button("Done") {
                         onCompleted()
                     }
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .frame(width: 92)
                     .frame(height: 52)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                    .background(Color.primary.opacity(0.10), in: Capsule())
                 }
                 .padding(.top, 10)
             }
             .padding(24)
         }
-        .preferredColorScheme(.dark)
     }
 
-    private func darkStep(_ number: Int, _ text: String) -> some View {
+    private func stepItem(_ number: Int, _ text: String) -> some View {
         HStack(spacing: 12) {
             Text("\(number)")
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.white.opacity(0.8))
+                .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
-                .background(Color.white.opacity(0.12), in: Circle())
+                .background(Color.primary.opacity(0.08), in: Circle())
             Text(text)
                 .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(.primary)
         }
     }
 }
@@ -1458,13 +1488,14 @@ private struct SetUpLinkSavingSheet: View {
 
 private struct SaveFromDesktopSheet: View {
     let onCompleted: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var copied: Bool = false
 
     private let desktopURL = "web.readerpod.app/o/7JFR53HQ"
 
     var body: some View {
         ZStack {
-            Color(red: 0.08, green: 0.08, blue: 0.09)
+            ReaderPodPalette.surfaceBackground(for: colorScheme)
                 .ignoresSafeArea()
 
             VStack(spacing: 18) {
@@ -1474,32 +1505,35 @@ private struct SaveFromDesktopSheet: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("How to Do Great Work")
                         .font(.system(size: 18, weight: .bold, design: .serif))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                     Text("Paul Graham · 2023")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(.secondary)
                     Text("Four steps: choose a field, learn enough to get to the frontier, notice gaps, explore promising ones.")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(.secondary)
                         .lineLimit(3)
                 }
                 .padding(20)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .background(
+                    colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
 
                 Spacer()
 
                 Text("Save from desktop")
                     .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
 
                 Text("Install the browser extension on\nChrome, Safari, or Firefox")
                     .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
 
                 Button {
@@ -1514,18 +1548,25 @@ private struct SaveFromDesktopSheet: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Open this link on your computer:")
                                 .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.45))
+                                .foregroundStyle(.secondary)
                             Text(copied ? "Copied!" : desktopURL)
                                 .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(.primary)
                         }
                         Spacer()
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.8))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(16)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .background(
+                        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
                 }
                 .buttonStyle(.plain)
 
@@ -1533,25 +1574,24 @@ private struct SaveFromDesktopSheet: View {
                     ShareLink(item: URL(string: "https://\(desktopURL)")!) {
                         Text("Share Link")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.black)
+                            .foregroundStyle(Color(uiColor: .systemBackground))
                             .frame(maxWidth: .infinity)
                             .frame(height: 52)
-                            .background(Color.white, in: Capsule())
+                            .background(Color.primary, in: Capsule())
                     }
 
                     Button("Done") {
                         onCompleted()
                     }
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .frame(width: 96)
                     .frame(height: 52)
-                    .background(Color.white.opacity(0.12), in: Capsule())
+                    .background(Color.primary.opacity(0.10), in: Capsule())
                 }
             }
             .padding(24)
         }
-        .preferredColorScheme(.dark)
     }
 }
 
@@ -1936,7 +1976,11 @@ public struct UndoToastBar: View {
                 Image(systemName: "xmark")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44, alignment: .trailing)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .padding(.vertical, -10)
             .accessibilityLabel("Dismiss undo banner")
         }
         .padding(.horizontal, 16)

@@ -20,9 +20,11 @@ public struct SubscriptionsView: View {
     @State private var isShowingSyncNewsletters: Bool = false
     @State private var isShowingManageGmail: Bool = false
     @State private var manageGmailStartsSyncing: Bool = false
+    @State private var shouldOpenManageGmailAfterSyncDismiss: Bool = false
     @State private var isShowingForwardNewsletters: Bool = false
     @State private var didSanitizeSeededFeeds: Bool = false
     @State private var toastMessage: String?
+    @State private var toastUndoAction: (() -> Void)?
 
     public init(store: ReaderPodAppStore) {
         self.store = store
@@ -153,25 +155,48 @@ public struct SubscriptionsView: View {
                     } else {
                         LazyVStack(spacing: 16) {
                             ForEach(filteredFollowing) { subscription in
-                                NavigationLink {
-                                    FeedDetailView(
-                                        store: store,
-                                        target: .subscription(subscription),
-                                        onToast: { showToast($0) }
-                                    )
-                                } label: {
-                                    FollowingFeedRow(
-                                        subscription: subscription,
-                                        subtitle: rowSubtitle(for: subscription),
-                                        onUnfollow: {
-                                            withAnimation(.easeInOut(duration: 0.2)) {
-                                                store.unsubscribeFeed(subscription.id, clearUnreadInbox: false)
-                                            }
-                                            showToast("Unfollowed \(subscription.title)")
+                                HStack(spacing: 12) {
+                                    NavigationLink {
+                                        FeedDetailView(
+                                            store: store,
+                                            target: .subscription(subscription),
+                                            onToast: { showToast($0) }
+                                        )
+                                    } label: {
+                                        FollowingFeedLinkContent(
+                                            subscription: subscription,
+                                            subtitle: rowSubtitle(for: subscription)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            store.unsubscribeFeed(subscription.id, clearUnreadInbox: false)
                                         }
-                                    )
+                                        showToast("Unfollowed \(subscription.title)") {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                _ = store.subscribeFeed(urlString: subscription.feedURL, title: subscription.title)
+                                            }
+                                        }
+                                    } label: {
+                                        Text("Following")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 16)
+                                            .frame(height: 34)
+                                            .background(
+                                                colorScheme == .dark ? Color(.tertiarySystemFill) : Color(.systemBackground),
+                                                in: Capsule()
+                                            )
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Unfollow \(subscription.title)")
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -182,7 +207,7 @@ public struct SubscriptionsView: View {
                 .padding(.bottom, 72)
             }
 
-            // Full-width dark rounded-rect toast (Figma 32:1325)
+            // Full-width dark rounded-rect toast with optional Undo action (Figma 32:1325)
             if let toastMessage {
                 HStack(spacing: 10) {
                     Image(systemName: "xmark")
@@ -195,6 +220,19 @@ public struct SubscriptionsView: View {
                         .lineLimit(1)
 
                     Spacer(minLength: 0)
+
+                    if let undoAction = toastUndoAction {
+                        Button("Undo") {
+                            undoAction()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                self.toastMessage = nil
+                                self.toastUndoAction = nil
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13)
@@ -249,16 +287,22 @@ public struct SubscriptionsView: View {
         .navigationDestination(isPresented: $isPushingDiscoverWriters) {
             DiscoverWritersView(store: store, onToast: { showToast($0) })
         }
-        .fullScreenCover(isPresented: $isShowingSyncNewsletters) {
+        .fullScreenCover(
+            isPresented: $isShowingSyncNewsletters,
+            onDismiss: {
+                if shouldOpenManageGmailAfterSyncDismiss {
+                    shouldOpenManageGmailAfterSyncDismiss = false
+                    isShowingManageGmail = true
+                }
+            }
+        ) {
             SyncNewslettersView(
                 onConnectGmail: {
                     isGmailConnected = true
                     isGmailBannerDismissed = false
-                    isShowingSyncNewsletters = false
                     manageGmailStartsSyncing = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        isShowingManageGmail = true
-                    }
+                    shouldOpenManageGmailAfterSyncDismiss = true
+                    isShowingSyncNewsletters = false
                 }
             )
         }
@@ -351,25 +395,12 @@ public struct SubscriptionsView: View {
         guard !didSanitizeSeededFeeds else { return }
         didSanitizeSeededFeeds = true
 
-        // Remove any broken placeholder stub from initial seeded state.
+        // Remove any broken placeholder stub from initial seeded state without re-subscribing removed feeds.
         let brokenIDs = store.subscriptions
             .filter { $0.siteDomain.lowercased().contains("example-broken-blog") || $0.feedURL.lowercased().contains("example-broken-blog") }
             .map(\.id)
         for id in brokenIDs {
             store.unsubscribeFeed(id, clearUnreadInbox: false)
-        }
-
-        // Ensure real high-signal feeds are available alongside Stratechery & Paul Graham Essays.
-        let defaults: [(title: String, url: String)] = [
-            ("Simon Willison's Weblog", "https://simonwillison.net/atom/everything/"),
-            ("Works in Progress", "https://worksinprogress.co/feed/")
-        ]
-        if store.subscriptions.count <= 2 {
-            for feed in defaults {
-                if !store.subscriptions.contains(where: { $0.feedURL.caseInsensitiveCompare(feed.url) == .orderedSame }) {
-                    _ = store.subscribeFeed(urlString: feed.url, title: feed.title)
-                }
-            }
         }
     }
 
@@ -400,15 +431,17 @@ public struct SubscriptionsView: View {
         return kindLabel
     }
 
-    private func showToast(_ message: String) {
+    private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {
         withAnimation(.easeInOut(duration: 0.2)) {
             toastMessage = message
+            toastUndoAction = undoAction
         }
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.3))
+            try? await Task.sleep(for: .seconds(3.0))
             withAnimation(.easeInOut(duration: 0.2)) {
                 if toastMessage == message {
                     toastMessage = nil
+                    toastUndoAction = nil
                 }
             }
         }
@@ -552,14 +585,11 @@ private struct WriterMonogramBadge: View {
     }
 }
 
-// MARK: - Borderless Following Row (Figma 32:1024)
+// MARK: - Borderless Following Row Content (Figma 32:1024)
 
-private struct FollowingFeedRow: View {
+private struct FollowingFeedLinkContent: View {
     let subscription: FeedSubscriptionItem
     let subtitle: String
-    let onUnfollow: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         HStack(spacing: 12) {
@@ -578,24 +608,6 @@ private struct FollowingFeedRow: View {
             }
 
             Spacer(minLength: 8)
-
-            Button(action: onUnfollow) {
-                Text("Following")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 16)
-                    .frame(height: 34)
-                    .background(
-                        colorScheme == .dark ? Color(.tertiarySystemFill) : Color(.systemBackground),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Unfollow \(subscription.title)")
         }
         .contentShape(Rectangle())
     }
@@ -1004,6 +1016,24 @@ private struct FeedDetailView: View {
         activeSubscription != nil
     }
 
+    private var matchingItems: [LibraryItemViewModel] {
+        let targetDomain = target.domain
+            .lowercased()
+            .replacingOccurrences(of: "www.", with: "")
+        let targetTitle = target.title.lowercased()
+        return store.items.filter { item in
+            let itemDomain = item.sourceDomain
+                .lowercased()
+                .replacingOccurrences(of: "www.", with: "")
+            if !targetDomain.isEmpty && !itemDomain.isEmpty &&
+                (itemDomain == targetDomain || itemDomain.hasSuffix(".\(targetDomain)") || targetDomain.hasSuffix(".\(itemDomain)")) {
+                return true
+            }
+            return item.authorsDisplay.lowercased().contains(targetTitle)
+        }
+        .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
+    }
+
     var body: some View {
         ScrollView(.vertical) {
             VStack(spacing: 18) {
@@ -1037,15 +1067,48 @@ private struct FeedDetailView: View {
                 }
                 .buttonStyle(.plain)
 
-                VStack(spacing: 18) {
-                    Text("Thanks for your patience while we fetch this RSS feed for the first time.")
-                    Text("Feel free to subscribe and leave the page if this takes too long. New content from this feed will appear in your Inbox feed when they publish.")
+                if matchingItems.isEmpty {
+                    VStack(spacing: 12) {
+                        Text("No articles from \(target.title) in your library yet.")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Text("New posts from this feed will appear in your Inbox when they publish.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+                    .padding(.top, 48)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Recent Articles")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 12)
+
+                        LazyVStack(spacing: 14) {
+                            ForEach(matchingItems) { item in
+                                let highlightCount = store.annotations(for: item.id).count
+                                NavigationLink {
+                                    if item.isTranscriptItem {
+                                        TranscriptReaderView(item: item, store: store)
+                                    } else {
+                                        ArticleReaderView(item: item, store: store)
+                                    }
+                                } label: {
+                                    LibraryRowView(
+                                        item: item,
+                                        previewStyle: store.previewStyle,
+                                        highlightCount: highlightCount
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
                 }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 36)
-                .padding(.top, 64)
             }
             .frame(maxWidth: .infinity)
             .padding(.bottom, 48)

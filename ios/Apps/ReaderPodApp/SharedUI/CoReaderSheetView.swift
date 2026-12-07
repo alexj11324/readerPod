@@ -19,6 +19,7 @@ public struct CoReaderSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var promptText: String = ""
     @State private var didDispatchInitialPrompt: Bool = false
+    @State private var isConfirmingClearConversation: Bool = false
 
     public init(
         item: LibraryItemViewModel,
@@ -133,18 +134,53 @@ public struct CoReaderSheetView: View {
                 }
             }
 
-            // Main Content: Single Hairline-Divided Suggested Prompt Container OR Editorial Q&A
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if messages.isEmpty {
-                        suggestedQuestionsCard
-                    } else {
-                        editorialAnswerFeed
+            // Selected Passage Context Banner
+            if let selectedBlock {
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.accentColor)
+                        .frame(width: 3)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Selected passage")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(selectedBlock.plainText)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal, 16)
-                .padding(.top, 6)
-                .padding(.bottom, 14)
+                .padding(.bottom, 8)
+            }
+
+            // Main Content: Single Hairline-Divided Suggested Prompt Container OR Editorial Q&A
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if messages.isEmpty {
+                            suggestedQuestionsCard
+                        } else {
+                            editorialAnswerFeed
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 14)
+                }
+                .onChange(of: messages.count) { _, _ in
+                    if let lastID = messages.last?.id {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
+                    }
+                }
             }
 
             // Glowing Gradient-Bordered Bottom Input Pill ("Ask Co-Reader...")
@@ -162,6 +198,18 @@ public struct CoReaderSheetView: View {
                 didDispatchInitialPrompt = true
                 submit(initialPrompt)
             }
+        }
+        .confirmationDialog(
+            "Clear conversation?",
+            isPresented: $isConfirmingClearConversation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Conversation", role: .destructive) {
+                store.clearCoReaderThread(for: item.id)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears all Co-Reader questions and answers for this article.")
         }
     }
 
@@ -202,80 +250,104 @@ public struct CoReaderSheetView: View {
     private var editorialAnswerFeed: some View {
         VStack(alignment: .leading, spacing: 18) {
             ForEach(messages) { message in
-                if message.isUser {
-                    Text(message.text)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 4)
-                } else {
-                    VStack(alignment: .leading, spacing: 12) {
+                Group {
+                    if message.isUser {
                         Text(message.text)
-                            .font(.system(.body, design: .serif))
-                            .lineSpacing(5)
+                            .font(.title3.weight(.bold))
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 4)
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(message.text)
+                                .font(.system(.body, design: .serif))
+                                .lineSpacing(5)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
 
-                        if !message.citations.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(message.citations) { citation in
-                                        Button {
-                                            dismiss()
-                                            onJumpToLocator(citation.locatorID)
-                                        } label: {
-                                            HStack(spacing: 5) {
-                                                Image(systemName: "text.quote")
-                                                    .font(.caption2.weight(.semibold))
-                                                Text("Passage \(citation.index)")
-                                                    .font(.caption.weight(.semibold))
+                            if !message.citations.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(message.citations) { citation in
+                                            Button {
+                                                dismiss()
+                                                onJumpToLocator(citation.locatorID)
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Image(systemName: "text.quote")
+                                                        .font(.caption2.weight(.semibold))
+                                                    Text("Passage \(citation.index)")
+                                                        .font(.caption.weight(.semibold))
+                                                }
+                                                .foregroundStyle(.primary)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 6)
+                                                .background(groupedCardBackground, in: Capsule())
                                             }
-                                            .foregroundStyle(.primary)
-                                            .padding(.horizontal, 11)
-                                            .padding(.vertical, 6)
-                                            .background(groupedCardBackground, in: Capsule())
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Jump to Passage \(citation.index)")
                                         }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("Jump to Passage \(citation.index)")
                                     }
                                 }
                             }
-                        }
 
-                        if !message.externalSources.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(message.externalSources) { source in
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(source.title)
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text(source.disclaimer)
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
+                            if !message.externalSources.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(message.externalSources) { source in
+                                        if let sourceURL = URL(string: source.url) {
+                                            Link(destination: sourceURL) {
+                                                externalSourceRow(source, isLink: true)
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            externalSourceRow(source, isLink: false)
+                                        }
                                     }
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(
-                                        groupedCardBackground,
-                                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    )
                                 }
                             }
                         }
                     }
                 }
+                .id(message.id)
             }
 
             HStack {
                 Spacer()
                 Button("Clear conversation") {
-                    store.clearCoReaderThread(for: item.id)
+                    isConfirmingClearConversation = true
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
             }
             .padding(.top, 4)
         }
+    }
+
+    private func externalSourceRow(_ source: CoReaderExternalSource, isLink: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                Text(source.disclaimer)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 4)
+            if isLink {
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            groupedCardBackground,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
     }
 
     // MARK: - Glowing Gradient-Bordered Input Pill ("Ask Co-Reader...")
