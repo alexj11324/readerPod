@@ -14,10 +14,18 @@ limiting, and zero raw vendor secrets in the application container.
 from __future__ import annotations
 
 import os
+import random
+import time
 from dataclasses import dataclass
 from typing import Literal
 
 import httpx
+
+from apps.core.provider_governance import (
+    FISH_SHARED_CONCURRENCY_POOL,
+    PROVIDER_POLICIES,
+    assert_billing_allowed,
+)
 
 TTSProvider = Literal["fish_audio", "xiaomi_mimo", "edge_tts"]
 
@@ -99,55 +107,120 @@ class UnifiedTTSService:
 
     def list_voices(self) -> list[dict]:
         status = self.provider_status()
-        return [
-            {
-                "id": v.id,
-                "display_name": v.display_name,
-                "provider": v.provider,
-                "provider_voice_id": v.provider_voice_id,
-                "language_tag": v.language_tag,
-                "subtitle": v.subtitle,
-                "orb_colors": list(v.orb_colors),
-                "configured": status.get(v.provider, False),
-                "routed_via": "cloudflare_ai_gateway" if v.provider != "edge_tts" else "edge_neural",
-            }
-            for v in OFFICIAL_TTS_VOICES
-        ]
+        policy_map = {
+            "fish_audio": "fish_audio:s3-pro-free",
+            "xiaomi_mimo": "xiaomi_mimo:mimo-v2.6-tts",
+            "edge_tts": "edge_tts:neural",
+        }
+        result = []
+        for v in OFFICIAL_TTS_VOICES:
+            policy = PROVIDER_POLICIES.get(policy_map[v.provider])
+            result.append(
+                {
+                    "id": v.id,
+                    "display_name": v.display_name,
+                    "provider": v.provider,
+                    "provider_voice_id": v.provider_voice_id,
+                    "language_tag": v.language_tag,
+                    "subtitle": v.subtitle,
+                    "orb_colors": list(v.orb_colors),
+                    "configured": status.get(v.provider, False),
+                    "routed_via": "cloudflare_ai_gateway" if v.provider != "edge_tts" else "edge_neural",
+                    "billing_tier": policy.effective_tier().value if policy else "unknown",
+                    "commercial_status": policy.commercial_status.value if policy else "unverified",
+                    "promo_expires_at": policy.promo_expires_at.isoformat() if (policy and policy.promo_expires_at) else None,
+                    "verified_at": policy.verified_at if policy else None,
+                    "is_default_for_language": (
+                        "zh-Hans" if v.id == "edge_zh_xiaoxiao" else ("en" if v.id == "edge_en_aria" else None)
+                    ),
+                }
+            )
+        return result
 
-    def synthesize_fish_audio(self, text: str, reference_id: str | None = None) -> bytes:
+    def _post_with_bounded_backoff(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        json_payload: dict,
+        timeout: float = 30.0,
+        max_retries: int = 2,
+    ) -> httpx.Response:
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            try:
+                resp = httpx.post(url, headers=headers, json=json_payload, timeout=timeout)
+                if resp.status_code in {429, 502, 503, 504} and attempt < max_retries:
+                    retry_after = resp.headers.get("Retry-After")
+                    delay = float(retry_after) if (retry_after and retry_after.isdigit()) else (0.5 * (2**attempt) + random.uniform(0.05, 0.25))
+                    time.sleep(min(delay, 4.0))
+                    continue
+                resp.raise_for_status()
+                return resp
+            except httpx.HTTPError as exc:
+                last_exc = exc
+                if attempt >= max_retries:
+                    raise
+                time.sleep(min(0.5 * (2**attempt) + random.uniform(0.05, 0.25), 4.0))
+        raise RuntimeError(f"Request failed after retries: {last_exc}")
+
+    def synthesize_fish_audio(
+        self,
+        text: str,
+        reference_id: str | None = None,
+        *,
+        allow_paid_fallback: bool = False,
+    ) -> bytes:
+        policy = assert_billing_allowed(
+            "fish_audio:s3-pro-free",
+            allow_paid_fallback=allow_paid_fallback,
+        )
         if not self.is_gateway_configured:
             raise RuntimeError(
                 "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
             )
+        headers = self._gateway_headers()
+        headers["model"] = policy.model_id  # Explicit `s3-pro-free` model header
         payload: dict = {"text": text, "format": "mp3"}
         if reference_id and not reference_id.startswith("fish_official_"):
             payload["reference_id"] = reference_id
-        resp = httpx.post(
-            self._gateway_url(self.fish_provider_slug, "v1/tts"),
-            headers=self._gateway_headers(),
-            json=payload,
-            timeout=30.0,
-        )
-        resp.raise_for_status()
+        with FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=True, timeout=10.0):
+            resp = self._post_with_bounded_backoff(
+                self._gateway_url(self.fish_provider_slug, "v1/tts"),
+                headers=headers,
+                json_payload=payload,
+                timeout=policy.timeout_seconds,
+                max_retries=policy.max_retries,
+            )
         return resp.content
 
-    def synthesize_mimo_tts(self, text: str, voice_id: str) -> bytes:
+    def synthesize_mimo_tts(
+        self,
+        text: str,
+        voice_id: str,
+        *,
+        allow_paid_fallback: bool = False,
+    ) -> bytes:
+        policy = assert_billing_allowed(
+            "xiaomi_mimo:mimo-v2.6-tts",
+            allow_paid_fallback=allow_paid_fallback,
+        )
         if not self.is_gateway_configured:
             raise RuntimeError(
                 "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
             )
-        resp = httpx.post(
+        resp = self._post_with_bounded_backoff(
             self._gateway_url(self.mimo_provider_slug, "v1/audio/speech"),
             headers=self._gateway_headers(),
-            json={
+            json_payload={
                 "model": self.mimo_model,
                 "voice": voice_id,
                 "input": text,
                 "response_format": "mp3",
             },
-            timeout=30.0,
+            timeout=policy.timeout_seconds,
+            max_retries=policy.max_retries,
         )
-        resp.raise_for_status()
         return resp.content
 
     def synthesize_edge_tts(self, text: str, voice_id: str) -> bytes:
@@ -218,7 +291,14 @@ class FishAudioSTTService:
         content_type: str = "audio/mpeg",
         language: str | None = None,
         verbatim: bool = False,
+        allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
     ) -> dict:
+        policy = assert_billing_allowed(
+            "fish_audio:transcribe-2-pro",
+            allow_paid_fallback=allow_paid_fallback,
+            budget_cap_usd=budget_cap_usd,
+        )
         if not self.is_configured:
             raise RuntimeError(
                 "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
@@ -230,13 +310,14 @@ class FishAudioSTTService:
         if language:
             data["language"] = language
 
-        resp = httpx.post(
-            self.asr_endpoint(),
-            headers=self.asr_headers(),
-            files={"audio": (filename, audio_bytes, content_type)},
-            data=data,
-            timeout=120.0,
-        )
+        with FISH_SHARED_CONCURRENCY_POOL.acquire(interactive=False, timeout=15.0):
+            resp = httpx.post(
+                self.asr_endpoint(),
+                headers=self.asr_headers(),
+                files={"audio": (filename, audio_bytes, content_type)},
+                data=data,
+                timeout=policy.timeout_seconds,
+            )
         resp.raise_for_status()
         payload = resp.json()
         raw_segments = payload.get("segments") or []

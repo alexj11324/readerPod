@@ -65,7 +65,8 @@ public final class AudioPlayerController: NSObject {
     public var totalSeconds: Double = 0
     public var isOfflinePreviewFallback: Bool = true
     public var isExpandedPlayerPresented: Bool = false
-    public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice.displayName
+    public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
+    public var previewingVoiceID: String? = nil
     public var sleepTimerMinutes: Int? = nil
     public var sleepTimerOption: SleepTimerOption = .off
 
@@ -118,6 +119,8 @@ public final class AudioPlayerController: NSObject {
 
     private let synthesizer = AVSpeechSynthesizer()
     private var cloudAudioPlayer: AVAudioPlayer?
+    private var previewAudioPlayer: AVAudioPlayer?
+    private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
     private var cloudWordTimer: Timer?
     private var currentSpokenText: String = ""
@@ -269,9 +272,54 @@ public final class AudioPlayerController: NSObject {
 
     public func selectVoice(_ name: String) {
         selectedVoiceName = name
+        let chosen = TTSVoiceCatalog.voice(named: name)
+        let activeLang = audioMode == .translated ? targetLanguage.rawValue : "en"
+        TTSVoiceCatalog.setDefaultVoice(chosen, forLanguageCode: activeLang)
         if isPlaying {
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentBlock()
+        }
+    }
+
+    /// Issue #6: Cached voice preview — replays from in-memory cache on repeat taps (zero duplicate TTS calls).
+    public func previewVoice(_ voice: TTSVoiceOption) {
+        if previewingVoiceID == voice.id {
+            previewAudioPlayer?.stop()
+            previewAudioPlayer = nil
+            previewingVoiceID = nil
+            return
+        }
+        previewAudioPlayer?.stop()
+        previewAudioPlayer = nil
+        previewingVoiceID = voice.id
+
+        let sampleText = voice.languageTag.contains("中文")
+            ? "你好，这是 ReaderPod 官方音色试听。"
+            : "Hello, this is a ReaderPod official voice preview."
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let audioData: Data?
+            if let cached = self.previewAudioCache[voice.id] {
+                audioData = cached
+            } else if let fetched = await self.fetchCloudTTSAudio(text: sampleText, voice: voice) {
+                self.previewAudioCache[voice.id] = fetched
+                audioData = fetched
+            } else {
+                audioData = nil
+            }
+            guard self.previewingVoiceID == voice.id else { return }
+            if let audioData, let player = try? AVAudioPlayer(data: audioData) {
+                self.configureAudioSession()
+                self.previewAudioPlayer = player
+                player.play()
+                try? await Task.sleep(nanoseconds: UInt64((player.duration + 0.2) * 1_000_000_000))
+                if self.previewingVoiceID == voice.id {
+                    self.previewingVoiceID = nil
+                }
+            } else {
+                self.previewingVoiceID = nil
+            }
         }
     }
 
@@ -281,6 +329,9 @@ public final class AudioPlayerController: NSObject {
         let wasPlaying = isPlaying
         synthesizer.stopSpeaking(at: .immediate)
         audioMode = newMode
+        // Automatically switch to the user's saved default voice for the active language (Issue #6)
+        let targetLangCode = newMode == .translated ? targetLanguage.rawValue : "en"
+        selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLangCode).displayName
         recalculateDurations()
         if let preservedLocator,
            let idx = spokenBlocks.firstIndex(where: { $0.locatorID == preservedLocator }) {

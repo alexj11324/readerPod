@@ -243,7 +243,24 @@ public enum TTSVoiceCatalog {
     ]
 
     public static var defaultVoice: TTSVoiceOption {
-        allVoices.first(where: { $0.id == "fish_yutong" }) ?? allVoices[0]
+        defaultVoice(forLanguageCode: "en")
+    }
+
+    /// Issue #6: Per-language default voice persisted in UserDefaults (zero-cost Edge Neural default).
+    public static func defaultVoice(forLanguageCode langCode: String) -> TTSVoiceOption {
+        let normalized = langCode.lowercased().hasPrefix("zh") ? "zh-Hans" : "en"
+        let key = "readerpod.audio.defaultVoice.\(normalized)"
+        if let saved = UserDefaults.standard.string(forKey: key),
+           let match = allVoices.first(where: { $0.displayName == saved || $0.id == saved }) {
+            return match
+        }
+        let fallbackID = normalized == "zh-Hans" ? "edge_zh_xiaoxiao" : "edge_en_aria"
+        return allVoices.first(where: { $0.id == fallbackID }) ?? allVoices[0]
+    }
+
+    public static func setDefaultVoice(_ voice: TTSVoiceOption, forLanguageCode langCode: String) {
+        let normalized = langCode.lowercased().hasPrefix("zh") ? "zh-Hans" : "en"
+        UserDefaults.standard.set(voice.displayName, forKey: "readerpod.audio.defaultVoice.\(normalized)")
     }
 
     public static func voice(named name: String) -> TTSVoiceOption {
@@ -323,6 +340,18 @@ public struct VoicePickerSheet: View {
                                 }
 
                                 Spacer(minLength: 6)
+
+                                Button {
+                                    controller.previewVoice(voice)
+                                } label: {
+                                    Image(systemName: controller.previewingVoiceID == voice.id ? "stop.circle.fill" : "play.circle")
+                                        .font(.title3)
+                                        .foregroundStyle(controller.previewingVoiceID == voice.id ? Color.accentColor : Color.secondary)
+                                        .frame(width: 36, height: 36)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Preview \(voice.displayName)")
 
                                 if isSelected {
                                     Image(systemName: "checkmark.circle.fill")
