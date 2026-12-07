@@ -668,7 +668,15 @@ public enum ArticleTranslationHelper {
         "A personal archive is only truly yours when open JSON and Markdown exports work reliably at any time.":
             "只有当开放的 JSON 和 Markdown 导出随时可用时，个人知识档案才真正属于你。",
         "Idempotency keys and monotonic cursors eliminate duplicate writes when mobile clients reconnect after hours offline.":
-            "幂等键与单调游标能够彻底消除移动客户端在离线数小时重连后产生的重复写入问题。"
+            "幂等键与单调游标能够彻底消除移动客户端在离线数小时重连后产生的重复写入问题。",
+        "The healthier mental model is to treat your reading queue like a river: a stream that flows past you, from which you pluck a few intriguing pieces here and there, without any guilt about the rest flowing onward to the sea.":
+            "更健康的心智模型是把你的待读清单当作一条河流：它从你面前缓缓流过，你只需随手掬起几篇打动你的文章，完全不必为流向大海的其余内容感到愧疚。",
+        "Once you accept that you will never read everything worth reading, your attention shifts from throughput to resonance. You read what genuinely pulls at your curiosity today, archive what no longer fits, and leave room for deeper reflection.":
+            "一旦你接受自己永远不可能读完所有值得一读的文章，你的注意力就会从「吞吐量」转向「共鸣」。今天真正勾起你好奇心的就去读，不再契合的就归档，为更深层的思考留出空间。",
+        "You don't have to drink the entire river to enjoy a cold glass of water.":
+            "你不必喝光整条河流，才能享受一杯清凉的水。",
+        "Good reading software should reinforce that calm rhythm — making it effortless to save things when they catch your eye, and equally effortless to let them go when the moment has passed.":
+            "好的阅读软件应当强化这种从容的节奏——让你在眼前一亮时毫不费力地收藏，也能在兴致过去后同样轻松自如地放下。"
     ]
 }
 

@@ -208,12 +208,8 @@ public struct ProfileSheetView: View {
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
+                            .font(.body.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
-                            .readerPodGlassCircle()
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Close")
                 }
