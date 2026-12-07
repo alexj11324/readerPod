@@ -78,15 +78,6 @@ public struct ProPaywallView: View {
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
 
-    private let marqueePublications: [(name: String, serif: Bool)] = [
-        ("ACQUIRED", false),
-        ("FAST COMPANY", true),
-        ("THE ATLANTIC", true),
-        ("STRATECHERY", false),
-        ("WALL STREET JOURNAL", true),
-        ("THE NEW YORKER", true)
-    ]
-
     private let comparisonRows: [ComparisonRow] = [
         ComparisonRow(feature: "Unlimited saves", inFree: true, inPro: true),
         ComparisonRow(feature: "Offline reader mode", inFree: true, inPro: true),
@@ -147,32 +138,13 @@ public struct ProPaywallView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 0) {
-                        // MARK: Page 1 — Plans Hero
+                        // MARK: Page 1 — Plans Hero (strictly 1 full viewport page)
                         VStack(spacing: 0) {
                             topBar
                                 .padding(.horizontal, 20)
                                 .padding(.top, 14)
 
-                            // Display-scale editorial publication marquee
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 36) {
-                                    ForEach(marqueePublications, id: \.name) { pub in
-                                        Text(pub.name)
-                                            .font(
-                                                .system(
-                                                    size: 22,
-                                                    weight: .semibold,
-                                                    design: pub.serif ? .serif : .default
-                                                )
-                                            )
-                                            .tracking(pub.serif ? 0.6 : 2.2)
-                                            .foregroundStyle(.white.opacity(0.76))
-                                    }
-                                }
-                                .padding(.horizontal, 20)
-                            }
-                            .padding(.top, 22)
-                            .accessibilityHidden(true)
+                            Spacer(minLength: 18)
 
                             // Bold SF Pro sans-serif Hero Headline
                             Text("Get your reading\nsuperpowers with Pro")
@@ -182,11 +154,12 @@ public struct ProPaywallView: View {
                                 .shadow(color: .black.opacity(0.45), radius: 10, y: 2)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 24)
-                                .padding(.top, 42)
-                                .padding(.bottom, 36)
+                                .padding(.bottom, 28)
 
                             // Dynamic StoreKit 2 / RevenueCat plan cards
                             plansSection
+
+                            Spacer(minLength: 18)
 
                             // See benefits anchor (>= 44pt height touch target)
                             Button {
@@ -208,9 +181,9 @@ public struct ProPaywallView: View {
                                 .readerPodGlassCapsule(interactive: true)
                             }
                             .buttonStyle(.plain)
-                            .padding(.top, 26)
-                            .padding(.bottom, 32)
+                            .padding(.bottom, 24)
                         }
+                        .containerRelativeFrame(.vertical, alignment: .top)
                         .id("plans-section")
 
                         // MARK: Page 2 — Free vs Pro Benefits Comparison Matrix (`33:1433`)

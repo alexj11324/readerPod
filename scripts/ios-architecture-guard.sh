@@ -327,11 +327,22 @@ for path in swift_files:
     for i, line in enumerate(open(path, encoding="utf-8").readlines()):
         if not line.strip().startswith("//") and ".buttonStyle(.borderedProminent)" in line:
             emit("NO_DARK_MODE_WHITE_ON_WHITE_BUTTON", path, i + 1, "Avoid .buttonStyle(.borderedProminent) under .tint(.primary) — causes white text on white pill in Dark Mode; use explicit Color(uiColor: .systemBackground) on Color.primary capsule")
+
+# R32: Prominent White Glass Contrast Guard — forbid light/pastel foregrounds (.blue/.cyan/.mint/.yellow/.white/.secondary) on readerPodGlassCapsule(prominent: true)
+low_contrast_fg_re = re.compile(r"\.foregroundStyle\(\s*(\.blue|\.cyan|\.mint|\.yellow|\.white|\.secondary|Color\.white)\b")
+for path in swift_files:
+    lines = open(path, encoding="utf-8").readlines()
+    for i, line in enumerate(lines):
+        if not line.strip().startswith("//") and "readerPodGlassCapsule(prominent: true)" in line:
+            window = "".join(lines[max(0, i - 6):i + 1])
+            m = low_contrast_fg_re.search(window)
+            if m:
+                emit("NO_LOW_CONTRAST_ON_PROMINENT_GLASS", path, i + 1, f"Low-contrast foreground {m.group(1)} on white prominent glass capsule (blinding/unreadable in Dark Mode); use dark ink Color(red: 0.08, green: 0.08, blue: 0.09)")
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (31 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (32 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

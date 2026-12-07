@@ -1,15 +1,17 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Ultra-clean ChatGPT-style borderless icon-only iPhone tab bar:
+/// Ultra-clean ChatGPT-style borderless icon-only iPhone tab bar with interactive Liquid Glass drag-scrubbing:
 /// - No outer frosted capsule shell; no text labels underneath.
 /// - Compact 19pt icons (`safari`, `tray`, `list.bullet`, `magnifyingglass`) with >=44x44pt hit targets.
-/// - Only the active tab carries a subtle Liquid Glass pill that morphs smoothly via `matchedGeometryEffect`.
+/// - Supports BOTH instant tap AND smooth left-right finger dragging (scrubbing) across tabs with live glass lens tracking + haptics.
 /// - Automatically hides whenever `ArticleReaderView` is pushed (`store.activeReaderDepth > 0`).
 public struct MainTabView: View {
     @Bindable var store: ReaderPodAppStore
     @State private var isPresentingRootAudioSheet: Bool = false
-    @Namespace private var activeTabPillNamespace
+    @State private var tabBarWidth: CGFloat = 0
+    @State private var isScrubbing: Bool = false
+    @State private var scrubX: CGFloat? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     public init(store: ReaderPodAppStore) {
@@ -97,42 +99,100 @@ public struct MainTabView: View {
         .tint(.primary)
     }
 
-    private var minimalIconTabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(Self.tabs) { tab in
-                let isSelected = store.selectedPrimaryTab == tab.destination
-                Button {
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
-                        store.selectedPrimaryTab = tab.destination
-                    }
-                } label: {
-                    ZStack {
-                        if isSelected {
-                            Capsule()
-                                .fill(
-                                    colorScheme == .dark
-                                        ? Color.white.opacity(0.14)
-                                        : Color.black.opacity(0.08)
-                                )
-                                .frame(width: 58, height: 36)
-                                .readerPodGlassCapsule(prominent: false)
-                                .matchedGeometryEffect(id: "activeTabPill", in: activeTabPillNamespace)
-                        }
+    private var selectedIndex: Int {
+        Self.tabs.firstIndex(where: { $0.destination == store.selectedPrimaryTab }) ?? 2
+    }
 
-                        Image(systemName: isSelected ? tab.selectedIcon : tab.icon)
-                            .font(.system(size: 19, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                            .symbolRenderingMode(.monochrome)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(minWidth: 44, minHeight: 46)
-                    .contentShape(Rectangle())
+    private func pillCenterX(totalWidth: CGFloat) -> CGFloat {
+        let count = CGFloat(Self.tabs.count)
+        guard totalWidth > 0, count > 0 else { return 0 }
+        let slotWidth = totalWidth / count
+        if let scrubX {
+            let minX = slotWidth * 0.5
+            let maxX = totalWidth - slotWidth * 0.5
+            return min(max(scrubX, minX), maxX)
+        }
+        return slotWidth * (CGFloat(selectedIndex) + 0.5)
+    }
+
+    private func tabIndex(for x: CGFloat, totalWidth: CGFloat) -> Int {
+        guard totalWidth > 0 else { return selectedIndex }
+        let slotWidth = totalWidth / CGFloat(Self.tabs.count)
+        let raw = Int(floor(x / slotWidth))
+        return min(max(raw, 0), Self.tabs.count - 1)
+    }
+
+    private var minimalIconTabBar: some View {
+        ZStack(alignment: .leading) {
+            // Interactive Liquid Glass active pill that glides continuously under your finger
+            if tabBarWidth > 0 {
+                Capsule()
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(isScrubbing ? 0.20 : 0.14)
+                            : Color.black.opacity(isScrubbing ? 0.12 : 0.08)
+                    )
+                    .frame(width: isScrubbing ? 64 : 58, height: isScrubbing ? 40 : 36)
+                    .readerPodGlassCapsule(prominent: false)
+                    .offset(x: pillCenterX(totalWidth: tabBarWidth) - (isScrubbing ? 32 : 29))
+                    .allowsHitTesting(false)
+            }
+
+            HStack(spacing: 0) {
+                ForEach(Self.tabs) { tab in
+                    let isSelected = store.selectedPrimaryTab == tab.destination
+                    Image(systemName: isSelected ? tab.selectedIcon : tab.icon)
+                        .font(.system(size: 19, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        .symbolRenderingMode(.monochrome)
+                        .scaleEffect(isSelected && isScrubbing ? 1.08 : 1.0)
+                        .frame(maxWidth: .infinity)
+                        .frame(minWidth: 44, minHeight: 46)
+                        .contentShape(Rectangle())
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(tab.destination.title)
+                        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tab.destination.title)
-                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
         }
+        .frame(height: 46)
+        .contentShape(Rectangle())
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { newWidth in
+            tabBarWidth = newWidth
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    guard tabBarWidth > 0 else { return }
+                    let distance = abs(value.translation.width)
+                    let idx = tabIndex(for: value.location.x, totalWidth: tabBarWidth)
+                    let targetTab = Self.tabs[idx].destination
+
+                    if distance > 4 {
+                        withAnimation(.interactiveSpring(response: 0.18, dampingFraction: 0.82)) {
+                            isScrubbing = true
+                            scrubX = value.location.x
+                        }
+                    }
+                    if store.selectedPrimaryTab != targetTab {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
+                            store.selectedPrimaryTab = targetTab
+                        }
+                    }
+                }
+                .onEnded { value in
+                    guard tabBarWidth > 0 else { return }
+                    let idx = tabIndex(for: value.location.x, totalWidth: tabBarWidth)
+                    let targetTab = Self.tabs[idx].destination
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                        store.selectedPrimaryTab = targetTab
+                        isScrubbing = false
+                        scrubX = nil
+                    }
+                }
+        )
         .padding(.horizontal, 18)
         .padding(.top, 6)
         .padding(.bottom, 4)

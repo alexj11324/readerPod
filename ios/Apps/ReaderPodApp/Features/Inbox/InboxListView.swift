@@ -417,7 +417,7 @@ public struct InboxListView: View {
                 } label: {
                     Text("Clear filters")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .padding(.horizontal, 20)
                         .frame(height: 44)
                         .readerPodGlassCapsule(prominent: true)
@@ -429,7 +429,7 @@ public struct InboxListView: View {
                 } label: {
                     Text("Add sources")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .padding(.horizontal, 20)
                         .frame(height: 44)
                         .readerPodGlassCapsule(prominent: true)
@@ -665,7 +665,7 @@ struct GmailSyncCompleteBanner: View {
                 Button(action: onManage) {
                     Text("Manage")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .padding(.horizontal, 16)
                         .frame(height: 36)
                         .readerPodGlassCapsule(prominent: true)

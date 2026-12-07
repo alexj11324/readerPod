@@ -128,7 +128,7 @@ public struct SubscriptionsView: View {
                                 } label: {
                                     Text("Show all feeds")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.blue)
+                                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                                         .padding(.horizontal, 18)
                                         .frame(height: 40)
                                         .readerPodGlassCapsule(prominent: true)
@@ -140,7 +140,7 @@ public struct SubscriptionsView: View {
                                 } label: {
                                     Text("Discover Writers")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.blue)
+                                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                                         .padding(.horizontal, 18)
                                         .frame(height: 40)
                                         .readerPodGlassCapsule(prominent: true)
