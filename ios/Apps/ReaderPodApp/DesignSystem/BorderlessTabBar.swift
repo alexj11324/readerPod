@@ -112,7 +112,6 @@ public struct BorderlessTabBar: View {
         .gesture(scrubGesture)
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity)
-        .sensoryFeedback(.selection, trigger: selection)
     }
 
     private var scrubGesture: some Gesture {
