@@ -1128,7 +1128,11 @@ public struct ArticleReaderView: View {
     private func requestLiveTranslationsIfNeeded() async {
         guard languageMode == .bilingual || languageMode == .fullTranslation, targetLanguage != .en else { return }
         await LiveTranslationCache.shared.requestArticleTranslation(
-            articleID: liveItem.articleID, blocks: displayBlocks, targetLanguage: targetLanguage
+            articleID: liveItem.articleID,
+            blocks: displayBlocks,
+            targetLanguage: targetLanguage,
+            articleTitle: liveItem.title,
+            priorityLocatorID: centeredBlockLocatorID ?? activeLocatorID
         )
     }
 

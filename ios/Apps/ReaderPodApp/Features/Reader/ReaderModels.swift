@@ -641,11 +641,26 @@ public final class LiveTranslationCache {
     public func requestArticleTranslation(
         articleID: String,
         blocks: [ContentBlock],
-        targetLanguage: SupportedLanguage
+        targetLanguage: SupportedLanguage,
+        articleTitle: String = "",
+        priorityLocatorID: String? = nil
     ) async {
         guard targetLanguage != .en else { return }
 
-        let untranslatedBlocks = blocks.filter { block in
+        // Viewport-first ordering: prioritize paragraphs around the reader's current position
+        // so the visible viewport translates in Batch 1 (~2-3s), then backfill the rest.
+        let orderedBlocks: [ContentBlock] = {
+            guard let priorityLocatorID,
+                  let anchorIdx = blocks.firstIndex(where: { $0.locatorID == priorityLocatorID }) else {
+                return blocks
+            }
+            let start = max(0, anchorIdx - 1)
+            let forward = Array(blocks[start...])
+            let preceding = start > 0 ? Array(blocks[0..<start].reversed()) : []
+            return forward + preceding
+        }()
+
+        let untranslatedBlocks = orderedBlocks.filter { block in
             guard block.blockType != "code",
                   block.blockType != "formula",
                   block.blockType != "divider",
@@ -665,8 +680,16 @@ public final class LiveTranslationCache {
         inFlightArticleKeys.insert(flightKey)
         defer { inFlightArticleKeys.remove(flightKey) }
 
+        // Build compact article context (opening 2 paragraphs, <=600 chars) for cross-batch terminology consistency.
+        let articleContext = blocks
+            .filter { $0.blockType != "code" && $0.blockType != "formula" && $0.blockType != "divider" && $0.blockType != "image" }
+            .prefix(2)
+            .map(\.plainText)
+            .joined(separator: " ")
+            .prefix(600)
+
         // Direct Cloudflare Edge -> Vertex AI gemini-3.8-flash progressive block translation
-        // Batch in chunks of 6 paragraphs so the first screenful renders in ~2-3s and long essays never time out.
+        // Batch in chunks of 6 paragraphs so the visible screenful renders in ~2-3s and long essays never time out.
         let url = LiveServicesManager.apiBaseURL
             .appendingPathComponent("translations")
             .appendingPathComponent("blocks")
@@ -707,6 +730,8 @@ public final class LiveTranslationCache {
             }
             let payload: [String: Any] = [
                 "target_lang": targetLanguage.rawValue,
+                "article_title": articleTitle,
+                "article_context": String(articleContext),
                 "blocks": blockPayload
             ]
             guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
