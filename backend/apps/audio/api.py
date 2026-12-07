@@ -751,25 +751,6 @@ def get_audio_quota(request: Any):
     return Status(200, AudioQuotaSnapshotSchema(**get_audio_quota_snapshot(user)))
 
 
-@router.get("/audio/voices", auth=[])
-def list_official_tts_voices(request: Any) -> dict[str, Any]:
-    """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway STT/TTS status."""
-    from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
-
-    service = UnifiedTTSService()
-    stt = FishAudioSTTService()
-    return {
-        "providers": service.provider_status(),
-        "stt": {
-            "provider": "fish_audio",
-            "model": stt.MODEL_ID,
-            "routed_via": "cloudflare_ai_gateway",
-            "configured": stt.is_configured,
-        },
-        "voices": service.list_voices(),
-    }
-
-
 class TranscribeRequestSchema(Schema):
     audio_url: str
     language: str | None = None
@@ -801,33 +782,4 @@ def transcribe_missing_transcript(
         return 502, {
             "code": "STT_UPSTREAM_ERROR",
             "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
-        }
-
-
-class SynthesizeRequestSchema(Schema):
-    text: str = Field(min_length=1, max_length=4000)
-    provider: Literal["fish_audio", "xiaomi_mimo", "edge_tts"] = "edge_tts"
-    voice_id: str = "en-US-AriaNeural"
-
-
-@router.post("/audio/synthesize", auth=[])
-def synthesize_speech_clip(request: Any, payload: SynthesizeRequestSchema) -> Any:
-    """Synthesize a paragraph via Fish Audio / Xiaomi MiMo (through Cloudflare AI Gateway) or Edge TTS."""
-    from django.http import HttpResponse
-
-    from apps.audio.tts_providers import UnifiedTTSService
-
-    service = UnifiedTTSService()
-    try:
-        if payload.provider == "fish_audio":
-            audio_bytes = service.synthesize_fish_audio(payload.text, reference_id=payload.voice_id)
-        elif payload.provider == "xiaomi_mimo":
-            audio_bytes = service.synthesize_mimo_tts(payload.text, voice_id=payload.voice_id)
-        else:
-            audio_bytes = service.synthesize_edge_tts(payload.text, voice_id=payload.voice_id)
-        return HttpResponse(audio_bytes, content_type="audio/mpeg")
-    except Exception as exc:
-        return 502, {
-            "code": "TTS_SYNTHESIS_ERROR",
-            "message": f"{payload.provider} synthesis failed: {exc}",
         }
