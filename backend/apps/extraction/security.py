@@ -59,11 +59,13 @@ def assert_safe_public_url(raw_url: str, resolve_dns: bool = False) -> str:
     # Direct IP literal check
     try:
         ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
         if _is_disallowed_ip(ip):
             raise UnsafeURLError(f"Blocked non-public IP address: {host}")
         return canonical
-    except ValueError:
-        pass
 
     if resolve_dns:
         try:
