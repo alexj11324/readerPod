@@ -115,35 +115,16 @@ public struct ProPaywallView: View {
 
     public var body: some View {
         ZStack {
-            // Deep obsidian canvas
-            Color(red: 0.047, green: 0.047, blue: 0.059)
-                .ignoresSafeArea()
-
-            // Native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer) behind marquee & hero headline
-            VStack(spacing: 0) {
-                PaperDitheringView(
-                    colorBack: Color(red: 0.047, green: 0.047, blue: 0.059),
-                    colorFront: Color(red: 0.72, green: 0.24, blue: 0.76).opacity(0.58),
-                    shape: .warp,
-                    type: .bayer4x4,
-                    pixelSize: 2.5,
-                    scale: 0.85,
-                    speed: 0.65
-                )
-                .frame(height: 440)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .white, location: 0.0),
-                            .init(color: .white.opacity(0.8), location: 0.6),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                Spacer(minLength: 0)
-            }
+            // Full-screen native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer)
+            PaperDitheringView(
+                colorBack: Color(red: 0.04, green: 0.03, blue: 0.06),
+                colorFront: Color(red: 0.64, green: 0.22, blue: 0.78),
+                shape: .warp,
+                type: .bayer4x4,
+                pixelSize: 3.0,
+                scale: 0.76,
+                speed: 0.55
+            )
             .ignoresSafeArea()
             .accessibilityHidden(true)
 

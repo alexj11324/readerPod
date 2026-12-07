@@ -70,34 +70,16 @@ public struct OnboardingView: View {
 
     private var welcomeScreen: some View {
         ZStack(alignment: .bottom) {
-            Color(red: 0.055, green: 0.055, blue: 0.059)
-                .ignoresSafeArea()
-
-            // Native 120Hz Metal Paper Shaders Dithering (`sphere` + 4x4 Bayer)
-            VStack(spacing: 0) {
-                PaperDitheringView(
-                    colorBack: Color(red: 0.055, green: 0.055, blue: 0.059),
-                    colorFront: Color(red: 0.0, green: 0.66, blue: 1.0).opacity(0.32),
-                    shape: .sphere,
-                    type: .bayer4x4,
-                    pixelSize: 2.2,
-                    scale: 0.78,
-                    speed: 0.85
-                )
-                .frame(height: 460)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .white, location: 0.0),
-                            .init(color: .white.opacity(0.85), location: 0.68),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                Spacer(minLength: 0)
-            }
+            // Full-screen native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer)
+            PaperDitheringView(
+                colorBack: Color(red: 0.04, green: 0.04, blue: 0.055),
+                colorFront: Color(red: 0.07, green: 0.44, blue: 0.78),
+                shape: .warp,
+                type: .bayer4x4,
+                pixelSize: 3.0,
+                scale: 0.72,
+                speed: 0.55
+            )
             .ignoresSafeArea()
             .accessibilityHidden(true)
 
@@ -374,10 +356,10 @@ struct OnboardingDirectAuthButtons: View {
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(Color.white.opacity(0.12), in: Capsule())
+                .background(Color.black.opacity(0.58), in: Capsule())
                 .overlay(
                     Capsule()
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -396,10 +378,10 @@ struct OnboardingDirectAuthButtons: View {
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(Color.white.opacity(0.12), in: Capsule())
+                .background(Color.black.opacity(0.58), in: Capsule())
                 .overlay(
                     Capsule()
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
