@@ -1,0 +1,408 @@
+import Foundation
+import OSLog
+
+// MARK: - Author Entity Profile
+
+public struct AuthorEntityProfile: Sendable, Equatable, Codable {
+    public let domain: String
+    public let displayName: String
+    public let isPersonalSite: Bool
+    public let avatarURL: String?
+    public let feedURL: String?
+
+    public init(
+        domain: String,
+        displayName: String,
+        isPersonalSite: Bool,
+        avatarURL: String? = nil,
+        feedURL: String? = nil
+    ) {
+        self.domain = domain
+        self.displayName = displayName
+        self.isPersonalSite = isPersonalSite
+        self.avatarURL = avatarURL
+        self.feedURL = feedURL
+    }
+}
+
+// MARK: - Author Directory
+
+@MainActor
+public enum AuthorDirectory {
+    private static let cacheDefaultsKey = "readerpod.authorDirectory.cache.v1"
+    private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "AuthorDirectory")
+
+    private static var memoryCache: [String: AuthorEntityProfile]?
+
+    private nonisolated static let curatedSeeds: [String: AuthorEntityProfile] = {
+        let profiles: [AuthorEntityProfile] = [
+            AuthorEntityProfile(
+                domain: "paulgraham.com",
+                displayName: "Paul Graham",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/paulg",
+                feedURL: "https://paulgraham.com/articles.html"
+            ),
+            AuthorEntityProfile(
+                domain: "andymatuschak.org",
+                displayName: "Andy Matuschak",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/andy_matuschak",
+                feedURL: "https://andymatuschak.org/feed.xml"
+            ),
+            AuthorEntityProfile(
+                domain: "notes.andymatuschak.org",
+                displayName: "Andy Matuschak",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/andy_matuschak",
+                feedURL: "https://andymatuschak.org/feed.xml"
+            ),
+            AuthorEntityProfile(
+                domain: "stratechery.com",
+                displayName: "Ben Thompson",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/benthompson",
+                feedURL: "https://stratechery.com/feed/"
+            ),
+            AuthorEntityProfile(
+                domain: "simonwillison.net",
+                displayName: "Simon Willison",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/simonw",
+                feedURL: "https://simonwillison.net/atom/everything/"
+            ),
+            AuthorEntityProfile(
+                domain: "daringfireball.net",
+                displayName: "John Gruber",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/gruber",
+                feedURL: "https://daringfireball.net/feeds/main"
+            ),
+            AuthorEntityProfile(
+                domain: "overreacted.io",
+                displayName: "Dan Abramov",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://overreacted.io/rss.xml"
+            ),
+            AuthorEntityProfile(
+                domain: "danluu.com",
+                displayName: "Dan Luu",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://danluu.com/atom.xml"
+            ),
+            AuthorEntityProfile(
+                domain: "gwern.net",
+                displayName: "Gwern Branwen",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://gwern.substack.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "patrickcollison.com",
+                displayName: "Patrick Collison",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "kalzumeus.com",
+                displayName: "Patrick McKenzie",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://www.kalzumeus.com/feed/"
+            ),
+            AuthorEntityProfile(
+                domain: "astralcodexten.com",
+                displayName: "Scott Alexander",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://www.astralcodexten.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "waitbutwhy.com",
+                displayName: "Tim Urban",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://waitbutwhy.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "aeon.co",
+                displayName: "Aeon",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://aeon.co/feed.rss"
+            ),
+            AuthorEntityProfile(
+                domain: "theatlantic.com",
+                displayName: "The Atlantic",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.theatlantic.com/feed/all/"
+            ),
+            AuthorEntityProfile(
+                domain: "newyorker.com",
+                displayName: "The New Yorker",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.newyorker.com/feed/everything"
+            ),
+            AuthorEntityProfile(
+                domain: "marginalrevolution.com",
+                displayName: "Tyler Cowen",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://marginalrevolution.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "paulkrugman.substack.com",
+                displayName: "Paul Krugman",
+                isPersonalSite: true,
+                avatarURL: nil,
+                feedURL: "https://paulkrugman.substack.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "quantamagazine.org",
+                displayName: "Quanta Magazine",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.quantamagazine.org/feed/"
+            ),
+            AuthorEntityProfile(
+                domain: "worksinprogress.co",
+                displayName: "Works in Progress",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://worksinprogress.co/feed/"
+            )
+        ]
+        var dict: [String: AuthorEntityProfile] = [:]
+        dict.reserveCapacity(profiles.count)
+        for profile in profiles {
+            dict[profile.domain] = profile
+        }
+        return dict
+    }()
+
+    // MARK: - Domain Normalization & Nonisolated Seed Lookup
+
+    public nonisolated static func normalizedDomain(from raw: String) -> String {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !candidate.isEmpty else { return "" }
+
+        if candidate.contains("://"), let url = URL(string: candidate), let host = url.host?.lowercased() {
+            candidate = host
+        } else {
+            if let slashIdx = candidate.firstIndex(of: "/") {
+                candidate = String(candidate[..<slashIdx])
+            }
+            if let colonIdx = candidate.firstIndex(of: ":") {
+                candidate = String(candidate[..<colonIdx])
+            }
+        }
+
+        if candidate.hasPrefix("www.") {
+            candidate = String(candidate.dropFirst(4))
+        }
+        return candidate.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+    }
+
+    public nonisolated static func curatedSeedProfile(forDomain rawDomain: String) -> AuthorEntityProfile? {
+        let domain = normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return nil }
+        return curatedSeeds[domain]
+    }
+
+    // MARK: - MainActor Directory Lookups & Persistence
+
+    public static func profile(forDomain rawDomain: String) -> AuthorEntityProfile? {
+        let domain = normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return nil }
+
+        let cache = loadCacheIfNeeded()
+        if let cached = cache[domain] {
+            if let seed = curatedSeeds[domain] {
+                return AuthorEntityProfile(
+                    domain: domain,
+                    displayName: cached.displayName.isEmpty ? seed.displayName : cached.displayName,
+                    isPersonalSite: seed.isPersonalSite,
+                    avatarURL: cached.avatarURL ?? seed.avatarURL,
+                    feedURL: cached.feedURL ?? seed.feedURL
+                )
+            }
+            return cached
+        }
+        return curatedSeeds[domain]
+    }
+
+    public static func profile(forAuthorName name: String) -> AuthorEntityProfile? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let byDomain = profile(forDomain: trimmed) {
+            return byDomain
+        }
+
+        let needle = trimmed.lowercased()
+        let cache = loadCacheIfNeeded()
+        if let cachedMatch = cache.values
+            .sorted(by: { $0.domain.count < $1.domain.count })
+            .first(where: { $0.displayName.lowercased() == needle })
+        {
+            return cachedMatch
+        }
+
+        return curatedSeeds.values
+            .sorted(by: { $0.domain.count < $1.domain.count })
+            .first(where: { $0.displayName.lowercased() == needle })
+    }
+
+    public static func recordDiscovered(
+        domain: String,
+        displayName: String?,
+        avatarURL: String?,
+        feedURL: String?,
+        isPersonalSite: Bool
+    ) {
+        let normalized = normalizedDomain(from: domain)
+        guard !normalized.isEmpty else { return }
+
+        var cache = loadCacheIfNeeded()
+        let curated = curatedSeeds[normalized]
+        let existing = cache[normalized] ?? curated
+
+        let cleanedDisplayName: String? = {
+            guard let raw = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            let lower = raw.lowercased()
+            if lower == normalized || lower == "www.\(normalized)" {
+                return nil
+            }
+            return raw
+        }()
+
+        let cleanedAvatarURL = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let cleanedFeedURL = feedURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+        let resolvedDisplayName = curated?.displayName ?? cleanedDisplayName ?? existing?.displayName
+        let resolvedAvatarURL = cleanedAvatarURL ?? existing?.avatarURL
+        let resolvedFeedURL = cleanedFeedURL ?? existing?.feedURL
+        let resolvedIsPersonal = curated?.isPersonalSite ?? isPersonalSite
+
+        guard resolvedDisplayName != nil || resolvedAvatarURL != nil || resolvedFeedURL != nil else {
+            return
+        }
+
+        let merged = AuthorEntityProfile(
+            domain: normalized,
+            displayName: resolvedDisplayName ?? normalized,
+            isPersonalSite: resolvedIsPersonal,
+            avatarURL: resolvedAvatarURL,
+            feedURL: resolvedFeedURL
+        )
+
+        guard cache[normalized] != merged else { return }
+        cache[normalized] = merged
+        memoryCache = cache
+        saveCache(cache)
+    }
+
+    public static func resolveRemote(
+        domain rawDomain: String,
+        sampleTitle: String? = nil
+    ) async -> AuthorEntityProfile? {
+        let normalized = normalizedDomain(from: rawDomain)
+        guard !normalized.isEmpty else { return nil }
+
+        let endpoint = LiveServicesManager.apiBaseURL
+            .appendingPathComponent("entities")
+            .appendingPathComponent("resolve")
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let payload = ResolveEntityRequest(
+            domain: normalized,
+            sample_title: sampleTitle ?? ""
+        )
+
+        do {
+            request.httpBody = try JSONEncoder().encode(payload)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                logger.warning("Remote entity resolve returned HTTP \(status) for \(normalized, privacy: .public)")
+                return profile(forDomain: normalized)
+            }
+
+            let decoded = try JSONDecoder().decode(ResolveEntityResponse.self, from: data)
+            recordDiscovered(
+                domain: normalized,
+                displayName: decoded.display_name,
+                avatarURL: decoded.avatar_url,
+                feedURL: decoded.feed_url,
+                isPersonalSite: decoded.is_personal_site ?? false
+            )
+            return profile(forDomain: normalized)
+        } catch {
+            logger.warning("Remote entity resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return profile(forDomain: normalized)
+        }
+    }
+
+    // MARK: - Cache Storage
+
+    private static func loadCacheIfNeeded() -> [String: AuthorEntityProfile] {
+        if let memoryCache {
+            return memoryCache
+        }
+        guard let data = UserDefaults.standard.data(forKey: cacheDefaultsKey) else {
+            memoryCache = [:]
+            return [:]
+        }
+        do {
+            let decoded = try JSONDecoder().decode([String: AuthorEntityProfile].self, from: data)
+            memoryCache = decoded
+            return decoded
+        } catch {
+            logger.error("Failed to decode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+            memoryCache = [:]
+            return [:]
+        }
+    }
+
+    private static func saveCache(_ cache: [String: AuthorEntityProfile]) {
+        do {
+            let data = try JSONEncoder().encode(cache)
+            UserDefaults.standard.set(data, forKey: cacheDefaultsKey)
+        } catch {
+            logger.error("Failed to encode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}
+
+// MARK: - Remote Resolve DTOs
+
+private struct ResolveEntityRequest: Encodable {
+    let domain: String
+    let sample_title: String
+}
+
+private struct ResolveEntityResponse: Decodable {
+    let display_name: String?
+    let is_personal_site: Bool?
+    let avatar_url: String?
+    let feed_url: String?
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
+    }
+}

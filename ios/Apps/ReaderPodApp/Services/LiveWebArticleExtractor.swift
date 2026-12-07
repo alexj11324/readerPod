@@ -13,6 +13,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let estimatedReadingMinutes: Int
     public let audioStreamURL: URL?
     public let isPodcast: Bool
+    public let discoveredFeedURL: URL?
+    public let authorAvatarURL: URL?
 
     public init(
         title: String,
@@ -22,7 +24,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         blocks: [ContentBlock],
         estimatedReadingMinutes: Int,
         audioStreamURL: URL?,
-        isPodcast: Bool
+        isPodcast: Bool,
+        discoveredFeedURL: URL? = nil,
+        authorAvatarURL: URL? = nil
     ) {
         self.title = title
         self.authors = authors
@@ -32,6 +36,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.estimatedReadingMinutes = estimatedReadingMinutes
         self.audioStreamURL = audioStreamURL
         self.isPodcast = isPodcast
+        self.discoveredFeedURL = discoveredFeedURL
+        self.authorAvatarURL = authorAvatarURL
     }
 }
 
@@ -248,7 +254,7 @@ public enum LiveWebArticleExtractor {
     // MARK: - HTML Extraction
 
     private static func extractHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
-        let cleanHost = (baseURL.host?.lowercased() ?? "").replacingOccurrences(of: "www.", with: "")
+        let cleanHost = AuthorDirectory.normalizedDomain(from: baseURL.host ?? "")
 
         // Metadata
         let ogTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
@@ -256,20 +262,35 @@ public enum LiveWebArticleExtractor {
         let h1Title = extractFirstTagText(in: html, tag: "h1")
         let resolvedTitle = firstNonEmpty([ogTitle, tagTitle, h1Title]) ?? cleanFallbackTitle(for: baseURL)
 
+        let jsonLD = extractJSONLDMetadata(in: html, baseURL: baseURL)
+        let discoveredFeedURL = extractAlternateFeedURL(in: html, baseURL: baseURL)
+        let curatedSeed = AuthorDirectory.curatedSeedProfile(forDomain: cleanHost)
+
         let rawAuthor = extractMetaContent(in: html, keys: ["author", "article:author", "parsely-author", "dc.creator"])
         let siteName = extractMetaContent(in: html, keys: ["og:site_name", "application-name"])
         var authors: [String] = []
-        if let rawAuthor, !rawAuthor.lowercased().hasPrefix("http://"), !rawAuthor.lowercased().hasPrefix("https://") {
+        if !jsonLD.authorNames.isEmpty {
+            authors = jsonLD.authorNames
+        } else if let rawAuthor,
+                  !rawAuthor.lowercased().hasPrefix("http://"),
+                  !rawAuthor.lowercased().hasPrefix("https://") {
             let parts = rawAuthor
                 .split(separator: ",")
                 .map { normalizeWhitespace(String($0)) }
                 .filter { !$0.isEmpty }
             authors = parts
+        } else if let seedName = curatedSeed?.displayName, !seedName.isEmpty {
+            authors = [seedName]
         } else if let siteName, !siteName.isEmpty {
             authors = [siteName]
+        } else if let publisherName = jsonLD.publisherName, !publisherName.isEmpty {
+            authors = [publisherName]
         } else if !cleanHost.isEmpty {
             authors = [cleanHost]
         }
+
+        let authorAvatarURL: URL? = jsonLD.authorAvatarURL
+            ?? curatedSeed?.avatarURL.flatMap { resolveHTTPURL($0, relativeTo: baseURL) }
 
         let heroImageURL: URL? = {
             guard let rawImage = extractMetaContent(in: html, keys: ["og:image", "og:image:secure_url", "twitter:image"]),
@@ -334,8 +355,157 @@ public enum LiveWebArticleExtractor {
             blocks: blocks,
             estimatedReadingMinutes: estimatedMinutes,
             audioStreamURL: nil,
-            isPodcast: false
+            isPodcast: false,
+            discoveredFeedURL: discoveredFeedURL,
+            authorAvatarURL: authorAvatarURL
         )
+    }
+
+    // MARK: - JSON-LD & RSS/Atom Discovery
+
+    private struct JSONLDMetadata {
+        var authorNames: [String] = []
+        var authorAvatarURL: URL?
+        var publisherName: String?
+    }
+
+    private static func extractJSONLDMetadata(in html: String, baseURL: URL) -> JSONLDMetadata {
+        var result = JSONLDMetadata()
+        let pattern = #"<script\b[^>]*type\s*=\s*(?:"[^"]*application/ld\+json[^"]*"|'[^']*application/ld\+json[^']*'|application/ld\+json)[^>]*>([\s\S]*?)</script>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return result
+        }
+
+        let range = NSRange(html.startIndex..., in: html)
+        let matches = regex.matches(in: html, options: [], range: range)
+        for match in matches where match.numberOfRanges > 1 {
+            guard let bodyRange = Range(match.range(at: 1), in: html) else { continue }
+            let rawJSON = String(html[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawJSON.isEmpty, let data = rawJSON.data(using: .utf8) else { continue }
+            do {
+                let obj = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+                collectJSONLDMetadata(from: obj, baseURL: baseURL, into: &result)
+            } catch {
+                logger.debug("Skipped malformed JSON-LD block on \(baseURL.host ?? "unknown", privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return result
+    }
+
+    private static func collectJSONLDMetadata(from node: Any, baseURL: URL, into result: inout JSONLDMetadata) {
+        if let array = node as? [Any] {
+            for element in array {
+                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result)
+            }
+            return
+        }
+
+        guard let dict = node as? [String: Any] else { return }
+
+        if let graph = dict["@graph"] as? [Any] {
+            for element in graph {
+                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result)
+            }
+        }
+
+        if let authorField = dict["author"] {
+            extractAuthors(from: authorField, baseURL: baseURL, into: &result)
+        }
+
+        if result.publisherName == nil, let publisherField = dict["publisher"] {
+            if let pubName = publisherField as? String {
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(pubName))
+                if !cleaned.isEmpty, !cleaned.lowercased().hasPrefix("http://"), !cleaned.lowercased().hasPrefix("https://") {
+                    result.publisherName = cleaned
+                }
+            } else if let pubDict = publisherField as? [String: Any],
+                      let pubName = pubDict["name"] as? String {
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(pubName))
+                if !cleaned.isEmpty, !cleaned.lowercased().hasPrefix("http://"), !cleaned.lowercased().hasPrefix("https://") {
+                    result.publisherName = cleaned
+                }
+            }
+        }
+    }
+
+    private static func extractAuthors(from field: Any, baseURL: URL, into result: inout JSONLDMetadata) {
+        if let name = field as? String {
+            appendValidAuthorName(name, into: &result)
+        } else if let dict = field as? [String: Any] {
+            if let name = dict["name"] as? String {
+                appendValidAuthorName(name, into: &result)
+            }
+            if result.authorAvatarURL == nil, let imageField = dict["image"] {
+                result.authorAvatarURL = extractImageURL(from: imageField, baseURL: baseURL)
+            }
+        } else if let array = field as? [Any] {
+            for item in array {
+                extractAuthors(from: item, baseURL: baseURL, into: &result)
+            }
+        }
+    }
+
+    private static func appendValidAuthorName(_ raw: String, into result: inout JSONLDMetadata) {
+        let cleaned = normalizeWhitespace(decodeHTMLEntities(raw))
+        let lower = cleaned.lowercased()
+        guard !cleaned.isEmpty,
+              !lower.hasPrefix("http://"),
+              !lower.hasPrefix("https://"),
+              !result.authorNames.contains(where: { $0.caseInsensitiveCompare(cleaned) == .orderedSame }) else {
+            return
+        }
+        result.authorNames.append(cleaned)
+    }
+
+    private static func extractImageURL(from field: Any, baseURL: URL) -> URL? {
+        if let urlString = field as? String {
+            return resolveHTTPURL(urlString, relativeTo: baseURL)
+        }
+        if let dict = field as? [String: Any] {
+            if let urlString = dict["url"] as? String {
+                return resolveHTTPURL(urlString, relativeTo: baseURL)
+            }
+            if let contentURL = dict["contentUrl"] as? String {
+                return resolveHTTPURL(contentURL, relativeTo: baseURL)
+            }
+        }
+        if let array = field as? [Any] {
+            for item in array {
+                if let resolved = extractImageURL(from: item, baseURL: baseURL) {
+                    return resolved
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func extractAlternateFeedURL(in html: String, baseURL: URL) -> URL? {
+        guard let linkRegex = try? NSRegularExpression(pattern: #"<link\b[^>]*>"#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let headScope = String(html.prefix(65_536))
+        let range = NSRange(headScope.startIndex..., in: headScope)
+        let matches = linkRegex.matches(in: headScope, options: [], range: range)
+
+        for match in matches {
+            guard let tagRange = Range(match.range, in: headScope) else { continue }
+            let tag = String(headScope[tagRange])
+            let relTokens = extractHTMLAttribute("rel", from: tag)?
+                .lowercased()
+                .split(whereSeparator: \.isWhitespace)
+            guard relTokens?.contains("alternate") == true else {
+                continue
+            }
+            guard let type = extractHTMLAttribute("type", from: tag)?.lowercased(),
+                  type.contains("application/rss+xml") || type.contains("application/atom+xml") else {
+                continue
+            }
+            if let href = extractHTMLAttribute("href", from: tag),
+               let resolved = resolveHTTPURL(href, relativeTo: baseURL) {
+                return resolved
+            }
+        }
+        return nil
     }
 
     // MARK: - Block Builders & HTML Utilities

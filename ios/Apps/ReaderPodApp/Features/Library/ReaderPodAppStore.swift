@@ -121,6 +121,7 @@ public final class ReaderPodAppStore {
         }
 
         loadOrSeedFromDatabase(seedItems: seedItems)
+        normalizePersistedAuthors()
         if apiBaseURL != nil {
             Task { [weak self] in
                 await self?.refreshFromCloud()
@@ -173,7 +174,7 @@ public final class ReaderPodAppStore {
         let summaryText = blocks.first(where: { $0.blockType == "paragraph" })?.plainText
             ?? fallbackSummary
             ?? art.sourceDomain
-        return LibraryItemViewModel(
+        let vm = LibraryItemViewModel(
             id: dto.id,
             articleID: dto.articleID,
             sourceType: art.sourceType,
@@ -200,6 +201,7 @@ public final class ReaderPodAppStore {
             transcriptMetadata: nil,
             transcriptSegments: []
         )
+        return normalizeAuthors(for: vm)
     }
 
     public func refreshFromCloud() async {
@@ -431,7 +433,7 @@ public final class ReaderPodAppStore {
         let placeholderText = "Queued for extraction from \(host). Offline copy will sync automatically."
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: placeholderText)
 
-        let newItem = LibraryItemViewModel(
+        let newItem = normalizeAuthors(for: LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: articleID,
             sourceType: sourceType,
@@ -464,7 +466,7 @@ public final class ReaderPodAppStore {
             ],
             transcriptMetadata: nil,
             transcriptSegments: []
-        )
+        ))
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
@@ -581,6 +583,15 @@ public final class ReaderPodAppStore {
         if !extracted.authors.isEmpty {
             updated.authors = extracted.authors
         }
+        let existingProfile = AuthorDirectory.profile(forDomain: updated.sourceDomain)
+        AuthorDirectory.recordDiscovered(
+            domain: updated.sourceDomain,
+            displayName: extracted.authors.first,
+            avatarURL: extracted.authorAvatarURL?.absoluteString,
+            feedURL: extracted.discoveredFeedURL?.absoluteString,
+            isPersonalSite: existingProfile?.isPersonalSite ?? false
+        )
+        updated = normalizeAuthors(for: updated)
         if !extracted.summary.isEmpty {
             updated.summary = extracted.summary
         }
@@ -888,7 +899,7 @@ public final class ReaderPodAppStore {
             let estimatedMinutes = max(2, min(45, max(1, wordCount / 220)))
             let stableID = "rss-\(UUID().uuidString.prefix(12))"
 
-            let newItem = LibraryItemViewModel(
+            let newItem = normalizeAuthors(for: LibraryItemViewModel(
                 id: stableID,
                 articleID: "art-\(stableID)",
                 sourceType: .web,
@@ -914,7 +925,7 @@ public final class ReaderPodAppStore {
                 blocks: blocks,
                 transcriptMetadata: nil,
                 transcriptSegments: []
-            )
+            ))
             nextInboxOrder -= 10.0
             items.insert(newItem, at: 0)
             persist(newItem, includeContent: true)
@@ -1013,6 +1024,39 @@ public final class ReaderPodAppStore {
             let blocks = (try? store.fetchContentBlocks(articleID: record.articleID)) ?? []
             let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
+        }
+        normalizePersistedAuthors()
+    }
+
+    private func normalizeAuthors(for item: LibraryItemViewModel) -> LibraryItemViewModel {
+        let normalizedDomain = AuthorDirectory.normalizedDomain(from: item.sourceDomain)
+        guard !normalizedDomain.isEmpty else { return item }
+
+        let cleanedAuthors = item.authors
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let matchesRawDomain = cleanedAuthors.count == 1
+            && AuthorDirectory.normalizedDomain(from: cleanedAuthors[0]) == normalizedDomain
+
+        guard cleanedAuthors.isEmpty || matchesRawDomain,
+              let resolvedName = AuthorDirectory.profile(forDomain: item.sourceDomain)?.displayName,
+              !resolvedName.isEmpty,
+              AuthorDirectory.normalizedDomain(from: resolvedName) != normalizedDomain else {
+            return item
+        }
+
+        var updated = item
+        updated.authors = [resolvedName]
+        return updated
+    }
+
+    private func normalizePersistedAuthors() {
+        for idx in items.indices {
+            let normalized = normalizeAuthors(for: items[idx])
+            if normalized.authors != items[idx].authors {
+                items[idx] = normalized
+                persist(normalized)
+            }
         }
     }
 

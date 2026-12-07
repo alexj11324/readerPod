@@ -11,6 +11,7 @@ import {
   type EmailTemplatePayloads,
 } from "./email-templates";
 import { handlePublicSiteRoute } from "./legal-pages";
+import { handleEntityResolve } from "./entity-resolver";
 
 export interface Env extends IngestionEnv {
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
@@ -441,9 +442,15 @@ export default {
         domain: "getreaderpod.app",
       });
     }
-    if (request.method === "GET") {
+    if (request.method === "GET" || request.method === "HEAD") {
       const publicPage = handlePublicSiteRoute(url.pathname);
       if (publicPage) {
+        if (request.method === "HEAD") {
+          return new Response(null, {
+            status: publicPage.status,
+            headers: publicPage.headers,
+          });
+        }
         return publicPage;
       }
     }
@@ -477,6 +484,9 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/co-reader/co-reader/ask") {
       return handleLiveCoReaderAsk(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
+      return handleEntityResolve(request, env, callVertexGemini);
     }
     // Route /v1/* and all backend paths to the Django Cloudflare Container
     const container = getContainer(env.DJANGO_BACKEND, "primary");
