@@ -1,0 +1,97 @@
+{
+  "fill": {
+    "solid": "extended-srgb:0.0,0.0,0.0,1.0"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "left.svg",
+          "name": "left",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "middle.svg",
+          "name": "middle",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "right.svg",
+          "name": "right",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.35
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "background.svg",
+          "name": "background",
+          "position": {
+            "scale": 1.0,
+            "translation-in-points": [
+              0.0,
+              0.0
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "circles": [
+      "watchOS"
+    ],
+    "squares": "shared"
+  }
+}
