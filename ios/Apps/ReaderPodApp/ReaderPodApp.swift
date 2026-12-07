@@ -51,6 +51,18 @@ struct ReaderPodApp: App {
                         store.isProEntitled = isPro
                     }
                 }
+                .onOpenURL { url in
+                    guard url.scheme == "readerpod", url.host == "save",
+                          let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                          let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
+                          !targetURL.isEmpty else {
+                        return
+                    }
+                    store.selectedPrimaryTab = .queue
+                    if let (saved, _) = store.saveURL(targetURL) {
+                        store.selectedArticleID = saved.id
+                    }
+                }
                 .sheet(isPresented: $store.isPresentingSaveLinkSheet) {
                     SaveLinkSheet(store: store)
                 }
