@@ -24,7 +24,7 @@ jobs:
 
   swift-package-tests:
     name: ReaderPodCore Swift Package Tests
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - name: Run SwiftPM unit tests
@@ -33,7 +33,7 @@ jobs:
 
   ios-app-build:
     name: Build ReaderPodApp (iOS Simulator)
-    runs-on: macos-15
+    runs-on: macos-26
     needs: [architecture-guard]
     steps:
       - uses: actions/checkout@v4

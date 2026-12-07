@@ -25,6 +25,9 @@ dev = [
     "ruff>=0.8",
 ]
 
+[tool.setuptools.packages.find]
+include = ["apps*", "readerpod*"]
+
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "readerpod.settings"
 python_files = ["test_*.py"]
