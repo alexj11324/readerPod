@@ -119,7 +119,41 @@ while IFS=: read -r file line content; do
   report_violation "NO_SWALLOWED_EMPTY_CATCH" "$file" "$line" "Do not swallow errors in empty catch {} blocks; surface failures via .alert(...) or structured logging: $content"
 done < <(grep -rnE 'catch\s*\{\s*\}' "$APP_DIR" "$ROOT_DIR/ios/Apps/ShareExtension" || true)
 
-echo "ReaderPod 2026 iOS Architecture Guard checked $(find "$APP_DIR" -name "*.swift" | wc -l | tr -d ' ') Swift files (12 rules)."
+# Rule 13: SwiftUI Button Hit-Target Integrity — never attach .frame(maxWidth:/width:) or .background() outside Button("...") { ... }
+while IFS= read -r hit; do
+  [[ -z "$hit" ]] && continue
+  file="${hit%%:*}"
+  rest="${hit#*:}"
+  line="${rest%%:*}"
+  content="${rest#*:}"
+  report_violation "NO_OUTER_FRAME_ON_STRING_BUTTON" "$file" "$line" "Place .frame/.background/.contentShape INSIDE Button { ... } label: { ... } so the full visual pill is tappable: $content"
+done < <(python3 -c '
+import glob, re, sys
+root = sys.argv[1]
+for path in sorted(glob.glob(f"{root}/**/*.swift", recursive=True)):
+    lines = open(path).readlines()
+    for i, line in enumerate(lines):
+        if re.search(r"\bButton\s*\(\s*\"", line):
+            depth = 0
+            end = i
+            for j in range(i, min(i + 15, len(lines))):
+                depth += lines[j].count("{") - lines[j].count("}")
+                if depth == 0 and "}" in lines[j]:
+                    end = j
+                    break
+            direct = []
+            for m in lines[end + 1:min(end + 10, len(lines))]:
+                s = m.strip()
+                if s.startswith("."):
+                    direct.append(s)
+                else:
+                    break
+            dstr = " ".join(direct)
+            if (".background(" in dstr or ".frame(maxWidth:" in dstr or ".frame(width:" in dstr) and ".buttonStyle(.bordered" not in dstr and ".buttonStyle(.glass" not in dstr:
+                print(f"{path}:{i + 1}:{line.strip()}")
+' "$APP_DIR")
+
+echo "ReaderPod 2026 iOS Architecture Guard checked $(find "$APP_DIR" -name "*.swift" | wc -l | tr -d ' ') Swift files (13 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations layout-stability / architecture / App Store compliance violation(s) found."
   exit 1

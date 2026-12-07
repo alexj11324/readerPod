@@ -158,14 +158,18 @@ struct ManageGmailSyncView: View {
 
             Spacer()
 
-            Button("Done") {
+            Button {
                 dismiss()
+            } label: {
+                Text("Done")
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
             }
-            .font(.headline.weight(.semibold))
-            .foregroundStyle(Color(uiColor: .systemBackground))
-            .frame(maxWidth: .infinity)
-            .frame(height: 52)
-            .background(Color.primary, in: Capsule())
+            .buttonStyle(.plain)
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
         }

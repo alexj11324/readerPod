@@ -460,14 +460,17 @@ struct SetUpLinkSavingSheet: View {
                     .readerPodGlassCapsule(prominent: true)
             }
 
-            Button("Done") {
+            Button {
                 onCompleted()
+            } label: {
+                Text("Done")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 92, height: 52)
+                    .readerPodGlassCapsule(prominent: false)
+                    .contentShape(Capsule())
             }
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(.primary)
-            .frame(width: 92)
-            .frame(height: 52)
-            .readerPodGlassCapsule(prominent: false)
+            .buttonStyle(.plain)
         }
     }
 
@@ -557,14 +560,18 @@ struct SaveFromDesktopSheet: View {
 
                 Spacer()
 
-                Button("Done") {
+                Button {
                     onCompleted()
+                } label: {
+                    Text("Done")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color(uiColor: .systemBackground))
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .background(Color.primary, in: Capsule())
+                .buttonStyle(.plain)
             }
             .padding(24)
         }
