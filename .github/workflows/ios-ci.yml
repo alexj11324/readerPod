@@ -1,0 +1,53 @@
+name: iOS CI & Architecture Guard
+
+on:
+  pull_request:
+    paths:
+      - "ios/**"
+      - "scripts/ios-architecture-guard.sh"
+      - ".github/workflows/ios-ci.yml"
+  push:
+    branches: ["main", "001-article-import-and-library"]
+    paths:
+      - "ios/**"
+      - "scripts/ios-architecture-guard.sh"
+      - ".github/workflows/ios-ci.yml"
+
+jobs:
+  architecture-guard:
+    name: SwiftUI Layout-Stability & Architecture Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run iOS Architecture Guard
+        run: bash scripts/ios-architecture-guard.sh
+
+  swift-package-tests:
+    name: ReaderPodCore Swift Package Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run SwiftPM unit tests
+        working-directory: ios/Packages/ReaderPodCore
+        run: swift test
+
+  ios-app-build:
+    name: Build ReaderPodApp (iOS Simulator)
+    runs-on: macos-15
+    needs: [architecture-guard]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Build ReaderPodApp for Simulator
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

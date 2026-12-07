@@ -705,13 +705,25 @@ public final class AudioPlayerController: NSObject {
     public var playbackRate: Double = 1.0
     public var currentBlockIndex: Int = 0
     public var activeLocatorID: String?
-    public var elapsedSeconds: Double = 0
     public var totalSeconds: Double = 0
     public var isOfflinePreviewFallback: Bool = true
     public var isExpandedPlayerPresented: Bool = false
     public var selectedVoiceName: String = "Natural"
     public var sleepTimerMinutes: Int? = nil
-    public var activeSpokenRange: NSRange? = nil
+
+    /// High-frequency (5–10Hz) playback tick state isolated from low-frequency session state
+    /// so parent views observing `isPlaying` / `activeLocatorID` never re-render on every word tick.
+    public let tickState = AudioPlaybackTickState()
+
+    public var elapsedSeconds: Double {
+        get { tickState.elapsedSeconds }
+        set { tickState.elapsedSeconds = newValue }
+    }
+
+    public var activeSpokenRange: NSRange? {
+        get { tickState.activeSpokenRange }
+        set { tickState.activeSpokenRange = newValue }
+    }
 
     public static let availableRates: [Double] = [0.5, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.5, 3.0]
     public static let availableVoices: [String] = ["Natural", "Aria", "Marcus", "Clara"]

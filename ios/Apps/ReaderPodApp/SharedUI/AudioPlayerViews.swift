@@ -428,21 +428,13 @@ public struct FullAudioPlayerSheet: View {
                                 controller.togglePlayPause()
                             }
                         } label: {
-                            Group {
-                                if isCurrent {
-                                    Text(
-                                        SpokenTextHighlighter.attributedText(
-                                            spokenText,
-                                            spokenRange: controller.activeSpokenRange,
-                                            primaryColor: primaryInk,
-                                            dimmedColor: primaryInk.opacity(0.36)
-                                        )
-                                    )
-                                } else {
-                                    Text(spokenText)
-                                        .foregroundStyle(primaryInk.opacity(index < controller.currentBlockIndex ? 0.34 : 0.42))
-                                }
-                            }
+                            StableSpokenText(
+                                plainText: spokenText,
+                                baseColor: primaryInk.opacity(index < controller.currentBlockIndex ? 0.34 : 0.42),
+                                spokenColor: primaryInk,
+                                upcomingColor: primaryInk.opacity(0.36),
+                                tickState: isCurrent ? controller.tickState : nil
+                            )
                             .font(.system(.title3, design: .serif).weight(.medium))
                             .lineSpacing(5)
                             .multilineTextAlignment(.leading)

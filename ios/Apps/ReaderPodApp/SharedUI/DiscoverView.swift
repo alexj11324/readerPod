@@ -107,13 +107,14 @@ public struct DiscoverView: View {
                     }
                 }
                 .padding(.top, 8)
-                .padding(.bottom, store.audioPlayer.hasActiveSession ? 112 : 40)
+                .padding(.bottom, 112)
             }
 
+            let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
             if let message = feedbackToastMessage {
                 DiscoverDarkToastBar(message: message)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, store.audioPlayer.hasActiveSession ? 84 : 16)
+                    .padding(.bottom, toastBottomClearance)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let dismissed = store.lastDismissedTarget {
                 UndoToastBar(
@@ -122,7 +123,7 @@ public struct DiscoverView: View {
                     onDismiss: { store.dismissNotInterestedToast() }
                 )
                 .padding(.horizontal, 16)
-                .padding(.bottom, store.audioPlayer.hasActiveSession ? 84 : 16)
+                .padding(.bottom, toastBottomClearance)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -593,23 +594,18 @@ public struct EditorialCardArtworkView: View {
     }
 
     public var body: some View {
-        Color.clear
-            .overlay {
-                ZStack {
-                    EditorialGeometricFallbackArt(tone: tone, seed: seed)
-
-                    if let coverImageURL, let url = URL(string: coverImageURL) {
-                        AsyncImage(url: url) { phase in
-                            if case .success(let image) = phase {
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            }
-                        }
-                    }
-                }
+        FixedAspectImage(
+            url: coverImageURL.flatMap(URL.init(string:)),
+            fillsParentFrame: true,
+            cornerRadius: 0,
+            contentMode: .fill,
+            placeholder: {
+                EditorialGeometricFallbackArt(tone: tone, seed: seed)
+            },
+            failure: {
+                EditorialGeometricFallbackArt(tone: tone, seed: seed)
             }
-            .clipped()
+        )
     }
 }
 

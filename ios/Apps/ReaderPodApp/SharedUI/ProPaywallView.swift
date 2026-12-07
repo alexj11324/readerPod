@@ -149,7 +149,7 @@ public struct ProPaywallView: View {
                                             .font(
                                                 .system(
                                                     size: 22,
-                                                    weight: pub.serif ? .bold : .semibold,
+                                                    weight: .semibold,
                                                     design: pub.serif ? .serif : .default
                                                 )
                                             )

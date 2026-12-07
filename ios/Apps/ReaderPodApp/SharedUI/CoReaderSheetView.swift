@@ -369,25 +369,24 @@ public struct CoReaderSheetView: View {
                 submit(promptText)
             }
 
-            if canSend {
-                Button {
-                    submit(promptText)
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(Color.primary)
-                            .frame(width: 28, height: 28)
-                        Image(systemName: "arrow.up")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color(.systemBackground))
-                    }
+            Button {
+                submit(promptText)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color.primary.opacity(canSend ? 1.0 : 0.18))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "arrow.up")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color(.systemBackground))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Send question")
             }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .accessibilityLabel("Send question")
         }
         .padding(.leading, 18)
-        .padding(.trailing, canSend ? 8 : 18)
+        .padding(.trailing, 10)
         .padding(.vertical, 12)
         .background(sheetBackground, in: Capsule())
         .overlay(
