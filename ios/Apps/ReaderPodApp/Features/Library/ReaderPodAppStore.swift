@@ -14,7 +14,7 @@ public final class ReaderPodAppStore {
     private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
     private static let startTabDefaultsKey = "readerpod.customize.startTab"
     private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
-    private static let currentSeedVersion = 4
+    private static let currentSeedVersion = 5
 
     public var isAuthenticated: Bool = true
     public var hasCompletedOnboarding: Bool {
@@ -58,15 +58,17 @@ public final class ReaderPodAppStore {
     public var undoSnapshot: LibraryUndoSnapshot?
     public var bannerMessage: String?
 
-    // MARK: - 002–007 Feature State
-    public var discoverCatalog: [DiscoverSectionModel] = ReaderPodAppStore.sampleDiscoverSections
+    // MARK: - 002–007 Feature State (100% Cloud-Driven — Zero Local Pre-Baked Content)
+    public var discoverCatalog: [DiscoverSectionModel] = []
+    public var isLoadingDiscover: Bool = false
+    public var discoverErrorMessage: String? = nil
     public var personalizationEnabled: Bool = true
     public var dismissedDiscoverTargets: [NotInterestedTarget] = []
     public var lastDismissedTarget: NotInterestedTarget? = nil
 
     public var appearance = ReaderAppearanceSettings()
     public var languagePreferences = LanguageAudioPreferences()
-    public var annotations: [ReaderAnnotation] = ReaderPodAppStore.sampleAnnotations
+    public var annotations: [ReaderAnnotation] = []
     public var audioPlayer = AudioPlayerController()
     public var coReaderThreads: [String: [CoReaderMessage]] = [:]
     public var isOfflineMode: Bool = false
@@ -82,8 +84,8 @@ public final class ReaderPodAppStore {
 
     public init(
         database: ReaderPodDatabase? = nil,
-        seedItems: [LibraryItemViewModel] = ReaderPodAppStore.sampleItems,
-        subscriptions: [FeedSubscriptionItem] = ReaderPodAppStore.sampleSubscriptions,
+        seedItems: [LibraryItemViewModel] = [],
+        subscriptions: [FeedSubscriptionItem] = [],
         apiBaseURL: URL? = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"),
         authTokenProvider: (any AuthTokenProvider)? = nil,
         overrideOnboardingCompleted: Bool? = nil
@@ -118,6 +120,11 @@ public final class ReaderPodAppStore {
         }
 
         loadOrSeedFromDatabase(seedItems: seedItems)
+        if apiBaseURL != nil {
+            Task { [weak self] in
+                await self?.refreshFromCloud()
+            }
+        }
     }
 
     /// Convenience factory for SwiftUI previews and isolated tests using an in-memory SQLite database.
@@ -195,6 +202,7 @@ public final class ReaderPodAppStore {
     }
 
     public func refreshFromCloud() async {
+        await fetchDiscoverFromCloud()
         guard let apiClient else { return }
         do {
             let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
@@ -214,6 +222,72 @@ public final class ReaderPodAppStore {
             }
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
+        }
+    }
+
+    public func fetchDiscoverFromCloud() async {
+        guard let baseURL = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/discover/feed") else {
+            return
+        }
+        isLoadingDiscover = true
+        discoverErrorMessage = nil
+        defer { isLoadingDiscover = false }
+
+        do {
+            var request = URLRequest(url: baseURL)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 15
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                discoverErrorMessage = "Cloud Discover returned an unexpected status."
+                return
+            }
+            let decoded = try JSONDecoder().decode(CloudDiscoverFeedResponse.self, from: data)
+            let tones: [EditorialCoverTone] = [.terracotta, .navy, .slate, .sage, .deepInk, .warmPaper]
+            var sectionModels: [DiscoverSectionModel] = []
+            for section in decoded.sections {
+                let key = DiscoverSectionKey(rawValue: section.section_key) ?? .topPicks
+                let cards: [DiscoverCardItem] = section.cards.enumerated().map { idx, card in
+                    let authorNames = card.authors.map(\.name)
+                    let displayAuthor = authorNames.isEmpty ? card.source_name : authorNames.joined(separator: ", ")
+                    let parsedDate = ISO8601DateFormatter().date(from: card.published_at) ?? Date()
+                    let topic = card.topics.first?.capitalized ?? card.source_name
+                    return DiscoverCardItem(
+                        id: card.catalog_item_id,
+                        articleID: card.article_id,
+                        canonicalURL: card.canonical_url,
+                        sourceName: card.source_name,
+                        sourceDomain: card.source_domain,
+                        authors: authorNames.isEmpty ? [displayAuthor] : authorNames,
+                        title: card.title,
+                        summary: card.summary,
+                        detectedLanguage: card.detected_language ?? "en",
+                        translatedTitle: card.translated_title,
+                        translatedSummary: card.translated_summary,
+                        readingTimeMinutes: max(1, card.reading_time_minutes),
+                        coverImageURL: card.cover_image_url,
+                        editorialTone: tones[idx % tones.count],
+                        topics: card.topics,
+                        reasonKind: key == .timelessClassics ? .timelessClassic : .editorialPick,
+                        reasonLabel: card.reason?.label ?? topic,
+                        publishedAt: parsedDate,
+                        blocks: [
+                            ContentBlock(
+                                locatorID: "blk_0001_summary",
+                                position: 0,
+                                blockType: "paragraph",
+                                plainText: card.summary
+                            )
+                        ]
+                    )
+                }
+                if !cards.isEmpty {
+                    sectionModels.append(DiscoverSectionModel(key: key, items: cards))
+                }
+            }
+            discoverCatalog = sectionModels
+        } catch {
+            discoverErrorMessage = "Unable to load live Discover feed from server."
         }
     }
 
@@ -823,16 +897,21 @@ public final class ReaderPodAppStore {
             "art-rss-stratechery",
             "art-pg-great-work",
             "art-pg-need-to-read",
-            "art-pg-writes-and-write-nots"
+            "art-pg-writes-and-write-nots",
+            "art-matuschak-books",
+            "art-quanta-world-models",
+            "art-aeon-deep-attention",
+            "art-burkeman-river",
+            "art-willison-llms",
+            "art-stratechery-ai"
         ]
         let savedSeedVersion = UserDefaults.standard.integer(forKey: Self.seedVersionKey)
         let hasLegacyStubs = persisted.contains { legacyStubArticleIDs.contains($0.articleID) }
 
-        if persisted.isEmpty || savedSeedVersion < Self.currentSeedVersion || hasLegacyStubs {
-            // Preserve any real user-saved items while removing legacy stub fixtures
+        if savedSeedVersion < Self.currentSeedVersion || hasLegacyStubs {
+            // Purge all local pre-baked seed articles; keep ONLY real user-saved / server-synced items.
             let userSaved = persisted.filter { record in
-                !legacyStubArticleIDs.contains(record.articleID) &&
-                    !seedItems.contains(where: { $0.id == record.id || $0.canonicalURL == record.canonicalURL })
+                !legacyStubArticleIDs.contains(record.articleID)
             }
             for record in persisted where legacyStubArticleIDs.contains(record.articleID) {
                 try? store.deleteItem(id: record.id)
@@ -843,7 +922,9 @@ public final class ReaderPodAppStore {
                 return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
             }
             self.items = hydratedUserSaved + seedItems
-            persistAllToLocalDatabase(includeContent: true)
+            if !seedItems.isEmpty {
+                persistAllToLocalDatabase(includeContent: true)
+            }
             UserDefaults.standard.set(Self.currentSeedVersion, forKey: Self.seedVersionKey)
         } else {
             self.items = persisted.map { record in
@@ -918,3 +999,44 @@ public final class ReaderPodAppStore {
     }
 }
 
+
+// MARK: - Live Cloud Discover Feed DTOs (`GET /v1/discover/feed`)
+
+private struct CloudDiscoverFeedResponse: Decodable {
+    let personalization_state: String?
+    let sections: [CloudDiscoverSectionDTO]
+}
+
+private struct CloudDiscoverSectionDTO: Decodable {
+    let section_key: String
+    let title: String
+    let subtitle: String?
+    let cards: [CloudDiscoverCardDTO]
+}
+
+private struct CloudDiscoverCardDTO: Decodable {
+    let catalog_item_id: String
+    let article_id: String
+    let canonical_url: String
+    let title: String
+    let summary: String
+    let detected_language: String?
+    let translated_title: String?
+    let translated_summary: String?
+    let authors: [CloudDiscoverAuthorDTO]
+    let source_name: String
+    let source_domain: String
+    let cover_image_url: String?
+    let topics: [String]
+    let reading_time_minutes: Int
+    let published_at: String
+    let reason: CloudDiscoverReasonDTO?
+}
+
+private struct CloudDiscoverAuthorDTO: Decodable {
+    let name: String
+}
+
+private struct CloudDiscoverReasonDTO: Decodable {
+    let label: String
+}

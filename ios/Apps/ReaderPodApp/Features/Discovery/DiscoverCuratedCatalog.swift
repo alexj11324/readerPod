@@ -560,37 +560,9 @@ public enum ArticleEditorialMetadata {
         return caption.isEmpty ? nil : caption
     }
 
-    /// Enriches short seed stub items (e.g. 3-paragraph preview) with the real extracted long-form blocks.
+    /// Returns the article's real extracted content blocks without substituting local hardcoded prose.
     public static func enrichedBlocks(for item: LibraryItemViewModel) -> [ContentBlock] {
-        let nonHeadingCount = item.blocks.filter { $0.blockType != "heading" }.count
-        if nonHeadingCount >= 5 {
-            return item.blocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Why Books Don't Work") {
-            return DiscoverCuratedCatalog.whyBooksDontWorkBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Modern Library") {
-            return DiscoverCuratedCatalog.modernLibraryBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Internal World Representations") {
-            return DiscoverCuratedCatalog.quantaWorldModelsBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Deep Attention") {
-            return DiscoverCuratedCatalog.aeonDeepAttentionBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Great Work") {
-            return DiscoverCuratedCatalog.howToDoGreatWorkBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Need to Read") {
-            return DiscoverCuratedCatalog.theNeedToReadBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("Write-Nots") {
-            return DiscoverCuratedCatalog.writesAndWriteNotsBlocks
-        }
-        if item.title.localizedCaseInsensitiveContains("As We May Think") {
-            return DiscoverCuratedCatalog.asWeMayThinkBlocks
-        }
-        return item.blocks
+        item.blocks
     }
 
     public static func authorEssays(for authorName: String) -> [DiscoverCardItem] {
