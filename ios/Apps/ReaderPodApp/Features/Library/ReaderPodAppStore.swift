@@ -436,7 +436,7 @@ public final class ReaderPodAppStore {
             sourceType: sourceType,
             canonicalURL: normalizedURL,
             sourceDomain: host,
-            title: parsed.lastPathComponent.isEmpty || parsed.lastPathComponent == "/" ? host : parsed.lastPathComponent.replacingOccurrences(of: "-", with: " ").capitalized,
+            title: LiveWebArticleExtractor.cleanFallbackTitle(for: parsed),
             authors: [],
             summary: placeholderText,
             state: .queue,
@@ -468,11 +468,11 @@ public final class ReaderPodAppStore {
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
         isAddingArticleToastVisible = true
+        let localID = newItem.id
+        let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
+            ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
+        }
         if let apiClient {
-            let localID = newItem.id
-            let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
-                ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
-            }
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.isAddingArticleToastVisible = false }
@@ -489,8 +489,12 @@ public final class ReaderPodAppStore {
                     )
                     let dto = response.libraryItem
                     let content = try? await apiClient.getArticleContent(itemID: dto.id)
-                    let blocks = content?.blocks ?? newItem.blocks
-                    let synced = self.makeViewModel(from: dto, blocks: blocks, fallbackSummary: newItem.summary)
+                    let backendBlocks = content?.blocks ?? []
+                    let synced = self.makeViewModel(
+                        from: dto,
+                        blocks: backendBlocks.isEmpty ? newItem.blocks : backendBlocks,
+                        fallbackSummary: newItem.summary
+                    )
                     if let idx = self.items.firstIndex(where: { $0.id == localID || $0.id == synced.id }) {
                         self.items[idx] = synced
                     } else {
@@ -498,6 +502,12 @@ public final class ReaderPodAppStore {
                     }
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
+
+                    // If backend returned without full blocks, extract full content on-device.
+                    if backendBlocks.isEmpty,
+                       let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                        self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID)
+                    }
                 } catch {
                     if let syncEngine = self.syncEngine {
                         _ = try? syncEngine.enqueueSave(
@@ -508,31 +518,72 @@ public final class ReaderPodAppStore {
                             xSaveMode: coreXSaveMode
                         )
                     }
+                    // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast on-device.
+                    if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                        self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID)
+                    }
                 }
             }
-        } else if let syncEngine {
-            let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
-                ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
-            }
-            _ = try? syncEngine.enqueueSave(
-                url: normalizedURL,
-                savedVia: .manual,
-                tags: cleanTags,
-                note: newItem.note,
-                xSaveMode: coreXSaveMode
-            )
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1.5))
-                self?.isAddingArticleToastVisible = false
-            }
         } else {
+            if let syncEngine {
+                _ = try? syncEngine.enqueueSave(
+                    url: normalizedURL,
+                    savedVia: .manual,
+                    tags: cleanTags,
+                    note: newItem.note,
+                    xSaveMode: coreXSaveMode
+                )
+            }
             Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1.5))
-                self?.isAddingArticleToastVisible = false
+                guard let self else { return }
+                defer { self.isAddingArticleToastVisible = false }
+                if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                    self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID)
+                }
             }
         }
         bannerMessage = "Saved to your Queue."
         return (newItem, false)
+    }
+
+    private func applyExtractedWebArticle(
+        _ extracted: ExtractedWebArticle,
+        targetID: String,
+        fallbackLocalID: String
+    ) {
+        guard let idx = items.firstIndex(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
+            return
+        }
+        var updated = items[idx]
+        if !extracted.title.isEmpty {
+            updated.title = extracted.title
+        }
+        if !extracted.authors.isEmpty {
+            updated.authors = extracted.authors
+        }
+        if !extracted.summary.isEmpty {
+            updated.summary = extracted.summary
+        }
+        if !extracted.blocks.isEmpty {
+            updated.blocks = extracted.blocks
+        }
+        updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
+        updated.importStatus = "ready"
+        if let audioStreamURL = extracted.audioStreamURL {
+            updated.sourceType = .podcast
+            updated.canonicalURL = audioStreamURL.absoluteString
+            if updated.transcriptMetadata == nil {
+                updated.transcriptMetadata = TranscriptMetadata(
+                    audioLanguage: "en",
+                    transcriptLanguage: "en",
+                    sourceKind: .rssTranscript,
+                    isTranslatedTrack: false
+                )
+            }
+        }
+        items[idx] = updated
+        persist(updated, includeContent: true)
+        bannerMessage = "Saved: \(updated.title)"
     }
 
     // MARK: - Single-Item Triage & Reader Progress
@@ -993,6 +1044,10 @@ public final class ReaderPodAppStore {
             return .youtube
         }
         if host.contains("podcasts.apple.com") || host.contains("open.spotify.com") {
+            return .podcast
+        }
+        let lowerPath = path.lowercased()
+        if lowerPath.hasSuffix(".mp3") || lowerPath.hasSuffix(".m4a") || lowerPath.hasSuffix(".wav") || lowerPath.hasSuffix(".aac") {
             return .podcast
         }
         return .web

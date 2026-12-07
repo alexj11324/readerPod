@@ -587,6 +587,141 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - 003 Live Cloud LLM Translation Cache
+
+@Observable
+@MainActor
+public final class LiveTranslationCache {
+    public static let shared = LiveTranslationCache()
+
+    private static let storageKey = "readerpod.liveTranslationCache.v1"
+
+    public private(set) var translations: [String: String]
+    public private(set) var inFlightArticleKeys: Set<String> = []
+
+    private struct ArticleTranslationResponseDTO: Decodable {
+        struct BlockDTO: Decodable {
+            let locator_id: String
+            let status: String
+            let is_passthrough: Bool
+            let translated_text: String?
+        }
+
+        let status: String
+        let blocks: [BlockDTO]
+    }
+
+    public init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.storageKey) as? [String: String] {
+            self.translations = saved
+        } else {
+            self.translations = [:]
+        }
+    }
+
+    public func cacheKey(locatorID: String, targetLanguage: SupportedLanguage) -> String {
+        "\(targetLanguage.rawValue)::\(locatorID)"
+    }
+
+    public func translatedText(
+        for block: ContentBlock,
+        targetLanguage: SupportedLanguage
+    ) -> String? {
+        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
+            return nil
+        }
+        guard targetLanguage != .en else { return nil }
+        return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
+    }
+
+    public func isTranslating(articleID: String, targetLanguage: SupportedLanguage) -> Bool {
+        inFlightArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
+    }
+
+    public func requestArticleTranslation(
+        articleID: String,
+        blocks: [ContentBlock],
+        targetLanguage: SupportedLanguage
+    ) async {
+        guard targetLanguage != .en else { return }
+        guard UUID(uuidString: articleID) != nil else { return }
+
+        let needsTranslation = blocks.contains { block in
+            guard block.blockType != "code",
+                  block.blockType != "formula",
+                  block.blockType != "divider",
+                  block.blockType != "image",
+                  !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+            if translatedText(for: block, targetLanguage: targetLanguage) != nil {
+                return false
+            }
+            return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) == block.plainText
+        }
+        guard needsTranslation else { return }
+
+        let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
+        guard !inFlightArticleKeys.contains(flightKey) else { return }
+        inFlightArticleKeys.insert(flightKey)
+        defer { inFlightArticleKeys.remove(flightKey) }
+
+        let url = LiveServicesManager.apiBaseURL
+            .appendingPathComponent("translations")
+            .appendingPathComponent("articles")
+            .appendingPathComponent(articleID)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 45
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue(UUID().uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+
+        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let payload: [String: Any] = [
+            "target_lang": targetLanguage.rawValue,
+            "retry_failed_only": false
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return
+        }
+        request.httpBody = bodyData
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(ArticleTranslationResponseDTO.self, from: data)
+            let fallbackPrefix = "[\(targetLanguage.rawValue)] "
+            var updated = translations
+            var didAdd = false
+            for block in decoded.blocks {
+                guard !block.is_passthrough,
+                      let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawText.isEmpty,
+                      !rawText.hasPrefix(fallbackPrefix) else {
+                    continue
+                }
+                let key = cacheKey(locatorID: block.locator_id, targetLanguage: targetLanguage)
+                if updated[key] != rawText {
+                    updated[key] = rawText
+                    didAdd = true
+                }
+            }
+            if didAdd {
+                translations = updated
+                UserDefaults.standard.set(updated, forKey: Self.storageKey)
+            }
+        } catch {
+            NSLog("[LiveTranslationCache] article translation failed for %@: %@", articleID, error.localizedDescription)
+        }
+    }
+}
+
 // MARK: - 003 Faithful Block Translation Helper (Local Cache / Offline Fallback)
 
 public enum ArticleTranslationHelper {

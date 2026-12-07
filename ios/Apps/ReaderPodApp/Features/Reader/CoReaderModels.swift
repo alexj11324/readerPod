@@ -252,6 +252,7 @@ public enum CoReaderLiveClient {
 
         let messagesURL = baseURL
             .appendingPathComponent("co-reader")
+            .appendingPathComponent("co-reader")
             .appendingPathComponent("threads")
             .appendingPathComponent(threadID)
             .appendingPathComponent("messages")
@@ -344,6 +345,7 @@ public enum CoReaderLiveClient {
         allowExternalContext: Bool
     ) async -> String? {
         let url = baseURL
+            .appendingPathComponent("co-reader")
             .appendingPathComponent("co-reader")
             .appendingPathComponent("threads")
         var request = URLRequest(url: url)

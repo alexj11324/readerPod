@@ -163,10 +163,9 @@ public struct ArticleReaderView: View {
         let needle = inArticleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return [] }
         return displayBlocks.filter { block in
-            block.plainText.lowercased().contains(needle)
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
-                    .lowercased()
-                    .contains(needle)
+            let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
+                ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+            return block.plainText.lowercased().contains(needle) || translated.lowercased().contains(needle)
         }
     }
 
@@ -414,6 +413,9 @@ public struct ArticleReaderView: View {
                         else if storedMode == "translated" || storedMode == ReaderLanguageMode.fullTranslation.rawValue { languageMode = .fullTranslation }
                         else if store.languagePreferences.autoTranslateArticles && targetLanguage != .en { languageMode = .bilingual }
                     }
+                    if languageMode == .bilingual || languageMode == .fullTranslation {
+                        Task { await requestLiveTranslationsIfNeeded() }
+                    }
                 }
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
@@ -422,17 +424,11 @@ public struct ArticleReaderView: View {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
                 }
-                // Ensure `reader_audio` route presents FullAudioPlayerSheet cleanly when audio is started externally.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    if store.audioPlayer.isPlaying
-                        && store.audioPlayer.activeItem?.id == item.id
-                        && !suppressAutoExpandAudio
-                        && !isPresentingAppearance
-                        && !isPresentingCoReader
-                    {
-                        isPresentingAppearance = false; isPresentingCoReader = false
-                        isPresentingSummary = false; isPresentingAddTags = false
-                        isPresentingNotebook = false
+                    if store.audioPlayer.isPlaying && store.audioPlayer.activeItem?.id == item.id
+                        && !suppressAutoExpandAudio && !isPresentingAppearance && !isPresentingCoReader {
+                        isPresentingAppearance = false; isPresentingCoReader = false; isPresentingSummary = false
+                        isPresentingAddTags = false; isPresentingNotebook = false
                         store.audioPlayer.isExpandedPlayerPresented = true
                     }
                 }
@@ -448,18 +444,22 @@ public struct ArticleReaderView: View {
                     jumpAndFlash(locatorID: newTarget, proxy: proxy)
                 }
             }
-            .onChange(of: languageMode) { _, _ in
+            .onChange(of: languageMode) { _, newMode in
+                if newMode == .bilingual || newMode == .fullTranslation {
+                    Task { await requestLiveTranslationsIfNeeded() }
+                }
                 if let preserved = activeLocatorID {
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(preserved, anchor: .top)
-                    }
+                    DispatchQueue.main.async { proxy.scrollTo(preserved, anchor: .top) }
+                }
+            }
+            .onChange(of: targetLanguage) { _, _ in
+                if languageMode == .bilingual || languageMode == .fullTranslation {
+                    Task { await requestLiveTranslationsIfNeeded() }
                 }
             }
             .onChange(of: store.appearance) { _, _ in
                 if let preserved = activeLocatorID {
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(preserved, anchor: .top)
-                    }
+                    DispatchQueue.main.async { proxy.scrollTo(preserved, anchor: .top) }
                 }
             }
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
@@ -1006,20 +1006,23 @@ public struct ArticleReaderView: View {
     }
 
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "globe")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-            Text("Translated to \(targetLanguage.humanName)")
+        let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage)
+        return HStack(spacing: 8) {
+            if isTranslating {
+                ProgressView().controlSize(.mini)
+            } else {
+                Image(systemName: "globe")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            }
+            Text(isTranslating ? "Translating to \(targetLanguage.humanName)…" : "Translated to \(targetLanguage.humanName)")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                 .lineLimit(1)
             Spacer()
             Button("Original") {
                 languageMode = .original
-                if let activeLocatorID {
-                    proxy.scrollTo(activeLocatorID, anchor: .top)
-                }
+                if let activeLocatorID { proxy.scrollTo(activeLocatorID, anchor: .top) }
             }
             .font(.caption.weight(.semibold))
         }
@@ -1122,47 +1125,28 @@ public struct ArticleReaderView: View {
         dismiss()
     }
 
-    private func showToast(
-        icon: String,
-        message: String,
-        undoActionTitle: String? = nil,
-        undoKind: ReaderToastState.UndoKind? = nil
-    ) {
-        let next = ReaderToastState(
-            icon: icon,
-            message: message,
-            undoActionTitle: undoActionTitle,
-            undoKind: undoKind
+    private func requestLiveTranslationsIfNeeded() async {
+        guard languageMode == .bilingual || languageMode == .fullTranslation, targetLanguage != .en else { return }
+        await LiveTranslationCache.shared.requestArticleTranslation(
+            articleID: liveItem.articleID, blocks: displayBlocks, targetLanguage: targetLanguage
         )
-        withAnimation(.snappy) {
-            toastState = next
-        }
+    }
+
+    private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
+        let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
+        withAnimation(.snappy) { toastState = next }
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-            if toastState == next {
-                withAnimation(.snappy) {
-                    toastState = nil
-                }
-            }
+            if toastState == next { withAnimation(.snappy) { toastState = nil } }
         }
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
         suppressAutoExpandAudio = !expandPlayer
-        let mode: AudioTrackMode = {
-            if store.languagePreferences.ttsFollowsReadingLanguage {
-                return languageMode == .original ? .original : .translated
-            }
-            return store.audioPlayer.audioMode
-        }()
-        store.audioPlayer.startListening(
-            item: liveItem,
-            mode: mode,
-            targetLanguage: targetLanguage,
-            startingAtLocatorID: locatorID
-        )
-        if expandPlayer {
-            store.audioPlayer.isExpandedPlayerPresented = true
-        }
+        let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage
+            ? (languageMode == .original ? .original : .translated)
+            : store.audioPlayer.audioMode
+        store.audioPlayer.startListening(item: liveItem, mode: mode, targetLanguage: targetLanguage, startingAtLocatorID: locatorID)
+        if expandPlayer { store.audioPlayer.isExpandedPlayerPresented = true }
     }
 
     private func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {

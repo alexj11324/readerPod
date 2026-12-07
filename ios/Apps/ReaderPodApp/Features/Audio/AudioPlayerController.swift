@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import NaturalLanguage
+import OSLog
 import ReaderPodCore
 import SwiftUI
 
@@ -59,7 +60,19 @@ public final class AudioPlayerController: NSObject {
     public var audioMode: AudioTrackMode = .original
     public var targetLanguage: SupportedLanguage = .zhHans
     public var isPlaying: Bool = false
-    public var playbackRate: Double = 1.0
+    public var isPlayingRemoteStream: Bool = false
+    public var playbackRate: Double = 1.0 {
+        didSet {
+            let clamped = min(max(playbackRate, 0.5), 3.0)
+            if clamped != playbackRate {
+                playbackRate = clamped
+                return
+            }
+            if let streamPlayer = remoteStreamPlayer, isPlaying {
+                streamPlayer.rate = Float(clamped)
+            }
+        }
+    }
     public var enhanceDialogue: Bool = true {
         didSet {
             guard oldValue != enhanceDialogue else { return }
@@ -130,8 +143,17 @@ public final class AudioPlayerController: NSObject {
     private static let headphoneDoubleDefaultsKey = "readerpod.customize.headphoneDouble"
     private static let headphoneTripleDefaultsKey = "readerpod.customize.headphoneTriple"
 
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "AudioPlayerController")
+    private static let directAudioExtensions: Set<String> = [
+        "mp3", "m4a", "wav", "aac", "ogg", "opus", "flac", "m4b"
+    ]
+
     private let synthesizer = AVSpeechSynthesizer()
     private var cloudAudioPlayer: AVAudioPlayer?
+    private var remoteStreamPlayer: AVPlayer?
+    private var remoteStreamTimeObserver: Any?
+    private var remoteStreamEndObserver: NSObjectProtocol?
+    private var remoteStreamDurationTask: Task<Void, Never>?
     private var previewAudioPlayer: AVAudioPlayer?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
@@ -164,6 +186,24 @@ public final class AudioPlayerController: NSObject {
         activeItem != nil
     }
 
+    /// Returns a direct remote audio stream URL when the item points to a direct audio file
+    /// (`.mp3`, `.m4a`, `.wav`, etc.) or is a `.podcast` item with an HTTP(S) URL.
+    public static func directAudioStreamURL(for item: LibraryItemViewModel) -> URL? {
+        let trimmed = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        if directAudioExtensions.contains(url.pathExtension.lowercased()) {
+            return url
+        }
+        if item.sourceType == .podcast {
+            return url
+        }
+        return nil
+    }
+
     public var spokenBlocks: [ContentBlock] {
         guard let item = activeItem else { return [] }
         return ArticleEditorialMetadata.enrichedBlocks(for: item)
@@ -182,6 +222,29 @@ public final class AudioPlayerController: NSObject {
         }
         let isSameItem = activeItem?.id == item.id
         activeItem = item
+
+        if let streamURL = Self.directAudioStreamURL(for: item) {
+            let startingSeconds: Double
+            if let startingAtLocatorID,
+               let segment = item.transcriptSegments.first(where: { $0.locatorID == startingAtLocatorID }) {
+                startingSeconds = Double(max(0, segment.startMS)) / 1000.0
+                activeLocatorID = segment.locatorID
+            } else if isSameItem, remoteStreamPlayer != nil, elapsedSeconds < max(totalSeconds - 1.5, 0) {
+                startingSeconds = elapsedSeconds
+            } else if !isSameItem, item.progressRatio > 0.01, item.progressRatio < 0.95 {
+                let estimatedTotal = Double(max(1, item.estimatedMinutes) * 60)
+                startingSeconds = estimatedTotal * item.progressRatio
+            } else {
+                startingSeconds = 0
+            }
+
+            refreshRemoteCommandPreferences()
+            configureAudioSession()
+            startRemoteAudioStream(url: streamURL, item: item, startingAtSeconds: startingSeconds)
+            return
+        }
+
+        teardownRemoteStreamPlayer()
         recalculateDurations()
 
         if let startingAtLocatorID,
@@ -213,12 +276,25 @@ public final class AudioPlayerController: NSObject {
         speakCurrentBlock()
     }
 
+    public func playPause() {
+        togglePlayPause()
+    }
+
     public func togglePlayPause() {
         guard activeItem != nil else { return }
         if isPlaying {
             pause()
         } else {
-            if let player = cloudAudioPlayer, !player.isPlaying, player.currentTime > 0, player.currentTime < player.duration {
+            if let streamPlayer = remoteStreamPlayer {
+                if totalSeconds > 1, elapsedSeconds >= max(totalSeconds - 1.5, 0) {
+                    streamPlayer.seek(to: .zero)
+                    elapsedSeconds = 0
+                }
+                configureAudioSession()
+                streamPlayer.playImmediately(atRate: Float(playbackRate))
+                isPlaying = true
+                updateNowPlayingInfo()
+            } else if let player = cloudAudioPlayer, !player.isPlaying, player.currentTime > 0, player.currentTime < player.duration {
                 player.rate = Float(playbackRate)
                 player.play()
                 isPlaying = true
@@ -243,6 +319,7 @@ public final class AudioPlayerController: NSObject {
     public func pause() {
         activeSynthTask?.cancel()
         activeSynthTask = nil
+        remoteStreamPlayer?.pause()
         if let player = cloudAudioPlayer, player.isPlaying {
             player.pause()
         }
@@ -258,6 +335,7 @@ public final class AudioPlayerController: NSObject {
     public func stop() {
         activeSynthTask?.cancel()
         activeSynthTask = nil
+        teardownRemoteStreamPlayer()
         cloudAudioPlayer?.stop()
         cloudAudioPlayer = nil
         stopCloudWordTimer()
@@ -306,7 +384,7 @@ public final class AudioPlayerController: NSObject {
         TTSVoiceCatalog.setDefaultVoice(chosen, forLanguageCode: activeLang)
         UserDefaults.standard.set(chosen.displayName, forKey: Self.voicePreferenceDefaultsKey)
         lastAppliedVoicePreference = chosen.displayName
-        if isPlaying {
+        if isPlaying, !isPlayingRemoteStream {
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentBlock()
         }
@@ -356,6 +434,11 @@ public final class AudioPlayerController: NSObject {
 
     public func switchAudioMode(to newMode: AudioTrackMode) {
         guard audioMode != newMode else { return }
+        guard !isPlayingRemoteStream else {
+            audioMode = newMode
+            updateNowPlayingInfo()
+            return
+        }
         let preservedLocator = activeLocatorID
         let wasPlaying = isPlaying
         synthesizer.stopSpeaking(at: .immediate)
@@ -379,13 +462,20 @@ public final class AudioPlayerController: NSObject {
 
     public func setPlaybackRate(_ newRate: Double) {
         playbackRate = min(max(newRate, 0.5), 3.0)
+        if let streamPlayer = remoteStreamPlayer {
+            if isPlaying {
+                streamPlayer.rate = Float(playbackRate)
+            }
+            updateNowPlayingInfo()
+            return
+        }
         if let player = cloudAudioPlayer {
             player.enableRate = true
             player.rate = Float(playbackRate)
             updateNowPlayingInfo()
             return
         }
-        if isPlaying {
+        if isPlaying, !isPlayingRemoteStream {
             synthesizer.stopSpeaking(at: .immediate)
             speakCurrentBlock()
         } else {
@@ -394,6 +484,12 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func seekToLocator(_ locatorID: String) {
+        if remoteStreamPlayer != nil,
+           let segment = activeItem?.transcriptSegments.first(where: { $0.locatorID == locatorID }) {
+            activeLocatorID = locatorID
+            seek(to: Double(max(0, segment.startMS)) / 1000.0)
+            return
+        }
         guard let idx = spokenBlocks.firstIndex(where: { $0.locatorID == locatorID }) else { return }
         let wasPlaying = isPlaying
         synthesizer.stopSpeaking(at: .immediate)
@@ -407,7 +503,21 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    public func skipForward(seconds: Double = 30) {
+        skip(seconds: abs(seconds))
+    }
+
+    public func skipBackward(seconds: Double = 15) {
+        skip(seconds: -abs(seconds))
+    }
+
     public func skip(seconds delta: Double) {
+        if remoteStreamPlayer != nil {
+            let maxTime = max(totalSeconds, 1)
+            let targetTime = min(max(elapsedSeconds + delta, 0), maxTime)
+            seek(to: targetTime)
+            return
+        }
         guard !spokenBlocks.isEmpty else { return }
         let targetTime = min(max(elapsedSeconds + delta, 0), max(totalSeconds - 1, 0))
         var running: Double = 0
@@ -429,6 +539,16 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func seek(to targetSeconds: Double) {
+        if let streamPlayer = remoteStreamPlayer {
+            let maxTime = max(totalSeconds, 1)
+            let clamped = min(max(targetSeconds, 0), maxTime)
+            let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
+            streamPlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+            elapsedSeconds = clamped
+            syncActiveTranscriptLocator(forElapsedSeconds: clamped)
+            updateNowPlayingInfo()
+            return
+        }
         guard !spokenBlocks.isEmpty else { return }
         let targetTime = min(max(targetSeconds, 0), max(totalSeconds - 1, 0))
         var running: Double = 0
@@ -463,6 +583,122 @@ public final class AudioPlayerController: NSObject {
     }
 
     // MARK: - Private Speech & Media Session
+
+    private func startRemoteAudioStream(url: URL, item: LibraryItemViewModel, startingAtSeconds: Double) {
+        activeSynthTask?.cancel()
+        activeSynthTask = nil
+        cloudAudioPlayer?.stop()
+        cloudAudioPlayer = nil
+        stopCloudWordTimer()
+        stopProgressTimer()
+        synthesizer.stopSpeaking(at: .immediate)
+        teardownRemoteStreamPlayer()
+
+        let playerItem = AVPlayerItem(url: url)
+        let player = AVPlayer(playerItem: playerItem)
+        player.automaticallyWaitsToMinimizeStalling = true
+
+        remoteStreamPlayer = player
+        isPlayingRemoteStream = true
+        isOfflinePreviewFallback = false
+        activeSpokenRange = nil
+        totalSeconds = max(1, Double(max(1, item.estimatedMinutes) * 60))
+        elapsedSeconds = max(0, startingAtSeconds)
+
+        remoteStreamDurationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let duration = try await playerItem.asset.load(.duration)
+                guard !Task.isCancelled, self.remoteStreamPlayer === player else { return }
+                let seconds = CMTimeGetSeconds(duration)
+                if seconds.isFinite && seconds > 0 {
+                    self.totalSeconds = seconds
+                    self.updateNowPlayingInfo()
+                }
+            } catch {
+                Self.logger.debug("Remote stream duration not yet available: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        let interval = CMTime(seconds: 0.25, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        remoteStreamTimeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor in
+                guard let self, self.remoteStreamPlayer === player else { return }
+                let seconds = CMTimeGetSeconds(time)
+                if seconds.isFinite && seconds >= 0 {
+                    self.elapsedSeconds = seconds
+                    self.syncActiveTranscriptLocator(forElapsedSeconds: seconds)
+                }
+                if let currentItem = player.currentItem {
+                    let dur = CMTimeGetSeconds(currentItem.duration)
+                    if dur.isFinite && dur > 0, abs(self.totalSeconds - dur) > 0.5 {
+                        self.totalSeconds = dur
+                        self.updateNowPlayingInfo()
+                    }
+                }
+                if let deadline = self.sleepDeadline, Date() >= deadline {
+                    self.sleepDeadline = nil
+                    self.sleepTimerMinutes = nil
+                    self.pause()
+                }
+            }
+        }
+
+        remoteStreamEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.remoteStreamPlayer === player else { return }
+                if self.sleepTimerOption == .endOfArticle || self.sleepTimerOption == .endOfSection {
+                    self.sleepTimerOption = .off
+                }
+                self.isPlaying = false
+                self.elapsedSeconds = self.totalSeconds
+                self.updateNowPlayingInfo()
+            }
+        }
+
+        if startingAtSeconds > 0 {
+            let cmTime = CMTime(seconds: startingAtSeconds, preferredTimescale: 600)
+            player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+
+        player.playImmediately(atRate: Float(playbackRate))
+        isPlaying = true
+        updateNowPlayingInfo()
+    }
+
+    private func teardownRemoteStreamPlayer() {
+        remoteStreamDurationTask?.cancel()
+        remoteStreamDurationTask = nil
+        if let observer = remoteStreamTimeObserver, let player = remoteStreamPlayer {
+            player.removeTimeObserver(observer)
+        }
+        remoteStreamTimeObserver = nil
+        if let endObserver = remoteStreamEndObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        remoteStreamEndObserver = nil
+        remoteStreamPlayer?.pause()
+        remoteStreamPlayer = nil
+        isPlayingRemoteStream = false
+    }
+
+    private func syncActiveTranscriptLocator(forElapsedSeconds seconds: Double) {
+        guard let segments = activeItem?.transcriptSegments, !segments.isEmpty else { return }
+        let ms = Int(seconds * 1000)
+        if let match = segments.first(where: { ms >= $0.startMS && ms <= $0.endMS }) {
+            if activeLocatorID != match.locatorID {
+                activeLocatorID = match.locatorID
+            }
+        } else if let latest = segments.last(where: { $0.startMS <= ms }) {
+            if activeLocatorID != latest.locatorID {
+                activeLocatorID = latest.locatorID
+            }
+        }
+    }
 
     private func recalculateDurations() {
         let isCJK = audioMode == .translated && (targetLanguage == .zhHans || targetLanguage == .ja || targetLanguage == .ko)

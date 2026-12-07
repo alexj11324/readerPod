@@ -1,0 +1,840 @@
+import Foundation
+import OSLog
+import ReaderPodCore
+
+// MARK: - Extracted Web / Podcast Model
+
+public struct ExtractedWebArticle: Sendable, Equatable {
+    public let title: String
+    public let authors: [String]
+    public let summary: String
+    public let heroImageURL: URL?
+    public let blocks: [ContentBlock]
+    public let estimatedReadingMinutes: Int
+    public let audioStreamURL: URL?
+    public let isPodcast: Bool
+
+    public init(
+        title: String,
+        authors: [String],
+        summary: String,
+        heroImageURL: URL?,
+        blocks: [ContentBlock],
+        estimatedReadingMinutes: Int,
+        audioStreamURL: URL?,
+        isPodcast: Bool
+    ) {
+        self.title = title
+        self.authors = authors
+        self.summary = summary
+        self.heroImageURL = heroImageURL
+        self.blocks = blocks
+        self.estimatedReadingMinutes = estimatedReadingMinutes
+        self.audioStreamURL = audioStreamURL
+        self.isPodcast = isPodcast
+    }
+}
+
+// MARK: - On-Device Live Web Article & Podcast Extractor
+
+public enum LiveWebArticleExtractor {
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveWebArticleExtractor")
+    private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
+    private static let browserUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    /// Fetches and extracts a real webpage article, RSS/Atom podcast episode, or direct audio stream on-device.
+    public static func fetchAndExtract(url: URL) async -> ExtractedWebArticle? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return nil
+        }
+
+        // 1. Direct audio file URLs (.mp3, .m4a, .wav, .aac) — avoid downloading full media payload.
+        if isDirectAudioURL(url) {
+            return makeDirectAudioArticle(url: url)
+        }
+
+        // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(
+            "text/html,application/xhtml+xml,application/rss+xml,application/atom+xml,application/xml;q=0.9,*/*;q=0.8",
+            forHTTPHeaderField: "Accept"
+        )
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            logger.warning("Failed to fetch \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+
+        let effectiveURL = response.url ?? url
+        let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            logger.warning("HTTP \(http.statusCode) fetching \(effectiveURL.absoluteString, privacy: .public)")
+            return nil
+        }
+
+        // 3. Server responded directly with an audio MIME type (e.g. redirect to MP3/M4A).
+        if contentType.hasPrefix("audio/") || isDirectAudioURL(effectiveURL) {
+            return makeDirectAudioArticle(url: effectiveURL)
+        }
+
+        guard !data.isEmpty else { return nil }
+
+        let text = decodeText(from: data)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+
+        // 4. RSS / Atom XML feed (including podcast feeds with <enclosure>).
+        if isRSSOrAtomXML(text: text, contentType: contentType) {
+            if let extractedFeed = extractRSSOrAtom(data: data, baseURL: effectiveURL) {
+                return extractedFeed
+            }
+        }
+
+        // 5. Standard HTML webpage extraction.
+        return extractHTML(html: text, baseURL: effectiveURL)
+    }
+
+    /// Produces a clean optimistic title from a URL path before network extraction finishes.
+    public static func cleanFallbackTitle(for url: URL) -> String {
+        let cleanHost = (url.host?.lowercased() ?? "Article").replacingOccurrences(of: "www.", with: "")
+        let rawComponent = url.lastPathComponent
+            .removingPercentEncoding ?? url.lastPathComponent
+        guard !rawComponent.isEmpty, rawComponent != "/" else {
+            return cleanHost
+        }
+        let strippedExtension = stripCommonWebExtensions(from: rawComponent)
+        let lower = strippedExtension.lowercased()
+        if lower.isEmpty || lower == "index" || lower == "default" || lower == "home" {
+            return cleanHost
+        }
+        let spaced = strippedExtension
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !spaced.isEmpty else { return cleanHost }
+        return spaced.capitalized
+    }
+
+    public static func isDirectAudioURL(_ url: URL) -> Bool {
+        directAudioExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    // MARK: - Direct Audio
+
+    private static func makeDirectAudioArticle(url: URL) -> ExtractedWebArticle {
+        let cleanHost = (url.host?.lowercased() ?? "podcast").replacingOccurrences(of: "www.", with: "")
+        let filename = url.deletingPathExtension().lastPathComponent
+            .removingPercentEncoding ?? url.deletingPathExtension().lastPathComponent
+        let cleanedFilename = filename
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title: String = {
+            guard !cleanedFilename.isEmpty, cleanedFilename != "/" else { return cleanHost }
+            if cleanedFilename == cleanedFilename.lowercased() {
+                return cleanedFilename.capitalized
+            }
+            return cleanedFilename
+        }()
+
+        let summary = "Direct audio stream from \(cleanHost). Play audio or generate a synced AI transcript."
+        let block = ContentBlock(
+            locatorID: LocatorBuilder.blockLocator(position: 0, plainText: summary),
+            position: 0,
+            blockType: "paragraph",
+            plainText: summary
+        )
+        return ExtractedWebArticle(
+            title: title,
+            authors: [cleanHost],
+            summary: summary,
+            heroImageURL: nil,
+            blocks: [block],
+            estimatedReadingMinutes: 15,
+            audioStreamURL: url,
+            isPodcast: true
+        )
+    }
+
+    // MARK: - RSS / Atom Extraction
+
+    private static func isRSSOrAtomXML(text: String, contentType: String) -> Bool {
+        if contentType.contains("application/rss") ||
+            contentType.contains("application/atom") ||
+            contentType.contains("text/xml") ||
+            contentType.contains("application/xml") {
+            return true
+        }
+        let prefix = String(text.prefix(2048)).lowercased()
+        if prefix.contains("<rss") || prefix.contains("<feed") || prefix.contains("<rdf:rdf") {
+            return true
+        }
+        return false
+    }
+
+    private static func extractRSSOrAtom(data: Data, baseURL: URL) -> ExtractedWebArticle? {
+        let delegate = LatestFeedEpisodeParserDelegate(baseURL: baseURL)
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.shouldResolveExternalEntities = false
+        _ = parser.parse()
+
+        guard let episodeTitle = delegate.episodeTitle ?? delegate.feedTitle,
+              !episodeTitle.isEmpty else {
+            return nil
+        }
+
+        let cleanHost = (baseURL.host?.lowercased() ?? "").replacingOccurrences(of: "www.", with: "")
+        let authorName = delegate.episodeAuthor ?? delegate.feedAuthor ?? delegate.feedTitle ?? cleanHost
+        let authors = authorName.isEmpty ? [] : [authorName]
+        let heroImageURL = delegate.episodeImageURL ?? delegate.feedImageURL
+
+        var rawBlocks: [(type: String, level: Int?, text: String, mediaRef: String?)] = []
+        if let heroImageURL {
+            rawBlocks.append(("image", nil, "", heroImageURL.absoluteString))
+        }
+
+        let bodySource = delegate.episodeContent ?? delegate.episodeDescription ?? ""
+        if !bodySource.isEmpty {
+            let extracted = extractStructuredBlocks(from: bodySource)
+            if !extracted.isEmpty {
+                for item in extracted {
+                    rawBlocks.append((item.type, item.level, item.text, nil))
+                }
+            } else {
+                let plain = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(bodySource)))
+                if !plain.isEmpty {
+                    rawBlocks.append(("paragraph", nil, plain, nil))
+                }
+            }
+        }
+
+        if rawBlocks.filter({ $0.type != "image" }).isEmpty {
+            let fallbackText = delegate.enclosureURL != nil
+                ? "Podcast episode from \(delegate.feedTitle ?? cleanHost). Press Play to stream audio."
+                : episodeTitle
+            rawBlocks.append(("paragraph", nil, fallbackText, nil))
+        }
+
+        let blocks = buildContentBlocks(from: rawBlocks)
+        let wordCount = totalWordCount(in: blocks)
+        let minutes = max(1, Int(ceil(Double(wordCount) / 225.0)))
+        let summary = firstParagraphSummary(in: blocks) ?? episodeTitle
+
+        return ExtractedWebArticle(
+            title: episodeTitle,
+            authors: authors,
+            summary: summary,
+            heroImageURL: heroImageURL,
+            blocks: blocks,
+            estimatedReadingMinutes: delegate.enclosureURL != nil ? max(10, minutes) : minutes,
+            audioStreamURL: delegate.enclosureURL,
+            isPodcast: delegate.enclosureURL != nil
+        )
+    }
+
+    // MARK: - HTML Extraction
+
+    private static func extractHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
+        let cleanHost = (baseURL.host?.lowercased() ?? "").replacingOccurrences(of: "www.", with: "")
+
+        // Metadata
+        let ogTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
+        let tagTitle = extractFirstTagText(in: html, tag: "title")
+        let h1Title = extractFirstTagText(in: html, tag: "h1")
+        let resolvedTitle = firstNonEmpty([ogTitle, tagTitle, h1Title]) ?? cleanFallbackTitle(for: baseURL)
+
+        let rawAuthor = extractMetaContent(in: html, keys: ["author", "article:author", "parsely-author", "dc.creator"])
+        let siteName = extractMetaContent(in: html, keys: ["og:site_name", "application-name"])
+        var authors: [String] = []
+        if let rawAuthor, !rawAuthor.lowercased().hasPrefix("http://"), !rawAuthor.lowercased().hasPrefix("https://") {
+            let parts = rawAuthor
+                .split(separator: ",")
+                .map { normalizeWhitespace(String($0)) }
+                .filter { !$0.isEmpty }
+            authors = parts
+        } else if let siteName, !siteName.isEmpty {
+            authors = [siteName]
+        } else if !cleanHost.isEmpty {
+            authors = [cleanHost]
+        }
+
+        let heroImageURL: URL? = {
+            guard let rawImage = extractMetaContent(in: html, keys: ["og:image", "og:image:secure_url", "twitter:image"]),
+                  let resolved = resolveHTTPURL(rawImage, relativeTo: baseURL) else {
+                return nil
+            }
+            return resolved
+        }()
+
+        let metaDescription = extractMetaContent(in: html, keys: ["og:description", "description", "twitter:description"])
+
+        // Strip scripts, styles, nav, footer, header, comments, aside, forms
+        let cleanedHTML = stripNoiseElements(from: html)
+
+        // Prefer <article> or <main> container when it has substantial content
+        let contentScope = selectPrimaryContentContainer(from: cleanedHTML)
+
+        var parsedBlocks = extractStructuredBlocks(from: contentScope)
+
+        // Fallback for simple/classic HTML pages (e.g. Paul Graham essays using <br><br> inside <td>)
+        let extractedCharCount = parsedBlocks.reduce(0) { $0 + $1.text.count }
+        if parsedBlocks.count < 2 || extractedCharCount < 160 {
+            let brBlocks = extractBreakDelimitedParagraphs(from: contentScope)
+            if brBlocks.reduce(0, { $0 + $1.text.count }) > extractedCharCount {
+                parsedBlocks = brBlocks
+            }
+        }
+
+        // Remove duplicate leading title heading if it matches the article title verbatim
+        if let first = parsedBlocks.first,
+           first.type == "heading",
+           first.text.caseInsensitiveCompare(resolvedTitle) == .orderedSame {
+            parsedBlocks.removeFirst()
+        }
+
+        var rawBlocks: [(type: String, level: Int?, text: String, mediaRef: String?)] = []
+        if let heroImageURL {
+            rawBlocks.append(("image", nil, "", heroImageURL.absoluteString))
+        }
+        for item in parsedBlocks {
+            rawBlocks.append((item.type, item.level, item.text, nil))
+        }
+
+        if rawBlocks.filter({ $0.type != "image" }).isEmpty {
+            if let metaDescription, !metaDescription.isEmpty {
+                rawBlocks.append(("paragraph", nil, metaDescription, nil))
+            } else {
+                return nil
+            }
+        }
+
+        let blocks = buildContentBlocks(from: rawBlocks)
+        let wordCount = totalWordCount(in: blocks)
+        let estimatedMinutes = max(1, Int(ceil(Double(wordCount) / 225.0)))
+        let summary = firstParagraphSummary(in: blocks) ?? metaDescription ?? resolvedTitle
+
+        return ExtractedWebArticle(
+            title: resolvedTitle,
+            authors: authors,
+            summary: summary,
+            heroImageURL: heroImageURL,
+            blocks: blocks,
+            estimatedReadingMinutes: estimatedMinutes,
+            audioStreamURL: nil,
+            isPodcast: false
+        )
+    }
+
+    // MARK: - Block Builders & HTML Utilities
+
+    private static func buildContentBlocks(
+        from rawBlocks: [(type: String, level: Int?, text: String, mediaRef: String?)]
+    ) -> [ContentBlock] {
+        var result: [ContentBlock] = []
+        result.reserveCapacity(rawBlocks.count)
+        for (index, item) in rawBlocks.enumerated() {
+            let locatorSeed = item.text.isEmpty ? (item.mediaRef ?? "block_\(index)") : item.text
+            let locatorID = LocatorBuilder.blockLocator(position: index, plainText: locatorSeed)
+            result.append(
+                ContentBlock(
+                    locatorID: locatorID,
+                    position: index,
+                    blockType: item.type,
+                    level: item.level,
+                    plainText: item.text,
+                    mediaRef: item.mediaRef
+                )
+            )
+        }
+        return result
+    }
+
+    private static func totalWordCount(in blocks: [ContentBlock]) -> Int {
+        blocks.reduce(0) { count, block in
+            guard block.blockType != "image" else { return count }
+            return count + block.plainText.split(whereSeparator: \.isWhitespace).count
+        }
+    }
+
+    private static func firstParagraphSummary(in blocks: [ContentBlock]) -> String? {
+        guard let text = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText else {
+            return nil
+        }
+        if text.count <= 260 {
+            return text
+        }
+        let endIdx = text.index(text.startIndex, offsetBy: 257)
+        return String(text[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func stripNoiseElements(from html: String) -> String {
+        var cleaned = html
+        let patterns = [
+            #"<!--[\s\S]*?-->"#,
+            #"<script\b[^>]*>[\s\S]*?</script>"#,
+            #"<style\b[^>]*>[\s\S]*?</style>"#,
+            #"<noscript\b[^>]*>[\s\S]*?</noscript>"#,
+            #"<svg\b[^>]*>[\s\S]*?</svg>"#,
+            #"<nav\b[^>]*>[\s\S]*?</nav>"#,
+            #"<footer\b[^>]*>[\s\S]*?</footer>"#,
+            #"<header\b[^>]*>[\s\S]*?</header>"#,
+            #"<aside\b[^>]*>[\s\S]*?</aside>"#,
+            #"<form\b[^>]*>[\s\S]*?</form>"#,
+            #"<iframe\b[^>]*>[\s\S]*?</iframe>"#
+        ]
+        for pattern in patterns {
+            cleaned = regexReplace(pattern, in: cleaned, with: " ")
+        }
+        return cleaned
+    }
+
+    private static func selectPrimaryContentContainer(from cleanedHTML: String) -> String {
+        for tag in ["article", "main"] {
+            let pattern = #"<\#(tag)\b[^>]*>([\s\S]*?)</\#(tag)>"#
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(cleanedHTML.startIndex..., in: cleanedHTML)
+                let matches = regex.matches(in: cleanedHTML, options: [], range: range)
+                var bestMatch = ""
+                for match in matches where match.numberOfRanges > 1 {
+                    if let innerRange = Range(match.range(at: 1), in: cleanedHTML) {
+                        let candidate = String(cleanedHTML[innerRange])
+                        if candidate.count > bestMatch.count {
+                            bestMatch = candidate
+                        }
+                    }
+                }
+                if stripHTMLTags(bestMatch).trimmingCharacters(in: .whitespacesAndNewlines).count >= 200 {
+                    return bestMatch
+                }
+            }
+        }
+        if let bodyRegex = try? NSRegularExpression(pattern: #"<body\b[^>]*>([\s\S]*?)</body>"#, options: [.caseInsensitive]) {
+            let range = NSRange(cleanedHTML.startIndex..., in: cleanedHTML)
+            if let match = bodyRegex.firstMatch(in: cleanedHTML, options: [], range: range),
+               match.numberOfRanges > 1,
+               let innerRange = Range(match.range(at: 1), in: cleanedHTML) {
+                return String(cleanedHTML[innerRange])
+            }
+        }
+        return cleanedHTML
+    }
+
+    private static func extractStructuredBlocks(
+        from html: String
+    ) -> [(type: String, level: Int?, text: String)] {
+        let pattern = #"<(h[1-3]|p|blockquote|li)\b[^>]*>([\s\S]*?)</\1>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return []
+        }
+        let range = NSRange(html.startIndex..., in: html)
+        let matches = regex.matches(in: html, options: [], range: range)
+
+        var blocks: [(type: String, level: Int?, text: String)] = []
+        var lastText = ""
+
+        for match in matches where match.numberOfRanges >= 3 {
+            guard let tagRange = Range(match.range(at: 1), in: html),
+                  let contentRange = Range(match.range(at: 2), in: html) else {
+                continue
+            }
+            let tag = html[tagRange].lowercased()
+            let innerHTML = String(html[contentRange])
+            let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(innerHTML)))
+            guard !text.isEmpty, text != lastText else { continue }
+
+            switch tag {
+            case "h1":
+                guard text.count >= 2 else { continue }
+                blocks.append(("heading", 1, text))
+            case "h2":
+                guard text.count >= 2 else { continue }
+                blocks.append(("heading", 2, text))
+            case "h3":
+                guard text.count >= 2 else { continue }
+                blocks.append(("heading", 3, text))
+            case "blockquote":
+                guard text.count >= 12 else { continue }
+                blocks.append(("blockquote", nil, text))
+            case "li":
+                guard text.count >= 12 else { continue }
+                blocks.append(("list_item", nil, text))
+            default:
+                guard text.count >= 20 else { continue }
+                blocks.append(("paragraph", nil, text))
+            }
+            lastText = text
+        }
+        return blocks
+    }
+
+    private static func extractBreakDelimitedParagraphs(
+        from html: String
+    ) -> [(type: String, level: Int?, text: String)] {
+        let withNewlines = regexReplace(
+            #"(?:<br\s*/?>\s*){2,}|</(?:p|div|tr|td|section|blockquote)>"#,
+            in: html,
+            with: "\n\n"
+        )
+        let stripped = decodeHTMLEntities(stripHTMLTags(withNewlines))
+        let chunks = stripped.components(separatedBy: "\n\n")
+        var blocks: [(type: String, level: Int?, text: String)] = []
+        var lastText = ""
+
+        for chunk in chunks {
+            let text = normalizeWhitespace(chunk)
+            guard text.count >= 30, text != lastText else { continue }
+            blocks.append(("paragraph", nil, text))
+            lastText = text
+        }
+        return blocks
+    }
+
+    private static func extractMetaContent(in html: String, keys: [String]) -> String? {
+        guard let metaRegex = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let headScope = String(html.prefix(65_536))
+        let range = NSRange(headScope.startIndex..., in: headScope)
+        let matches = metaRegex.matches(in: headScope, options: [], range: range)
+
+        var found: [String: String] = [:]
+        for match in matches {
+            guard let tagRange = Range(match.range, in: headScope) else { continue }
+            let tag = String(headScope[tagRange])
+            let key = (extractHTMLAttribute("property", from: tag) ?? extractHTMLAttribute("name", from: tag))?.lowercased()
+            guard let key, keys.contains(key), found[key] == nil else { continue }
+            if let content = extractHTMLAttribute("content", from: tag) {
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(content))
+                if !cleaned.isEmpty {
+                    found[key] = cleaned
+                }
+            }
+        }
+        for key in keys {
+            if let value = found[key] {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func extractHTMLAttribute(_ attribute: String, from tag: String) -> String? {
+        let pattern = #"\b\#(attribute)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(tag.startIndex..., in: tag)
+        guard let match = regex.firstMatch(in: tag, options: [], range: range) else {
+            return nil
+        }
+        for groupIndex in 1...3 {
+            let captureRange = match.range(at: groupIndex)
+            if captureRange.location != NSNotFound, let swiftRange = Range(captureRange, in: tag) {
+                return String(tag[swiftRange])
+            }
+        }
+        return nil
+    }
+
+    private static func extractFirstTagText(in html: String, tag: String) -> String? {
+        let scope = String(html.prefix(65_536))
+        let pattern = #"<\#(tag)\b[^>]*>([\s\S]*?)</\#(tag)>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return nil
+        }
+        let range = NSRange(scope.startIndex..., in: scope)
+        guard let match = regex.firstMatch(in: scope, options: [], range: range),
+              match.numberOfRanges > 1,
+              let innerRange = Range(match.range(at: 1), in: scope) else {
+            return nil
+        }
+        let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(String(scope[innerRange]))))
+        return text.isEmpty ? nil : text
+    }
+
+    private static func stripHTMLTags(_ input: String) -> String {
+        regexReplace(#"<[^>]+>"#, in: input, with: " ")
+    }
+
+    private static func regexReplace(_ pattern: String, in input: String, with replacement: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return input
+        }
+        let range = NSRange(input.startIndex..., in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: replacement)
+    }
+
+    fileprivate static func decodeHTMLEntities(_ input: String) -> String {
+        var result = input
+        let namedEntities: [(String, String)] = [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+            ("&nbsp;", " "),
+            ("&mdash;", "—"),
+            ("&ndash;", "–"),
+            ("&rsquo;", "’"),
+            ("&lsquo;", "‘"),
+            ("&rdquo;", "”"),
+            ("&ldquo;", "“"),
+            ("&hellip;", "…"),
+            ("&copy;", "©"),
+            ("&middot;", "·")
+        ]
+        for (entity, replacement) in namedEntities {
+            result = result.replacingOccurrences(of: entity, with: replacement)
+        }
+
+        // Numeric decimal & hex entities (e.g. &#8217; or &#x2019;)
+        if let regex = try? NSRegularExpression(pattern: #"&#(x[0-9a-fA-F]+|[0-9]+);"#, options: []) {
+            let matches = regex.matches(in: result, options: [], range: NSRange(result.startIndex..., in: result))
+            for match in matches.reversed() {
+                guard match.numberOfRanges > 1,
+                      let fullRange = Range(match.range, in: result),
+                      let codeRange = Range(match.range(at: 1), in: result) else {
+                    continue
+                }
+                let code = String(result[codeRange])
+                let scalarValue: UInt32?
+                if code.hasPrefix("x") || code.hasPrefix("X") {
+                    scalarValue = UInt32(code.dropFirst(), radix: 16)
+                } else {
+                    scalarValue = UInt32(code, radix: 10)
+                }
+                if let scalarValue, let scalar = UnicodeScalar(scalarValue) {
+                    result.replaceSubrange(fullRange, with: String(scalar))
+                }
+            }
+        }
+        return result
+    }
+
+    fileprivate static func normalizeWhitespace(_ input: String) -> String {
+        input
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeText(from data: Data) -> String {
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        if let latin1 = String(data: data, encoding: .isoLatin1) {
+            return latin1
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func stripCommonWebExtensions(from filename: String) -> String {
+        let lower = filename.lowercased()
+        let suffixes = [".html", ".htm", ".php", ".aspx", ".asp", ".jsp", ".shtml"]
+        for suffix in suffixes where lower.hasSuffix(suffix) {
+            return String(filename.dropLast(suffix.count))
+        }
+        return filename
+    }
+
+    private static func firstNonEmpty(_ candidates: [String?]) -> String? {
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    fileprivate static func resolveHTTPURL(_ raw: String, relativeTo baseURL: URL) -> URL? {
+        let trimmed = decodeHTMLEntities(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let resolved = URL(string: trimmed, relativeTo: baseURL)?.absoluteURL,
+              let scheme = resolved.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+        return resolved
+    }
+}
+
+// MARK: - RSS / Atom Latest Episode XML Parser
+
+private final class LatestFeedEpisodeParserDelegate: NSObject, XMLParserDelegate {
+    private let baseURL: URL
+
+    var feedTitle: String?
+    var feedAuthor: String?
+    var feedImageURL: URL?
+
+    var episodeTitle: String?
+    var episodeAuthor: String?
+    var episodeDescription: String?
+    var episodeContent: String?
+    var episodeImageURL: URL?
+    var enclosureURL: URL?
+
+    private var inEntry = false
+    private var capturedFirstEntry = false
+    private var inChannelImage = false
+    private var currentText = ""
+
+    init(baseURL: URL) {
+        self.baseURL = baseURL
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let name = localName(elementName)
+        currentText = ""
+
+        if name == "item" || name == "entry" {
+            if capturedFirstEntry {
+                parser.abortParsing()
+                return
+            }
+            inEntry = true
+            return
+        }
+
+        if !inEntry && name == "image" {
+            inChannelImage = true
+        }
+
+        if name == "image", let href = attributeDict["href"],
+           let resolved = LiveWebArticleExtractor.resolveHTTPURL(href, relativeTo: baseURL) {
+            if inEntry {
+                if episodeImageURL == nil { episodeImageURL = resolved }
+            } else if feedImageURL == nil {
+                feedImageURL = resolved
+            }
+        }
+
+        if inEntry {
+            if name == "enclosure", let urlString = attributeDict["url"],
+               let resolved = LiveWebArticleExtractor.resolveHTTPURL(urlString, relativeTo: baseURL) {
+                let type = attributeDict["type"]?.lowercased() ?? ""
+                if enclosureURL == nil || type.hasPrefix("audio/") {
+                    enclosureURL = resolved
+                }
+            } else if name == "link",
+                      attributeDict["rel"]?.lowercased() == "enclosure",
+                      let href = attributeDict["href"],
+                      let resolved = LiveWebArticleExtractor.resolveHTTPURL(href, relativeTo: baseURL) {
+                let type = attributeDict["type"]?.lowercased() ?? ""
+                if enclosureURL == nil || type.hasPrefix("audio/") {
+                    enclosureURL = resolved
+                }
+            } else if name == "content",
+                      let urlString = attributeDict["url"],
+                      (attributeDict["medium"]?.lowercased() == "audio" || (attributeDict["type"]?.lowercased().hasPrefix("audio/") == true)),
+                      let resolved = LiveWebArticleExtractor.resolveHTTPURL(urlString, relativeTo: baseURL) {
+                if enclosureURL == nil {
+                    enclosureURL = resolved
+                }
+            }
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        currentText += string
+    }
+
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if let str = String(data: CDATABlock, encoding: .utf8) {
+            currentText += str
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let name = localName(elementName)
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if inEntry {
+            switch name {
+            case "item", "entry":
+                inEntry = false
+                capturedFirstEntry = true
+                parser.abortParsing()
+            case "title":
+                if episodeTitle == nil && !trimmed.isEmpty {
+                    episodeTitle = LiveWebArticleExtractor.normalizeWhitespace(
+                        LiveWebArticleExtractor.decodeHTMLEntities(trimmed)
+                    )
+                }
+            case "description", "summary":
+                if episodeDescription == nil && !trimmed.isEmpty {
+                    episodeDescription = trimmed
+                }
+            case "encoded", "content":
+                if episodeContent == nil && !trimmed.isEmpty {
+                    episodeContent = trimmed
+                }
+            case "author", "creator", "name":
+                if episodeAuthor == nil && !trimmed.isEmpty {
+                    episodeAuthor = LiveWebArticleExtractor.normalizeWhitespace(
+                        LiveWebArticleExtractor.decodeHTMLEntities(trimmed)
+                    )
+                }
+            default:
+                break
+            }
+        } else {
+            switch name {
+            case "image":
+                inChannelImage = false
+            case "url":
+                if inChannelImage && feedImageURL == nil && !trimmed.isEmpty {
+                    feedImageURL = LiveWebArticleExtractor.resolveHTTPURL(trimmed, relativeTo: baseURL)
+                }
+            case "title":
+                if !inChannelImage && feedTitle == nil && !trimmed.isEmpty {
+                    feedTitle = LiveWebArticleExtractor.normalizeWhitespace(
+                        LiveWebArticleExtractor.decodeHTMLEntities(trimmed)
+                    )
+                }
+            case "author", "creator":
+                if feedAuthor == nil && !trimmed.isEmpty {
+                    feedAuthor = LiveWebArticleExtractor.normalizeWhitespace(
+                        LiveWebArticleExtractor.decodeHTMLEntities(trimmed)
+                    )
+                }
+            default:
+                break
+            }
+        }
+
+        currentText = ""
+    }
+
+    private func localName(_ elementName: String) -> String {
+        if let colon = elementName.lastIndex(of: ":") {
+            return String(elementName[elementName.index(after: colon)...]).lowercased()
+        }
+        return elementName.lowercased()
+    }
+}

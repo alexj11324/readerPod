@@ -38,7 +38,10 @@ struct ReaderContentBlockView: View {
     private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
 
     private var translatedText: String {
-        ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+        if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
+            return live
+        }
+        return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
     }
 
     private var blockBackgroundColor: Color {

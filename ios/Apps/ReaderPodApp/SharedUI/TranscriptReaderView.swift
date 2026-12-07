@@ -1,22 +1,80 @@
+import Foundation
 import ReaderPodCore
 import SwiftUI
 
 /// Timestamped transcript reader for YouTube & Podcast items (`TranscriptSegment` + `trn_v1_*` locator progress),
-/// showing speaker labels, track provenance badge, and explicit translated-track distinction.
+/// showing speaker labels, track provenance badge, explicit translated-track distinction,
+/// and live Cloud AI STT (`POST /v1/reader-audio/audio/transcribe` -> Fish Audio `transcribe-2-pro`).
 public struct TranscriptReaderView: View {
     public let item: LibraryItemViewModel
     @Bindable var store: ReaderPodAppStore
 
     @State private var activeLocatorID: String?
     @State private var safariSheetTarget: TranscriptSafariTarget? = nil
+    @State private var transcribedSegments: [TranscriptSegment] = []
+    @State private var transcribedMetadata: TranscriptMetadata? = nil
+    @State private var isTranscribing: Bool = false
+    @State private var transcriptionErrorMessage: String? = nil
+
+    private static let transcribeEndpointURL = URL(
+        string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/reader-audio/audio/transcribe"
+    )!
 
     private struct TranscriptSafariTarget: Identifiable {
         let id = UUID()
         let url: URL
     }
 
+    private struct STTTranscribeRequestPayload: Encodable {
+        let audio_url: String
+        let language: String?
+        let verbatim: Bool
+    }
+
+    private struct STTTranscribeSegmentDTO: Decodable {
+        let start_ms: Int
+        let end_ms: Int
+        let text: String
+        let speaker: String?
+    }
+
+    private struct STTTranscribeResponsePayload: Decodable {
+        let provider: String?
+        let model: String?
+        let routed_via: String?
+        let text: String?
+        let language: String?
+        let duration_seconds: Double?
+        let segments: [STTTranscribeSegmentDTO]?
+    }
+
+    private struct STTErrorResponsePayload: Decodable {
+        let code: String?
+        let message: String?
+        let detail: String?
+    }
+
     private var liveItem: LibraryItemViewModel {
         store.items.first(where: { $0.id == item.id }) ?? item
+    }
+
+    private var displayedSegments: [TranscriptSegment] {
+        if !transcribedSegments.isEmpty {
+            return transcribedSegments
+        }
+        return liveItem.transcriptSegments
+    }
+
+    private var displayedMetadata: TranscriptMetadata? {
+        transcribedMetadata ?? liveItem.transcriptMetadata
+    }
+
+    private var hasDirectAudioStream: Bool {
+        AudioPlayerController.directAudioStreamURL(for: liveItem) != nil
+    }
+
+    private var isPlayingThisAudioItem: Bool {
+        store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying
     }
 
     public init(item: LibraryItemViewModel, store: ReaderPodAppStore) {
@@ -38,24 +96,28 @@ public struct TranscriptReaderView: View {
                         )
                     }
 
-                    if let metadata = liveItem.transcriptMetadata, metadata.isTranslatedTrack {
+                    if let metadata = displayedMetadata, metadata.isTranslatedTrack {
                         translatedTrackNotice(metadata: metadata)
                     }
 
-                    if liveItem.transcriptSegments.isEmpty {
+                    if displayedSegments.isEmpty {
                         ContentUnavailableView {
                             Label("Transcript Unavailable", systemImage: "captions.bubble")
                         } description: {
-                            Text("No lawful captions or transcript segments are cached yet for this media item.")
+                            Text("No lawful captions or transcript segments are cached yet for this media item. Run Cloud AI Speech-to-Text to transcribe it on demand.")
                         } actions: {
-                            Button("Open Original in Safari") {
-                                openOriginalInSafari()
+                            VStack(spacing: 12) {
+                                transcribeButton(title: "Transcribe with AI (STT)", prominent: true)
+
+                                Button("Open Original in Safari") {
+                                    openOriginalInSafari()
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.borderedProminent)
                         }
                         .padding(.vertical, 24)
                     } else {
-                        ForEach(liveItem.transcriptSegments) { segment in
+                        ForEach(displayedSegments) { segment in
                             TranscriptSegmentRow(
                                 segment: segment,
                                 isSelected: activeLocatorID == segment.locatorID,
@@ -80,6 +142,10 @@ public struct TranscriptReaderView: View {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
                 }
+            }
+            .onChange(of: store.audioPlayer.activeLocatorID) { _, newLocator in
+                guard store.audioPlayer.activeItem?.id == liveItem.id, let newLocator else { return }
+                activeLocatorID = newLocator
             }
         }
         .background(Color(.systemBackground))
@@ -117,6 +183,19 @@ public struct TranscriptReaderView: View {
             SafariFallbackView(url: target.url)
                 .ignoresSafeArea()
         }
+        .alert(
+            "Transcription Unavailable",
+            isPresented: Binding(
+                get: { transcriptionErrorMessage != nil },
+                set: { if !$0 { transcriptionErrorMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                transcriptionErrorMessage = nil
+            }
+        } message: {
+            Text(transcriptionErrorMessage ?? "Unable to transcribe this audio stream.")
+        }
     }
 
     private func openOriginalInSafari() {
@@ -145,7 +224,7 @@ public struct TranscriptReaderView: View {
             .font(.subheadline)
             .foregroundStyle(.secondary)
 
-            if let metadata = liveItem.transcriptMetadata {
+            if let metadata = displayedMetadata {
                 HStack(spacing: 8) {
                     Label(metadata.sourceKind.badgeLabel, systemImage: "captions.bubble")
                         .font(.caption.weight(.semibold))
@@ -165,8 +244,200 @@ public struct TranscriptReaderView: View {
                 .accessibilityLabel("Transcript source: \(metadata.sourceKind.badgeLabel), audio language \(metadata.audioLanguage), transcript language \(metadata.transcriptLanguage)")
             }
 
+            if hasDirectAudioStream || !displayedSegments.isEmpty {
+                HStack(spacing: 10) {
+                    if hasDirectAudioStream {
+                        Button {
+                            toggleAudioPlayback()
+                        } label: {
+                            Label(
+                                isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
+                                systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .readerPodGlassCapsule(prominent: isPlayingThisAudioItem)
+                    }
+
+                    if !displayedSegments.isEmpty {
+                        transcribeButton(title: "Re-transcribe with AI (STT)", prominent: true)
+                    }
+                }
+                .padding(.top, 4)
+            }
+
             Divider()
                 .padding(.top, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func transcribeButton(title: String, prominent: Bool) -> some View {
+        Button {
+            Task {
+                await transcribeWithCloudSTT()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                if isTranscribing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "waveform.and.magnifyingglass")
+                }
+                Text(isTranscribing ? "Transcribing..." : title)
+                    .font(.subheadline.weight(.semibold))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .buttonStyle(.plain)
+        .readerPodGlassCapsule(prominent: prominent)
+        .disabled(isTranscribing)
+    }
+
+    private func toggleAudioPlayback() {
+        if store.audioPlayer.activeItem?.id == liveItem.id {
+            store.audioPlayer.togglePlayPause()
+        } else {
+            store.audioPlayer.startListening(item: liveItem, startingAtLocatorID: activeLocatorID)
+        }
+    }
+
+    @MainActor
+    private func transcribeWithCloudSTT() async {
+        guard !isTranscribing else { return }
+        let audioURLString = liveItem.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedAudioURL = URL(string: audioURLString),
+              let scheme = parsedAudioURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            transcriptionErrorMessage = "This media item does not have a valid HTTP(S) audio URL to transcribe."
+            return
+        }
+
+        isTranscribing = true
+        defer { isTranscribing = false }
+
+        let bearerToken: String
+        do {
+            guard let token = try await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
+                transcriptionErrorMessage = "Please sign in with your ReaderPod account before running AI transcription."
+                return
+            }
+            bearerToken = token
+        } catch {
+            transcriptionErrorMessage = "Authentication failed: \(error.localizedDescription)"
+            return
+        }
+
+        var request = URLRequest(url: Self.transcribeEndpointURL)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 90
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+
+        let payload = STTTranscribeRequestPayload(
+            audio_url: audioURLString,
+            language: displayedMetadata?.audioLanguage,
+            verbatim: false
+        )
+        do {
+            request.httpBody = try JSONEncoder().encode(payload)
+        } catch {
+            transcriptionErrorMessage = "Failed to encode transcription request: \(error.localizedDescription)"
+            return
+        }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            transcriptionErrorMessage = "Transcription request failed: \(error.localizedDescription)"
+            return
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            transcriptionErrorMessage = "Received an invalid response from the transcription service."
+            return
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            if let apiError = try? JSONDecoder().decode(STTErrorResponsePayload.self, from: data) {
+                let serverMessage = apiError.message ?? apiError.detail
+                if let serverMessage, !serverMessage.isEmpty {
+                    transcriptionErrorMessage = serverMessage
+                    return
+                }
+            }
+            transcriptionErrorMessage = "Cloud AI STT failed with HTTP \(http.statusCode)."
+            return
+        }
+
+        let decoded: STTTranscribeResponsePayload
+        do {
+            decoded = try JSONDecoder().decode(STTTranscribeResponsePayload.self, from: data)
+        } catch {
+            transcriptionErrorMessage = "Could not parse transcription response: \(error.localizedDescription)"
+            return
+        }
+
+        var parsedSegments: [TranscriptSegment] = []
+        if let rawSegments = decoded.segments {
+            for (index, seg) in rawSegments.enumerated() {
+                let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let safeStart = max(0, seg.start_ms)
+                let safeEnd = max(safeStart, seg.end_ms)
+                parsedSegments.append(
+                    TranscriptSegment(
+                        locatorID: "trn_v1_stt_\(index + 1)",
+                        startMS: safeStart,
+                        endMS: safeEnd,
+                        speaker: seg.speaker,
+                        text: trimmed
+                    )
+                )
+            }
+        }
+
+        if parsedSegments.isEmpty,
+           let fullText = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fullText.isEmpty {
+            let durationMS = max(0, Int((decoded.duration_seconds ?? 0) * 1000))
+            parsedSegments = [
+                TranscriptSegment(
+                    locatorID: "trn_v1_stt_1",
+                    startMS: 0,
+                    endMS: durationMS,
+                    speaker: nil,
+                    text: fullText
+                )
+            ]
+        }
+
+        guard !parsedSegments.isEmpty else {
+            transcriptionErrorMessage = "The transcription service returned no speech segments for this audio stream."
+            return
+        }
+
+        let resolvedLang = (decoded.language?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "en"
+        let metadata = TranscriptMetadata(
+            audioLanguage: resolvedLang,
+            transcriptLanguage: resolvedLang,
+            sourceKind: .stt,
+            isTranslatedTrack: false
+        )
+
+        transcribedSegments = parsedSegments
+        transcribedMetadata = metadata
+        if let idx = store.items.firstIndex(where: { $0.id == liveItem.id }) {
+            store.items[idx].transcriptSegments = parsedSegments
+            store.items[idx].transcriptMetadata = metadata
         }
     }
 
@@ -186,15 +457,22 @@ public struct TranscriptReaderView: View {
 
     private func selectSegment(_ segment: TranscriptSegment) {
         activeLocatorID = segment.locatorID
-        if let index = liveItem.transcriptSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
-            let ratio = Double(index + 1) / Double(max(liveItem.transcriptSegments.count, 1))
+        if let index = displayedSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
+            let ratio = Double(index + 1) / Double(max(displayedSegments.count, 1))
             store.updateReadingProgress(itemID: liveItem.id, locatorID: segment.locatorID, ratio: ratio)
+        }
+        if hasDirectAudioStream {
+            if store.audioPlayer.activeItem?.id == liveItem.id {
+                store.audioPlayer.seek(to: Double(max(0, segment.startMS)) / 1000.0)
+            } else {
+                store.audioPlayer.startListening(item: liveItem, startingAtLocatorID: segment.locatorID)
+            }
         }
     }
 
     private func recordScrollProgress(for segment: TranscriptSegment) {
-        if let index = liveItem.transcriptSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
-            let ratio = Double(index + 1) / Double(max(liveItem.transcriptSegments.count, 1))
+        if let index = displayedSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
+            let ratio = Double(index + 1) / Double(max(displayedSegments.count, 1))
             if ratio > liveItem.progressRatio {
                 activeLocatorID = segment.locatorID
                 store.updateReadingProgress(itemID: liveItem.id, locatorID: segment.locatorID, ratio: ratio)
