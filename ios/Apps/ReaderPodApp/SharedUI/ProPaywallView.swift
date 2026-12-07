@@ -115,15 +115,15 @@ public struct ProPaywallView: View {
 
     public var body: some View {
         ZStack {
-            // Full-screen native Metal Paper Shaders Dithering (`simplex` + 4x4 Bayer, exact Default #00b2ff on pure #000000)
+            // Exact Paper Shaders `Default` preset: #000000 + #00b2ff (100% opacity), sphere, 4x4, size 2.0, scale 0.60, speed 1.00
             PaperDitheringView(
                 colorBack: .black,
-                colorFront: Color(red: 0.0, green: 0.698, blue: 1.0).opacity(0.42),
-                shape: .simplex,
+                colorFront: Color(red: 0.0, green: 0.698, blue: 1.0),
+                shape: .sphere,
                 type: .bayer4x4,
-                pixelSize: 2.2,
+                pixelSize: 2.0,
                 scale: 0.60,
-                speed: 0.65
+                speed: 1.0
             )
             .ignoresSafeArea()
             .accessibilityHidden(true)
