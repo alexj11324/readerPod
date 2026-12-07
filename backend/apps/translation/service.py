@@ -10,6 +10,11 @@ from django.utils import timezone
 
 from apps.accounts.models import UserProfile
 from apps.core.ai_gateway import CloudflareAIGatewayClient
+from apps.core.provider_governance import (
+    PaidFallbackNotApprovedError,
+    assert_billing_allowed,
+    build_scoped_cache_key,
+)
 from apps.discovery.models import CatalogItem
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle
@@ -98,11 +103,27 @@ class OpenAIGatewayTranslationClient:
         api_key: str | None = None,
         model: str | None = None,
         gateway_client: CloudflareAIGatewayClient | None = None,
+        allow_paid_fallback: bool = True,
+        budget_cap_usd: float | None = None,
     ) -> None:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
         self._gateway = gateway_client
+        self.allow_paid_fallback = allow_paid_fallback
+        self.budget_cap_usd = budget_cap_usd
+
+    def _can_call_gateway(self, *, estimated_cost_usd: float = 0.001) -> bool:
+        try:
+            assert_billing_allowed(
+                "cloudflare_ai_gateway:gemini-2.5-flash",
+                allow_paid_fallback=self.allow_paid_fallback,
+                estimated_cost_usd=estimated_cost_usd,
+                budget_cap_usd=self.budget_cap_usd,
+            )
+            return True
+        except PaidFallbackNotApprovedError:
+            return False
 
     def _gateway_client(self) -> CloudflareAIGatewayClient:
         if self._gateway is not None:
@@ -122,7 +143,7 @@ class OpenAIGatewayTranslationClient:
         target_lang: str,
     ) -> CardTranslationResult:
         gateway = self._gateway_client()
-        if gateway.is_configured():
+        if gateway.is_configured() and self._can_call_gateway():
             prompt = (
                 f"Translate the following article card metadata from {source_lang} to {target_lang}. "
                 'Return strict JSON: {"translated_title": "...", "translated_summary": "..."}.\n'
@@ -166,7 +187,7 @@ class OpenAIGatewayTranslationClient:
         segment_index: int,
     ) -> SegmentTranslationResult:
         gateway = self._gateway_client()
-        if gateway.is_configured():
+        if gateway.is_configured() and self._can_call_gateway():
             payload = [
                 {"locator_id": b["locator_id"], "text": b.get("plain_text", "")}
                 for b in blocks
@@ -280,6 +301,27 @@ def build_r2_translation_key(
             raise TenantIsolationError("Zone C private translation requires owner_user_id")
         return f"private/{owner_user_id}/translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.json"
     raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+def build_translation_cache_key(
+    *,
+    article_id: UUID | str,
+    content_version: int,
+    target_lang: str,
+    provider_model: str = DEFAULT_PROVIDER_MODEL,
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+) -> str:
+    """Build a deterministic Zone-isolated cache key via the unified provider governance kernel."""
+    return build_scoped_cache_key(
+        namespace="translation",
+        content_id=str(article_id),
+        content_version=content_version,
+        language=target_lang,
+        model_or_voice=provider_model,
+        visibility_zone=visibility_zone,
+        owner_user_id=str(owner_user_id) if owner_user_id is not None else None,
+    )
 
 
 def get_user_language_preferences(user: UserProfile) -> dict[str, Any]:

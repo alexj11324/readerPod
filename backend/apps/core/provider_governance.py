@@ -139,6 +139,25 @@ PROVIDER_POLICIES: dict[str, ProviderModelPolicy] = {
         max_concurrency=5,
         timeout_seconds=30.0,
     ),
+    "vercel_ai_gateway:fish-audio/transcribe-2-pro": ProviderModelPolicy(
+        provider="vercel_ai_gateway",
+        model_id="fish-audio/transcribe-2-pro",
+        modality="stt",
+        billing_tier=BillingTier.TIME_LIMITED_FREE,
+        billing_unit="audio_hour",
+        unit_price=0.0,
+        currency="USD",
+        quota_note=(
+            "Routes via Cloudflare AI Gateway BYOK -> custom-vercel-ai-gateway at $0 unit cost during "
+            "Fish/Vercel promo window (until 2027-01-01 08:00 UTC); direct fish_audio:transcribe-2-pro as paid fallback"
+        ),
+        promo_expires_at=datetime(2027, 1, 1, 8, 0, 0, tzinfo=timezone.utc),
+        source_url="https://vercel.com/ai-gateway",
+        verified_at="2026-12-07",
+        commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
+        max_concurrency=10,
+        timeout_seconds=120.0,
+    ),
     "fish_audio:transcribe-2-pro": ProviderModelPolicy(
         provider="fish_audio",
         model_id="transcribe-2-pro",

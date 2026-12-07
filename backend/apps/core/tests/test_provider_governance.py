@@ -120,3 +120,254 @@ def test_all_registered_policies_have_verified_metadata() -> None:
     for key, policy in PROVIDER_POLICIES.items():
         assert policy.verified_at == "2026-12-07", f"{key} missing verified_at"
         assert policy.source_url.startswith("https://"), f"{key} missing source_url"
+
+
+def test_transcript_resolver_does_not_trigger_stt_on_temporary_provider_failure() -> None:
+    from apps.core.provider_governance import TranscriptAvailabilityState
+    from apps.extraction.transcripts import TranscriptResolver, TranscriptTrack
+
+    class FailingCaptionProvider:
+        provider_name = "flaky_captions"
+
+        def fetch_tracks(self, url: str, *, external_media_id=None, audio_language_hint=None):
+            raise TimeoutError("transient upstream timeout")
+
+    stt_called = False
+
+    class CountingSTTProvider:
+        provider_name = "counting_stt"
+
+        def transcribe(self, audio_url: str, *, audio_language_hint=None) -> TranscriptTrack:
+            nonlocal stt_called
+            stt_called = True
+            return TranscriptTrack(
+                audio_language="en",
+                transcript_language="en",
+                source_kind="stt",
+                segments=[{"start_ms": 0, "end_ms": 2000, "text": "Should not be invoked"}],
+            )
+
+    resolver = TranscriptResolver(
+        existing_providers=[FailingCaptionProvider()],
+        stt_provider=CountingSTTProvider(),
+    )
+    resolved, status = resolver.resolve_with_status(
+        canonical_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        external_media_id="dQw4w9WgXcQ",
+        audio_url="https://cdn.example.com/audio.mp3",
+        audio_lawfully_accessible=True,
+    )
+    assert resolved is None
+    assert status == TranscriptAvailabilityState.PROVIDER_TEMPORARY_FAILURE
+    assert stt_called is False
+
+
+def test_translation_client_respects_fail_closed_billing_and_zone_cache_keys() -> None:
+    from apps.translation.service import OpenAIGatewayTranslationClient, build_translation_cache_key
+
+    client = OpenAIGatewayTranslationClient(allow_paid_fallback=False)
+    assert client._can_call_gateway() is False
+
+    key_u1 = build_translation_cache_key(
+        article_id="art-42",
+        content_version=2,
+        target_lang="zh-Hans",
+        visibility_zone="private",
+        owner_user_id="user-a",
+    )
+    key_u2 = build_translation_cache_key(
+        article_id="art-42",
+        content_version=2,
+        target_lang="zh-Hans",
+        visibility_zone="private",
+        owner_user_id="user-b",
+    )
+    assert key_u1 != key_u2
+
+
+def test_extraction_service_blocks_firecrawl_when_paid_fallback_disabled() -> None:
+    from apps.extraction.service import ContentExtractionService, FetchedDocument
+
+    firecrawl_called = False
+
+    class StubFirecrawl:
+        provider_name = "firecrawl"
+        is_configured = True
+
+        def fetch(self, url: str, *, timeout_seconds: float = 25.0) -> FetchedDocument:
+            nonlocal firecrawl_called
+            firecrawl_called = True
+            return FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="example.com",
+                status_code=200,
+                html="<article><p>Paid escalation</p></article>",
+                provider_used="firecrawl",
+            )
+
+    service = ContentExtractionService(
+        firecrawl_provider=StubFirecrawl(),
+        allow_paid_fallback=False,
+    )
+    assert service._firecrawl_available() is False
+    assert firecrawl_called is False
+
+
+def test_vercel_ai_gateway_fish_stt_allowed_free_before_promo_expiry_and_routes_via_cf_aig(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
+
+    before_expiry = datetime(2026, 12, 15, 0, 0, 0, tzinfo=timezone.utc)
+    policy = assert_billing_allowed(
+        "vercel_ai_gateway:fish-audio/transcribe-2-pro",
+        allow_paid_fallback=False,
+        now=before_expiry,
+    )
+    assert policy.provider == "vercel_ai_gateway"
+    assert policy.model_id == "fish-audio/transcribe-2-pro"
+    assert policy.effective_tier(now=before_expiry) == BillingTier.TIME_LIMITED_FREE
+
+    after_expiry = datetime(2027, 1, 2, 0, 0, 0, tzinfo=timezone.utc)
+    assert policy.effective_tier(now=after_expiry) == BillingTier.PAID
+    with pytest.raises(PaidFallbackNotApprovedError):
+        assert_billing_allowed(
+            "vercel_ai_gateway:fish-audio/transcribe-2-pro",
+            allow_paid_fallback=False,
+            now=after_expiry,
+        )
+
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc-test-123")
+    monkeypatch.setenv("CF_AIG_GATEWAY_ID", "readerpod-gw")
+    monkeypatch.setenv("CF_AIG_TOKEN", "gw-token-xyz")
+    monkeypatch.delenv("CF_AIG_VERCEL_PROVIDER", raising=False)
+
+    stt = FishAudioSTTService()
+    assert stt.vercel_asr_endpoint() == (
+        "https://gateway.ai.cloudflare.com/v1/acc-test-123/readerpod-gw/"
+        "custom-vercel-ai-gateway/v4/ai/transcription-model"
+    )
+    headers = stt.vercel_asr_headers()
+    assert headers["cf-aig-authorization"] == "Bearer gw-token-xyz"
+    assert headers["ai-gateway-protocol-version"] == "0.0.1"
+    assert headers["ai-model-id"] == "fish-audio/transcribe-2-pro"
+    assert headers["Content-Type"] == "application/json"
+    assert "Authorization" not in headers
+
+    tts = UnifiedTTSService()
+    assert tts.provider_status()["vercel_ai_gateway"] is True
+
+
+def test_fish_stt_transcribe_bytes_parses_vercel_v4_transcription_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    import httpx
+
+    from apps.audio.tts_providers import FishAudioSTTService
+
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc-test-123")
+    monkeypatch.setenv("CF_AIG_GATEWAY_ID", "readerpod-gw")
+    monkeypatch.setenv("CF_AIG_TOKEN", "gw-token-xyz")
+
+    captured: dict = {}
+
+    class StubResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "text": "<|speaker:0|> Hello, reader pod. Testing transcription.",
+                "language": "en",
+                "durationInSeconds": 3.279125,
+                "segments": [
+                    {"text": " Hello ", "startSecond": 0.08, "endSecond": 0.4},
+                    {"text": "   ", "startSecond": 0.4, "endSecond": 0.5},
+                    {"text": "reader pod.", "start": 0.5, "end": 1.25, "speaker": "spk_0"},
+                ],
+                "warnings": [],
+            }
+
+    def fake_post(url: str, *, headers: dict, json: dict, timeout: float) -> StubResponse:
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        captured["timeout"] = timeout
+        return StubResponse()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    stt = FishAudioSTTService()
+    raw_audio = b"fake-mp3-bytes"
+    result = stt.transcribe_bytes(raw_audio, content_type="audio/mpeg", language="en")
+
+    assert captured["url"].endswith("/custom-vercel-ai-gateway/v4/ai/transcription-model")
+    assert captured["headers"]["ai-gateway-protocol-version"] == "0.0.1"
+    assert captured["headers"]["ai-model-id"] == "fish-audio/transcribe-2-pro"
+    assert captured["json"] == {
+        "audio": base64.b64encode(raw_audio).decode("ascii"),
+        "mediaType": "audio/mpeg",
+    }
+    assert result["provider"] == "vercel_ai_gateway"
+    assert result["model"] == "fish-audio/transcribe-2-pro"
+    assert result["routed_via"] == "cloudflare_ai_gateway"
+    assert result["language"] == "en"
+    assert result["text"] == "<|speaker:0|> Hello, reader pod. Testing transcription."
+    assert result["duration_seconds"] == 3.279125
+    assert result["segments"] == [
+        {"start_ms": 80, "end_ms": 400, "text": "Hello", "speaker": None},
+        {"start_ms": 500, "end_ms": 1250, "text": "reader pod.", "speaker": "spk_0"},
+    ]
+
+
+def test_fish_stt_falls_back_to_direct_fish_only_when_paid_fallback_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from apps.audio.tts_providers import FishAudioSTTService
+
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acc-test-123")
+    monkeypatch.setenv("CF_AIG_GATEWAY_ID", "readerpod-gw")
+    monkeypatch.setenv("CF_AIG_TOKEN", "gw-token-xyz")
+
+    calls: list[str] = []
+
+    class StubDirectResponse:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "text": "Direct Fish fallback.",
+                "duration": 2.0,
+                "segments": [{"start": 0.0, "end": 2.0, "text": "Direct Fish fallback."}],
+            }
+
+    def fake_post(url: str, **kwargs):
+        calls.append(url)
+        if "custom-vercel-ai-gateway" in url:
+            raise httpx.ConnectError("vercel upstream unreachable")
+        return StubDirectResponse()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    stt = FishAudioSTTService()
+    with pytest.raises(httpx.ConnectError):
+        stt.transcribe_bytes(b"fake-mp3-bytes", allow_paid_fallback=False)
+    assert len(calls) == 1
+
+    calls.clear()
+    result = stt.transcribe_bytes(b"fake-mp3-bytes", allow_paid_fallback=True)
+    assert len(calls) == 2
+    assert calls[0].endswith("/custom-vercel-ai-gateway/v4/ai/transcription-model")
+    assert calls[1].endswith("/custom-fish-audio/v1/asr")
+    assert result["provider"] == "fish_audio"
+    assert result["model"] == "transcribe-2-pro"

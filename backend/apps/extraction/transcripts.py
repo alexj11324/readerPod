@@ -22,6 +22,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
+from apps.core.provider_governance import TranscriptAvailabilityState
 from apps.extraction.locators import TranscriptSegment, build_transcript_segments
 from apps.extraction.security import assert_safe_public_url
 
@@ -125,6 +126,7 @@ class ResolvedTranscript:
     audio_version_hash: str = ""
     provider_name: str = ""
     from_cache: bool = False
+    availability_state: TranscriptAvailabilityState = TranscriptAvailabilityState.EXISTS
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to OpenAPI TranscriptPayload schema."""
@@ -296,7 +298,7 @@ class TranscriptResolver:
         _, best_raw, best_resolved = candidates[0]
         return best_raw, best_resolved
 
-    def resolve(
+    def resolve_with_status(
         self,
         *,
         canonical_url: str,
@@ -306,8 +308,12 @@ class TranscriptResolver:
         audio_lawfully_accessible: bool = False,
         audio_version_hash: str = "",
         inline_tracks: list[TranscriptTrack] | None = None,
-    ) -> ResolvedTranscript | None:
-        """Resolve transcript strictly in order: Cache -> Existing Tracks -> STT Fallback."""
+    ) -> tuple[ResolvedTranscript | None, TranscriptAvailabilityState]:
+        """Resolve transcript strictly in order: Cache -> Existing Tracks -> STT Fallback.
+
+        Distinguishes `NOT_PRESENT` from `PROVIDER_TEMPORARY_FAILURE` so transient caption/RSS
+        provider errors never silently trigger unnecessary paid STT transcription (Issue #7).
+        """
         cache_key = self.build_cache_key(
             canonical_url=canonical_url,
             external_media_id=external_media_id,
@@ -322,27 +328,35 @@ class TranscriptResolver:
                     cached, audio_language_hint=audio_language_hint, from_cache=True
                 )
                 if resolved_cached is not None:
-                    return resolved_cached
+                    return resolved_cached, TranscriptAvailabilityState.EXISTS
 
         # 2. Lawful existing tracks (inline + existing providers: captions, RSS, authorized provider)
         discovered_tracks: list[TranscriptTrack] = list(inline_tracks or [])
+        had_provider_failure = False
         for provider in self.existing_providers:
-            tracks = provider.fetch_tracks(
-                canonical_url,
-                external_media_id=external_media_id,
-                audio_language_hint=audio_language_hint,
-            )
-            if tracks:
-                discovered_tracks.extend(tracks)
+            try:
+                tracks = provider.fetch_tracks(
+                    canonical_url,
+                    external_media_id=external_media_id,
+                    audio_language_hint=audio_language_hint,
+                )
+                if tracks:
+                    discovered_tracks.extend(tracks)
+            except Exception:
+                had_provider_failure = True
 
         selected = self._select_best_track(discovered_tracks, audio_language_hint=audio_language_hint)
         if selected is not None:
             best_raw, best_resolved = selected
             if self.cache is not None:
                 self.cache.set(cache_key, best_raw)
-            return best_resolved
+            return best_resolved, TranscriptAvailabilityState.EXISTS
 
-        # 3. STT fallback ONLY on lawfully accessible audio when existing transcripts are absent/low-quality
+        # Fail-closed: if an existing transcript provider failed transiently, do NOT trigger STT blindly.
+        if had_provider_failure:
+            return None, TranscriptAvailabilityState.PROVIDER_TEMPORARY_FAILURE
+
+        # 3. STT fallback ONLY on lawfully accessible audio when existing transcripts are confirmed absent
         if self.stt_provider is not None and audio_lawfully_accessible and audio_url:
             safe_audio_url = assert_safe_public_url(audio_url, resolve_dns=self.resolve_dns_for_audio)
             stt_track = self.stt_provider.transcribe(
@@ -366,6 +380,31 @@ class TranscriptResolver:
             if resolved_stt is not None:
                 if self.cache is not None:
                     self.cache.set(cache_key, stt_track)
-                return resolved_stt
+                return resolved_stt, TranscriptAvailabilityState.EXISTS
 
-        return None
+        if audio_url and not audio_lawfully_accessible:
+            return None, TranscriptAvailabilityState.UNAVAILABLE
+        return None, TranscriptAvailabilityState.NOT_PRESENT
+
+    def resolve(
+        self,
+        *,
+        canonical_url: str,
+        external_media_id: str | None = None,
+        audio_language_hint: str | None = None,
+        audio_url: str | None = None,
+        audio_lawfully_accessible: bool = False,
+        audio_version_hash: str = "",
+        inline_tracks: list[TranscriptTrack] | None = None,
+    ) -> ResolvedTranscript | None:
+        """Backwards-compatible wrapper returning ResolvedTranscript | None."""
+        resolved, _ = self.resolve_with_status(
+            canonical_url=canonical_url,
+            external_media_id=external_media_id,
+            audio_language_hint=audio_language_hint,
+            audio_url=audio_url,
+            audio_lawfully_accessible=audio_lawfully_accessible,
+            audio_version_hash=audio_version_hash,
+            inline_tracks=inline_tracks,
+        )
+        return resolved

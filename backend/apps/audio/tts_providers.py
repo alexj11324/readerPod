@@ -13,6 +13,7 @@ limiting, and zero raw vendor secrets in the application container.
 
 from __future__ import annotations
 
+import base64
 import os
 import random
 import time
@@ -100,6 +101,7 @@ class UnifiedTTSService:
         gw_ready = self.is_gateway_configured
         return {
             "cloudflare_ai_gateway": gw_ready,
+            "vercel_ai_gateway": gw_ready,
             "fish_audio": gw_ready,
             "xiaomi_mimo": gw_ready,
             "edge_tts": True,
@@ -249,24 +251,48 @@ class TranscribedSegment:
 
 
 class FishAudioSTTService:
-    """Speech-to-Text (ASR) fallback using Fish Audio `transcribe-2-pro` routed exclusively
-    through Cloudflare AI Gateway (`custom-fish-audio/v1/asr`) with BYOK Stored Keys.
+    """Speech-to-Text (ASR) fallback using Fish Audio `transcribe-2-pro` routed through
+    Cloudflare AI Gateway:
+
+    - Primary route: `custom-vercel-ai-gateway/v4/ai/transcription-model` with
+      `ai-model-id: fish-audio/transcribe-2-pro` (Vercel AI Gateway promo $0 unit cost via CF AIG BYOK).
+    - Explicit opt-in paid fallback: direct `custom-fish-audio/v1/asr` (`fish_audio:transcribe-2-pro`)
+      when `use_direct_fish_fallback=True` or `allow_paid_fallback=True` on Vercel route failure.
 
     Used automatically when a Podcast or YouTube episode has no existing text transcript.
     """
 
     MODEL_ID = "transcribe-2-pro"
+    VERCEL_MODEL_ID = "fish-audio/transcribe-2-pro"
 
     def __init__(self) -> None:
         self.cf_account_id = os.getenv("CF_ACCOUNT_ID", "").strip()
         self.cf_aig_gateway_id = os.getenv("CF_AIG_GATEWAY_ID", "").strip()
         self.cf_aig_token = os.getenv("CF_AIG_TOKEN", "").strip()
         self.cf_aig_byok_alias = os.getenv("CF_AIG_BYOK_ALIAS", "default").strip()
+        self.vercel_provider_slug = os.getenv("CF_AIG_VERCEL_PROVIDER", "custom-vercel-ai-gateway").strip()
         self.fish_provider_slug = os.getenv("CF_AIG_FISH_PROVIDER", "custom-fish-audio").strip()
 
     @property
     def is_configured(self) -> bool:
         return bool(self.cf_account_id and self.cf_aig_gateway_id and self.cf_aig_token)
+
+    def vercel_asr_endpoint(self) -> str:
+        return (
+            f"https://gateway.ai.cloudflare.com/v1/"
+            f"{self.cf_account_id}/{self.cf_aig_gateway_id}/{self.vercel_provider_slug}/v4/ai/transcription-model"
+        )
+
+    def vercel_asr_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "cf-aig-authorization": f"Bearer {self.cf_aig_token}",
+            "ai-gateway-protocol-version": "0.0.1",
+            "ai-model-id": self.VERCEL_MODEL_ID,
+        }
+        if self.cf_aig_byok_alias:
+            headers["cf-aig-byok-alias"] = self.cf_aig_byok_alias
+        return headers
 
     def asr_endpoint(self) -> str:
         return (
@@ -283,26 +309,104 @@ class FishAudioSTTService:
             headers["cf-aig-byok-alias"] = self.cf_aig_byok_alias
         return headers
 
-    def transcribe_bytes(
+    @staticmethod
+    def _parse_segments(payload: dict) -> list[TranscribedSegment]:
+        raw_segments = payload.get("segments") or []
+        segments: list[TranscribedSegment] = []
+        for seg in raw_segments:
+            text = str(seg.get("text", "")).strip()
+            if not text:
+                continue
+            raw_start = seg.get("startSecond")
+            if raw_start is None:
+                raw_start = seg.get("start", 0.0)
+            raw_end = seg.get("endSecond")
+            if raw_end is None:
+                raw_end = seg.get("end", raw_start)
+            start_s = float(raw_start)
+            end_s = float(raw_end)
+            segments.append(
+                TranscribedSegment(
+                    start_ms=max(0, int(start_s * 1000)),
+                    end_ms=max(int(start_s * 1000), int(end_s * 1000)),
+                    text=text,
+                    speaker=seg.get("speaker"),
+                )
+            )
+        return segments
+
+    def _format_result(self, payload: dict, *, provider: str, model: str) -> dict:
+        segments = self._parse_segments(payload)
+        duration_seconds = payload.get("durationInSeconds")
+        if duration_seconds is None:
+            duration_seconds = payload.get("duration")
+        return {
+            "provider": provider,
+            "model": model,
+            "routed_via": "cloudflare_ai_gateway",
+            "text": str(payload.get("text", "")).strip(),
+            "language": payload.get("language"),
+            "duration_seconds": duration_seconds,
+            "segments": [
+                {
+                    "start_ms": s.start_ms,
+                    "end_ms": s.end_ms,
+                    "text": s.text,
+                    "speaker": s.speaker,
+                }
+                for s in segments
+            ],
+        }
+
+    def _transcribe_via_vercel(
         self,
         audio_bytes: bytes,
         *,
-        filename: str = "episode.mp3",
-        content_type: str = "audio/mpeg",
-        language: str | None = None,
-        verbatim: bool = False,
-        allow_paid_fallback: bool = False,
-        budget_cap_usd: float | None = None,
+        filename: str,
+        content_type: str,
+        language: str | None,
+        allow_paid_fallback: bool,
+        budget_cap_usd: float | None,
+    ) -> dict:
+        policy = assert_billing_allowed(
+            "vercel_ai_gateway:fish-audio/transcribe-2-pro",
+            allow_paid_fallback=allow_paid_fallback,
+            budget_cap_usd=budget_cap_usd,
+        )
+        payload = {
+            "audio": base64.b64encode(audio_bytes).decode("ascii"),
+            "mediaType": content_type,
+        }
+
+        resp = httpx.post(
+            self.vercel_asr_endpoint(),
+            headers=self.vercel_asr_headers(),
+            json=payload,
+            timeout=policy.timeout_seconds,
+        )
+        resp.raise_for_status()
+        return self._format_result(
+            resp.json(),
+            provider="vercel_ai_gateway",
+            model=self.VERCEL_MODEL_ID,
+        )
+
+    def _transcribe_via_direct_fish(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str,
+        content_type: str,
+        language: str | None,
+        verbatim: bool,
+        allow_paid_fallback: bool,
+        budget_cap_usd: float | None,
     ) -> dict:
         policy = assert_billing_allowed(
             "fish_audio:transcribe-2-pro",
             allow_paid_fallback=allow_paid_fallback,
             budget_cap_usd=budget_cap_usd,
         )
-        if not self.is_configured:
-            raise RuntimeError(
-                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
-            )
         data: dict[str, str] = {
             "ignore_timestamps": "false",
             "verbatim": "true" if verbatim else "false",
@@ -319,38 +423,61 @@ class FishAudioSTTService:
                 timeout=policy.timeout_seconds,
             )
         resp.raise_for_status()
-        payload = resp.json()
-        raw_segments = payload.get("segments") or []
-        segments: list[TranscribedSegment] = []
-        for seg in raw_segments:
-            text = str(seg.get("text", "")).strip()
-            if not text:
-                continue
-            start_s = float(seg.get("start", 0.0))
-            end_s = float(seg.get("end", start_s))
-            segments.append(
-                TranscribedSegment(
-                    start_ms=max(0, int(start_s * 1000)),
-                    end_ms=max(int(start_s * 1000), int(end_s * 1000)),
-                    text=text,
-                    speaker=seg.get("speaker"),
-                )
+        return self._format_result(
+            resp.json(),
+            provider="fish_audio",
+            model=self.MODEL_ID,
+        )
+
+    def transcribe_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "episode.mp3",
+        content_type: str = "audio/mpeg",
+        language: str | None = None,
+        verbatim: bool = False,
+        allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
+        use_direct_fish_fallback: bool = False,
+    ) -> dict:
+        if not self.is_configured:
+            raise RuntimeError(
+                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
             )
-        return {
-            "model": self.MODEL_ID,
-            "routed_via": "cloudflare_ai_gateway",
-            "text": str(payload.get("text", "")).strip(),
-            "duration_seconds": payload.get("duration"),
-            "segments": [
-                {
-                    "start_ms": s.start_ms,
-                    "end_ms": s.end_ms,
-                    "text": s.text,
-                    "speaker": s.speaker,
-                }
-                for s in segments
-            ],
-        }
+
+        if use_direct_fish_fallback:
+            return self._transcribe_via_direct_fish(
+                audio_bytes,
+                filename=filename,
+                content_type=content_type,
+                language=language,
+                verbatim=verbatim,
+                allow_paid_fallback=allow_paid_fallback,
+                budget_cap_usd=budget_cap_usd,
+            )
+
+        try:
+            return self._transcribe_via_vercel(
+                audio_bytes,
+                filename=filename,
+                content_type=content_type,
+                language=language,
+                allow_paid_fallback=allow_paid_fallback,
+                budget_cap_usd=budget_cap_usd,
+            )
+        except Exception:
+            if not allow_paid_fallback:
+                raise
+            return self._transcribe_via_direct_fish(
+                audio_bytes,
+                filename=filename,
+                content_type=content_type,
+                language=language,
+                verbatim=verbatim,
+                allow_paid_fallback=True,
+                budget_cap_usd=budget_cap_usd,
+            )
 
     def transcribe_audio_url(
         self,
@@ -358,6 +485,9 @@ class FishAudioSTTService:
         *,
         language: str | None = None,
         verbatim: bool = False,
+        allow_paid_fallback: bool = False,
+        budget_cap_usd: float | None = None,
+        use_direct_fish_fallback: bool = False,
     ) -> dict:
         """Download lawful public audio URL and transcribe via Fish Audio `transcribe-2-pro`."""
         audio_resp = httpx.get(audio_url, follow_redirects=True, timeout=60.0)
@@ -369,4 +499,7 @@ class FishAudioSTTService:
             content_type=content_type,
             language=language,
             verbatim=verbatim,
+            allow_paid_fallback=allow_paid_fallback,
+            budget_cap_usd=budget_cap_usd,
+            use_direct_fish_fallback=use_direct_fish_fallback,
         )

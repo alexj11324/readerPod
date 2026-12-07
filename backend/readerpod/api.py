@@ -49,8 +49,8 @@ def list_official_tts_voices(request):
     return {
         "providers": service.provider_status(),
         "stt": {
-            "provider": "fish_audio",
-            "model": stt.MODEL_ID,
+            "provider": "vercel_ai_gateway",
+            "model": stt.VERCEL_MODEL_ID,
             "routed_via": "cloudflare_ai_gateway",
             "configured": stt.is_configured,
         },

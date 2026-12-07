@@ -20,6 +20,11 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup, Tag
 
+from apps.core.provider_governance import (
+    PaidFallbackNotApprovedError,
+    TranscriptAvailabilityState,
+    assert_billing_allowed,
+)
 from apps.extraction.locators import ContentBlock, build_content_blocks
 from apps.extraction.security import (
     UnsafeURLError,
@@ -958,6 +963,7 @@ class ExtractedContent:
     duration_seconds: int | None = None
     external_media_id: str | None = None
     transcript: ResolvedTranscript | None = None
+    transcript_availability: TranscriptAvailabilityState | None = None
     outbound_links: list[str] = field(default_factory=list)
     resolved_target_url: str | None = None
     latency_ms: int = 0
@@ -986,6 +992,8 @@ class ContentExtractionService:
         parser: SemanticHTMLParser | None = None,
         transcript_resolver: TranscriptResolver | None = None,
         resolve_dns: bool = False,
+        allow_paid_fallback: bool = True,
+        firecrawl_budget_cap_usd: float | None = None,
     ) -> None:
         self.primary_fetcher: ContentAcquisitionProvider = primary_fetcher or DirectHTTPFetcher(
             resolve_dns=resolve_dns
@@ -996,11 +1004,24 @@ class ContentExtractionService:
             resolve_dns_for_audio=resolve_dns
         )
         self.resolve_dns = resolve_dns
+        self.allow_paid_fallback = allow_paid_fallback
+        self.firecrawl_budget_cap_usd = firecrawl_budget_cap_usd
 
     def _firecrawl_available(self) -> bool:
         if self.firecrawl_provider is None:
             return False
-        return getattr(self.firecrawl_provider, "is_configured", True)
+        if not getattr(self.firecrawl_provider, "is_configured", True):
+            return False
+        try:
+            assert_billing_allowed(
+                "firecrawl:cloud",
+                allow_paid_fallback=self.allow_paid_fallback,
+                estimated_cost_usd=0.001,
+                budget_cap_usd=self.firecrawl_budget_cap_usd,
+            )
+            return True
+        except PaidFallbackNotApprovedError:
+            return False
 
     def _fetch_for_source(self, url: str, source_type: str) -> FetchedDocument:
         # ADR 0005: Complex P0 multi-source targets route through Firecrawl when configured;
@@ -1072,9 +1093,10 @@ class ContentExtractionService:
         # Transcript-First resolution for YouTube & Podcast
         external_media_id: str | None = None
         transcript: ResolvedTranscript | None = None
+        transcript_availability: TranscriptAvailabilityState | None = None
         if source_type == "youtube":
             external_media_id = extract_youtube_video_id(fetched.canonical_url)
-            transcript = self.transcript_resolver.resolve(
+            transcript, transcript_availability = self.transcript_resolver.resolve_with_status(
                 canonical_url=fetched.canonical_url,
                 external_media_id=external_media_id,
                 audio_language_hint=parsed.detected_language if parsed.detected_language != "und" else None,
@@ -1084,7 +1106,7 @@ class ContentExtractionService:
             )
         elif source_type == "podcast":
             external_media_id = extract_podcast_media_id(fetched.canonical_url)
-            transcript = self.transcript_resolver.resolve(
+            transcript, transcript_availability = self.transcript_resolver.resolve_with_status(
                 canonical_url=fetched.canonical_url,
                 external_media_id=external_media_id,
                 audio_language_hint=parsed.detected_language if parsed.detected_language != "und" else None,
@@ -1151,6 +1173,7 @@ class ContentExtractionService:
             duration_seconds=parsed.duration_seconds,
             external_media_id=external_media_id,
             transcript=transcript,
+            transcript_availability=transcript_availability,
             outbound_links=all_outbound,
             resolved_target_url=None,
             latency_ms=fetched.latency_ms,
