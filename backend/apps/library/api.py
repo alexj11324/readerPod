@@ -520,13 +520,13 @@ def import_content_url(
                 ]
             )
             item.import_status = LibraryItem.ImportStatus.READY
-            item.save(update_fields=["import_status", "updated_at"])
+            item.save(update_fields=["import_status"])
             job.status = ImportJob.Status.SUCCEEDED
-            job.save(update_fields=["status", "updated_at"])
+            job.save(update_fields=["status"])
         except Exception as exc:
             job.status = ImportJob.Status.FAILED
-            job.error_message = str(exc)[:500]
-            job.save(update_fields=["status", "error_message", "updated_at"])
+            job.error_code = type(exc).__name__[:64]
+            job.save(update_fields=["status", "error_code"])
 
     return Status(
         201,
