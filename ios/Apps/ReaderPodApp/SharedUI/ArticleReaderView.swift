@@ -1215,12 +1215,15 @@ private struct ReaderContentBlockView: View {
                     }
             }
         }
-        .padding(.vertical, isCenteredAudioPreview ? 12 : (blockBackgroundColor == .clear ? 0 : 4))
-        .padding(.horizontal, isCenteredAudioPreview ? 12 : (blockBackgroundColor == .clear ? 0 : 6))
-        .background(
-            blockBackgroundColor,
-            in: RoundedRectangle(cornerRadius: isCenteredAudioPreview ? 12 : 6, style: .continuous)
-        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if blockBackgroundColor != .clear {
+                RoundedRectangle(cornerRadius: isCenteredAudioPreview ? 12 : 6, style: .continuous)
+                    .fill(blockBackgroundColor)
+                    .padding(.horizontal, isCenteredAudioPreview ? -12 : -6)
+                    .padding(.vertical, isCenteredAudioPreview ? -10 : -4)
+            }
+        }
         .overlay {
             if isCenteredAudioPreview {
                 Button {
