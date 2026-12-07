@@ -115,16 +115,21 @@ public struct ProPaywallView: View {
 
     public var body: some View {
         ZStack {
-            // Full-screen Paper Shaders Dithering (`simplex` — exact Default `#000000` + `#00b2ff`, 4x4 Bayer, full canvas)
+            // Pure OLED black base + full-screen 8x8 Bayer simplex Metal Dithering (#566a9e slate ink, restrained screen blend)
+            Color.black
+                .ignoresSafeArea()
+
             PaperDitheringView(
                 colorBack: .black,
-                colorFront: Color(red: 0.0, green: 0.698, blue: 1.0),
+                colorFront: Color(red: 0.337, green: 0.416, blue: 0.620),
                 shape: .simplex,
-                type: .bayer4x4,
+                type: .bayer8x8,
                 pixelSize: 2.0,
-                scale: 0.60,
-                speed: 1.0
+                scale: 1.6,
+                speed: 0.40
             )
+            .opacity(0.45)
+            .blendMode(.screen)
             .ignoresSafeArea()
             .accessibilityHidden(true)
 
