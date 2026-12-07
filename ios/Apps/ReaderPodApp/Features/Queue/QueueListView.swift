@@ -188,7 +188,7 @@ public struct QueueListView: View {
         }
         .sheet(isPresented: $isShowingImportSheet) {
             ImportLibrarySheet(store: store)
-                .presentationDetents([.medium])
+                .presentationDetents([.height(345)])
                 .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $isShowingPhoneSetupSheet) {

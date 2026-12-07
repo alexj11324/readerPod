@@ -281,34 +281,14 @@ struct ImportLibrarySheet: View {
                 stepRow(2, "Choose the exported file from your device")
                 stepRow(3, "Articles and highlights are added directly to your Queue")
             }
-            .padding(.top, 4)
+            .padding(.top, 2)
 
-            Spacer()
-
-            HStack(spacing: 12) {
-                Button {
-                    isPresentingFileImporter = true
-                } label: {
-                    Text("Choose File")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(Color.primary, in: Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button("Done") {
-                    dismiss()
-                }
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(width: 96)
-                .frame(height: 52)
-                .background(Color.primary.opacity(0.10), in: Capsule())
-            }
+            importButtonsContainer
+                .padding(.top, 6)
         }
-        .padding(24)
+        .padding(.horizontal, 22)
+        .padding(.top, 24)
+        .padding(.bottom, 8)
         .fileImporter(
             isPresented: $isPresentingFileImporter,
             allowedContentTypes: FileImportService.supportedContentTypes,
@@ -338,6 +318,45 @@ struct ImportLibrarySheet: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(importAlertMessage)
+        }
+    }
+
+    @ViewBuilder
+    private var importButtonsContainer: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                importButtonsRow
+            }
+        } else {
+            importButtonsRow
+        }
+    }
+
+    private var importButtonsRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                isPresentingFileImporter = true
+            } label: {
+                Text("Choose File")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .readerPodGlassCapsule(prominent: true)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                dismiss()
+            } label: {
+                Text("Done")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 96)
+                    .frame(height: 50)
+                    .readerPodGlassCapsule(prominent: false)
+            }
+            .buttonStyle(.plain)
         }
     }
 
