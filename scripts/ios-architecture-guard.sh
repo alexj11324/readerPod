@@ -338,11 +338,17 @@ for path in swift_files:
             m = low_contrast_fg_re.search(window)
             if m:
                 emit("NO_LOW_CONTRAST_ON_PROMINENT_GLASS", path, i + 1, f"Low-contrast foreground {m.group(1)} on white prominent glass capsule (blinding/unreadable in Dark Mode); use dark ink Color(red: 0.08, green: 0.08, blue: 0.09)")
+
+# R33: Native Swipe-Back Gesture Integrity — forbid .navigationBarBackButtonHidden(true) which disables iOS interactivePopGestureRecognizer
+for path in swift_files:
+    for i, line in enumerate(open(path, encoding="utf-8").readlines()):
+        if not line.strip().startswith("//") and ".navigationBarBackButtonHidden(true)" in line:
+            emit("NO_BROKEN_SWIPE_BACK_GESTURE", path, i + 1, "Do not use .navigationBarBackButtonHidden(true) — it disables the native iOS left-edge swipe-back gesture")
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (32 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (33 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

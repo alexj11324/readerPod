@@ -549,22 +549,44 @@ public final class ReaderPodAppStore {
         return (newItem, false)
     }
 
-    /// Automatically re-extracts an item when opened in Reader if it is still holding a queued placeholder
-    /// (for example, saved offline, saved from Share Extension, or saved before extraction finished).
+    /// Automatically re-extracts an item when opened in Reader if it is still holding a queued placeholder,
+    /// an empty/stub block list (e.g. tapped from AuthorDetailView index), or a truncated preview snippet,
+    /// and resolves raw-domain authors (like `oliverburkeman.com`) via Cloudflare Edge `/v1/entities/resolve`.
     @MainActor
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
-        let isPlaceholder = item.importStatus == "queued"
+        let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
+        let needsExtraction = item.importStatus == "queued"
             || item.blocks.isEmpty
-            || (item.blocks.count == 1 && item.blocks[0].plainText.hasPrefix("Queued for extraction from "))
-        guard isPlaceholder,
-              let url = URL(string: item.canonicalURL),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
-            return
+            || item.blocks.count <= 1
+            || totalTextLength < 180
+        if needsExtraction,
+           let url = URL(string: item.canonicalURL),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
+               !extracted.blocks.isEmpty {
+                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID)
+            }
         }
-        if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url) {
-            applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID)
+
+        // Also resolve raw-domain authors (e.g. "oliverburkeman.com") via AuthorDirectory + Edge /v1/entities/resolve
+        guard let refreshed = items.first(where: { $0.id == itemID }) else { return }
+        let rawAuthor = refreshed.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let domain = AuthorDirectory.normalizedDomain(from: refreshed.sourceDomain)
+        if !domain.isEmpty,
+           rawAuthor.isEmpty || rawAuthor.contains(".") || rawAuthor.caseInsensitiveCompare(domain) == .orderedSame {
+            var resolved = AuthorDirectory.profile(forDomain: domain)
+            if resolved == nil {
+                resolved = await AuthorDirectory.resolveRemote(domain: domain, sampleTitle: refreshed.title)
+            }
+            if let resolved, !resolved.displayName.isEmpty,
+               let idx = items.firstIndex(where: { $0.id == itemID }) {
+                var updated = items[idx]
+                updated.authors = [resolved.displayName]
+                items[idx] = updated
+                persist(updated, includeContent: false)
+            }
         }
     }
 

@@ -479,26 +479,14 @@ public struct ArticleReaderView: View {
                     }
                 }
             }
-            .navigationBarBackButtonHidden(true)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                    }
-                    .accessibilityLabel("Back")
-                }
-
                 ToolbarItem(placement: .topBarTrailing) {
                     readerLiquidGlassPill
                 }
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
                 AuthorDetailView(
-                    authorName: liveItem.authorsDisplay,
+                    authorName: resolvedAuthorDisplayName,
                     store: store
                 )
             }
@@ -934,6 +922,14 @@ public struct ArticleReaderView: View {
         return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
     }
 
+    private var resolvedAuthorProfile: AuthorEntityProfile? {
+        AuthorDirectory.profile(forDomain: liveItem.sourceDomain) ?? AuthorDirectory.profile(forAuthorName: liveItem.authorsDisplay)
+    }
+    private var resolvedAuthorDisplayName: String {
+        let raw = liveItem.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let profile = resolvedAuthorProfile, raw.isEmpty || raw.contains(".") || raw.caseInsensitiveCompare(liveItem.sourceDomain) == .orderedSame { return profile.displayName }
+        return raw.isEmpty ? liveItem.sourceDomain : raw
+    }
     private var articleHeader: some View {
         VStack(alignment: .leading, spacing: 12) {
             // Uppercase publication eyebrow
@@ -960,19 +956,23 @@ public struct ArticleReaderView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Clickable Author Row (Favicon + Name · Date · Read Time -> AuthorDetailView)
+            // Clickable Author Row (Portrait/Favicon + Real Author Name · Date · Read Time -> AuthorDetailView)
             Button {
                 isShowingAuthorDetail = true
             } label: {
                 HStack(spacing: 8) {
-                    SourceFaviconView(
-                        domain: liveItem.sourceDomain,
-                        fallbackTitle: liveItem.authorsDisplay,
-                        size: 24,
-                        cornerRadius: 6
-                    )
+                    if let avatarStr = resolvedAuthorProfile?.avatarURL, let avatarURL = URL(string: avatarStr) {
+                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 6, placeholder: {
+                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 6)
+                        }, failure: {
+                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 6)
+                        })
+                        .frame(width: 24, height: 24)
+                    } else {
+                        SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 6)
+                    }
 
-                    Text("\(liveItem.authorsDisplay) · \(formattedPublishDate) · \(liveItem.estimatedMinutes) min")
+                    Text("\(resolvedAuthorDisplayName) · \(formattedPublishDate) · \(liveItem.estimatedMinutes) min")
                         .font(.subheadline)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .lineLimit(1)

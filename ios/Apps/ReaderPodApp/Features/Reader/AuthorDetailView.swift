@@ -242,7 +242,6 @@ public struct AuthorDetailView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .navigationBarBackButtonHidden(true)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .navigationDestination(item: $pushedArticle) { article in
@@ -278,18 +277,6 @@ public struct AuthorDetailView: View {
             Text("Please email support@getreaderpod.app to report an issue with \(displayAuthorName).")
         }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Back")
-            }
-
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
