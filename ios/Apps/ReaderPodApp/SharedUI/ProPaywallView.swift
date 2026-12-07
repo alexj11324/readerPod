@@ -78,6 +78,15 @@ public struct ProPaywallView: View {
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
 
+    private let marqueeWordmarks: [(asset: String, height: CGFloat)] = [
+        ("WordmarkWSJ", 19),
+        ("WordmarkNewYorker", 20),
+        ("WordmarkAtlantic", 24),
+        ("WordmarkNYT", 24),
+        ("WordmarkFastCompany", 20),
+        ("WordmarkBloomberg", 21)
+    ]
+
     private let comparisonRows: [ComparisonRow] = [
         ComparisonRow(feature: "Unlimited saves", inFree: true, inPro: true),
         ComparisonRow(feature: "Offline reader mode", inFree: true, inPro: true),
@@ -144,7 +153,24 @@ public struct ProPaywallView: View {
                                 .padding(.horizontal, 20)
                                 .padding(.top, 14)
 
-                            Spacer(minLength: 18)
+                            // Authentic publication masthead wordmarks (real bundled SVG-rasterized assets)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 34) {
+                                    ForEach(marqueeWordmarks, id: \.asset) { item in
+                                        Image(item.asset)
+                                            .renderingMode(.template)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .frame(height: item.height)
+                                            .foregroundStyle(.white.opacity(0.78))
+                                    }
+                                }
+                                .padding(.horizontal, 22)
+                            }
+                            .padding(.top, 20)
+                            .accessibilityHidden(true)
+
+                            Spacer(minLength: 14)
 
                             // Bold SF Pro sans-serif Hero Headline
                             Text("Get your reading\nsuperpowers with Pro")
