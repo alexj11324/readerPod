@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "readerpod-edge-gateway",
+  "main": "workers/index.ts",
+  "compatibility_date": "2026-12-01",
+  "r2_buckets": [
+    {
+      "binding": "CONTENT_BUCKET",
+      "bucket_name": "readerpod-content"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "IMPORT_QUEUE",
+        "queue": "readerpod-import-jobs"
+      },
+      {
+        "binding": "RSS_QUEUE",
+        "queue": "readerpod-rss-poll"
+      }
+    ]
+  },
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}
