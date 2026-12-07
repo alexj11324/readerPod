@@ -1,104 +1,104 @@
 ---
-description: "Actionable, user-story-sliced implementation tasks for 001-article-import-and-library"
+description: "Actionable, user-story-sliced implementation tasks for 001-article-import-and-library (aligned with ADRs 0001-0005)"
 ---
 
-# Tasks: Article Import & Unified Reading Library
+# Tasks: Multi-Source Content Import & Unified Reading Library
 
-**Input**: Design documents from `/specs/001-article-import-and-library/`
-**Prerequisites**: `spec.md`, `plan.md`, `research.md`, `data-model.md`, `contracts/article-import-api.yaml`, `checklists/requirements.md`
-
-**Note**: This task list is produced as part of the Issue #2 end-to-end SDD walkthrough. Implementation tasks are intentionally unchecked (`[ ]`) because Issue #2 establishes governance and validates the SDD workflow without implementing business code yet.
+**Input**: Design documents from `/specs/001-article-import-and-library/` and accepted ADRs `0001`–`0005`
+**Prerequisites**: `spec.md` (2026-12-07), `plan.md`, `data-model.md`, `contracts/article-import-api.yaml`, `checklists/requirements.md`
 
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: Can run in parallel (different files, no blocking dependencies)
-- **[Story]**: Maps task to a user story (`US1`, `US2`, `US3`) for traceability
+- **[Story]**: Maps task to a user story (`US1` Web Articles, `US2` Multi-Source X/WeChat/YouTube/Podcasts, `US3` Unified Library & Queue Parity, `US4` RSS & Author Follows)
 
 ---
 
-## Phase 1: Phase 0 Spikes & Infrastructure Setup (Pre-Coding Gate)
+## Phase 1: Repository & Toolchain Scaffolding
 
-**Purpose**: Resolve unverified technical candidates and promote ADR 0001 before writing production business code.
+**Purpose**: Initialize `backend/` (Python + Django + Django Ninja + PlanetScale Postgres + Clerk JWKS + PostHog), `ios/` (Swift 6 + SwiftUI + GRDB.swift + Clerk + PostHog), and `infra/` (Cloudflare Containers/Workers/R2/Queues).
 
-- [ ] T001 Execute ADR 0001 Cloudflare Containers + Django + non-AWS PostgreSQL + R2 + Queues/Workflows verification spike and record measured latency, SKU, credit applicability, and post-credit cost in `docs/adr/0001-cloudflare-django-postgresql-topology.md`
-- [ ] T002 [P] Benchmark Mozilla Readability vs. Defuddle on 20 real public English long-form articles and record ADR 0003 in `docs/adr/`
-- [ ] T003 [P] Prototype iOS/iPadOS App Group shared local storage + English/CJK full-text search (local-only Realm Swift vs. SwiftData vs. GRDB/SQLite) and record ADR 0004 in `docs/adr/`
-- [ ] T004 Scaffold repository directories (`ios/`, `backend/`, `infra/`), linting/formatting, and test runners per `specs/001-article-import-and-library/plan.md`
+- [ ] T001 Scaffold `backend/` Python project (`pyproject.toml`, Django 5.x + Django Ninja, `pytest-django`, PlanetScale Postgres config, Clerk JWKS auth dependency, PostHog middleware, `.env.example`)
+- [ ] T002 [P] Scaffold `ios/Packages/ReaderPodCore/` Swift Package (Swift 6, `GRDB.swift` SQLite WAL + FTS5, canonical `Article`, `ContentBlock`, `TranscriptDocument`, `LibraryItem`, and OpenAPI-aligned API client)
+- [ ] T003 [P] Scaffold `ios/Apps/ReaderPodApp/` (native iPhone + iPad single Swift project with Clerk iOS SDK, PostHog iOS SDK, RevenueCat placeholder, and `ShareExtension/` target)
+- [ ] T004 [P] Scaffold `infra/` Cloudflare Containers Dockerfile, `wrangler.jsonc` (Workers gateway, R2 bucket, Queues, Workflows, Cron Trigger, Email Sending, AI Gateway bindings)
 
 ---
 
-## Phase 2: Foundational (Blocking Prerequisites)
+## Phase 2: Foundational Backend & Core Data Layer (Blocking Prerequisites)
 
-**Purpose**: Core Django models, migrations, auth/tenant isolation middleware, R2 storage adapter, and shared Swift `ReaderPodCore` package.
+**Purpose**: Core PlanetScale Postgres models, migrations, Zone A/B/C R2 storage, SSRF/URL security, and deterministic `locator_id` + `TranscriptDocument` builders.
 
-- [ ] T005 Implement Django models and initial PostgreSQL migrations for `CanonicalArticle`, `LibraryItem`, `FeedSource`, and `FeedSubscription` in `backend/apps/library/models.py` and `backend/apps/ingestion/models.py`
-- [ ] T006 [P] Implement Zone A/B/C tenant-isolation authorization guards and R2 prefix storage client in `backend/apps/library/storage.py`
+- [ ] T005 Implement Django models & initial migrations for `User` (`clerk_user_id`), `CanonicalArticle`, `TranscriptDocument`, `LibraryItem`, `ImportJob`, `FeedSource`, and `FeedSubscription` in `backend/apps/accounts/models.py`, `backend/apps/library/models.py`, `backend/apps/extraction/models.py`, and `backend/apps/ingestion/models.py`
+- [ ] T006 [P] Implement Clerk JWKS Bearer JWT authenticator + Zone A/B/C tenant-isolation guards and R2 prefix storage adapter in `backend/apps/accounts/auth.py` and `backend/apps/library/storage.py`
 - [ ] T007 [P] Implement URL canonicalizer, SSRF private-IP blocker, response-size/redirect guard, and HTML sanitizer in `backend/apps/extraction/security.py`
-- [ ] T008 [P] Implement deterministic `ContentBlock` + `locator_id` (`blk_v1_<index>_<hash8>`) builder and schema validator in `backend/apps/extraction/locators.py`
-- [ ] T009 [P] Create shared Swift package `ios/Packages/ReaderPodCore/` with canonical `Article`, `ContentBlock`, `Locator`, `LibraryItem`, and API client models matching `contracts/article-import-api.yaml`
+- [ ] T008 [P] Implement deterministic `ContentBlock` (`blk_v1_<pos>_<hash8>`) and `TranscriptSegment` (`trn_v1_<pos>_<hash8>`) builders + schema validators in `backend/apps/extraction/locators.py`
+- [ ] T009 [P] Implement `GRDB.swift` App Group SQLite WAL + FTS5 schema migrations (`local_library_items`, `local_content_blocks`, `local_transcript_segments`, `local_search_fts`, `pending_import_queue`) in `ios/Packages/ReaderPodCore/Sources/Storage/`
 
-**Checkpoint**: Foundation ready — user stories can now proceed independently.
+**Checkpoint**: Foundation ready — backend & iOS tests pass; user stories can now proceed independently.
 
 ---
 
-## Phase 3: User Story 1 - Save & Extract Web Articles with Fallback (Priority: P1) 🎯 MVP
-
-**Goal**: Save web URLs via paste or Share Extension, extract canonical `locator_id` blocks, cache offline, deduplicate idempotently, and fall back gracefully to `SFSafariViewController`.
-
-**Independent Test**: Paste/share real English long-form URLs on iPhone & iPad; verify clean block extraction, Airplane Mode offline reading, duplicate URL idempotency, and 401/403 paywall fallback.
+## Phase 3: User Story 1 — Save & Extract Web Articles with Graceful Access States (Priority: P1) 🎯 MVP
 
 ### Tests for User Story 1
-- [ ] T010 [P] [US1] Contract tests for `POST /library/imports` and `GET /library/items/{item_id}/content` (including `Idempotency-Key` dedup and SSRF rejection) in `backend/apps/extraction/tests/test_import_contract.py`
-- [ ] T011 [P] [US1] Tenant isolation tests verifying Zone C private/paywalled articles never leak to Zone A or other users in `backend/apps/library/tests/test_zone_isolation.py`
+- [ ] T010 [P] [US1] Contract tests for `POST /v1/library/imports`, `GET /v1/library/imports/{job_id}`, and `GET /v1/library/items/{item_id}/content` (including `Idempotency-Key` dedup, SSRF rejection, HTTP 200 incomplete detection) in `backend/apps/extraction/tests/test_import_contract.py`
+- [ ] T011 [P] [US1] Three-Zone isolation tests verifying Zone C private/paywalled articles never leak to Zone A or other users in `backend/apps/library/tests/test_zone_isolation.py`
 
 ### Implementation for User Story 1
-- [ ] T012 [US1] Implement extraction adapter (winner of T002) and R2 canonical JSON writer in `backend/apps/extraction/service.py`
-- [ ] T013 [US1] Implement `POST /library/imports` and `GET /library/items/{item_id}/content` endpoints in `backend/apps/library/views.py`
-- [ ] T014 [P] [US1] Implement local offline article & inline image cache + pending offline import queue in `ios/Packages/ReaderPodCore/Sources/OfflineCache/`
-- [ ] T015 [US1] Implement native iOS/iPadOS Share Extension with offline save queuing in `ios/Apps/ShareExtension/`
-- [ ] T016 [US1] Implement URL paste import sheet, clean article block reader shell, and `SFSafariViewController` `fallback_web` flow in `ios/Apps/ReaderPodApp/SharedUI/`
+- [ ] T012 [US1] Implement Fetcher/Parser pipeline (`Defuddle` low-cost first pass -> `Firecrawl Scrape` escalation), explicit `access_state` classifier (`public_full|authorized_full|paywall_preview|partial_extraction|fetch_failed`), and R2 canonical JSON writer in `backend/apps/extraction/service.py`
+- [ ] T013 [US1] Implement Django Ninja endpoints `POST /v1/library/imports`, `GET /v1/library/imports/{job_id}`, and `GET /v1/library/items/{item_id}/content` in `backend/apps/library/api.py`
+- [ ] T014 [P] [US1] Implement local offline article/image cache & automatic pending-import sync queue in `ios/Packages/ReaderPodCore/Sources/Sync/`
+- [ ] T015 [US1] Implement native iOS/iPadOS `ShareExtension` (< 1s dismiss, optional tags/note, App Group `GRDB.swift` offline queue) in `ios/Apps/ShareExtension/`
+- [ ] T016 [US1] Implement URL paste dialog, clean SwiftUI block reader shell, access-state lock/warning banners, and `SFSafariViewController` fallback in `ios/Apps/ReaderPodApp/SharedUI/`
 
-**Checkpoint**: User Story 1 independently testable end-to-end on iPhone & iPad simulators/devices.
+**Checkpoint**: User Story 1 independently verifiable end-to-end on real English long-form articles (online + Airplane Mode).
 
 ---
 
-## Phase 4: User Story 2 - Unified Inbox, Queue, Archive, Organization & Search (Priority: P2)
-
-**Goal**: Deliver Matter-style `Inbox` / `Queue` / `Archive` triage, favorites, tags, reading progress (`locator_id`), and online/offline full-text search with dedicated iPhone and iPad layouts.
-
-**Independent Test**: Triage items across `Inbox`/`Queue`/`Archive`, apply favorites/tags, search offline and online on both iPhone (tab bar) and iPad (multi-column split view + keyboard shortcuts).
+## Phase 4: User Story 2 — Multi-Source P0 Import: X, WeChat, YouTube & Podcasts (Priority: P1)
 
 ### Tests for User Story 2
-- [ ] T017 [P] [US2] Contract & state-transition tests for `GET /library/items` and `PATCH /library/items/{item_id}` in `backend/apps/library/tests/test_library_state.py`
-- [ ] T018 [P] [US2] Swift unit tests for local state transitions, tag filtering, and offline full-text search in `ios/Packages/ReaderPodCore/Tests/LibraryStoreTests.swift`
+- [ ] T017 [P] [US2] Fixed-version regression fixture tests covering WeChat (`mp.weixin.qq.com`), X Post/Article/Thread (outbound link choice), YouTube (CS 61A caption baseline), and Podcast RSS transcript resolution (including translated-caption non-mislabeling) in `backend/apps/extraction/tests/test_multisource_fixtures.py`
 
 ### Implementation for User Story 2
-- [ ] T019 [US2] Implement `GET /library/items` (state/favorite/tag/search filters) and `PATCH /library/items/{item_id}` in `backend/apps/library/views.py`
-- [ ] T020 [P] [US2] Implement iPhone native tab navigation (`Inbox`, `Queue`, `Archive`, `Search`) and Spotlight indexing in `ios/Apps/ReaderPodApp/iPhone/`
-- [ ] T021 [P] [US2] Implement iPad `NavigationSplitView` multi-column sidebar, Split View ergonomics, and keyboard shortcuts in `ios/Apps/ReaderPodApp/iPad/`
+- [ ] T018 [US2] Implement source router for `x_post|x_article` (with `x_save_mode: post|linked_article`), `wechat` (boilerplate/footer cleaner), `youtube`, and `podcast` (Apple/Spotify episode canonicalization) via `Firecrawl Scrape + Alexandria` in `backend/apps/extraction/providers/`
+- [ ] T019 [US2] Implement **Transcript-First, STT Fallback** resolver (authorized cache -> manual/auto captions / creator RSS transcript / authorized provider -> STT adapter interface with Google Chirp 3 / CF Whisper spike hook) in `backend/apps/extraction/transcripts.py`
+- [ ] T020 [P] [US2] Implement SwiftUI `TranscriptReaderView` (timestamps, speaker labels, track provenance badge, `trn_v1_*` locator progress) and X outbound-link chooser in `ios/Apps/ReaderPodApp/SharedUI/`
 
-**Checkpoint**: User Stories 1 and 2 independently verifiable on iPhone & iPad.
+**Checkpoint**: All P0 source types (Web, X, WeChat, YouTube, Podcasts) import cleanly into canonical blocks/transcripts.
 
 ---
 
-## Phase 5: User Story 3 - Compliant RSS Subscriptions & Author Follows (Priority: P3)
-
-**Goal**: Subscribe to RSS/Atom feeds, ingest new items into `Inbox` via Cloudflare Cron/Queues/Workflows (no always-on bots), deduplicate, handle feed errors with backoff, and unsubscribe cleanly.
-
-**Independent Test**: Subscribe to a real RSS feed, verify new entries land deduplicated in `Inbox`, simulate 404/timeout backoff warning, and unsubscribe while preserving `Queue`/`Archive` items.
+## Phase 5: User Story 3 — Unified Inbox, Queue, Archive, Triage & Search (Priority: P2)
 
 ### Tests for User Story 3
-- [ ] T022 [P] [US3] Contract and backoff/dedup tests for `POST /feeds/subscriptions`, `DELETE /feeds/subscriptions/{id}`, and incremental fetcher in `backend/apps/ingestion/tests/test_rss_ingestion.py`
+- [ ] T021 [P] [US3] Contract tests for `GET /v1/library/items` (filters/sort/search), `PATCH /v1/library/items/{id}`, `DELETE /v1/library/items/{id}`, and `POST /v1/library/items/bulk` in `backend/apps/library/tests/test_library_state.py`
+- [ ] T022 [P] [US3] Swift Testing suite for `GRDB.swift` offline FTS5 search, drag-to-reorder fractional indexing, pin, bulk actions, and undo in `ios/Packages/ReaderPodCore/Tests/LibraryStoreTests.swift`
 
 ### Implementation for User Story 3
-- [ ] T023 [US3] Implement RSS/Atom feed validator, ETag/Last-Modified incremental parser, and exponential backoff scheduler in `backend/apps/ingestion/service.py`
-- [ ] T024 [US3] Configure Cloudflare Cron Trigger + Queue consumer + Workflow retry/DLQ wiring in `infra/workflows/rss-ingestion.ts`
-- [ ] T025 [US3] Implement subscription management & feed health UI for iPhone and iPad in `ios/Apps/ReaderPodApp/SharedUI/SubscriptionsView.swift`
+- [ ] T023 [US3] Implement Django Ninja `GET /v1/library/items`, `PATCH /v1/library/items/{id}`, `DELETE /v1/library/items/{id}`, and `POST /v1/library/items/bulk` in `backend/apps/library/api.py`
+- [ ] T024 [P] [US3] Implement native iPhone 4-entrypoint `TabView` (iOS 26 Liquid Glass), Matter-style vertical `Queue` & `Inbox` lists (drag-to-reorder, pin, sort/filter popovers, compact vs. preview styles, bulk select bar + undo, swipe actions), and Spotlight search in `ios/Apps/ReaderPodApp/iPhone/`
+- [ ] T025 [P] [US3] Implement native iPad `NavigationSplitView` multi-column sidebar, Split View ergonomics, and keyboard shortcuts in `ios/Apps/ReaderPodApp/iPad/`
+
+**Checkpoint**: Full Matter-parity Queue/Inbox/Archive + offline FTS5 search working on iPhone & iPad.
 
 ---
 
-## Phase 6: Polish, Baselines & Local Acceptance
+## Phase 6: User Story 4 — Compliant RSS Subscriptions & Author Follows (Priority: P3)
 
-- [ ] T026 Execute `specs/001-article-import-and-library/verification-plan.md` end-to-end on real iOS and iPadOS simulators/devices with 20 real English long-form articles, capturing screenshots/recordings and baseline latency/storage measurements
-- [ ] T027 Verify accessibility (Dynamic Type, VoiceOver, Dark Mode, Reduce Motion) across all US1–US3 views on iPhone and iPad
-- [ ] T028 Run `/speckit-converge` to confirm zero spec-to-implementation drift before opening feature PR
+### Tests for User Story 4
+- [ ] T026 [P] [US4] Contract, deduplication, and exponential backoff tests for RSS/Atom subscriptions in `backend/apps/ingestion/tests/test_rss_ingestion.py`
+
+### Implementation for User Story 4
+- [ ] T027 [US4] Implement RSS/Atom feed validator, ETag/Last-Modified incremental parser, and exponential backoff scheduler + Django Ninja endpoints (`GET/POST /v1/feeds/subscriptions`, `DELETE /v1/feeds/subscriptions/{id}`) in `backend/apps/ingestion/`
+- [ ] T028 [US4] Wire Cloudflare Cron Trigger + Queue consumer + Workflow retry/DLQ in `infra/workflows/rss-ingestion.ts`
+- [ ] T029 [P] [US4] Implement Subscriptions & Author Detail management UI with feed health warnings for iPhone and iPad in `ios/Apps/ReaderPodApp/SharedUI/SubscriptionsView.swift`
+
+---
+
+## Phase 7: Local Real Acceptance, Baselines & Converge
+
+- [ ] T030 Execute `specs/001-article-import-and-library/verification-plan.md` locally on real iPhone & iPad simulators/devices across 20+ English long-form articles, WeChat, X, YouTube, and Podcast fixtures; record baselines (latency, cost, R2 footprint) and capture screenshots/recordings
+- [ ] T031 Verify accessibility (Dynamic Type, VoiceOver, Dark/Light themes, Reduce Motion) and PostHog crash/exception capture on iPhone and iPad
+- [ ] T032 Run `/speckit-converge` to confirm zero spec-to-implementation drift before opening feature PR

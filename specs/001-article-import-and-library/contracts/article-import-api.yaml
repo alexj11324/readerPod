@@ -1,22 +1,25 @@
 openapi: 3.1.0
 info:
-  title: ReaderPod Article Import & Library API
-  version: 0.1.0
+  title: ReaderPod Multi-Source Content Import & Library API
+  version: 0.2.0
   description: >
-    Contract for feature 001-article-import-and-library. Enforces idempotent URL
-    imports, deterministic locator_id content blocks, Inbox/Queue/Archive state
-    transitions, compliant RSS subscriptions, and Zone A/B/C isolation.
+    Django Ninja OpenAPI 3.1 contract for feature 001-article-import-and-library.
+    Authenticated via Clerk Bearer JWTs (ADR 0003). Enforces idempotent multi-source
+    URL imports (web, X, WeChat, YouTube, Apple/Spotify Podcasts), deterministic
+    locator_id blocks and Transcript-First segments, Inbox/Queue/Archive state
+    transitions (including reorder, pin, bulk actions), compliant RSS subscriptions,
+    and Zone A/B/C isolation.
 servers:
   - url: https://api.readerpod.example/v1
-    description: Cloudflare Workers Edge Gateway -> Django Container Runtime
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (PlanetScale Postgres)
 security:
-  - bearerAuth: []
+  - clerkBearerAuth: []
 
 paths:
   /library/imports:
     post:
-      operationId: importArticleUrl
-      summary: Import a web article URL into the authenticated user's Queue
+      operationId: importContentUrl
+      summary: Import a web, X, WeChat, YouTube, or Podcast URL into the user's Queue
       parameters:
         - name: Idempotency-Key
           in: header
@@ -38,11 +41,18 @@ paths:
                   format: uri
                 saved_via:
                   type: string
-                  enum: [manual, share_extension]
+                  enum: [manual, share_extension, authorized_web]
                 tags:
                   type: array
                   items:
                     type: string
+                note:
+                  type: string
+                  maxLength: 4000
+                x_save_mode:
+                  type: string
+                  enum: [post, linked_article]
+                  description: Optional choice when saving an X post that contains an outbound link
       responses:
         '200':
           description: Existing library item returned idempotently (duplicate URL)
@@ -51,7 +61,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ImportResponse'
         '201':
-          description: New library item created (extraction ready or queued)
+          description: New library item created (extraction ready or async job queued)
           content:
             application/json:
               schema:
@@ -63,16 +73,56 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /library/imports/{job_id}:
+    get:
+      operationId: getImportJobStatus
+      summary: Poll or inspect async ingestion job status for a queued import
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current ImportJob status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportJob'
+        '404':
+          description: Import job not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /library/items:
     get:
       operationId: listLibraryItems
-      summary: List user's library items filtered by state, favorite, tag, or search query
+      summary: List user's library items with state, source, length, favorite, tag, sort, or search filters
       parameters:
         - name: state
           in: query
           schema:
             type: string
             enum: [inbox, queue, archive]
+        - name: source_type
+          in: query
+          schema:
+            type: string
+            enum: [web, x_post, x_article, wechat, youtube, podcast]
+        - name: read_status
+          in: query
+          schema:
+            type: string
+            enum: [unread, in_progress, read]
+        - name: max_minutes
+          in: query
+          schema:
+            type: integer
+            minimum: 1
         - name: favorite
           in: query
           schema:
@@ -81,6 +131,12 @@ paths:
           in: query
           schema:
             type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+            enum: [manual, date_added, length, publish_date]
+            default: manual
         - name: q
           in: query
           description: Full-text search across title, author, tags, and extracted text
@@ -107,10 +163,48 @@ paths:
                     type: string
                     nullable: true
 
+  /library/items/bulk:
+    post:
+      operationId: bulkUpdateLibraryItems
+      summary: Perform bulk tag, archive, unarchive, or delete on selected library items
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [item_ids, action]
+              properties:
+                item_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 200
+                  items:
+                    type: string
+                    format: uuid
+                action:
+                  type: string
+                  enum: [archive, queue, delete, add_tags, remove_tags]
+                tags:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Bulk action result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated_count]
+                properties:
+                  updated_count:
+                    type: integer
+
   /library/items/{item_id}:
     patch:
       operationId: updateLibraryItem
-      summary: Update state (inbox/queue/archive), favorite, tags, or reading progress
+      summary: Update state, queue_order, pin, favorite, tags, note, or reading progress
       parameters:
         - name: item_id
           in: path
@@ -128,12 +222,19 @@ paths:
                 state:
                   type: string
                   enum: [inbox, queue, archive]
+                queue_order:
+                  type: number
+                is_pinned:
+                  type: boolean
                 is_favorite:
                   type: boolean
                 tags:
                   type: array
                   items:
                     type: string
+                note:
+                  type: string
+                  maxLength: 4000
                 progress_locator_id:
                   type: string
                   nullable: true
@@ -154,11 +255,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteLibraryItem
+      summary: Permanently remove a library item (and user-owned Zone C artifacts if unreferenced)
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Deleted cleanly
 
   /library/items/{item_id}/content:
     get:
       operationId: getArticleContent
-      summary: Fetch canonical structured blocks with locator_id for offline caching
+      summary: Fetch canonical structured blocks and/or TranscriptDocument with deterministic locator_id
       parameters:
         - name: item_id
           in: path
@@ -168,7 +282,7 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Canonical structured blocks (Zone A or authorized Zone C)
+          description: Canonical structured blocks and optional transcript (Zone A or authorized Zone C)
           content:
             application/json:
               schema:
@@ -181,6 +295,22 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
   /feeds/subscriptions:
+    get:
+      operationId: listFeedSubscriptions
+      summary: List user's active and errored RSS/Atom feed subscriptions
+      responses:
+        '200':
+          description: User subscriptions with feed health metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [subscriptions]
+                properties:
+                  subscriptions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/FeedSubscription'
     post:
       operationId: subscribeFeed
       summary: Subscribe to an RSS/Atom feed
@@ -226,10 +356,11 @@ paths:
 
 components:
   securitySchemes:
-    bearerAuth:
+    clerkBearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
+      description: Clerk-issued JWT verified via Clerk JWKS
 
   schemas:
     ImportResponse:
@@ -238,12 +369,43 @@ components:
       properties:
         deduplicated:
           type: boolean
+        import_job_id:
+          type: string
+          format: uuid
+          nullable: true
         library_item:
           $ref: '#/components/schemas/LibraryItem'
 
+    ImportJob:
+      type: object
+      required: [id, status, source_type, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [queued, fetching, parsing, completed, fallback, failed]
+        source_type:
+          type: string
+          enum: [web, x_post, x_article, wechat, youtube, podcast]
+        provider_used:
+          type: string
+          nullable: true
+        error_category:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
     LibraryItem:
       type: object
-      required: [id, article_id, state, is_favorite, tags, saved_via, saved_at, article]
+      required: [id, article_id, state, queue_order, is_pinned, is_favorite, tags, saved_via, import_status, saved_at, article]
       properties:
         id:
           type: string
@@ -254,12 +416,18 @@ components:
         state:
           type: string
           enum: [inbox, queue, archive]
+        queue_order:
+          type: number
+        is_pinned:
+          type: boolean
         is_favorite:
           type: boolean
         tags:
           type: array
           items:
             type: string
+        note:
+          type: string
         progress_locator_id:
           type: string
           nullable: true
@@ -269,7 +437,10 @@ components:
           maximum: 1
         saved_via:
           type: string
-          enum: [manual, share_extension, rss]
+          enum: [manual, share_extension, authorized_web, rss]
+        import_status:
+          type: string
+          enum: [queued, processing, ready, fallback, failed]
         saved_at:
           type: string
           format: date-time
@@ -278,11 +449,14 @@ components:
 
     ArticleSummary:
       type: object
-      required: [id, canonical_url, source_domain, title, detected_language, extraction_status, content_version]
+      required: [id, source_type, canonical_url, source_domain, title, detected_language, access_state, content_version]
       properties:
         id:
           type: string
           format: uuid
+        source_type:
+          type: string
+          enum: [web, x_post, x_article, wechat, youtube, podcast]
         canonical_url:
           type: string
           format: uri
@@ -300,11 +474,16 @@ components:
           nullable: true
         detected_language:
           type: string
-        extraction_status:
+        access_state:
           type: string
-          enum: [pending, ready, fallback_web, failed]
+          enum: [public_full, authorized_full, paywall_preview, partial_extraction, fetch_failed, unsupported_format]
         fallback_reason:
           type: string
+          nullable: true
+        word_count:
+          type: integer
+        duration_seconds:
+          type: integer
           nullable: true
         content_version:
           type: integer
@@ -327,6 +506,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ContentBlock'
+        transcript:
+          $ref: '#/components/schemas/TranscriptPayload'
+          nullable: true
 
     ContentBlock:
       type: object
@@ -340,7 +522,7 @@ components:
           minimum: 0
         block_type:
           type: string
-          enum: [heading, paragraph, blockquote, list_item, code, image, divider]
+          enum: [heading, paragraph, blockquote, list_item, code, table, formula, image, divider]
         level:
           type: integer
           nullable: true
@@ -349,6 +531,43 @@ components:
         media_ref:
           type: string
           nullable: true
+
+    TranscriptPayload:
+      type: object
+      required: [audio_language, transcript_language, source_kind, is_translated_track, segments]
+      properties:
+        audio_language:
+          type: string
+        transcript_language:
+          type: string
+        source_kind:
+          type: string
+          enum: [manual_caption, auto_caption, rss_transcript, authorized_provider, stt]
+        is_translated_track:
+          type: boolean
+        segments:
+          type: array
+          items:
+            $ref: '#/components/schemas/TranscriptSegment'
+
+    TranscriptSegment:
+      type: object
+      required: [locator_id, start_ms, end_ms, text]
+      properties:
+        locator_id:
+          type: string
+          pattern: '^trn_v1_[0-9]{4}_[a-f0-9]{8}$'
+        start_ms:
+          type: integer
+          minimum: 0
+        end_ms:
+          type: integer
+          minimum: 0
+        speaker:
+          type: string
+          nullable: true
+        text:
+          type: string
 
     FeedSubscription:
       type: object

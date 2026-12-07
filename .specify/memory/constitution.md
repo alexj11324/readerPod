@@ -1,63 +1,98 @@
+<!--
+Sync Impact Report (temporary review note; remove before committing if desired):
+- Version change: 1.0.0 -> 1.1.0 (MINOR: materially expanded principles & governance from GitHub Issue #1 updates through 2026-12-07)
+- Modified principles:
+  - I. Matter-First Product Positioning & Native Apple Experience (added 2026-12-07 Discover Section-based Editorial Layout decision, strict 4-tab IA, SwiftUI-first APIs, and reading typography/font-bundling rules)
+  - III. Stable Content Locator & Cross-Language Integrity (added unified Article Document + Transcript model, Transcript-First/STT-Fallback rule, and no-rewrite punctuation fidelity)
+  - IV. Privacy, Copyright & Tenant Isolation (added Share Extension cross-app boundary, Apple News+ non-equivalence, SSRF/malicious URL guards, and StoreKit 2 no-data-loss rule)
+  - V. Offline Resilience, Accessibility, Cost Discipline & Honest Metrics (added Parsing Quality Governance: HTTP 200 != completeness, fixed-version fixtures, real-source regression gate before provider/model updates)
+  - VI. Decided Technical Baseline vs. Unverified Candidates (added EOL Atlas Device Sync ban, Cloudflare Containers on-demand/sleep & no-always-on-bot rules, Django Admin-first ops, and updated unverified candidates: Firecrawl/Alexandria, Exa/Parallel, Google Chirp 3, CF Whisper Large V3 Turbo, Read Frog, candidate fonts)
+- Added sections:
+  - Multi-Source Content Import & Transcript-First Pipeline (under Architecture & Governance Constraints)
+  - Phased Delivery Sequence (under Development Workflow & Quality Gates)
+- Removed sections: None
+- Follow-up TODOs: None (all placeholders resolved; align specs/ROADMAP.md and AGENTS.md in follow-up PR if needed)
+-->
+
 # ReaderPod Constitution
 
 ## Core Principles
 
-### I. Matter-First Product Positioning & Native Apple Experience
+### I. Matter-First Product Positioning, Discover IA & Native Apple Experience
 ReaderPod MUST be designed and built as a Matter-first global content discovery, cross-language reading, and AI audio reading product — NOT an EPUB-first e-book manager.
 - **Core Differentiator**: Matter-style content discovery and aggregation + Original / Full Translation / Paragraph-by-Paragraph Bilingual reading + Original & Translated AI TTS + AI Co-Reader.
 - **Language Architecture**: English -> Simplified Chinese (`en` -> `zh-Hans`) is the primary launch language pair, but all schemas, prompts, locators, and APIs MUST be language-agnostic and MUST NOT hardcode Chinese-only assumptions.
-- **EPUB Scope**: EPUB and advanced e-book features (pagination, CFI, page-curl) are P1 supplementary capabilities and MUST NOT block or distort the article-first P0 MVP.
-- **Native Apple Craft**: Reference Apple Books, Apple Music, and App Store for native ergonomics alongside Matter's Discover, Inbox, Queue, Search, Reader, and Player surfaces. SwiftUI is the default UI framework, using UIKit, WebKit, or TextKit selectively where native fidelity requires it, with restrained Liquid Glass adoption. Full-app WebView shells and hand-drawn fake system controls are prohibited.
+- **EPUB Scope**: EPUB and advanced e-book features (pagination, CFI, page-curl) are P1 supplementary capabilities and MUST NOT block or distort the article-first P0 MVP. Articles MUST default to continuous vertical scrolling; future macOS MUST NOT implement skeuomorphic page-curl.
+- **Discover Layout Baseline (2026-12-07 Decision)**: Discover MUST adopt the **Section-based Editorial Layout** (referencing Matter App Store promotional screenshots alongside Apple Books, Apple Music, and App Store) rather than a pure vertical Mixed Editorial Feed. Competitive research MUST distinguish promotional imagery, observed live versions, official disclosures, and inferences.
+- **Discover Sections & Visual Restraint**: Discover MUST use outer vertical scrolling with per-section horizontal carousels (`Top Picks`, `For You`, `Because You Read`, `Trending`, `Favorite Authors`, `Timeless Classics`) backed by real recommendation reasons, natural snapping, and partial next-item peek. Cards MUST use real artwork, source/author, title, summary, and minimal legibility scrims — decorative gradients, heavy shadows, meaningless badges, fabricated popularity, and fake AI scores are prohibited.
+- **Strict 4-Entrypoint Primary Navigation**: Primary navigation MUST remain `Discover`, `Inbox`, `Queue`, and `Search` (with Search preferring the native standalone search role). `Inbox` and `Queue` MUST remain clean vertical article lists and MUST NOT duplicate Discover's horizontal carousel architecture. Notebook, subscriptions, stats, and settings live in secondary entrypoints; translation, audio, AI Co-Reader, and annotations live inside content detail — adding extra primary tabs is prohibited.
+- **Native Apple Craft (SwiftUI-First)**: SwiftUI is the default UI framework (`NavigationStack`, `ScrollView`, `LazyVStack`, `LazyHStack`, `scrollTargetBehavior`, `containerRelativeFrame`, native `TabView`, restrained iOS 26+ Liquid Glass). Use UIKit (`UICollectionViewCompositionalLayout`), WebKit, or TextKit selectively only where native fidelity requires it. Full-app WebView shells and hand-drawn fake system controls are prohibited. System fonts (`SF Pro`, `PingFang`, `New York`) MUST use system APIs; large optional reading fonts MUST be downloaded on demand rather than bundled wholesale.
 
 ### II. Focused Platform Scope & Consistent Business Semantics
 Launch scope is strictly native **iOS and iPadOS** delivered from a single shared Swift project.
-- **iPhone & iPad Fidelity**: Both platforms MUST share canonical domain models, locator semantics, library state transitions, and sync logic while providing dedicated iPhone (native navigation, tabs, Share Extension, Spotlight/system search) and iPad (responsive split/multi-column layout, sidebar, Split View, keyboard shortcuts) experiences rather than stretched phone layouts.
+- **iPhone & iPad Fidelity**: Both platforms MUST share canonical domain models, locator semantics, library state transitions, and sync logic while providing dedicated iPhone (native navigation, tabs, Share Extension, Spotlight/system search) and iPad (responsive split/multi-column layout, sidebar, AI side panel, Split View, keyboard shortcuts) experiences rather than stretched phone layouts.
 - **Explicit Non-Goals**: macOS is deferred to a post-MVP native spec and MUST NOT block P0 acceptance. Android, Windows, Linux, and standalone Web reader clients are out of scope. Future browser extensions exist solely as content import entrypoints.
 - **No Cross-Platform Frameworks**: Introducing Flutter, React Native, or Kotlin Multiplatform, or building speculative abstraction layers for unplanned platforms, is prohibited.
 
-### III. Stable Content Locator & Cross-Language Integrity
-Every parsed article MUST be normalized into a canonical block/paragraph structure with deterministic, versioned `locator_id` identifiers.
-- **Unified Locator Protocol**: Original text, full translations, paragraph-by-paragraph bilingual view, highlights, notes, bookmarks, AI Co-Reader citations, and audio timestamps MUST share the same locator protocol so switching language, typography, or layout restores the exact reading position.
-- **Faithful Full Translation**: Translations MUST preserve headings, paragraphs, links, quotes, images, and terminology; summaries MUST NEVER replace full-text translation.
-- **Transparent Provenance**: Machine-translated titles, descriptions, and bodies MUST disclose source language and translation status and provide one-tap access to the original text.
+### III. Stable Content Locator, Cross-Language & Transcript Integrity
+Every parsed article and audio/video transcript MUST be normalized into a canonical, versioned structure with deterministic `locator_id` identifiers.
+- **Unified Document & Transcript Models**: Maintain a unified Article Document model (Clean HTML + JSON metadata + stable paragraph IDs, verified via ADR) and a unified Transcript model (language, track source, timestamps, speaker labels, and content/audio version).
+- **Unified Locator Protocol**: Original text, full translations, paragraph-by-paragraph bilingual view, highlights, notes, bookmarks, AI Co-Reader citations, and audio/podcast timestamps MUST share the same locator protocol so switching language, typography, or layout restores the exact reading position.
+- **Faithful Full Translation**: Translations MUST preserve headings, paragraphs, links, quotes, code blocks, tables, formulas, images, captions, and terminology; summaries MUST NEVER replace full-text translation.
+- **Transparent Provenance**: Machine-translated titles, descriptions, and bodies MUST disclose source language and translation status and provide one-tap access to the original text. AI Co-Reader MUST distinguish in-article evidence from external retrieval and MUST NEVER fabricate citations.
+- **Transcript First, STT Fallback**: For video/podcast sources, the pipeline MUST check authorized cache first, then lawful existing subtitles, creator RSS transcripts, or authorized transcript providers before invoking STT on lawfully accessible audio. Original audio language, transcript language, and target language MUST be tracked separately; translated captions MUST NEVER be treated as original-language transcripts, and LLM punctuation/paragraph formatting MUST NOT rewrite source meaning.
 
-### IV. Privacy, Copyright & Tenant Isolation (NON-NEGOTIABLE)
-ReaderPod MUST respect publisher rights, paywalls, and strict user data isolation.
-- **Authorized Access Only**: Paywalled content MAY ONLY be processed when the user has lawful access. Bypassing paywalls, sharing user credentials, or exposing private/paywalled full text to other users is strictly prohibited.
-- **Three-Zone Data Separation**: Public discovery catalog metadata, user private library records, and authorized full-text/translation/audio artifacts MUST be strictly separated in storage, caching, and API authorization.
+### IV. Privacy, Copyright, Security & Tenant Isolation (NON-NEGOTIABLE)
+ReaderPod MUST respect publisher rights, paywalls, platform security boundaries, and strict user data isolation.
+- **Authorized Access Only**: Paywalled content MAY ONLY be processed when the user has lawful access. Bypassing paywalls, sharing user credentials, relying on unauthorized private APIs, or exposing private/paywalled full text to other users is strictly prohibited. Apple News+ entitlements MUST NOT be conflated with publisher website subscriptions.
+- **Cross-App Share Boundaries**: Share Extension inputs from native apps (e.g., X, Apple News) may supply only a URL; the client MUST NOT assume access to another app's body content or cookies.
+- **Three-Zone Data Separation**: Public discovery catalog metadata (Zone A), user private library records (Zone B), and authorized full-text/translation/audio artifacts (Zone C) MUST be strictly separated in storage, caching, and API authorization.
 - **No Unbounded Pre-Translation**: The system MUST NOT pre-translate the entire web by default. Public display of full translations or generated audio requires appropriate authorization.
-- **Data Portability & Erasure**: Users MUST be able to export and permanently delete their personal data (library items, highlights, notes, history, and private artifacts).
+- **Ingestion Security**: All URL ingestion paths MUST enforce SSRF protection, malicious URL filtering, request deduplication, secret isolation, and cross-tenant access guards.
+- **Data Portability, Erasure & Entitlement Safety**: Users MUST be able to export and permanently delete their personal data (library items, highlights, notes, history, and private artifacts). StoreKit 2 entitlements MUST be verified server-side, and offline states or subscription changes MUST NEVER cause loss of user-owned content.
 
-### V. Offline Resilience, Accessibility, Cost Discipline & Honest Metrics
-- **Offline First for Saved Content**: Network outages, backend errors, or AI provider failures MUST NOT block reading of lawfully saved local articles.
-- **Accessibility by Default**: Minimalist typography, Dynamic Type, VoiceOver, Dark Mode, and Reduce Motion MUST be supported across all P0 reading and navigation surfaces.
-- **Honest Metrics & Baselines**: Never fabricate platform trending rankings or popularity scores; when internal user signals are insufficient, explicitly label external hotlists or editorial picks. Establish reproducible real baselines (freshness, translation/TTS first-segment latency, per-article cost, memory, scroll smoothness) before locking hard thresholds.
-- **Reuse & Simplicity**: Prefer mature, maintained libraries and platform primitives over custom re-implementations. Avoid speculative engineering, unnecessary compatibility layers, and always-on polling daemons.
+### V. Offline Resilience, Parsing Quality, Accessibility & Honest Metrics
+- **Offline First for Saved Content**: Network outages, backend errors, or AI provider failures MUST NOT block reading of lawfully saved local articles or offline annotation/sync queueing.
+- **Accessibility by Default**: Minimalist typography, Dynamic Type, VoiceOver, Dark/Light/Sepia/Pure-Black themes, and Reduce Motion MUST be supported across all P0 reading and navigation surfaces.
+- **Parsing Quality Governance**: `HTTP 200` MUST NOT be treated as proof of complete extraction. Maintain fixed-version, human-annotated public/owned fixtures and periodic real-source regression suites tracking missing body text, boilerplate leakage, image loss/extras, typography, and transcript/timestamp completeness. Parser, vendor, or model updates MUST NOT ship without passing regression evaluation.
+- **Honest Metrics & Baselines**: Never fabricate platform trending rankings, recommendation reasons, or popularity scores; when internal user signals are insufficient, explicitly label external hotlists or editorial picks and render only real available candidates. Establish reproducible real baselines (freshness, relevance/diversity, translation/TTS first-segment latency, per-article cost, locator accuracy, memory, scroll smoothness) before locking hard thresholds.
+- **Reuse & Simplicity**: Prefer mature, maintained libraries and platform primitives over custom re-implementations or fleets of brittle per-site scrapers. Avoid speculative engineering, unnecessary compatibility layers, and always-on polling daemons.
 
 ### VI. Decided Technical Baseline vs. Unverified Candidates (Cloudflare-First, Zero AWS)
 Already-decided architectural directions MUST be respected across all specs and plans, while unverified candidates MUST NOT be treated as final selections until proven via ADR and spike evidence.
 - **Decided Baseline**:
   - Apple client: Native Swift + SwiftUI (selective UIKit / WebKit / TextKit), Xcode / Swift Package Manager.
-  - Backend: Python + Django (REST API; Django REST Framework where appropriate).
+  - Backend: Python + Django (REST API; Django REST Framework where appropriate); Django Admin first for internal operations (no user-facing Web client).
   - Primary Database: PostgreSQL (with `pgvector` evaluated as needed).
-  - Cloud Infrastructure: **Cloudflare-first** (Cloudflare Containers + Workers entrypoint for Django/PostgreSQL, Cloudflare R2 for content/audio object storage, Cloudflare Queues, Workflows, and Cron Triggers for async/scheduled work, Cloudflare Cache/KV where consistency permits).
+  - Cloud Infrastructure: **Cloudflare-first** (Cloudflare Containers + Workers entrypoint for Django/PostgreSQL with on-demand startup and idle sleep, Cloudflare R2 for content/audio object storage, Cloudflare Queues, Workflows, and Cron Triggers for async/scheduled work, Cloudflare Cache/KV where consistency permits).
   - **Zero AWS Policy**: ReaderPod MUST NOT procure or deploy AWS services (EC2, ECS, Lambda, S3, RDS, ElastiCache, etc.) or maintain a second parallel cloud runtime just to mirror Matter's historical stack.
-- **Cloudflare + Django Integrity**: Do NOT disable Django async safety checks, forfeit required database transactions, or warp relational schemas to force Django ORM onto SQLite/D1-backed Durable Objects (`django-cf`). Use standard Python runtime (Cloudflare Containers) for Django ORM + PostgreSQL. Treat Hyperdrive strictly as a PostgreSQL connection proxy for applicable Workers paths, NOT as a managed PostgreSQL database.
-- **Unverified Candidates (Require ADR + Verification)**: Local-only Realm Swift vs. SwiftData/SQLite, non-AWS managed PostgreSQL vendor, Mozilla Readability vs. Defuddle, Google Agent Search / Ranking API / Media Recommendations, and STT/TTS/translation/LLM providers. Never assume Cloudflare credits or Google GenAI App Builder credits are permanent or cover all services.
+- **Cloudflare + Django Integrity**: Do NOT disable Django async safety checks, forfeit required database transactions, or warp relational schemas to force Django ORM onto SQLite/D1-backed Durable Objects (`django-cf`). Use standard Python runtime (Cloudflare Containers) for Django ORM + PostgreSQL. Treat Hyperdrive strictly as a PostgreSQL connection proxy for applicable Workers paths, NOT as a managed PostgreSQL database. Avoid always-on bots/polling processes; only introduce Redis/Celery if CF native Queues/Workflows are proven insufficient via ADR evidence.
+- **Unverified Candidates (Require ADR + Real Verification)**:
+  - Local persistence: Local-only Realm Swift vs. SwiftData / Core Data / SQLite (EOL Atlas Device Sync is strictly prohibited).
+  - Database hosting: Non-AWS managed PostgreSQL vendor.
+  - Content fetching & parsing: Firecrawl Scrape + Alexandria, Mozilla Readability, Defuddle, Exa, Parallel, Apify / official platform APIs.
+  - Discovery & ranking: PostgreSQL + `pgvector`, rule-based ranking, Google Agent Search / Ranking API / Media Recommendations.
+  - Audio & translation/AI: Google Chirp 3, Cloudflare Whisper Large V3 Turbo, Groq, TTS/translation/LLM providers, and Read Frog (license review mandatory).
+  - Optional reading fonts: Literata, Geist, Inter, Source Han Serif/Sans, LXGW WenKai (license, glyph coverage, and on-demand delivery verified per font).
+  - **Credit & Cost Discipline**: Never assume Cloudflare credits or Google GenAI App Builder credits are permanent or cover all services; never enable paid external services without explicit cost/SKU verification and ADR sign-off.
 
 ## Architecture & Governance Constraints
 
 ### Module Ownership & Boundaries
 - **Apple Client (`ios/`)**: Single shared Swift project split into shared domain/data/sync/locator packages (`ReaderPodCore`) and platform-adaptive presentation layers (`iPhone` and `iPad` scenes/navigation/shortcuts). Platform-specific UI code MUST NOT leak into domain or sync logic.
-- **Backend (`backend/`)**: Domain-oriented Django apps with explicit ownership: `ingestion` (feeds/sources/crawling), `extraction` (article parsing/normalization), `library` (Inbox/Queue/Archive/tags/search), `discovery` (catalog/trending/ranking), `translation` (segmented translation/cache/versioning), `audio` (TTS/timestamps/quotas), `ai_companion` (Co-Reader/citations), and `sync` (delta sync/export/erasure).
+- **Backend (`backend/`)**: Domain-oriented Django apps with explicit ownership: `ingestion` (feeds/sources/crawling/routing), `extraction` (article parsing/normalization/transcripts), `library` (Inbox/Queue/Archive/tags/search/notebook), `discovery` (catalog/trending/ranking), `translation` (segmented translation/cache/versioning), `audio` (TTS/STT/timestamps/quotas), `ai_companion` (Co-Reader/citations), and `sync` (delta sync/entitlements/export/erasure).
 - **Infrastructure (`infra/`)**: Cloudflare Workers/Containers/Queues/Workflows/R2/Cron configuration and IaC definitions.
+
+### Multi-Source Content Import & Transcript-First Pipeline
+- **P0 Source Coverage**: P0 import acceptance MUST cover web articles, X (Articles, Posts, Long Posts, Threads — with user choice to save post or linked article), WeChat Official Accounts, YouTube, Apple Podcasts, and Spotify Podcast, alongside real-site verification on Medium, Substack, NYT, WSJ, and The Atlantic (both public and paywalled paths).
+- **Pipeline Separation**: Strictly separate **Fetcher** (content acquisition), **Parser** (cleaning & canonical normalization), and **Renderer** (native display). All entrypoints (Share Extension, URL paste, authorized Safari import) MUST converge on one unified Content Import Engine with offline staging, idempotency, async status tracking, dead-letter handling, and non-blocking UX.
 
 ### Contracts, Migrations, Dependencies & Providers
 - **Interface Contracts**: Every feature modifying client-server or cross-module boundaries MUST define versioned contracts (`specs/<feature>/contracts/`) including idempotency keys, error envelopes, and stable `locator_id` references before implementation.
 - **Database Migrations**: All relational schema changes MUST go through reviewed Django migrations using backward-compatible expand-contract steps for live tables.
-- **Dependency & License Review**: Every third-party dependency or reference implementation MUST be reviewed for license compatibility (no incompatible copyleft copying from reference readers), active maintenance, Apple/Cloudflare compatibility, vendor lock-in, and ongoing cost.
-- **AI & Search Provider Abstraction**: Translation, TTS, LLM/Co-Reader, and Search/Ranking integrations MUST sit behind narrow provider interfaces with explicit timeout, retry, cancellation, fallback, cost-logging, and per-user quota controls.
-- **Architecture Decision Records (ADRs)**: Any decision involving cloud topology, storage engine, parser, AI/search vendor, authentication/isolation boundary, or breaking contract change MUST be recorded in `docs/adr/` before implementation.
+- **Dependency & License Review**: Every third-party dependency or reference implementation MUST be reviewed for license compatibility (no incompatible copyleft copying from reference readers or translation tools), active maintenance, Apple/Cloudflare compatibility, vendor lock-in, and ongoing cost.
+- **AI & Search Provider Abstraction**: Content fetching, translation, STT/TTS, LLM/Co-Reader, and Search/Ranking integrations MUST sit behind narrow provider interfaces with explicit timeout, rate-limit, retry, cancellation, fallback, cost-logging, observability, and per-user quota controls.
+- **Architecture Decision Records (ADRs)**: Any decision involving cloud topology, storage engine, parser/fetcher, AI/search vendor, authentication/isolation boundary, or breaking contract change MUST be recorded in `docs/adr/` before implementation.
 
 ## Development Workflow & Quality Gates
 
@@ -73,15 +108,23 @@ All formal features MUST follow the GitHub Spec Kit (`v1.4.8`) SDD lifecycle usi
 8. `implement` (code + tests aligned with tasks and contracts)
 9. `converge` (re-verify implementation against spec and close gaps)
 
+### Phased Delivery Sequence
+Features MUST be delivered in independently verifiable specs following this sequence:
+1. Spec Kit governance & Matter competitive research
+2. Multi-source content import (articles, X, WeChat, YouTube, Podcasts), Discover (Section-based Editorial Layout), and native Reader
+3. Cross-language reading (`en` -> `zh-Hans`, language-agnostic) and original/translated TTS
+4. AI Co-Reader (verifiable citations) and iPhone/iPad sync
+5. P1 Matter extensions (Newsletter/Gmail, browser extensions, PDF, exports) and EPUB; macOS in a separate post-MVP spec
+
 ### Traceability & Change Discipline
 - **Spec-First Changes**: When requirements change, update `spec.md` and acceptance criteria FIRST, then `plan.md`, `contracts/`, `tasks.md`, and code.
 - **Lightweight Track**: Pure documentation edits, typo fixes, or isolated single-module bug fixes that do not alter contracts, schemas, or user-facing workflows MAY use the lightweight track defined in `AGENTS.md`, while still requiring real verification evidence.
-- **Local Acceptance Before CI**: Feature PRs MUST pass local real-environment verification (including real iOS and iPadOS simulator/device runs, screenshots/recordings, real English long-form article E2E flows, and failure-path checks where applicable) BEFORE relying on CI. Build-green status or mocked screenshots MUST NOT substitute for real acceptance.
+- **Local Acceptance Before CI**: Feature PRs MUST pass local real-environment verification (including real iOS and iPadOS simulator/device runs, screenshots/recordings, real English long-form article E2E flows, cold-start/paywall/offline/failure-path checks) BEFORE relying on CI. Build-green status or mocked screenshots MUST NOT substitute for real acceptance.
 - **Repository Hygiene**: Never commit secrets, credentials, local caches, or hardcoded machine paths (such as `/Users/...`).
 
 ## Governance
 
-- **Supremacy**: This Constitution supersedes ad-hoc practices, informal chat decisions, and superseded historical product docs (including any prior EPUB-first, 4-platform, or AWS assumptions).
+- **Supremacy**: This Constitution supersedes ad-hoc practices, informal chat decisions, and superseded historical product docs (including any prior EPUB-first, 4-platform, pure-vertical-Discover, or AWS assumptions).
 - **Versioning Policy**: Semantic versioning (`MAJOR.MINOR.PATCH`):
   - `MAJOR`: Backward-incompatible principle removals or redefinitions.
   - `MINOR`: New principles, sections, or materially expanded governance rules.
@@ -89,4 +132,4 @@ All formal features MUST follow the GitHub Spec Kit (`v1.4.8`) SDD lifecycle usi
 - **Amendment Procedure**: Propose changes via PR updating `.specify/memory/constitution.md`, bump the version and `Last Amended` date, verify alignment with `AGENTS.md`, `docs/architecture/governance.md`, and active specs/ADRs, and obtain review approval before merge.
 - **Compliance Review**: Every feature PR MUST verify compliance against this Constitution via the PR template and `/speckit-analyze` gate. Runtime agent execution guidance is maintained in `AGENTS.md`.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-06 | **Last Amended**: 2026-12-06
+**Version**: 1.1.0 | **Ratified**: 2026-12-06 | **Last Amended**: 2026-12-07
