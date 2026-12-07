@@ -816,8 +816,8 @@ struct OnboardingPostCarouselFlow: View {
 
     private var proTopGlow: some View {
         PaperDitheringView(
-            colorBack: Color(red: 0.04, green: 0.03, blue: 0.06),
-            colorFront: Color(red: 0.62, green: 0.22, blue: 0.78),
+            colorBack: .black,
+            colorFront: Color(red: 0.68, green: 0.24, blue: 0.84),
             shape: .warp,
             type: .bayer4x4,
             pixelSize: 3.0,

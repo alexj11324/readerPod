@@ -115,10 +115,10 @@ public struct ProPaywallView: View {
 
     public var body: some View {
         ZStack {
-            // Full-screen native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer)
+            // Full-screen native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer) on pure OLED black
             PaperDitheringView(
-                colorBack: Color(red: 0.04, green: 0.03, blue: 0.06),
-                colorFront: Color(red: 0.64, green: 0.22, blue: 0.78),
+                colorBack: .black,
+                colorFront: Color(red: 0.68, green: 0.24, blue: 0.84),
                 shape: .warp,
                 type: .bayer4x4,
                 pixelSize: 3.0,
