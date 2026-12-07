@@ -10,7 +10,7 @@ import UIKit
 
 struct OnboardingPostCarouselFlow: View {
     let mode: OnboardingAuthMode
-    @Binding var step: OnboardingFlowStep
+    @State private var step: OnboardingFlowStep
     let onDismissToCarousel: () -> Void
     let onComplete: () -> Void
     let onExplorePro: () -> Void
@@ -19,7 +19,9 @@ struct OnboardingPostCarouselFlow: View {
     @State private var email: String = ""
     @State private var otpCode: String = ""
     @State private var isLoading: Bool = false
-    @State private var errorMessage: String? = nil
+    @State private var alertTitle: String = ""
+    @State private var alertMessage: String = ""
+    @State private var isShowingAlert: Bool = false
     @State private var emailFlow: ClerkEmailFlow? = nil
     @State private var resendSeconds: Int = 60
     @State private var resendTrigger: Int = 0
@@ -27,6 +29,20 @@ struct OnboardingPostCarouselFlow: View {
     @State private var hasSentImportInstructions: Bool = false
     @FocusState private var isEmailFocused: Bool
     @FocusState private var isOTPFocused: Bool
+
+    init(
+        mode: OnboardingAuthMode,
+        initialStep: OnboardingFlowStep,
+        onDismissToCarousel: @escaping () -> Void,
+        onComplete: @escaping () -> Void,
+        onExplorePro: @escaping () -> Void
+    ) {
+        self.mode = mode
+        _step = State(initialValue: initialStep)
+        self.onDismissToCarousel = onDismissToCarousel
+        self.onComplete = onComplete
+        self.onExplorePro = onExplorePro
+    }
 
     private let useCaseOptions: [(id: String, title: String, subtitle: String)] = [
         ("read_later", "Read later", "Save articles from the web"),
@@ -51,7 +67,7 @@ struct OnboardingPostCarouselFlow: View {
 
     var body: some View {
         ZStack {
-            Color(red: 0.08, green: 0.08, blue: 0.085)
+            Color.black
                 .ignoresSafeArea()
 
             switch step {
@@ -87,6 +103,11 @@ struct OnboardingPostCarouselFlow: View {
                 }
             }
         }
+        .alert(alertTitle, isPresented: $isShowingAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage)
+        }
     }
 
     // MARK: 05/06 · Email Entry (Figma 29:611 & 29:634)
@@ -102,20 +123,25 @@ struct OnboardingPostCarouselFlow: View {
                 .foregroundStyle(.white)
                 .padding(.top, 24)
 
-            TextField("Your email", text: $email)
+            TextField(
+                "",
+                text: $email,
+                prompt: Text("Your email").foregroundStyle(Color.white.opacity(0.55))
+            )
                 .textContentType(.emailAddress)
                 .keyboardType(.emailAddress)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($isEmailFocused)
                 .foregroundStyle(.white)
+                .tint(.white)
                 .padding(.horizontal, 16)
                 .frame(height: 52)
-                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(
-                            isEmailFocused || !email.isEmpty ? Color.white.opacity(0.85) : Color.white.opacity(0.14),
+                            isEmailFocused || !email.isEmpty ? Color.white.opacity(0.90) : Color.white.opacity(0.22),
                             lineWidth: isEmailFocused || !email.isEmpty ? 1.5 : 1
                         )
                 )
@@ -123,15 +149,8 @@ struct OnboardingPostCarouselFlow: View {
 
             Text("We'll send you a confirmation email.")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.white.opacity(0.45))
+                .foregroundStyle(Color.white.opacity(0.58))
                 .padding(.top, 12)
-
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.top, 10)
-            }
 
             Spacer()
 
@@ -141,26 +160,25 @@ struct OnboardingPostCarouselFlow: View {
                 Group {
                     if isLoading {
                         ProgressView()
-                            .tint(.black)
+                            .tint(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : .white)
                     } else {
                         Text("Continue")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.white.opacity(0.35))
+                            .foregroundStyle(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.white.opacity(0.65))
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(
-                    isEmailValid ? Color(red: 0.95, green: 0.95, blue: 0.96) : Color.white.opacity(0.12),
-                    in: Capsule()
-                )
+                .readerPodGlassCapsule(prominent: isEmailValid)
             }
             .buttonStyle(.plain)
             .disabled(isLoading || !isEmailValid)
             .padding(.bottom, 16)
         }
         .padding(.horizontal, 20)
-        .onAppear {
+        .task {
+            // Let NavigationStack push finish smoothly before raising keyboard (Emil motion discipline)
+            try? await Task.sleep(for: .milliseconds(350))
             isEmailFocused = true
         }
     }
@@ -252,13 +270,6 @@ struct OnboardingPostCarouselFlow: View {
             }
             .padding(.top, 24)
 
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.top, 10)
-            }
-
             VStack(spacing: 12) {
                 Button {
                     if sanitizedOTP.count == 6 {
@@ -272,7 +283,7 @@ struct OnboardingPostCarouselFlow: View {
                         .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .background(Color(red: 0.95, green: 0.95, blue: 0.96), in: Capsule())
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
 
@@ -282,10 +293,10 @@ struct OnboardingPostCarouselFlow: View {
                 } label: {
                     Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.38) : .white)
+                        .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.55) : .white)
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
-                        .background(Color.white.opacity(0.09), in: Capsule())
+                        .readerPodGlassCapsule()
                 }
                 .buttonStyle(.plain)
                 .disabled(resendSeconds > 0)
@@ -818,7 +829,7 @@ struct OnboardingPostCarouselFlow: View {
         PaperDitheringView(
             colorBack: .black,
             colorFront: Color(red: 0.0, green: 0.698, blue: 1.0),
-            shape: .sphere,
+            shape: .simplex,
             type: .bayer4x4,
             pixelSize: 2.0,
             scale: 0.60,
@@ -831,10 +842,10 @@ struct OnboardingPostCarouselFlow: View {
     private func circularBackButton(action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "chevron.left")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
-                .background(Color.white.opacity(0.10), in: Circle())
+                .frame(width: 44, height: 44)
+                .readerPodGlassCircle()
         }
         .buttonStyle(.plain)
         .padding(.top, 12)
@@ -869,14 +880,15 @@ struct OnboardingPostCarouselFlow: View {
         let targetEmail = cleanEmail
         Task {
             isLoading = true
-            errorMessage = nil
             do {
                 emailFlow = try await LiveServicesManager.sendEmailCode(to: targetEmail)
                 otpCode = ""
                 resendTrigger += 1
                 step = .otp
             } catch {
-                errorMessage = error.localizedDescription
+                alertTitle = "Unable to Send Code"
+                alertMessage = error.localizedDescription
+                isShowingAlert = true
             }
             isLoading = false
         }
@@ -884,12 +896,13 @@ struct OnboardingPostCarouselFlow: View {
 
     private func verifyOTP(code: String) {
         guard let flow = emailFlow else {
-            errorMessage = "Verification session expired. Please request a new code."
+            alertTitle = "Session Expired"
+            alertMessage = "Verification session expired. Please request a new code."
+            isShowingAlert = true
             return
         }
         Task {
             isLoading = true
-            errorMessage = nil
             step = .verifying
             do {
                 try await LiveServicesManager.verifyEmailCode(code, flow: flow)
@@ -899,7 +912,9 @@ struct OnboardingPostCarouselFlow: View {
                     step = .survey
                 }
             } catch {
-                errorMessage = error.localizedDescription
+                alertTitle = "Verification Failed"
+                alertMessage = error.localizedDescription
+                isShowingAlert = true
                 step = .otp
             }
             isLoading = false

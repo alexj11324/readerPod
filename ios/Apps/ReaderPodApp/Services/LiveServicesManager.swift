@@ -1,3 +1,4 @@
+import AuthenticationServices
 import ClerkKit
 import Foundation
 import PostHog
@@ -114,14 +115,52 @@ public enum LiveServicesManager {
         syncAuthenticatedIdentity()
     }
 
-    public static func signInWithGoogle() async throws {
-        _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-        syncAuthenticatedIdentity()
+    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
+    public static func signInWithGoogle() async throws -> Bool {
+        configureIfNeeded()
+        do {
+            _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+            syncAuthenticatedIdentity()
+            return true
+        } catch {
+            if isUserCancelledAuthError(error) {
+                return false
+            }
+            throw error
+        }
     }
 
-    public static func signInWithApple() async throws {
-        _ = try await Clerk.shared.auth.signInWithApple()
-        syncAuthenticatedIdentity()
+    /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
+    public static func signInWithApple() async throws -> Bool {
+        configureIfNeeded()
+        do {
+            _ = try await Clerk.shared.auth.signInWithApple()
+            syncAuthenticatedIdentity()
+            return true
+        } catch {
+            if isUserCancelledAuthError(error) {
+                return false
+            }
+            throw error
+        }
+    }
+
+    public static func isUserCancelledAuthError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == ASAuthorizationError.errorDomain,
+           nsError.code == ASAuthorizationError.canceled.rawValue
+        {
+            return true
+        }
+        if nsError.domain == ASWebAuthenticationSessionError.errorDomain,
+           nsError.code == ASWebAuthenticationSessionError.canceledLogin.rawValue
+        {
+            return true
+        }
+        return false
     }
 
     public static func signOut() async {

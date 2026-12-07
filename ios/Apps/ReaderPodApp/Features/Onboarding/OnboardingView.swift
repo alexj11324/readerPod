@@ -1,10 +1,10 @@
 import ReaderPodShaders
 import SwiftUI
 
-/// Single-screen dark charcoal editorial onboarding:
-/// - "Queue any format" hero with a circular ring of 8 real brand app icons
-/// - Headline & subtitle
-/// - Direct 3 sign-in options below: Apple, Google (official 4-color G icon), and Email (envelope icon)
+/// Single-screen dark editorial onboarding with native `NavigationStack` transitions:
+/// - Full-screen native Metal Paper Shaders Dithering (`simplex`, exact Default `#000000` + `#00b2ff`, 4x4 Bayer)
+/// - Enrichment Orbit hero (circular ReaderPod App Icon + 8 upright orbiting real brand icons)
+/// - Direct 3 iOS 26+ Liquid Glass sign-in buttons (Apple, Google, Email) with native HIG `.alert` error handling
 public struct OnboardingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -13,7 +13,7 @@ public struct OnboardingView: View {
     public let onDismiss: (() -> Void)?
 
     @State private var authMode: OnboardingAuthMode = .getStarted
-    @State private var activeFlowStep: OnboardingFlowStep? = nil
+    @State private var navPath: [OnboardingFlowStep] = []
 
     public init(
         onContinue: @escaping () -> Void,
@@ -26,36 +26,30 @@ public struct OnboardingView: View {
     }
 
     public var body: some View {
-        ZStack {
-            if let step = activeFlowStep {
-                OnboardingPostCarouselFlow(
-                    mode: authMode,
-                    step: Binding(
-                        get: { step },
-                        set: { activeFlowStep = $0 }
-                    ),
-                    onDismissToCarousel: {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                            activeFlowStep = nil
-                        }
-                    },
-                    onComplete: onContinue,
-                    onExplorePro: onExplorePro
-                )
-                .transition(.move(edge: .trailing))
-            } else {
-                welcomeScreen
-            }
+        NavigationStack(path: $navPath) {
+            welcomeScreen
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: OnboardingFlowStep.self) { initialStep in
+                    OnboardingPostCarouselFlow(
+                        mode: authMode,
+                        initialStep: initialStep,
+                        onDismissToCarousel: {
+                            navPath.removeAll()
+                        },
+                        onComplete: onContinue,
+                        onExplorePro: onExplorePro
+                    )
+                    .toolbar(.hidden, for: .navigationBar)
+                }
         }
         .overlay(alignment: .topTrailing) {
-            if let onDismiss {
+            if let onDismiss, navPath.isEmpty {
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(Color.white.opacity(0.12), in: Circle())
-                        .contentShape(Circle())
+                        .readerPodGlassCircle()
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 12)
@@ -66,15 +60,15 @@ public struct OnboardingView: View {
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Single-Screen Welcome (Queue Any Format + Direct 3 Sign-In Buttons)
+    // MARK: - Single-Screen Welcome (Queue Any Format + Direct 3 Liquid Glass Sign-In Buttons)
 
     private var welcomeScreen: some View {
         ZStack(alignment: .bottom) {
-            // Exact Paper Shaders `Default` preset: #000000 + #00b2ff (100% opacity), sphere, 4x4, size 2.0, scale 0.60, speed 1.00
+            // Full-screen Paper Shaders Dithering (`simplex` — exact Default `#000000` + `#00b2ff`, 4x4 Bayer, full canvas)
             PaperDitheringView(
                 colorBack: .black,
                 colorFront: Color(red: 0.0, green: 0.698, blue: 1.0),
-                shape: .sphere,
+                shape: .simplex,
                 type: .bayer4x4,
                 pixelSize: 2.0,
                 scale: 0.60,
@@ -96,7 +90,7 @@ public struct OnboardingView: View {
 
                     Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
                         .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.55))
+                        .foregroundStyle(Color.white.opacity(0.75))
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
                         .padding(.top, 10)
@@ -105,13 +99,11 @@ public struct OnboardingView: View {
 
                     OnboardingDirectAuthButtons(
                         onSuccessOAuth: {
-                            activeFlowStep = .survey
+                            navPath = [.survey]
                         },
                         onSelectEmail: {
                             authMode = .getStarted
-                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                                activeFlowStep = .email
-                            }
+                            navPath = [.email]
                         }
                     )
                     .padding(.horizontal, 20)
@@ -179,16 +171,14 @@ private struct EnrichmentOrbitHeroView: View {
             let orbitPhase = (elapsed.truncatingRemainder(dividingBy: orbitPeriod) / orbitPeriod) * 2.0 * .pi
 
             ZStack {
-                // Two concentric rings
                 Circle()
-                    .stroke(Color.white.opacity(0.08), lineWidth: 1.2)
+                    .stroke(Color.white.opacity(0.14), lineWidth: 1.2)
                     .frame(width: innerRadius * 2, height: innerRadius * 2)
 
                 Circle()
-                    .stroke(Color.white.opacity(0.15), lineWidth: 1.2)
+                    .stroke(Color.white.opacity(0.22), lineWidth: 1.2)
                     .frame(width: outerRadius * 2, height: outerRadius * 2)
 
-                // Outer ring comet (clockwise, 7s period)
                 Circle()
                     .trim(from: 0.0, to: 0.21)
                     .stroke(
@@ -198,7 +188,6 @@ private struct EnrichmentOrbitHeroView: View {
                     .frame(width: outerRadius * 2, height: outerRadius * 2)
                     .rotationEffect(.degrees(outerCometDeg - 90))
 
-                // Inner ring comet (counter-clockwise, 7s period)
                 Circle()
                     .trim(from: 0.0, to: 0.21)
                     .stroke(
@@ -208,7 +197,6 @@ private struct EnrichmentOrbitHeroView: View {
                     .frame(width: innerRadius * 2, height: innerRadius * 2)
                     .rotationEffect(.degrees(innerCometDeg - 90))
 
-                // Central circular ReaderPod App Icon
                 Image(centerAsset)
                     .resizable()
                     .scaledToFill()
@@ -216,11 +204,10 @@ private struct EnrichmentOrbitHeroView: View {
                     .clipShape(Circle())
                     .overlay(
                         Circle()
-                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1.2)
+                            .strokeBorder(Color.white.opacity(0.25), lineWidth: 1.2)
                     )
-                    .shadow(color: Color.black.opacity(0.55), radius: 16, x: 0, y: 6)
+                    .shadow(color: Color.black.opacity(0.65), radius: 16, x: 0, y: 6)
 
-                // Orbiting real brand icons staying upright on the outer ring (22s period)
                 ForEach(Array(orbitAssets.enumerated()), id: \.offset) { index, assetName in
                     let baseAngle = (Double(index) / Double(max(orbitAssets.count, 1))) * 2.0 * .pi - .pi / 2.0
                     let angle = baseAngle + orbitPhase
@@ -234,9 +221,9 @@ private struct EnrichmentOrbitHeroView: View {
                         .clipShape(Circle())
                         .overlay(
                             Circle()
-                                .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                                .strokeBorder(Color.white.opacity(0.25), lineWidth: 1)
                         )
-                        .shadow(color: Color.black.opacity(0.45), radius: 10, x: 0, y: 4)
+                        .shadow(color: Color.black.opacity(0.55), radius: 10, x: 0, y: 4)
                         .offset(x: x, y: y)
                 }
             }
@@ -252,7 +239,7 @@ enum OnboardingAuthMode: Equatable, Sendable {
     case logIn
 }
 
-enum OnboardingFlowStep: Equatable, Sendable {
+enum OnboardingFlowStep: Hashable, Equatable, Sendable {
     case email
     case otp
     case verifying
@@ -265,7 +252,51 @@ enum OnboardingFlowStep: Equatable, Sendable {
     case proWelcomeGift
 }
 
-// MARK: - Direct 3-Button Auth Stack (Apple, Google, Email with Real Icons)
+// MARK: - iOS 26+ Liquid Glass Helpers (with iOS 18+ fallback)
+
+extension View {
+    @ViewBuilder
+    func readerPodGlassCapsule(prominent: Bool = false) -> some View {
+        if #available(iOS 26, *) {
+            if prominent {
+                self
+                    .background(Color.white, in: Capsule())
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            } else {
+                self
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            }
+        } else {
+            if prominent {
+                self.background(Color.white, in: Capsule())
+            } else {
+                self
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                    )
+            }
+        }
+    }
+
+    @ViewBuilder
+    func readerPodGlassCircle() -> some View {
+        if #available(iOS 26, *) {
+            self
+                .glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            self
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                )
+        }
+    }
+}
+
+// MARK: - Direct 3-Button Liquid Glass Auth Stack (Apple, Google, Email + HIG Native Alert)
 
 struct OnboardingDirectAuthButtons: View {
     private enum OAuthProvider {
@@ -277,32 +308,46 @@ struct OnboardingDirectAuthButtons: View {
     let onSelectEmail: () -> Void
 
     @State private var loadingProvider: OAuthProvider? = nil
-    @State private var errorMessage: String? = nil
+    @State private var alertTitle: String = ""
+    @State private var alertMessage: String = ""
+    @State private var isShowingAlert: Bool = false
 
     private var isLoading: Bool {
         loadingProvider != nil
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            if let errorMessage {
-                Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .padding(.bottom, 4)
+        Group {
+            if #available(iOS 26, *) {
+                GlassEffectContainer(spacing: 12) {
+                    buttonStack
+                }
+            } else {
+                buttonStack
             }
+        }
+        .alert(alertTitle, isPresented: $isShowingAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage)
+        }
+    }
 
+    private var buttonStack: some View {
+        VStack(spacing: 12) {
             // 1. Continue with Apple
             Button {
                 Task {
                     loadingProvider = .apple
-                    errorMessage = nil
                     do {
-                        try await LiveServicesManager.signInWithApple()
-                        onSuccessOAuth()
+                        let signedIn = try await LiveServicesManager.signInWithApple()
+                        if signedIn {
+                            onSuccessOAuth()
+                        }
                     } catch {
-                        errorMessage = error.localizedDescription
+                        alertTitle = "Apple Sign In Failed"
+                        alertMessage = error.localizedDescription
+                        isShowingAlert = true
                     }
                     loadingProvider = nil
                 }
@@ -321,21 +366,24 @@ struct OnboardingDirectAuthButtons: View {
                 .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(Color(red: 0.95, green: 0.95, blue: 0.96), in: Capsule())
+                .readerPodGlassCapsule(prominent: true)
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
 
-            // 2. Continue with Google (real 4-color Google G icon)
+            // 2. Continue with Google (real 4-color Google G icon + Liquid Glass)
             Button {
                 Task {
                     loadingProvider = .google
-                    errorMessage = nil
                     do {
-                        try await LiveServicesManager.signInWithGoogle()
-                        onSuccessOAuth()
+                        let signedIn = try await LiveServicesManager.signInWithGoogle()
+                        if signedIn {
+                            onSuccessOAuth()
+                        }
                     } catch {
-                        errorMessage = error.localizedDescription
+                        alertTitle = "Google Sign In Failed"
+                        alertMessage = error.localizedDescription
+                        isShowingAlert = true
                     }
                     loadingProvider = nil
                 }
@@ -350,22 +398,18 @@ struct OnboardingDirectAuthButtons: View {
                             .scaledToFit()
                             .frame(width: 20, height: 20)
                         Text("Continue with Google")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 16, weight: .semibold))
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(Color.black.opacity(0.58), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
-                )
+                .readerPodGlassCapsule()
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
 
-            // 3. Continue with Email (envelope icon)
+            // 3. Continue with Email (Apple SF Symbol envelope.fill + Liquid Glass)
             Button {
                 onSelectEmail()
             } label: {
@@ -373,16 +417,12 @@ struct OnboardingDirectAuthButtons: View {
                     Image(systemName: "envelope.fill")
                         .font(.system(size: 15, weight: .semibold))
                     Text("Continue with Email")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.system(size: 16, weight: .semibold))
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .background(Color.black.opacity(0.58), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
-                )
+                .readerPodGlassCapsule()
             }
             .buttonStyle(.plain)
             .disabled(isLoading)

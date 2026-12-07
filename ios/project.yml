@@ -50,12 +50,14 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: app.readerpod.ios
             CFBundleURLSchemes:
+              - app.readerpod.ios
               - readerpod
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios
         PRODUCT_NAME: ReaderPod
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_ENTITLEMENTS: Apps/ReaderPodApp/ReaderPodApp.entitlements
         CURRENT_PROJECT_VERSION: "1"
         MARKETING_VERSION: "1.0.0"
         SWIFT_VERSION: "6.0"
