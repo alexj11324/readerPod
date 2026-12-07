@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
+import os
 import ReaderPodCore
 import SwiftUI
 
@@ -595,6 +596,7 @@ public final class LiveTranslationCache {
     public static let shared = LiveTranslationCache()
 
     private static let storageKey = "readerpod.liveTranslationCache.v1"
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
 
     public private(set) var translations: [String: String]
     public private(set) var inFlightArticleKeys: Set<String> = []
@@ -764,7 +766,7 @@ public final class LiveTranslationCache {
                     UserDefaults.standard.set(updated, forKey: Self.storageKey)
                 }
             } catch {
-                NSLog("[LiveTranslationCache] edge block translation batch failed for %@: %@", articleID, error.localizedDescription)
+                Self.logger.error("Edge block translation batch failed for \(articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
         }
     }

@@ -189,14 +189,16 @@ public struct ProfileSheetView: View {
                     }
                     .buttonStyle(.plain)
 
-                    ShareLink(item: URL(string: "https://readerpod.app")!) {
-                        ProfileSettingsRow(
-                            icon: "gift.fill",
-                            iconColor: Color(red: 0.92, green: 0.28, blue: 0.38),
-                            title: "Share ReaderPod"
-                        )
+                    if let shareURL = URL(string: "https://getreaderpod.app") {
+                        ShareLink(item: shareURL) {
+                            ProfileSettingsRow(
+                                icon: "gift.fill",
+                                iconColor: Color(red: 0.92, green: 0.28, blue: 0.38),
+                                title: "Share ReaderPod"
+                            )
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
             .listStyle(.insetGrouped)

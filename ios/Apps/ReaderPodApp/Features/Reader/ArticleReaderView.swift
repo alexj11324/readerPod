@@ -353,6 +353,7 @@ public struct ArticleReaderView: View {
                         .accessibilityLabel("Back to current playing paragraph")
                     }
                 }
+                .contentShape(Rectangle())
                 .onTapGesture {
                     if activeHighlightPopoverLocatorID != nil {
                         withAnimation(.snappy(duration: 0.2)) {
@@ -430,7 +431,8 @@ public struct ArticleReaderView: View {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(80))
                     if store.audioPlayer.isPlaying && store.audioPlayer.activeItem?.id == item.id
                         && !suppressAutoExpandAudio && !isPresentingAppearance && !isPresentingCoReader {
                         isPresentingAppearance = false; isPresentingCoReader = false; isPresentingSummary = false
@@ -455,7 +457,7 @@ public struct ArticleReaderView: View {
                     Task { await requestLiveTranslationsIfNeeded() }
                 }
                 if let preserved = activeLocatorID {
-                    DispatchQueue.main.async { proxy.scrollTo(preserved, anchor: .top) }
+                    Task { @MainActor in await Task.yield(); proxy.scrollTo(preserved, anchor: .top) }
                 }
             }
             .onChange(of: targetLanguage) { _, _ in
@@ -465,7 +467,7 @@ public struct ArticleReaderView: View {
             }
             .onChange(of: store.appearance) { _, _ in
                 if let preserved = activeLocatorID {
-                    DispatchQueue.main.async { proxy.scrollTo(preserved, anchor: .top) }
+                    Task { @MainActor in await Task.yield(); proxy.scrollTo(preserved, anchor: .top) }
                 }
             }
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
@@ -536,7 +538,8 @@ public struct ArticleReaderView: View {
                     store: store,
                     onAskQuestion: { question in
                         isPresentingSummary = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
                             coReaderSelectedBlock = nil
                             coReaderInitialPrompt = question
                             isPresentingCoReader = true
@@ -618,12 +621,12 @@ public struct ArticleReaderView: View {
         .alert("Mail Unavailable", isPresented: $isPresentingMailFallbackAlert) {
             Button("Copy Email") {
                 #if canImport(UIKit)
-                UIPasteboard.general.string = "support@readerpod.app"
+                UIPasteboard.general.string = "support@getreaderpod.app"
                 #endif
-                showToast(icon: "doc.on.doc", message: "Copied support@readerpod.app")
+                showToast(icon: "doc.on.doc", message: "Copied support@getreaderpod.app")
             }
             Button("OK", role: .cancel) {}
-        } message: { Text("Email support@readerpod.app with the article URL to report an issue.") }
+        } message: { Text("Email support@getreaderpod.app with the article URL to report an issue.") }
     }
 
     // MARK: - Top-Right Liquid Glass Pill (▷ | ↑ | 🔖 | •••)
@@ -1106,7 +1109,7 @@ public struct ArticleReaderView: View {
     private func reportArticleIssue() {
         var components = URLComponents()
         components.scheme = "mailto"
-        components.path = "support@readerpod.app"
+        components.path = "support@getreaderpod.app"
         components.queryItems = [
             URLQueryItem(name: "subject", value: "ReaderPod Issue Report: \(liveItem.title)"),
             URLQueryItem(name: "body", value: "Article: \(liveItem.title)\nURL: \(liveItem.canonicalURL)\n\nDescribe the issue:\n")
@@ -1145,7 +1148,8 @@ public struct ArticleReaderView: View {
     private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(3000))
             if toastState == next { withAnimation(.snappy) { toastState = nil } }
         }
     }
@@ -1165,10 +1169,9 @@ public struct ArticleReaderView: View {
         withAnimation(.easeInOut(duration: 0.3)) {
             proxy.scrollTo(locatorID, anchor: .center)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-            if citationFlashLocatorID == locatorID {
-                citationFlashLocatorID = nil
-            }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2000))
+            if citationFlashLocatorID == locatorID { citationFlashLocatorID = nil }
         }
     }
 

@@ -42,6 +42,7 @@ targets:
     info:
       path: Apps/ReaderPodApp/Info.plist
       properties:
+        ITSAppUsesNonExemptEncryption: false
         CLERK_PUBLISHABLE_KEY: "pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk"
         REVENUECAT_PUBLIC_API_KEY: "appl_VNnegAOmHeEzbElZkhsihvhtafT"
         POSTHOG_PROJECT_TOKEN: "phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL"

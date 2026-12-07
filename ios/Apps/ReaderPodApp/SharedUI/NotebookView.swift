@@ -414,7 +414,8 @@ private struct ArticleNotebookContentView: View {
         withAnimation(.snappy) {
             copiedToastMessage = message
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2000))
             if copiedToastMessage == message {
                 withAnimation(.snappy) {
                     copiedToastMessage = nil

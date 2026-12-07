@@ -1035,17 +1035,20 @@ public struct ShareExtensionComposerView: View {
                     .accessibilityLabel("Optional tags")
 
                 if !tagDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Button("Add") {
+                    Button {
                         commitTagDraft()
+                    } label: {
+                        Text("Add")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.09))
+                            )
+                            .contentShape(Capsule())
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.09))
-                    )
                     .buttonStyle(.plain)
                 }
             }

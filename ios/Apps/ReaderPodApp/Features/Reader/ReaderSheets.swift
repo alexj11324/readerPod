@@ -288,6 +288,7 @@ struct SummarySheetView: View {
                                         }
                                         .frame(width: 200, height: 170)
                                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                                         .onTapGesture {
                                             onOpenSimilar(card)
                                         }

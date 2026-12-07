@@ -61,7 +61,7 @@ public struct AudioMiniPlayerView: View {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 36, height: 40)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -78,7 +78,7 @@ public struct AudioMiniPlayerView: View {
                         size: 28,
                         isAnimating: controller.isPlaying
                     )
-                    .frame(width: 36, height: 40)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -90,7 +90,7 @@ public struct AudioMiniPlayerView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 34, height: 40)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -586,6 +586,8 @@ public struct FullAudioPlayerSheet: View {
                     .foregroundStyle(primaryInk)
                     .frame(width: 40, height: 40)
                     .readerPodGlassCircle()
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("More audio options")
         }

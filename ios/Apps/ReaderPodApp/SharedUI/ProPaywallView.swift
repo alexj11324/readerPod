@@ -318,11 +318,15 @@ public struct ProPaywallView: View {
                                 .disabled(isRestoring || purchasingPlan != nil)
                                 .frame(minHeight: 44)
 
-                                Link("Privacy", destination: URL(string: "https://readerpod.app/privacy")!)
-                                    .frame(minHeight: 44)
+                                if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                                    Link("Privacy", destination: privacyURL)
+                                        .frame(minHeight: 44)
+                                }
 
-                                Link("Terms", destination: URL(string: "https://readerpod.app/terms")!)
-                                    .frame(minHeight: 44)
+                                if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                                    Link("Terms", destination: termsURL)
+                                        .frame(minHeight: 44)
+                                }
                             }
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.white.opacity(0.76))
@@ -644,6 +648,17 @@ public struct ProPaywallView: View {
                     onActivatePro()
                 }
             } catch {
+                #if canImport(RevenueCat)
+                if (error as? RevenueCat.ErrorCode) == .paymentPendingError ||
+                    ((error as NSError).domain == RevenueCat.ErrorCode.errorDomain &&
+                     (error as NSError).code == RevenueCat.ErrorCode.paymentPendingError.rawValue)
+                {
+                    feedbackAlertTitle = "Purchase Pending Approval"
+                    feedbackAlertMessage = "Your purchase is pending approval (Ask to Buy). Pro will unlock automatically once approved."
+                    isPresentingFeedbackAlert = true
+                    return
+                }
+                #endif
                 feedbackAlertTitle = "Purchase Failed"
                 feedbackAlertMessage = error.localizedDescription
                 isPresentingFeedbackAlert = true

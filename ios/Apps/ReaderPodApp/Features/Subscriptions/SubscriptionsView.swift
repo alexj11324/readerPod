@@ -99,6 +99,8 @@ public struct SubscriptionsView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.subheadline)
                                     .foregroundStyle(.tertiary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Clear search")
@@ -334,6 +336,8 @@ public struct SubscriptionsView: View {
                             .foregroundStyle(.primary)
                             .frame(width: 36, height: 36)
                             .readerPodGlassCircle()
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear filter")

@@ -650,13 +650,15 @@ struct OnboardingPostCarouselFlow: View {
             .padding(.top, 18)
 
             glassButtonRow {
-                ShareLink(item: URL(string: "https://paulgraham.com/read.html")!) {
-                    Label("Open Share Menu", systemImage: "square.and.arrow.up")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
+                if let sampleShareURL = URL(string: "https://paulgraham.com/read.html") {
+                    ShareLink(item: sampleShareURL) {
+                        Label("Open Share Menu", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
+                    }
                 }
 
                 Button {

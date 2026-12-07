@@ -24,11 +24,11 @@ struct ConnectionsSettingsView: View {
     }
 
     private var saveQueueAddress: String {
-        "\(addressPrefix)@save.readerpod.app"
+        "\(addressPrefix)@save.getreaderpod.app"
     }
 
     private var inboxSubsAddress: String {
-        "\(addressPrefix)@subs.readerpod.app"
+        "\(addressPrefix)@subs.getreaderpod.app"
     }
 
     private struct HighlightProvider: Identifiable {

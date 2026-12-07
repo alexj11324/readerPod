@@ -5,9 +5,17 @@ import {
   type IngestionEnv,
   type IngestionQueueMessage,
 } from "../workflows/rss-ingestion";
+import {
+  renderEmailTemplate,
+  type EmailTemplateName,
+  type EmailTemplatePayloads,
+} from "./email-templates";
+import { handlePublicSiteRoute } from "./legal-pages";
 
 export interface Env extends IngestionEnv {
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  EMAIL?: SendEmail;
+  INTERNAL_WORKER_SECRET?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
   CLOUDFLARE_R2_BUCKET?: string;
@@ -318,6 +326,83 @@ async function handleLiveCoReaderAsk(request: Request, env: Env): Promise<Respon
   }
 }
 
+async function handleSendTemplateEmail(request: Request, env: Env): Promise<Response> {
+  if (!env.INTERNAL_WORKER_SECRET) {
+    return Response.json({ code: "EMAIL_AUTH_NOT_CONFIGURED", message: "INTERNAL_WORKER_SECRET is required" }, { status: 503 });
+  }
+  const provided = request.headers.get("X-Worker-Secret") || "";
+  if (provided !== env.INTERNAL_WORKER_SECRET) {
+    return Response.json({ code: "UNAUTHORIZED", message: "Invalid worker secret" }, { status: 401 });
+  }
+  if (!env.EMAIL) {
+    return Response.json({ code: "EMAIL_BINDING_MISSING", message: "Cloudflare EMAIL binding is not configured" }, { status: 503 });
+  }
+
+  try {
+    const body = (await request.json()) as {
+      to?: string;
+      template?: EmailTemplateName;
+      data?: Record<string, unknown>;
+      from_address?: string;
+      from_name?: string;
+      reply_to?: string;
+    };
+    const to = (body.to || "").trim();
+    const template = body.template;
+    if (!to || !template) {
+      return Response.json({ code: "INVALID_REQUEST", message: "to and template are required" }, { status: 400 });
+    }
+
+    let rendered;
+    const rawData = body.data || {};
+    switch (template) {
+      case "welcome":
+        rendered = renderEmailTemplate("welcome", rawData as EmailTemplatePayloads["welcome"]);
+        break;
+      case "verification_code":
+        rendered = renderEmailTemplate("verification_code", rawData as EmailTemplatePayloads["verification_code"]);
+        break;
+      case "support_receipt":
+        rendered = renderEmailTemplate("support_receipt", rawData as EmailTemplatePayloads["support_receipt"]);
+        break;
+      case "kindle_setup":
+        rendered = renderEmailTemplate("kindle_setup", rawData as EmailTemplatePayloads["kindle_setup"]);
+        break;
+      case "reading_digest":
+        rendered = renderEmailTemplate("reading_digest", rawData as EmailTemplatePayloads["reading_digest"]);
+        break;
+      default:
+        return Response.json({ code: "UNKNOWN_TEMPLATE", message: `Unknown template: ${String(template)}` }, { status: 400 });
+    }
+
+    const fromAddress = (body.from_address || "noreply@getreaderpod.app").trim();
+    const fromName = (body.from_name || "ReaderPod").trim();
+    const replyTo = (body.reply_to || "support@getreaderpod.app").trim();
+
+    await env.EMAIL.send({
+      to,
+      from: { email: fromAddress, name: fromName },
+      replyTo,
+      subject: rendered.subject,
+      html: rendered.html,
+      text: rendered.text,
+    });
+
+    return Response.json({
+      status: "sent",
+      to,
+      from: fromAddress,
+      template,
+      subject: rendered.subject,
+    });
+  } catch (err) {
+    return Response.json(
+      { code: "EMAIL_SEND_ERROR", message: err instanceof Error ? err.message : String(err) },
+      { status: 502 }
+    );
+  }
+}
+
 export class DjangoBackendContainer extends Container<Env> {
   defaultPort = 8000;
   sleepAfter = "10m";
@@ -353,7 +438,39 @@ export default {
         gateway: "cloudflare-worker",
         container_backend: "enabled",
         vertex_model: VERTEX_MODEL,
+        domain: "getreaderpod.app",
       });
+    }
+    if (request.method === "GET") {
+      const publicPage = handlePublicSiteRoute(url.pathname);
+      if (publicPage) {
+        return publicPage;
+      }
+    }
+    if (request.method === "GET" && url.pathname === "/v1/email/preview") {
+      const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
+      const samplePayloads: EmailTemplatePayloads = {
+        welcome: { userName: "Alex", appUrl: "https://getreaderpod.app" },
+        verification_code: { code: "482910", expiresMinutes: 10 },
+        support_receipt: { ticketId: "RP-1042", topic: "Bilingual Reader", messagePreview: "Love the bilingual mode!" },
+        kindle_setup: { kindleEmail: "reader@kindle.com" },
+        reading_digest: {
+          userName: "Alex",
+          periodLabel: "Weekly Digest",
+          items: [
+            { title: "How to Think for Yourself", source: "paulgraham.com", url: "https://paulgraham.com/think.html", minutes: 16 },
+          ],
+        },
+      };
+      const payload = samplePayloads[tpl] || samplePayloads.welcome;
+      const rendered = renderEmailTemplate(tpl in samplePayloads ? tpl : "welcome", payload as never);
+      return new Response(rendered.html, {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    }
+    if (request.method === "POST" && url.pathname === "/v1/email/send-template") {
+      return handleSendTemplateEmail(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       return handleLiveBlockTranslation(request, env);

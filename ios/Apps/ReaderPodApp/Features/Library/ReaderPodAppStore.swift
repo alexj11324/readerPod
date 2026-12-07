@@ -28,7 +28,7 @@ public final class ReaderPodAppStore {
     public var hasEnabledSaveFromPhone: Bool = false
     public var hasEnabledSaveFromComputer: Bool = false
     public var isAddingArticleToastVisible: Bool = false
-    public var kindleDeliveryEmail: String = "kindle_delivery_uySGUnlw@readerpod.app"
+    public var kindleDeliveryEmail: String = "kindle_delivery_uySGUnlw@getreaderpod.app"
     public var userKindleEmail: String = UserDefaults.standard.string(forKey: "readerpod.connections.kindleEmail") ?? "" {
         didSet {
             UserDefaults.standard.set(userKindleEmail, forKey: Self.kindleEmailDefaultsKey)
@@ -74,7 +74,7 @@ public final class ReaderPodAppStore {
     public var isOfflineMode: Bool = false
     public var pendingJumpLocatorID: String? = nil
 
-    public var newsletterForwardingAddress: String = "reader-a7f2@mail.readerpod.app"
+    public var newsletterForwardingAddress: String = "reader-a7f2@mail.getreaderpod.app"
     public var lastExportStatusMessage: String? = nil
 
     private let database: ReaderPodDatabase?

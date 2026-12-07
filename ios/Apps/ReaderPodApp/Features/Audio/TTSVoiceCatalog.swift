@@ -445,7 +445,7 @@ public struct VoicePickerSheet: View {
 
         let targetID = voice.id
         previewLoadingTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 650_000_000)
+            try? await Task.sleep(for: .milliseconds(650))
             if !Task.isCancelled && loadingPreviewVoiceID == targetID {
                 loadingPreviewVoiceID = nil
             }

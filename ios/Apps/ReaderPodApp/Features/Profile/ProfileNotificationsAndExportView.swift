@@ -535,7 +535,7 @@ struct SendFeedbackSheet: View {
     private var feedbackMailtoURL: URL? {
         var components = URLComponents()
         components.scheme = "mailto"
-        components.path = "support@readerpod.app"
+        components.path = "support@getreaderpod.app"
         components.queryItems = [
             URLQueryItem(name: "subject", value: "ReaderPod iOS Feedback"),
             URLQueryItem(name: "body", value: trimmedFeedback)
@@ -567,7 +567,7 @@ struct SendFeedbackSheet: View {
                     }
                     .disabled(trimmedFeedback.isEmpty)
                 } footer: {
-                    Text("Opens your Mail app addressed to support@readerpod.app.")
+                    Text("Opens your Mail app addressed to support@getreaderpod.app.")
                 }
             }
             .navigationTitle("Send Feedback")
@@ -583,7 +583,7 @@ struct SendFeedbackSheet: View {
                 }
                 Button("OK", role: .cancel) {}
             } message: {
-                Text("No Mail app is configured on this device. Copy your message and email it to support@readerpod.app.")
+                Text("No Mail app is configured on this device. Copy your message and email it to support@getreaderpod.app.")
             }
         }
         .presentationDetents([.medium])

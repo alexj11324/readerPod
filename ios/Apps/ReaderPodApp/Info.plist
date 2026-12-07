@@ -34,6 +34,8 @@
 	<string>1</string>
 	<key>CLERK_PUBLISHABLE_KEY</key>
 	<string>pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>POSTHOG_HOST</key>
 	<string>https://us.i.posthog.com</string>
 	<key>POSTHOG_PROJECT_TOKEN</key>

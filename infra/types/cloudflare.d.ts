@@ -51,6 +51,38 @@ interface ExecutionContext {
   passThroughOnException(): void;
 }
 
+interface DurableObjectId {
+  toString(): string;
+}
+
+interface DurableObjectStub {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
+}
+
+interface DurableObjectNamespace<_T = unknown> {
+  idFromName(name: string): DurableObjectId;
+  get(id: DurableObjectId): DurableObjectStub;
+}
+
+interface DurableObjectState {
+  readonly id: DurableObjectId;
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+interface EmailSendMessage {
+  to: string | string[];
+  from: string | { email: string; name?: string };
+  subject: string;
+  html?: string;
+  text?: string;
+  replyTo?: string | { email: string; name?: string };
+  headers?: Record<string, string>;
+}
+
+interface SendEmail {
+  send(message: EmailSendMessage): Promise<{ messageId?: string } | void>;
+}
+
 interface WorkflowInstanceStatus {
   status: "queued" | "running" | "paused" | "errored" | "terminated" | "complete" | "waiting" | "waitingForPause" | "unknown";
   error?: string;

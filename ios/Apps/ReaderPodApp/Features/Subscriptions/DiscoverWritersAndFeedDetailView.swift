@@ -69,8 +69,11 @@ struct DiscoverWritersView: View {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.subheadline)
                                     .foregroundStyle(.tertiary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
                         }
                     }
                     .padding(.horizontal, 14)

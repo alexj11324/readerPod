@@ -47,6 +47,9 @@ struct ReaderPodApp: App {
                     if activePro {
                         store.isProEntitled = true
                     }
+                    await LiveServicesManager.observeProEntitlementUpdates { isPro in
+                        store.isProEntitled = isPro
+                    }
                 }
                 .sheet(isPresented: $store.isPresentingSaveLinkSheet) {
                     SaveLinkSheet(store: store)

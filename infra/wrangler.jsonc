@@ -87,7 +87,15 @@
   "triggers": {
     "crons": ["*/15 * * * *"]
   },
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
   }
 }

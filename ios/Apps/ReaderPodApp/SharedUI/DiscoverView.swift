@@ -265,7 +265,7 @@ public struct DiscoverView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Staff Pick feedback")
@@ -692,32 +692,44 @@ private struct EditorialGeometricFallbackArt: View {
     var body: some View {
         let colors = palette
         let hash = abs(seed.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
+        let isEven = hash % 2 == 0
 
-        GeometryReader { geo in
-            let w = geo.size.width
-            let h = geo.size.height
-            ZStack {
-                colors.bg
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
 
-                // Large soft editorial circle top-right
-                Circle()
-                    .fill(colors.primary.opacity(0.75))
-                    .frame(width: w * 0.78, height: w * 0.78)
-                    .offset(x: hash % 2 == 0 ? w * 0.26 : -w * 0.24, y: -h * 0.22)
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(colors.bg))
 
-                // Mid editorial stem / arch
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(colors.secondary.opacity(0.68))
-                    .frame(width: w * 0.42, height: h * 0.34)
-                    .offset(x: hash % 2 == 0 ? -w * 0.16 : w * 0.18, y: -h * 0.04)
+            // Large soft editorial circle top-right
+            let d1 = w * 0.78
+            let c1 = CGPoint(
+                x: w * 0.5 + (isEven ? w * 0.26 : -w * 0.24),
+                y: h * 0.5 - h * 0.22
+            )
+            let rect1 = CGRect(x: c1.x - d1 / 2, y: c1.y - d1 / 2, width: d1, height: d1)
+            context.fill(Path(ellipseIn: rect1), with: .color(colors.primary.opacity(0.75)))
 
-                // Crisp foreground geometric accent
-                Circle()
-                    .fill(colors.accent.opacity(0.85))
-                    .frame(width: w * 0.34, height: w * 0.34)
-                    .offset(x: hash % 2 == 0 ? -w * 0.22 : w * 0.20, y: h * 0.12)
-            }
-            .frame(width: w, height: h)
+            // Mid editorial stem / arch
+            let rw = w * 0.42
+            let rh = h * 0.34
+            let c2 = CGPoint(
+                x: w * 0.5 + (isEven ? -w * 0.16 : w * 0.18),
+                y: h * 0.5 - h * 0.04
+            )
+            let rect2 = CGRect(x: c2.x - rw / 2, y: c2.y - rh / 2, width: rw, height: rh)
+            context.fill(
+                Path(roundedRect: rect2, cornerRadius: 16, style: .continuous),
+                with: .color(colors.secondary.opacity(0.68))
+            )
+
+            // Crisp foreground geometric accent
+            let d3 = w * 0.34
+            let c3 = CGPoint(
+                x: w * 0.5 + (isEven ? -w * 0.22 : w * 0.20),
+                y: h * 0.5 + h * 0.12
+            )
+            let rect3 = CGRect(x: c3.x - d3 / 2, y: c3.y - d3 / 2, width: d3, height: d3)
+            context.fill(Path(ellipseIn: rect3), with: .color(colors.accent.opacity(0.85)))
         }
     }
 }
@@ -804,6 +816,7 @@ public struct SimilarArticlesSheet: View {
                         .frame(width: 248, height: 300)
                         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .shadow(color: Color.black.opacity(0.12), radius: 10, y: 5)
+                        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .onTapGesture {
                             onOpen(card)
                         }

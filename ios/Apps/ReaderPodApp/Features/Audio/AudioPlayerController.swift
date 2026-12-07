@@ -422,7 +422,7 @@ public final class AudioPlayerController: NSObject {
                 self.configureAudioSession()
                 self.previewAudioPlayer = player
                 player.play()
-                try? await Task.sleep(nanoseconds: UInt64((player.duration + 0.2) * 1_000_000_000))
+                try? await Task.sleep(for: .seconds(player.duration + 0.2))
                 if self.previewingVoiceID == voice.id {
                     self.previewingVoiceID = nil
                 }

@@ -10,9 +10,41 @@ on:
     branches: ["main", "001-article-import-and-library"]
     paths:
       - "backend/**"
+      - "infra/**"
       - ".github/workflows/backend-ci.yml"
 
 jobs:
+  worker-guard:
+    name: Cloudflare Worker Typecheck & Security Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install TypeScript & Worker dependencies
+        working-directory: infra
+        run: npm install --no-save typescript @cloudflare/containers
+      - name: TypeScript strict check (tsc --noEmit)
+        working-directory: infra
+        run: npx tsc --noEmit -p tsconfig.json
+      - name: Worker security & observability guard
+        run: |
+          set -euo pipefail
+          if grep -rnE '(sk_live_|sk_test_|pk_live_|AIza[0-9A-Za-z_-]{35}|AKIA[A-Z0-9]{16})' infra/; then
+            echo "ERROR: Hardcoded secret detected in infra/"
+            exit 1
+          fi
+          if grep -rnE '(Math\.random\(|passThroughOnException\(|as unknown as|:\s*any\b)' infra/workers/ infra/workflows/; then
+            echo "ERROR: Worker anti-pattern detected in infra/workers/ or infra/workflows/"
+            exit 1
+          fi
+          if ! grep -q '"traces"' infra/wrangler.jsonc; then
+            echo "ERROR: infra/wrangler.jsonc must enable observability.traces"
+            exit 1
+          fi
+          echo "PASS: Cloudflare Worker typecheck, security & observability guard."
+
   lint-and-test:
     runs-on: ubuntu-latest
     defaults:

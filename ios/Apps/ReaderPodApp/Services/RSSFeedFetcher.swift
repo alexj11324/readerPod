@@ -75,7 +75,7 @@ public final class RSSFeedFetcher: Sendable {
         }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.setValue("ReaderPod/1.0 (+https://readerpod.app)", forHTTPHeaderField: "User-Agent")
+        request.setValue("ReaderPod/1.0 (+https://getreaderpod.app)", forHTTPHeaderField: "User-Agent")
         request.setValue(
             "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
             forHTTPHeaderField: "Accept"

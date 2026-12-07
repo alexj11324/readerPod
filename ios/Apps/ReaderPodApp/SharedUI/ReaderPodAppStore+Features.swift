@@ -314,7 +314,7 @@ public extension ReaderPodAppStore {
 
     func rotateNewsletterAddress() {
         let token = String(UUID().uuidString.prefix(6)).lowercased()
-        newsletterForwardingAddress = "reader-\(token)@mail.readerpod.app"
+        newsletterForwardingAddress = "reader-\(token)@mail.getreaderpod.app"
         bannerMessage = "Newsletter forwarding address rotated."
     }
 
@@ -349,7 +349,7 @@ public extension ReaderPodAppStore {
             id: UUID().uuidString,
             articleID: articleID,
             sourceType: .web,
-            canonicalURL: fileURL?.absoluteString ?? "https://local.readerpod.app/\(articleID)",
+            canonicalURL: fileURL?.absoluteString ?? "https://local.getreaderpod.app/\(articleID)",
             sourceDomain: kind == .epub ? "epub.local" : "pdf.local",
             title: cleanTitle,
             authors: ["Personal Import"],

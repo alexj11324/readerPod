@@ -400,9 +400,10 @@ struct ThemeModePreviewCard: View {
                     .font(.subheadline)
                     .foregroundStyle(.primary)
             }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: .infinity)
     }
 
     private func miniPageContent(isDark: Bool) -> some View {

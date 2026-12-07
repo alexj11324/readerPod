@@ -166,7 +166,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         uiView textView: UITextView,
         context: Context
     ) -> CGSize? {
-        let targetWidth = proposal.width ?? UIScreen.main.bounds.width - 40
+        let targetWidth = proposal.width ?? 350
         guard targetWidth > 0 else { return nil }
 
         textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)

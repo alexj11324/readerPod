@@ -410,8 +410,8 @@ public struct CoReaderSheetView: View {
                         .font(.caption.weight(.bold))
                         .foregroundStyle(canSend ? Color(.systemBackground) : Color.secondary)
                 }
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!canSend)

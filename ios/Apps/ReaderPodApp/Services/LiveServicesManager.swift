@@ -58,7 +58,11 @@ public enum LiveServicesManager {
         {
             return url
         }
-        return URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1")!
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "readerpod-edge-gateway.orvilo-preview.workers.dev"
+        components.path = "/v1"
+        return components.url ?? URL(fileURLWithPath: "/")
     }
 
     public static func configureIfNeeded() {
@@ -267,6 +271,18 @@ public enum LiveServicesManager {
     }
 
     // MARK: - RevenueCat Pro Entitlements
+
+    public static func observeProEntitlementUpdates(
+        _ onUpdate: @escaping @MainActor (Bool) -> Void
+    ) async {
+        #if canImport(RevenueCat)
+        guard Purchases.isConfigured else { return }
+        for await info in Purchases.shared.customerInfoStream {
+            if Task.isCancelled { break }
+            onUpdate(!info.entitlements.active.isEmpty)
+        }
+        #endif
+    }
 
     public static func refreshProEntitlement() async -> Bool {
         guard Purchases.isConfigured else { return false }

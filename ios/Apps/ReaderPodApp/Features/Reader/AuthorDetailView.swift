@@ -70,7 +70,7 @@ public struct AuthorDetailView: View {
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
             .joined(separator: "-")
-        return "https://\(slug.isEmpty ? "readerpod.app" : "\(slug).substack.com")/feed"
+        return "https://\(slug.isEmpty ? "getreaderpod.app" : "\(slug).substack.com")/feed"
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
@@ -200,13 +200,13 @@ public struct AuthorDetailView: View {
         .alert("Mail Unavailable", isPresented: $isPresentingMailFallbackAlert) {
             Button("Copy Email") {
                 #if canImport(UIKit)
-                UIPasteboard.general.string = "support@readerpod.app"
+                UIPasteboard.general.string = "support@getreaderpod.app"
                 #endif
-                showToast("Copied support@readerpod.app")
+                showToast("Copied support@getreaderpod.app")
             }
             Button("OK", role: .cancel) {}
         } message: {
-            Text("Please email support@readerpod.app to report an issue with \(authorName).")
+            Text("Please email support@getreaderpod.app to report an issue with \(authorName).")
         }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -301,7 +301,7 @@ public struct AuthorDetailView: View {
     private func reportAuthorIssue() {
         var components = URLComponents()
         components.scheme = "mailto"
-        components.path = "support@readerpod.app"
+        components.path = "support@getreaderpod.app"
         components.queryItems = [
             URLQueryItem(name: "subject", value: "ReaderPod Author Issue: \(authorName)"),
             URLQueryItem(name: "body", value: "Author: \(authorName)\nDomain: \(normalizedDomain)\n\nDescribe the issue:\n")
@@ -321,7 +321,8 @@ public struct AuthorDetailView: View {
         withAnimation(.snappy) {
             toastMessage = message
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2500))
             if toastMessage == message {
                 withAnimation(.snappy) {
                     toastMessage = nil
