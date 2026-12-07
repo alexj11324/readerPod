@@ -2,6 +2,7 @@ import ClerkKit
 import ReaderPodCore
 import ReaderPodShaders
 import SwiftUI
+import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -27,7 +28,9 @@ struct OnboardingPostCarouselFlow: View {
     @State private var resendSeconds: Int = 60
     @State private var resendTrigger: Int = 0
     @State private var selectedUseCases: Set<String> = []
-    @State private var hasSentImportInstructions: Bool = false
+    @State private var isPresentingImportPicker: Bool = false
+    @State private var importedFileCount: Int = 0
+    @State private var isShowingGmailNotice: Bool = false
     @FocusState private var isEmailFocused: Bool
     @FocusState private var isOTPFocused: Bool
 
@@ -108,6 +111,20 @@ struct OnboardingPostCarouselFlow: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(alertMessage)
+        }
+        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailNotice) {
+            Button("Continue") {
+                step = .proIntro
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Direct Gmail OAuth sync is rolling out soon. You can forward newsletters to your ReaderPod address anytime in Settings → Connections.")
+        }
+        .fileImporter(
+            isPresented: $isPresentingImportPicker,
+            allowedContentTypes: FileImportService.supportedContentTypes
+        ) { result in
+            handleOnboardingFileImport(result)
         }
     }
 
@@ -486,13 +503,17 @@ struct OnboardingPostCarouselFlow: View {
 
             glassButtonRow {
                 Button {
-                    hasSentImportInstructions = true
+                    if importedFileCount > 0 {
+                        step = .linkSaving
+                    } else {
+                        isPresentingImportPicker = true
+                    }
                 } label: {
                     Group {
-                        if hasSentImportInstructions {
-                            Label("Sent", systemImage: "checkmark")
+                        if importedFileCount > 0 {
+                            Label("Continue (\(importedFileCount) Ready)", systemImage: "checkmark")
                         } else {
-                            Text("Email Instructions")
+                            Text("Import File")
                         }
                     }
                     .font(.system(size: 16, weight: .semibold))
@@ -506,7 +527,7 @@ struct OnboardingPostCarouselFlow: View {
                 Button {
                     step = .linkSaving
                 } label: {
-                    Text(hasSentImportInstructions ? "Next" : "Skip")
+                    Text(importedFileCount > 0 ? "Next" : "Skip")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 96)
@@ -696,7 +717,7 @@ struct OnboardingPostCarouselFlow: View {
 
             glassButtonRow {
                 Button {
-                    step = .proIntro
+                    isShowingGmailNotice = true
                 } label: {
                     Text("Connect Gmail")
                         .font(.system(size: 16, weight: .semibold))
@@ -1045,6 +1066,27 @@ struct OnboardingPostCarouselFlow: View {
                 step = .otp
             }
             isLoading = false
+        }
+    }
+
+    private func handleOnboardingFileImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            do {
+                let entries = try FileImportService.importFile(at: url)
+                importedFileCount += entries.count
+                alertTitle = "File Ready to Import"
+                alertMessage = "Found \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent). Tap Continue to finish setup."
+                isShowingAlert = true
+            } catch {
+                alertTitle = "Import Failed"
+                alertMessage = error.localizedDescription
+                isShowingAlert = true
+            }
+        case .failure(let error):
+            alertTitle = "Import Failed"
+            alertMessage = error.localizedDescription
+            isShowingAlert = true
         }
     }
 }
