@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir uv gunicorn
+RUN pip install --no-cache-dir uv
 
 COPY backend/pyproject.toml /app/pyproject.toml
 RUN uv sync --no-dev --no-install-project
@@ -16,4 +16,4 @@ RUN uv sync --no-dev --no-install-project
 COPY backend/ /app/
 
 EXPOSE 8000
-CMD ["sh", "-c", "uv run python manage.py migrate --noinput && exec uv run --with gunicorn gunicorn readerpod.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 4 --timeout 60"]
+CMD ["/app/.venv/bin/gunicorn", "readerpod.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "4", "--timeout", "60"]

@@ -15,6 +15,7 @@ dependencies = [
     "boto3>=1.35",
     "beautifulsoup4>=4.12",
     "feedparser>=6.0",
+    "gunicorn>=23.0",
 ]
 
 [dependency-groups]
