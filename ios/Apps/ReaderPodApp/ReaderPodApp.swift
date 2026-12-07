@@ -3,7 +3,17 @@ import SwiftUI
 
 @main
 struct ReaderPodApp: App {
-    @State private var store = ReaderPodAppStore()
+    @State private var store: ReaderPodAppStore
+
+    init() {
+        LiveServicesManager.configureIfNeeded()
+        _store = State(
+            initialValue: ReaderPodAppStore(
+                apiBaseURL: LiveServicesManager.apiBaseURL,
+                authTokenProvider: ClerkAuthTokenProvider()
+            )
+        )
+    }
 
     var body: some Scene {
         WindowGroup {

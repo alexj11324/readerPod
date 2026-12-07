@@ -279,6 +279,9 @@ private struct OnboardingAuthSheet: View {
     @State private var otpCode: String = ""
     @State private var selectedGoals: Set<String> = []
     @State private var resendConfirmation: Bool = false
+    @State private var isLoading: Bool = false
+    @State private var errorMessage: String? = nil
+    @State private var emailFlow: ClerkEmailFlow? = nil
 
     private let useCaseOptions: [(id: String, icon: String, title: String)] = [
         ("essays", "doc.text", "Read long-form essays"),
@@ -373,9 +376,26 @@ private struct OnboardingAuthSheet: View {
                     .foregroundStyle(.white.opacity(0.68))
             }
 
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(spacing: 12) {
                 Button {
-                    advanceAfterSignIn()
+                    Task {
+                        isLoading = true
+                        errorMessage = nil
+                        do {
+                            try await LiveServicesManager.signInWithApple()
+                            advanceAfterSignIn()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                        isLoading = false
+                    }
                 } label: {
                     Label("Continue with Apple", systemImage: "apple.logo")
                         .font(.headline.weight(.semibold))
@@ -385,9 +405,20 @@ private struct OnboardingAuthSheet: View {
                         .background(Color.white, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(isLoading)
 
                 Button {
-                    advanceAfterSignIn()
+                    Task {
+                        isLoading = true
+                        errorMessage = nil
+                        do {
+                            try await LiveServicesManager.signInWithGoogle()
+                            advanceAfterSignIn()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                        isLoading = false
+                    }
                 } label: {
                     Label("Continue with Google", systemImage: "g.circle.fill")
                         .font(.headline.weight(.semibold))
@@ -401,6 +432,7 @@ private struct OnboardingAuthSheet: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .disabled(isLoading)
 
                 Button {
                     step = .email
@@ -453,24 +485,48 @@ private struct OnboardingAuthSheet: View {
                 )
                 .foregroundStyle(.white)
 
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Button {
-                otpCode = ""
-                step = .otp
+                let targetEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+                Task {
+                    isLoading = true
+                    errorMessage = nil
+                    do {
+                        emailFlow = try await LiveServicesManager.sendEmailCode(to: targetEmail)
+                        otpCode = ""
+                        step = .otp
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                    isLoading = false
+                }
             } label: {
-                Text("Send Verification Code")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(
-                        email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@")
-                            ? Color.white
-                            : Color.white.opacity(0.35),
-                        in: Capsule()
-                    )
+                Group {
+                    if isLoading {
+                        ProgressView().tint(.black)
+                    } else {
+                        Text("Send Verification Code")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(
+                    email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@")
+                        ? Color.white
+                        : Color.white.opacity(0.35),
+                    in: Capsule()
+                )
             }
             .buttonStyle(.plain)
-            .disabled(!email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@"))
+            .disabled(isLoading || !email.trimmingCharacters(in: .whitespacesAndNewlines).contains("@"))
         }
     }
 
@@ -521,18 +577,44 @@ private struct OnboardingAuthSheet: View {
                     }
             }
 
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Button {
-                advanceAfterSignIn()
+                let code = sanitizedOTP
+                Task {
+                    isLoading = true
+                    errorMessage = nil
+                    do {
+                        if let flow = emailFlow {
+                            try await LiveServicesManager.verifyEmailCode(code, flow: flow)
+                        }
+                        advanceAfterSignIn()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                    isLoading = false
+                }
             } label: {
-                Text("Verify Code")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(sanitizedOTP.count == 6 ? Color.white : Color.white.opacity(0.35), in: Capsule())
+                Group {
+                    if isLoading {
+                        ProgressView().tint(.black)
+                    } else {
+                        Text("Verify Code")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 52)
+                .background(sanitizedOTP.count == 6 ? Color.white : Color.white.opacity(0.35), in: Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(sanitizedOTP.count < 6)
+            .disabled(isLoading || sanitizedOTP.count < 6)
 
             HStack {
                 Button("Resend code") {

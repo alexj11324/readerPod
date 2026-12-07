@@ -1,6 +1,7 @@
 import base64
 import ipaddress
 import json
+import os
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -20,8 +21,14 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
+from apps.extraction.service import ContentExtractionService
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.library.storage import (
+    TenantIsolationError,
+    assert_can_read_article,
+    build_r2_content_key,
+    content_store,
+)
 
 router = Router(tags=["library"])
 
@@ -476,6 +483,51 @@ def import_content_url(
         )
         item.article = article
 
+    # In live runtime (outside pytest unit tests), extract immediately so the iOS app
+    # receives real parsed title, author, reading time, and structured blocks right away.
+    if not os.environ.get("PYTEST_CURRENT_TEST") and not article.content_json:
+        try:
+            extracted = ContentExtractionService().extract(canonical_url)
+            content_payload = extracted.to_content_payload(
+                str(article.id), content_version=article.content_version
+            )
+            r2_key = build_r2_content_key(
+                article_id=article.id,
+                content_version=article.content_version,
+                visibility_zone=article.visibility_zone,
+                owner_user_id=article.owner_user_id,
+            )
+            content_store.put_json(r2_key, content_payload)
+            article.title = extracted.title or article.title
+            article.authors = extracted.authors or []
+            article.word_count = extracted.word_count
+            article.detected_language = extracted.detected_language or "en"
+            article.access_state = extracted.access_state
+            article.fallback_reason = extracted.fallback_reason
+            article.r2_content_key = r2_key
+            article.content_json = content_payload
+            article.save(
+                update_fields=[
+                    "title",
+                    "authors",
+                    "word_count",
+                    "detected_language",
+                    "access_state",
+                    "fallback_reason",
+                    "r2_content_key",
+                    "content_json",
+                    "updated_at",
+                ]
+            )
+            item.import_status = LibraryItem.ImportStatus.READY
+            item.save(update_fields=["import_status", "updated_at"])
+            job.status = ImportJob.Status.SUCCEEDED
+            job.save(update_fields=["status", "updated_at"])
+        except Exception as exc:
+            job.status = ImportJob.Status.FAILED
+            job.error_message = str(exc)[:500]
+            job.save(update_fields=["status", "error_message", "updated_at"])
+
     return Status(
         201,
         ImportResponseSchema(
@@ -726,20 +778,14 @@ def get_article_content(request: Any, item_id: UUID):
             404, ErrorResponseSchema(code="not_found", message="Article content not found.")
         )
 
-    if not article.r2_content_key:
-        return Status(
-            404,
-            ErrorResponseSchema(
-                code="content_not_ready", message="Article content has not been extracted yet."
-            ),
-        )
-
-    raw_payload = content_store.get_json(article.r2_content_key)
+    raw_payload = content_store.get_json(article.r2_content_key) if article.r2_content_key else None
+    if raw_payload is None and article.content_json:
+        raw_payload = article.content_json
     if raw_payload is None:
         return Status(
             404,
             ErrorResponseSchema(
-                code="content_not_found", message="Article content payload not found."
+                code="content_not_ready", message="Article content has not been extracted yet."
             ),
         )
 

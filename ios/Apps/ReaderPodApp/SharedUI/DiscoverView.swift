@@ -101,7 +101,8 @@ public struct DiscoverView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .navigationTitle("Discover")
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $pushedArticle) { article in
             ArticleReaderView(item: article, store: store)
         }
@@ -119,6 +120,23 @@ public struct DiscoverView: View {
             .presentationDragIndicator(.visible)
         }
         .toolbar {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Discover")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Discover")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+            }
+
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     store.isPresentingProfileSheet = true
@@ -149,7 +167,7 @@ public struct DiscoverView: View {
                             isSaved: store.isDiscoverCardSaved(card),
                             showTranslation: shouldShowTranslatedCards && !revealedOriginalCardIDs.contains(card.id),
                             targetLanguage: store.languagePreferences.preferredReadLanguage,
-                            cardHeight: 300,
+                            cardHeight: 325,
                             onOpen: { openCard(card) },
                             onSave: { _ = store.saveDiscoverCard(card) },
                             onToggleOriginal: { toggleOriginalReveal(for: card.id) },
@@ -163,7 +181,7 @@ public struct DiscoverView: View {
                         .containerRelativeFrame(
                             .horizontal,
                             count: horizontalSizeClass == .regular ? 12 : 10,
-                            span: horizontalSizeClass == .regular ? 5 : 8,
+                            span: horizontalSizeClass == .regular ? 4 : 6,
                             spacing: 14
                         )
                     }

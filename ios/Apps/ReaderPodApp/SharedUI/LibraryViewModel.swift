@@ -502,6 +502,67 @@ public final class ReaderPodAppStore {
         isAuthenticated = true
         hasCompletedOnboarding = true
         isPresentingOnboardingReplay = false
+        Task { [weak self] in
+            await self?.refreshFromCloud()
+        }
+    }
+
+    private func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {
+        let art = dto.article
+        let estMin = max(1, art.wordCount > 0 ? art.wordCount / 225 : 5)
+        let summaryText = blocks.first(where: { $0.blockType == "paragraph" })?.plainText
+            ?? fallbackSummary
+            ?? art.sourceDomain
+        return LibraryItemViewModel(
+            id: dto.id,
+            articleID: dto.articleID,
+            sourceType: art.sourceType,
+            canonicalURL: art.canonicalURL,
+            sourceDomain: art.sourceDomain,
+            title: art.title,
+            authors: art.authors,
+            summary: summaryText,
+            state: dto.state,
+            queueOrder: dto.queueOrder,
+            isPinned: dto.isPinned,
+            isFavorite: dto.isFavorite,
+            tags: dto.tags,
+            note: dto.note,
+            accessState: art.accessState,
+            fallbackReason: art.fallbackReason,
+            importStatus: dto.importStatus.rawValue,
+            estimatedMinutes: estMin,
+            publishedAt: art.publishedAt,
+            savedAt: dto.savedAt,
+            progressLocatorID: dto.progressLocatorID,
+            progressRatio: dto.progressRatio,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+    }
+
+    public func refreshFromCloud() async {
+        guard let apiClient else { return }
+        do {
+            let page = try await apiClient.listLibraryItems(query: LibraryItemsQuery())
+            guard !page.items.isEmpty else { return }
+            var hydrated: [LibraryItemViewModel] = []
+            for dto in page.items {
+                var blocks: [ContentBlock] = []
+                if let content = try? await apiClient.getArticleContent(itemID: dto.id) {
+                    blocks = content.blocks
+                }
+                let vm = makeViewModel(from: dto, blocks: blocks)
+                hydrated.append(vm)
+                persist(vm, includeContent: !blocks.isEmpty)
+            }
+            if !hydrated.isEmpty {
+                items = hydrated
+            }
+        } catch {
+            // Stay gracefully on local cache when offline or unauthenticated
+        }
     }
 
     public func replayOnboarding() {
@@ -663,7 +724,48 @@ public final class ReaderPodAppStore {
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
-        if let syncEngine {
+        if let apiClient {
+            let localID = newItem.id
+            let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
+                ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let response = try await apiClient.importContentUrl(
+                        ImportContentRequest(
+                            url: normalizedURL,
+                            savedVia: .manual,
+                            tags: cleanTags,
+                            note: newItem.note,
+                            xSaveMode: coreXSaveMode
+                        ),
+                        idempotencyKey: "ios-save-\(UUID().uuidString)"
+                    )
+                    let dto = response.libraryItem
+                    let content = try? await apiClient.getArticleContent(itemID: dto.id)
+                    let blocks = content?.blocks ?? newItem.blocks
+                    let synced = self.makeViewModel(from: dto, blocks: blocks, fallbackSummary: newItem.summary)
+                    if let idx = self.items.firstIndex(where: { $0.id == localID || $0.id == synced.id }) {
+                        self.items[idx] = synced
+                    } else {
+                        self.items.insert(synced, at: 0)
+                    }
+                    self.persist(synced, includeContent: true)
+                    self.bannerMessage = "Saved & extracted: \(synced.title)"
+                } catch {
+                    if let syncEngine = self.syncEngine {
+                        _ = try? syncEngine.enqueueSave(
+                            url: normalizedURL,
+                            savedVia: .manual,
+                            tags: cleanTags,
+                            note: newItem.note,
+                            xSaveMode: coreXSaveMode
+                        )
+                    }
+                }
+            }
+        } else if let syncEngine {
             let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
                 ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
             }

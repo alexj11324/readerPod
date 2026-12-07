@@ -49,6 +49,7 @@ class CanonicalArticle(models.Model):
     )
     fallback_reason = models.CharField(max_length=64, null=True, blank=True)
     r2_content_key = models.TextField(null=True, blank=True)
+    content_json = models.JSONField(null=True, blank=True)
     word_count = models.PositiveIntegerField(default=0)
     duration_seconds = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

@@ -16,4 +16,4 @@ RUN uv sync --no-dev --no-install-project
 COPY backend/ /app/
 
 EXPOSE 8000
-CMD ["/app/.venv/bin/gunicorn", "readerpod.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "4", "--timeout", "60"]
+CMD ["sh", "-c", "/app/.venv/bin/python manage.py migrate --noinput && exec /app/.venv/bin/gunicorn readerpod.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 4 --timeout 60"]

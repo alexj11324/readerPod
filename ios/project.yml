@@ -9,6 +9,15 @@ options:
 packages:
   ReaderPodCore:
     path: Packages/ReaderPodCore
+  ClerkIOS:
+    url: https://github.com/clerk/clerk-ios
+    from: 1.0.0
+  RevenueCat:
+    url: https://github.com/RevenueCat/purchases-ios-spm
+    from: 5.0.0
+  PostHog:
+    url: https://github.com/PostHog/posthog-ios
+    from: 3.0.0
 
 targets:
   ReaderPodApp:
@@ -22,6 +31,12 @@ targets:
         product: ReaderPodCore
       - package: ReaderPodCore
         product: ReaderPodShaders
+      - package: ClerkIOS
+        product: ClerkKit
+      - package: RevenueCat
+        product: RevenueCat
+      - package: PostHog
+        product: PostHog
       - target: ShareExtension
         embed: true
     settings:
@@ -33,6 +48,11 @@ targets:
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY: "pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk"
+        INFOPLIST_KEY_REVENUECAT_PUBLIC_API_KEY: "appl_VNnegAOmHeEzbElZkhsihvhtafT"
+        INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN: "phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL"
+        INFOPLIST_KEY_POSTHOG_HOST: "https://us.i.posthog.com"
+        INFOPLIST_KEY_API_BASE_URL: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES

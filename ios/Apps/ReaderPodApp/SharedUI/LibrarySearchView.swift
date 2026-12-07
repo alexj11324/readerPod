@@ -143,7 +143,26 @@ public struct LibrarySearchView: View {
                 searchResultsList
             }
         }
-        .navigationTitle("Search")
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Search")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Search")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+            }
+        }
         .searchable(text: $store.searchQuery, prompt: "Titles, authors, tags, or text")
     }
 
