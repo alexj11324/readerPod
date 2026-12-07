@@ -71,20 +71,22 @@ private struct AdaptiveRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     #if DEBUG
-    private var acceptanceScreen: String? {
+    @State private var debugRoute: String? = {
         let args = ProcessInfo.processInfo.arguments
         if let idx = args.firstIndex(of: "--acceptance-screen"), idx + 1 < args.count {
             return args[idx + 1]
         }
         return nil
-    }
+    }()
+    @State private var debugEmail: String = "e2e+clerk_test@example.com"
     #endif
 
     var body: some View {
         Group {
             #if DEBUG
-            if let screen = acceptanceScreen {
+            if let screen = debugRoute {
                 debugAcceptanceView(for: screen)
+                    .id(screen)
             } else {
                 standardRootView
             }
@@ -92,6 +94,37 @@ private struct AdaptiveRootView: View {
             standardRootView
             #endif
         }
+        #if DEBUG
+        .onAppear {
+            DebugNavigationBridge.shared.onRouteChange = { target in
+                store.isPresentingProfileSheet = false
+                store.isPresentingProPaywall = false
+                store.isPresentingSubscriptions = false
+                store.isPresentingSaveLinkSheet = false
+                debugRoute = (target == "live" || target == "reset") ? nil : target
+            }
+            DebugNavigationBridge.shared.startListeningIfNeeded()
+        }
+        .onOpenURL { url in
+            guard url.scheme == "readerpod" else { return }
+            let pathComponents = url.pathComponents.filter { $0 != "/" }
+            // Supports readerpod://debug/screen/<name> or readerpod://screen/<name>
+            if url.host == "debug", pathComponents.count >= 2, pathComponents[0] == "screen" {
+                let target = pathComponents[1]
+                store.isPresentingProfileSheet = false
+                store.isPresentingProPaywall = false
+                store.isPresentingSubscriptions = false
+                store.isPresentingSaveLinkSheet = false
+                debugRoute = (target == "live" || target == "reset") ? nil : target
+            } else if url.host == "screen", let target = pathComponents.first {
+                store.isPresentingProfileSheet = false
+                store.isPresentingProPaywall = false
+                store.isPresentingSubscriptions = false
+                store.isPresentingSaveLinkSheet = false
+                debugRoute = (target == "live" || target == "reset") ? nil : target
+            }
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -192,12 +225,88 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 NotebookView(store: store)
             }
+        case "account":
+            NavigationStack {
+                AccountSettingsView(store: store, userEmail: $debugEmail, onAccountClosed: {})
+            }
+        case "connections":
+            NavigationStack {
+                ConnectionsSettingsView(store: store)
+            }
+        case "language_audio":
+            NavigationStack {
+                LanguageAudioSettingsView(store: store)
+            }
+        case "app_appearance":
+            NavigationStack {
+                AppAppearanceSettingsView(store: store)
+            }
+        case "customize":
+            NavigationStack {
+                CustomizeSettingsView(store: store)
+            }
+        case "paywall":
+            ProPaywallView(
+                isProEntitled: store.isProEntitled,
+                onActivatePro: { store.isProEntitled = true },
+                onDismiss: {}
+            )
+        case "subscriptions":
+            NavigationStack {
+                SubscriptionsView(store: store)
+            }
+        case "save_link":
+            SaveLinkSheet(store: store)
+        case "transcript":
+            if let transcriptItem = store.items.first(where: { $0.isTranscriptItem }) ?? firstItem {
+                NavigationStack {
+                    TranscriptReaderView(item: transcriptItem, store: store)
+                }
+            }
         default:
             standardRootView
         }
     }
     #endif
 }
+
+#if DEBUG
+@MainActor
+final class DebugNavigationBridge {
+    static let shared = DebugNavigationBridge()
+    var onRouteChange: ((String) -> Void)?
+    private var isListening = false
+
+    func startListeningIfNeeded() {
+        guard !isListening else { return }
+        isListening = true
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let name = CFNotificationName("app.readerpod.debug.navigate" as CFString)
+        CFNotificationCenterAddObserver(
+            center,
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let bridge = Unmanaged<DebugNavigationBridge>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor in
+                    bridge.consumeRouteFile()
+                }
+            },
+            name.rawValue,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private func consumeRouteFile() {
+        let routeURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("debug_route.txt")
+        guard let raw = try? String(contentsOf: routeURL, encoding: .utf8) else { return }
+        let target = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return }
+        onRouteChange?(target)
+    }
+}
+#endif
 
 private struct ReaderPodCommands: Commands {
     @Bindable var store: ReaderPodAppStore

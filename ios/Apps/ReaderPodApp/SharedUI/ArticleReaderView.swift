@@ -5,22 +5,33 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Matter-style native long-form Reader:
-/// - Single native iOS 26 Liquid Glass toolbar pill (`▶` Listen | `🌐` Language Toggle | `↑` Share | `•••` More)
-/// - System-adaptive Dark Mode (`Match System` default) + live Appearance Sheet
-/// - Seamless Original / Full Translation / Bilingual toggle
-/// - Inline Liquid Glass highlight action bar (`Note | Copy | Co-Reader | Remove`)
-/// - Synchronized Audio Mini Player + Full Audio Player + AI Co-Reader
+/// Matter-style native long-form Reader (Figma `03A`–`03E`):
+/// - Top-left circular `<` Liquid Glass Back button
+/// - Top-right Liquid Glass pill (`▶` Listen | `↑` Share | `🔖` Bookmark | `•••` More)
+/// - Sans-serif bold title + clickable author avatar/byline (`AuthorDetailView`) + hero editorial art
+/// - Full extracted English long-form content + Original / Translated / Bilingual modes
+/// - Bottom floating `More like this` pill + `[Trash | Archive]` pill + dark Undo/confirmation toasts
+/// - Keyboard-docked bottom In-Article Find bar (`03C`), `Add tags` sheet (`03B`), `Summary` sheet (`03E`),
+///   in-article `Notebook` sheet (`03D`), `Similar Articles` sheet (`03A`), `Co-Reader`, `Appearance`, & `FullAudioPlayerSheet`
 public struct ArticleReaderView: View {
     public let item: LibraryItemViewModel
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dismiss) private var dismiss
 
     @State private var isPresentingSafari: Bool = false
     @State private var isPresentingAppearance: Bool = false
     @State private var isPresentingCoReader: Bool = false
+    @State private var isPresentingSummary: Bool = false
+    @State private var isPresentingAddTags: Bool = false
+    @State private var isPresentingNotebook: Bool = false
+    @State private var isPresentingSimilar: Bool = false
+    @State private var isShowingAuthorDetail: Bool = false
+    @State private var pushedSimilarArticle: LibraryItemViewModel? = nil
+
     @State private var coReaderSelectedBlock: ContentBlock? = nil
+    @State private var coReaderInitialPrompt: String? = nil
     @State private var editingAnnotationBlock: ContentBlock? = nil
     @State private var activeHighlightPopoverLocatorID: String? = nil
 
@@ -31,6 +42,11 @@ public struct ArticleReaderView: View {
     @State private var isShowingSearchBar: Bool = false
     @State private var inArticleSearchQuery: String = ""
     @State private var currentSearchMatchIndex: Int = 0
+    @FocusState private var isSearchFieldFocused: Bool
+
+    @State private var isBookmarked: Bool = false
+    @State private var suppressAutoExpandAudio: Bool = false
+    @State private var toastState: ReaderToastState? = nil
 
     public init(
         item: LibraryItemViewModel,
@@ -46,19 +62,35 @@ public struct ArticleReaderView: View {
         self._isPresentingCoReader = State(initialValue: initialShowCoReader)
     }
 
+    private struct ReaderToastState: Equatable {
+        let icon: String
+        let message: String
+        let undoActionTitle: String?
+        let undoKind: UndoKind?
+
+        enum UndoKind: Equatable {
+            case restoreState
+        }
+    }
+
+    private var liveItem: LibraryItemViewModel {
+        store.items.first(where: { $0.id == item.id }) ?? item
+    }
+
     private var theme: ReaderTheme {
         store.appearance.theme
     }
 
     private var displayBlocks: [ContentBlock] {
-        guard let first = item.blocks.first else { return [] }
+        let enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
+        guard let first = enriched.first else { return [] }
         if first.blockType == "heading",
            first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare(item.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+            .caseInsensitiveCompare(liveItem.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
         {
-            return Array(item.blocks.dropFirst())
+            return Array(enriched.dropFirst())
         }
-        return item.blocks
+        return enriched
     }
 
     private var targetLanguage: SupportedLanguage {
@@ -68,7 +100,7 @@ public struct ArticleReaderView: View {
     private var searchMatchingBlocks: [ContentBlock] {
         let needle = inArticleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return [] }
-        return item.blocks.filter { block in
+        return displayBlocks.filter { block in
             block.plainText.lowercased().contains(needle)
                 || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
                     .lowercased()
@@ -76,160 +108,240 @@ public struct ArticleReaderView: View {
         }
     }
 
+    private var similarCandidates: [DiscoverCardItem] {
+        let filtered = DiscoverCuratedCatalog.allCards.filter {
+            $0.title.caseInsensitiveCompare(liveItem.title) != .orderedSame
+        }
+        return filtered.isEmpty ? DiscoverCuratedCatalog.allCards : filtered
+    }
+
+    private var formattedPublishDate: String {
+        let date = liveItem.publishedAt ?? liveItem.savedAt
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter.string(from: date)
+    }
+
     public var body: some View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
-                VStack(spacing: 0) {
-                    if isShowingSearchBar {
-                        inArticleSearchBar(proxy: proxy)
-                    }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        articleHeader
 
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            articleHeader
+                        if languageMode != .original {
+                            mtDisclosureBanner(proxy: proxy)
+                        }
 
-                            if languageMode != .original {
-                                mtDisclosureBanner(proxy: proxy)
-                            }
+                        if liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull {
+                            AccessStateBannerView(
+                                accessState: liveItem.accessState,
+                                fallbackReason: liveItem.fallbackReason,
+                                onOpenOriginal: { isPresentingSafari = true }
+                            )
+                        }
 
-                            if item.accessState != .publicFull && item.accessState != .authorizedFull {
-                                AccessStateBannerView(
-                                    accessState: item.accessState,
-                                    fallbackReason: item.fallbackReason,
-                                    onOpenOriginal: { isPresentingSafari = true }
-                                )
-                            }
-
-                            if item.blocks.isEmpty {
-                                ContentUnavailableView {
-                                    Label("Original Page Available", systemImage: "safari")
-                                } description: {
-                                    Text("Structured text blocks could not be extracted for this page.")
-                                } actions: {
-                                    Button("Open in Safari") {
-                                        isPresentingSafari = true
-                                    }
-                                    .buttonStyle(.borderedProminent)
+                        if displayBlocks.isEmpty {
+                            ContentUnavailableView {
+                                Label("Original Page Available", systemImage: "safari")
+                            } description: {
+                                Text("Structured text blocks could not be extracted for this page.")
+                            } actions: {
+                                Button("Open in Safari") {
+                                    isPresentingSafari = true
                                 }
-                                .padding(.vertical, 24)
-                            } else {
-                                ForEach(displayBlocks) { block in
-                                    let annotation = store.annotation(for: item.id, locatorID: block.locatorID)
-                                    let isAudioActive = store.audioPlayer.activeItem?.id == item.id
-                                        && store.audioPlayer.activeLocatorID == block.locatorID
-                                    let isSearchHit = !inArticleSearchQuery.isEmpty
-                                        && searchMatchingBlocks.contains(where: { $0.locatorID == block.locatorID })
-                                    let isCitationFlash = citationFlashLocatorID == block.locatorID
-                                    let isHighlightPopoverVisible = activeHighlightPopoverLocatorID == block.locatorID && annotation != nil
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .padding(.vertical, 24)
+                        } else {
+                            ForEach(displayBlocks) { block in
+                                let annotation = store.annotation(for: liveItem.id, locatorID: block.locatorID)
+                                let isAudioActive = store.audioPlayer.activeItem?.id == liveItem.id
+                                    && store.audioPlayer.activeLocatorID == block.locatorID
+                                    && store.audioPlayer.isPlaying
+                                let isCitationFlash = citationFlashLocatorID == block.locatorID
+                                let isHighlightPopoverVisible = activeHighlightPopoverLocatorID == block.locatorID && annotation != nil
 
-                                    ReaderContentBlockView(
-                                        block: block,
-                                        languageMode: languageMode,
-                                        targetLanguage: targetLanguage,
-                                        appearance: store.appearance,
-                                        annotation: annotation,
-                                        isActiveLocator: activeLocatorID == block.locatorID,
-                                        isAudioPlayingBlock: isAudioActive,
-                                        isSearchHit: isSearchHit,
-                                        isCitationFlash: isCitationFlash,
-                                        isHighlightPopoverVisible: isHighlightPopoverVisible,
-                                        onToggleHighlightPopover: {
-                                            withAnimation(.snappy(duration: 0.2)) {
-                                                if annotation != nil {
-                                                    activeHighlightPopoverLocatorID = (activeHighlightPopoverLocatorID == block.locatorID)
-                                                        ? nil
-                                                        : block.locatorID
-                                                } else {
-                                                    activeHighlightPopoverLocatorID = nil
-                                                }
+                                ReaderContentBlockView(
+                                    block: block,
+                                    languageMode: languageMode,
+                                    targetLanguage: targetLanguage,
+                                    appearance: store.appearance,
+                                    annotation: annotation,
+                                    isAudioPlayingBlock: isAudioActive,
+                                    searchQuery: isShowingSearchBar ? inArticleSearchQuery : "",
+                                    isCitationFlash: isCitationFlash,
+                                    isHighlightPopoverVisible: isHighlightPopoverVisible,
+                                    onToggleHighlightPopover: {
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            if annotation != nil {
+                                                activeHighlightPopoverLocatorID = (activeHighlightPopoverLocatorID == block.locatorID)
+                                                    ? nil
+                                                    : block.locatorID
+                                            } else {
+                                                activeHighlightPopoverLocatorID = nil
                                             }
-                                        },
-                                        onQuickHighlight: { color in
+                                        }
+                                    },
+                                    onQuickHighlight: { color in
+                                        _ = store.upsertAnnotation(
+                                            item: liveItem,
+                                            locatorID: block.locatorID,
+                                            quotedText: block.plainText,
+                                            noteBody: annotation?.noteBody ?? "",
+                                            color: color,
+                                            viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue
+                                        )
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            activeHighlightPopoverLocatorID = block.locatorID
+                                        }
+                                    },
+                                    onEditNote: {
+                                        activeHighlightPopoverLocatorID = nil
+                                        if annotation == nil {
                                             _ = store.upsertAnnotation(
-                                                item: item,
+                                                item: liveItem,
                                                 locatorID: block.locatorID,
                                                 quotedText: block.plainText,
-                                                noteBody: annotation?.noteBody ?? "",
-                                                color: color,
+                                                noteBody: "",
+                                                color: .yellow,
                                                 viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue
                                             )
-                                            withAnimation(.snappy(duration: 0.2)) {
-                                                activeHighlightPopoverLocatorID = block.locatorID
-                                            }
-                                        },
-                                        onEditNote: {
-                                            activeHighlightPopoverLocatorID = nil
-                                            editingAnnotationBlock = block
-                                        },
-                                        onCopyText: {
-                                            #if canImport(UIKit)
-                                            UIPasteboard.general.string = block.plainText
-                                            #endif
-                                            withAnimation(.snappy(duration: 0.2)) {
-                                                activeHighlightPopoverLocatorID = nil
-                                            }
-                                        },
-                                        onAskCoReader: {
-                                            activeHighlightPopoverLocatorID = nil
-                                            coReaderSelectedBlock = block
-                                            isPresentingCoReader = true
-                                        },
-                                        onRemoveHighlight: {
-                                            if let annotation {
-                                                store.deleteAnnotation(id: annotation.id)
-                                            }
-                                            withAnimation(.snappy(duration: 0.2)) {
-                                                activeHighlightPopoverLocatorID = nil
-                                            }
-                                        },
-                                        onListenFromHere: {
-                                            startAudio(startingAt: block.locatorID)
                                         }
-                                    )
-                                    .id(block.locatorID)
-                                    .onAppear {
-                                        updateProgress(for: block)
+                                        isPresentingNotebook = true
+                                    },
+                                    onCopyText: {
+                                        #if canImport(UIKit)
+                                        UIPasteboard.general.string = block.plainText
+                                        #endif
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            activeHighlightPopoverLocatorID = nil
+                                        }
+                                        showToast(icon: "doc.on.doc", message: "Copied passage")
+                                    },
+                                    onAskCoReader: {
+                                        activeHighlightPopoverLocatorID = nil
+                                        coReaderSelectedBlock = block
+                                        coReaderInitialPrompt = nil
+                                        isPresentingCoReader = true
+                                    },
+                                    onRemoveHighlight: {
+                                        if let annotation {
+                                            store.deleteAnnotation(id: annotation.id)
+                                        }
+                                        withAnimation(.snappy(duration: 0.2)) {
+                                            activeHighlightPopoverLocatorID = nil
+                                        }
+                                    },
+                                    onListenFromHere: {
+                                        startAudio(startingAt: block.locatorID, expandPlayer: false)
                                     }
+                                )
+                                .id(block.locatorID)
+                                .onAppear {
+                                    updateProgress(for: block)
                                 }
                             }
                         }
-                        .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
-                        .padding(.top, 12)
-                        .padding(.bottom, store.audioPlayer.hasActiveSession ? 110 : 40)
-                        .frame(maxWidth: 740, alignment: .leading)
-                        .frame(maxWidth: .infinity)
                     }
-                    .onTapGesture {
-                        if activeHighlightPopoverLocatorID != nil {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                activeHighlightPopoverLocatorID = nil
-                            }
+                    .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
+                    .padding(.top, 10)
+                    .padding(.bottom, store.audioPlayer.hasActiveSession ? 120 : 96)
+                    .frame(maxWidth: 740, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .onTapGesture {
+                    if activeHighlightPopoverLocatorID != nil {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            activeHighlightPopoverLocatorID = nil
                         }
                     }
                 }
 
-                // Floating Liquid Glass Audio Mini Player
-                if store.audioPlayer.hasActiveSession {
-                    AudioMiniPlayerView(controller: store.audioPlayer) {
-                        store.audioPlayer.isExpandedPlayerPresented = true
+                // Bottom Overlay: Toast / Mini Player / Floating Pills
+                VStack(spacing: 10) {
+                    if let toast = toastState {
+                        DiscoverDarkToastBar(
+                            systemImage: toast.icon,
+                            message: toast.message,
+                            undoTitle: toast.undoActionTitle,
+                            onUndo: toast.undoKind == .restoreState ? {
+                                store.performUndo()
+                                withAnimation(.snappy) {
+                                    toastState = nil
+                                }
+                            } : nil
+                        )
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+
+                    if !isShowingSearchBar {
+                        if store.audioPlayer.hasActiveSession {
+                            AudioMiniPlayerView(controller: store.audioPlayer) {
+                                store.audioPlayer.isExpandedPlayerPresented = true
+                            }
+                            .padding(.horizontal, 14)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            bottomFloatingPills
+                        }
+                    }
+                }
+                .padding(.bottom, 10)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if isShowingSearchBar {
+                    inArticleBottomSearchBar(proxy: proxy)
                 }
             }
             .onAppear {
+                isBookmarked = store.items.contains(where: { $0.id == item.id })
                 if store.languagePreferences.autoTranslateArticles && targetLanguage != .en {
                     languageMode = .bilingual
                 }
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
                     jumpAndFlash(locatorID: pending, proxy: proxy)
-                } else if let savedLocator = item.progressLocatorID {
+                } else if let savedLocator = liveItem.progressLocatorID {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
+                }
+                // Ensure `reader_audio` route presents FullAudioPlayerSheet cleanly when audio is started externally.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    if store.audioPlayer.isPlaying
+                        && store.audioPlayer.activeItem?.id == item.id
+                        && !suppressAutoExpandAudio
+                        && !isPresentingAppearance
+                        && !isPresentingCoReader
+                    {
+                        isPresentingAppearance = false
+                        isPresentingCoReader = false
+                        isPresentingSummary = false
+                        isPresentingAddTags = false
+                        isPresentingNotebook = false
+                        store.audioPlayer.isExpandedPlayerPresented = true
+                    }
+                }
+            }
+            .onDisappear {
+                isPresentingAppearance = false
+                isPresentingCoReader = false
+                isPresentingSummary = false
+                isPresentingAddTags = false
+                isPresentingNotebook = false
+                isPresentingSimilar = false
+            }
+            .onChange(of: store.audioPlayer.isPlaying) { _, isPlaying in
+                if isPlaying
+                    && store.audioPlayer.activeItem?.id == item.id
+                    && !suppressAutoExpandAudio
+                {
+                    isPresentingAppearance = false
+                    isPresentingCoReader = false
+                    store.audioPlayer.isExpandedPlayerPresented = true
                 }
             }
             .onChange(of: store.pendingJumpLocatorID) { _, newTarget in
@@ -253,22 +365,44 @@ public struct ArticleReaderView: View {
                 }
             }
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
-                if let newAudioLocator, store.audioPlayer.activeItem?.id == item.id {
+                if let newAudioLocator, store.audioPlayer.activeItem?.id == liveItem.id {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         proxy.scrollTo(newAudioLocator, anchor: .center)
                     }
                 }
             }
+            .navigationBarBackButtonHidden(true)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .accessibilityLabel("Back")
+                }
+
                 ToolbarItem(placement: .topBarTrailing) {
                     readerLiquidGlassPill
                 }
             }
+            .navigationDestination(isPresented: $isShowingAuthorDetail) {
+                AuthorDetailView(
+                    authorName: liveItem.authorsDisplay,
+                    store: store
+                )
+            }
+            .navigationDestination(item: $pushedSimilarArticle) { article in
+                ArticleReaderView(item: article, store: store)
+            }
             .sheet(isPresented: $isPresentingCoReader) {
                 CoReaderSheetView(
-                    item: item,
+                    item: liveItem,
                     store: store,
                     selectedBlock: coReaderSelectedBlock,
+                    initialPrompt: coReaderInitialPrompt,
                     onJumpToLocator: { locatorID in
                         jumpAndFlash(locatorID: locatorID, proxy: proxy)
                     }
@@ -282,6 +416,62 @@ public struct ArticleReaderView: View {
                     }
                 )
             }
+            .sheet(isPresented: $isPresentingNotebook) {
+                ArticleNotebookSheetView(
+                    item: liveItem,
+                    store: store,
+                    onJumpToLocator: { locatorID in
+                        jumpAndFlash(locatorID: locatorID, proxy: proxy)
+                    }
+                )
+            }
+            .sheet(isPresented: $isPresentingSummary) {
+                SummarySheetView(
+                    item: liveItem,
+                    similarCandidates: similarCandidates,
+                    store: store,
+                    onAskQuestion: { question in
+                        isPresentingSummary = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            coReaderSelectedBlock = nil
+                            coReaderInitialPrompt = question
+                            isPresentingCoReader = true
+                        }
+                    },
+                    onOpenSimilar: { card in
+                        isPresentingSummary = false
+                        let saved = store.saveDiscoverCard(card)
+                        pushedSimilarArticle = saved
+                    }
+                )
+            }
+            .sheet(isPresented: $isPresentingAddTags) {
+                AddTagsSheetView(
+                    existingTags: liveItem.tags,
+                    onCommit: { newTags in
+                        for tag in newTags {
+                            store.bulkAddTag(tag, to: [liveItem.id])
+                        }
+                        if !newTags.isEmpty {
+                            showToast(icon: "tag.fill", message: "Tags added")
+                        }
+                    }
+                )
+            }
+            .sheet(isPresented: $isPresentingSimilar) {
+                SimilarArticlesSheet(
+                    seedTitle: liveItem.title,
+                    candidates: similarCandidates,
+                    store: store,
+                    onOpen: { card in
+                        isPresentingSimilar = false
+                        let saved = store.saveDiscoverCard(card)
+                        pushedSimilarArticle = saved
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
         }
         .preferredColorScheme(theme.preferredColorScheme)
         .navigationTitle("")
@@ -292,18 +482,19 @@ public struct ArticleReaderView: View {
                 searchQuery: $inArticleSearchQuery,
                 onActivateSearch: {
                     isShowingSearchBar = true
+                    isSearchFieldFocused = true
                 }
             )
         }
         .sheet(item: $editingAnnotationBlock) { block in
             BlockAnnotationEditorSheet(
-                item: item,
+                item: liveItem,
                 block: block,
-                existing: store.annotation(for: item.id, locatorID: block.locatorID),
+                existing: store.annotation(for: liveItem.id, locatorID: block.locatorID),
                 viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue,
                 onSave: { color, note in
                     _ = store.upsertAnnotation(
-                        item: item,
+                        item: liveItem,
                         locatorID: block.locatorID,
                         quotedText: block.plainText,
                         noteBody: note,
@@ -312,226 +503,350 @@ public struct ArticleReaderView: View {
                     )
                 },
                 onDelete: {
-                    if let existing = store.annotation(for: item.id, locatorID: block.locatorID) {
+                    if let existing = store.annotation(for: liveItem.id, locatorID: block.locatorID) {
                         store.deleteAnnotation(id: existing.id)
                     }
                 }
             )
         }
         .sheet(isPresented: $isPresentingSafari) {
-            if let url = URL(string: item.canonicalURL) {
+            if let url = URL(string: liveItem.canonicalURL) {
                 SafariFallbackView(url: url)
                     .ignoresSafeArea()
             }
         }
     }
 
-    // MARK: - Top-Right Liquid Glass Pill (▶ | 🌐 | ↑ | •••)
+    // MARK: - Top-Right Liquid Glass Pill (▷ | ↑ | 🔖 | •••)
 
     private var readerLiquidGlassPill: some View {
-        HStack(spacing: 12) {
-            // ▶ Listen
+        HStack(spacing: 14) {
+            // ▷ Listen (outlined play matching Figma 03A)
             Button {
-                if store.audioPlayer.activeItem?.id == item.id {
+                if store.audioPlayer.activeItem?.id == liveItem.id {
                     store.audioPlayer.togglePlayPause()
                 } else {
-                    startAudio(startingAt: activeLocatorID)
+                    startAudio(startingAt: activeLocatorID, expandPlayer: false)
                 }
             } label: {
                 Image(
-                    systemName: (store.audioPlayer.activeItem?.id == item.id && store.audioPlayer.isPlaying)
-                        ? "pause.fill"
-                        : "play.fill"
+                    systemName: (store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying)
+                        ? "pause"
+                        : "play"
                 )
-                .font(.subheadline.weight(.semibold))
+                .font(.subheadline.weight(.medium))
             }
             .accessibilityLabel("Listen to article")
 
-            // 🌐 Language Toggle (Original / Full Translation / Bilingual)
-            Menu {
-                Picker("Reading Mode", selection: $languageMode) {
-                    ForEach(ReaderLanguageMode.allCases) { mode in
-                        Label(mode.fullLabel, systemImage: mode.systemImage)
-                            .tag(mode)
-                    }
-                }
-
-                Divider()
-
-                Menu("Target Language: \(targetLanguage.shortCode)") {
-                    ForEach(SupportedLanguage.allCases) { lang in
-                        Button {
-                            store.languagePreferences.preferredReadLanguage = lang
-                            if lang != .en && languageMode == .original {
-                                languageMode = .bilingual
-                            }
-                        } label: {
-                            HStack {
-                                Text(lang.displayName)
-                                if lang == targetLanguage {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: "globe")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(languageMode == .original ? Color.primary : Color.accentColor)
-            }
-            .accessibilityLabel("Reading language mode: \(languageMode.fullLabel)")
-
             // ↑ Share
-            if let shareURL = URL(string: item.canonicalURL) {
-                ShareLink(item: shareURL, subject: Text(item.title)) {
+            if let shareURL = URL(string: liveItem.canonicalURL) {
+                ShareLink(item: shareURL, subject: Text(liveItem.title)) {
                     Image(systemName: "square.and.arrow.up")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.medium))
                 }
                 .accessibilityLabel("Share article")
             }
 
-            // ••• More
+            // 🔖 Bookmark / Save (Figma 03B)
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    isBookmarked.toggle()
+                }
+                if isBookmarked {
+                    if liveItem.state != .queue {
+                        store.moveItem(liveItem.id, to: .queue)
+                    }
+                    showToast(icon: "bookmark.fill", message: "Saved to Queue")
+                } else {
+                    showToast(icon: "bookmark.slash", message: "Removed bookmark")
+                }
+            } label: {
+                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                    .font(.subheadline.weight(.medium))
+            }
+            .accessibilityLabel(isBookmarked ? "Saved in Queue" : "Save to Queue")
+
+            // ••• More (All Figma 03B + 03C + 03E grouped items)
             Menu {
-                Button {
-                    isPresentingAppearance = true
-                } label: {
-                    Label("Appearance & Typography", systemImage: "textformat.size")
+                // Group 1: Web view & Report
+                Section {
+                    Button {
+                        isPresentingSafari = true
+                    } label: {
+                        Label("Web view", systemImage: "safari")
+                    }
+
+                    Button {
+                        showToast(icon: "checkmark.circle.fill", message: "Issue reported — thank you")
+                    } label: {
+                        Label("Report an issue", systemImage: "exclamationmark.bubble")
+                    }
                 }
 
-                Button {
-                    isShowingSearchBar.toggle()
-                } label: {
-                    Label(isShowingSearchBar ? "Hide In-Article Search" : "Find in Article", systemImage: "magnifyingglass")
+                // Group 2: Appearance, Open in browser, Summarize
+                Section {
+                    Button {
+                        isPresentingAppearance = true
+                    } label: {
+                        Label("Appearance", systemImage: "textformat.size")
+                    }
+
+                    Button {
+                        isPresentingSafari = true
+                    } label: {
+                        Label("Open in browser", systemImage: "arrow.up.right")
+                    }
+
+                    Button {
+                        isPresentingSummary = true
+                    } label: {
+                        Label("Summarize", systemImage: "text.alignleft")
+                    }
                 }
 
-                Button {
-                    coReaderSelectedBlock = nil
-                    isPresentingCoReader = true
-                } label: {
-                    Label("Ask AI Co-Reader", systemImage: "sparkles")
+                // Group 3: Favorite, Add tags, Open notebook, Archive, Delete
+                Section {
+                    Button {
+                        let willFavorite = !liveItem.isFavorite
+                        store.toggleFavorite(liveItem.id)
+                        showToast(
+                            icon: willFavorite ? "star.fill" : "star.slash",
+                            message: willFavorite ? "Favorited" : "Removed from Favorites"
+                        )
+                    } label: {
+                        Label(
+                            liveItem.isFavorite ? "Unfavorite" : "Favorite",
+                            systemImage: liveItem.isFavorite ? "star.fill" : "star"
+                        )
+                    }
+
+                    Button {
+                        isPresentingAddTags = true
+                    } label: {
+                        Label("Add tags", systemImage: "tag")
+                    }
+
+                    Button {
+                        isPresentingNotebook = true
+                    } label: {
+                        Label("Open notebook", systemImage: "book.pages")
+                    }
+
+                    Button {
+                        archiveCurrentArticle()
+                    } label: {
+                        Label(
+                            liveItem.state == .archive ? "Move to Queue" : "Archive",
+                            systemImage: "archivebox"
+                        )
+                    }
+
+                    Button(role: .destructive) {
+                        deleteCurrentArticle()
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
                 }
 
-                Divider()
+                // Group 4: More like this, Find in article, Co-Reader, Language
+                Section {
+                    Button {
+                        isPresentingSimilar = true
+                    } label: {
+                        Label("More like this", systemImage: "square.stack")
+                    }
 
-                Button {
-                    store.toggleFavorite(item.id)
-                } label: {
-                    Label(
-                        item.isFavorite ? "Remove Favorite" : "Favorite",
-                        systemImage: item.isFavorite ? "star.fill" : "star"
-                    )
-                }
+                    Button {
+                        isShowingSearchBar = true
+                        isSearchFieldFocused = true
+                    } label: {
+                        Label("Find in article", systemImage: "magnifyingglass")
+                    }
 
-                Button {
-                    isPresentingSafari = true
-                } label: {
-                    Label("Open Original in Safari", systemImage: "safari")
-                }
+                    Button {
+                        coReaderSelectedBlock = nil
+                        coReaderInitialPrompt = nil
+                        isPresentingCoReader = true
+                    } label: {
+                        Label("Ask Co-Reader", systemImage: "sparkles")
+                    }
 
-                Button {
-                    store.moveItem(item.id, to: item.state == .archive ? .queue : .archive)
-                } label: {
-                    Label(
-                        item.state == .archive ? "Move to Queue" : "Archive",
-                        systemImage: item.state == .archive ? "books.vertical" : "archivebox"
-                    )
+                    Menu {
+                        Picker("Reading Mode", selection: $languageMode) {
+                            ForEach(ReaderLanguageMode.allCases) { mode in
+                                Label(mode.fullLabel, systemImage: mode.systemImage)
+                                    .tag(mode)
+                            }
+                        }
+
+                        Divider()
+
+                        ForEach(SupportedLanguage.allCases) { lang in
+                            Button {
+                                store.languagePreferences.preferredReadLanguage = lang
+                                if lang != .en && languageMode == .original {
+                                    languageMode = .bilingual
+                                }
+                            } label: {
+                                HStack {
+                                    Text(lang.displayName)
+                                    if lang == targetLanguage {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Language: \(languageMode.shortLabel)", systemImage: "globe")
+                    }
                 }
             } label: {
                 Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.subheadline.weight(.medium))
             }
             .accessibilityLabel("More reading options")
         }
     }
 
-    // MARK: - Subviews
+    // MARK: - Bottom Floating Controls (More like this + [Trash | Archive])
+
+    private var bottomFloatingPills: some View {
+        HStack {
+            // Bottom-left: More like this glass pill
+            Button {
+                isPresentingSimilar = true
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "square.stack")
+                        .font(.subheadline.weight(.medium))
+                    Text("More like this")
+                        .font(.subheadline.weight(.medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+                .modifier(LiquidGlassCapsuleModifier())
+                .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+
+            // Bottom-right: [Trash | Archive] glass pill
+            HStack(spacing: 18) {
+                Button {
+                    deleteCurrentArticle()
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Delete article")
+
+                Button {
+                    archiveCurrentArticle()
+                } label: {
+                    Image(systemName: "archivebox")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Archive article")
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .modifier(LiquidGlassCapsuleModifier())
+            .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    // MARK: - Article Header & Hero Editorial Artwork (Figma `03A_reader_top`)
 
     private var publicationEyebrow: String {
-        let cleaned = item.sourceDomain
+        let cleaned = liveItem.sourceDomain
             .replacingOccurrences(of: "www.", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
     }
 
-    private var publicationMonogram: String {
-        let cleaned = item.sourceDomain
-            .replacingOccurrences(of: "www.", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(cleaned.prefix(1)).uppercased()
+    private var authorInitials: String {
+        let parts = liveItem.authorsDisplay.split(separator: " ")
+        let initials = parts.prefix(2).compactMap { $0.first.map(String.init) }.joined()
+        return initials.isEmpty ? "A" : initials.uppercased()
     }
 
     private var articleHeader: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Crisp small-caps publication eyebrow above article title
+            // Uppercase publication eyebrow
             Text(publicationEyebrow)
                 .font(.caption.weight(.semibold))
                 .tracking(1.1)
                 .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
 
+            // Bold Sans-Serif Title (matching Figma 03A_reader_top)
             Text(
                 languageMode == .fullTranslation
-                    ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
-                    : item.title
+                    ? ArticleTranslationHelper.translatedTitle(liveItem.title, targetLanguage: targetLanguage)
+                    : liveItem.title
             )
-            .font(store.appearance.fontFamily.headingFont(level: 1, baseSize: CGFloat(store.appearance.fontSize)))
+            .font(.system(size: 28, weight: .bold))
             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
 
             if languageMode == .bilingual && targetLanguage != .en {
-                Text(ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage))
+                Text(ArticleTranslationHelper.translatedTitle(liveItem.title, targetLanguage: targetLanguage))
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 8) {
-                Text(item.authorsDisplay)
-                    .fontWeight(.medium)
-                Text("·")
-                    .accessibilityHidden(true)
-                Text("\(item.estimatedMinutes) min read")
-            }
-            .font(.subheadline)
-            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-
-            // Subtle editorial hero cover strip
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(theme.primaryTextColor(for: systemColorScheme).opacity(0.08))
-                        .frame(width: 38, height: 38)
-                    Text(publicationMonogram)
-                        .font(.system(.headline, design: .serif).weight(.bold))
-                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.sourceDomain.replacingOccurrences(of: "www.", with: ""))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                        .lineLimit(1)
-                    if !item.summary.isEmpty {
-                        Text(item.summary)
-                            .font(.caption)
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
+            // Clickable Author Row (Avatar + Name · Date · Read Time -> AuthorDetailView)
+            Button {
+                isShowingAuthorDetail = true
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(red: 0.36, green: 0.49, blue: 0.62).opacity(0.22))
+                            .frame(width: 24, height: 24)
+                        Text(authorInitials)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(Color(red: 0.24, green: 0.38, blue: 0.54))
                     }
-                }
 
-                Spacer(minLength: 0)
+                    Text("\(liveItem.authorsDisplay) · \(formattedPublishDate) · \(liveItem.estimatedMinutes) min")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(
-                theme.secondarySurfaceColor(for: systemColorScheme).opacity(0.75),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .padding(.top, 2)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Author: \(liveItem.authorsDisplay)")
 
             Divider()
-                .padding(.top, 4)
+                .padding(.vertical, 4)
+
+            // Hero Editorial Artwork + Italic Credit Caption (Zero gray domain preview box!)
+            VStack(alignment: .leading, spacing: 10) {
+                EditorialCardArtworkView(
+                    coverImageURL: ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
+                    tone: .navy,
+                    seed: liveItem.id
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 230)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                Text(ArticleEditorialMetadata.heroCaption(for: liveItem))
+                    .font(.system(size: 14, weight: .regular, design: .serif).italic())
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.bottom, 6)
         }
     }
 
@@ -558,55 +873,121 @@ public struct ArticleReaderView: View {
         .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func inArticleSearchBar(proxy: ScrollViewProxy) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Search in article…", text: $inArticleSearchQuery)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.subheadline)
-                .onChange(of: inArticleSearchQuery) { _, _ in
-                    currentSearchMatchIndex = 0
-                    if let first = searchMatchingBlocks.first {
-                        proxy.scrollTo(first.locatorID, anchor: .center)
+    // MARK: - Keyboard-Docked Bottom In-Article Find Bar (Figma `03C_in_article_search`)
+
+    private func inArticleBottomSearchBar(proxy: ScrollViewProxy) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                TextField("Search in article...", text: $inArticleSearchQuery)
+                    .focused($isSearchFieldFocused)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.body)
+                    .onChange(of: inArticleSearchQuery) { _, _ in
+                        currentSearchMatchIndex = 0
+                        if let first = searchMatchingBlocks.first {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                proxy.scrollTo(first.locatorID, anchor: .center)
+                            }
+                        }
                     }
+
+                if !inArticleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(searchMatchingBlocks.isEmpty ? "0/0" : "\(currentSearchMatchIndex + 1)/\(searchMatchingBlocks.count)")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
 
-            if !searchMatchingBlocks.isEmpty {
-                Text("\(currentSearchMatchIndex + 1)/\(searchMatchingBlocks.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-
                 Button {
+                    guard !searchMatchingBlocks.isEmpty else { return }
                     currentSearchMatchIndex = (currentSearchMatchIndex - 1 + searchMatchingBlocks.count) % searchMatchingBlocks.count
-                    proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
+                    }
                 } label: {
                     Image(systemName: "chevron.up")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(searchMatchingBlocks.isEmpty ? Color.secondary.opacity(0.4) : Color.accentColor)
                 }
+                .disabled(searchMatchingBlocks.isEmpty)
 
                 Button {
+                    guard !searchMatchingBlocks.isEmpty else { return }
                     currentSearchMatchIndex = (currentSearchMatchIndex + 1) % searchMatchingBlocks.count
-                    proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
+                    }
                 } label: {
                     Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(searchMatchingBlocks.isEmpty ? Color.secondary.opacity(0.4) : Color.accentColor)
                 }
-            }
+                .disabled(searchMatchingBlocks.isEmpty)
 
-            Button("Done") {
-                isShowingSearchBar = false
-                inArticleSearchQuery = ""
+                Button("Done") {
+                    isSearchFieldFocused = false
+                    isShowingSearchBar = false
+                    inArticleSearchQuery = ""
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
             }
-            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Color(.systemBackground))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(theme.secondarySurfaceColor(for: systemColorScheme))
     }
 
     // MARK: - Helpers
 
-    private func startAudio(startingAt locatorID: String?) {
+    private func archiveCurrentArticle() {
+        let targetState: LibraryState = liveItem.state == .archive ? .queue : .archive
+        store.moveItem(liveItem.id, to: targetState)
+        showToast(
+            icon: "archivebox.fill",
+            message: targetState == .archive ? "Archived" : "Moved to Queue",
+            undoActionTitle: "Undo",
+            undoKind: .restoreState
+        )
+    }
+
+    private func deleteCurrentArticle() {
+        store.deleteItem(liveItem.id)
+        showToast(
+            icon: "trash.fill",
+            message: "Deleted",
+            undoActionTitle: "Undo",
+            undoKind: .restoreState
+        )
+    }
+
+    private func showToast(
+        icon: String,
+        message: String,
+        undoActionTitle: String? = nil,
+        undoKind: ReaderToastState.UndoKind? = nil
+    ) {
+        let next = ReaderToastState(
+            icon: icon,
+            message: message,
+            undoActionTitle: undoActionTitle,
+            undoKind: undoKind
+        )
+        withAnimation(.snappy) {
+            toastState = next
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            if toastState == next {
+                withAnimation(.snappy) {
+                    toastState = nil
+                }
+            }
+        }
+    }
+
+    private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
+        suppressAutoExpandAudio = !expandPlayer
         let mode: AudioTrackMode = {
             if store.languagePreferences.ttsFollowsReadingLanguage {
                 return languageMode == .original ? .original : .translated
@@ -614,11 +995,14 @@ public struct ArticleReaderView: View {
             return store.audioPlayer.audioMode
         }()
         store.audioPlayer.startListening(
-            item: item,
+            item: liveItem,
             mode: mode,
             targetLanguage: targetLanguage,
             startingAtLocatorID: locatorID
         )
+        if expandPlayer {
+            store.audioPlayer.isExpandedPlayerPresented = true
+        }
     }
 
     private func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {
@@ -636,15 +1020,15 @@ public struct ArticleReaderView: View {
 
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
-        let total = max(item.blocks.count, 1)
+        let total = max(displayBlocks.count, 1)
         let ratio = Double(block.position + 1) / Double(total)
-        if ratio > item.progressRatio {
-            store.updateReadingProgress(itemID: item.id, locatorID: block.locatorID, ratio: ratio)
+        if ratio > liveItem.progressRatio {
+            store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
         }
     }
 }
 
-// MARK: - Structured ContentBlock Renderer (Original / Translation / Bilingual + Highlights)
+// MARK: - Structured ContentBlock Renderer
 
 private struct ReaderContentBlockView: View {
     let block: ContentBlock
@@ -652,9 +1036,8 @@ private struct ReaderContentBlockView: View {
     let targetLanguage: SupportedLanguage
     let appearance: ReaderAppearanceSettings
     let annotation: ReaderAnnotation?
-    let isActiveLocator: Bool
     let isAudioPlayingBlock: Bool
-    let isSearchHit: Bool
+    let searchQuery: String
     let isCitationFlash: Bool
     let isHighlightPopoverVisible: Bool
     let onToggleHighlightPopover: () -> Void
@@ -676,13 +1059,10 @@ private struct ReaderContentBlockView: View {
 
     private var blockBackgroundColor: Color {
         if isCitationFlash {
-            return Color.accentColor.opacity(0.20)
+            return Color.accentColor.opacity(0.18)
         }
         if isAudioPlayingBlock {
-            return Color.accentColor.opacity(0.12)
-        }
-        if isSearchHit {
-            return Color.orange.opacity(0.16)
+            return Color.accentColor.opacity(0.10)
         }
         if let annotation {
             return annotation.color.fillColor
@@ -716,29 +1096,10 @@ private struct ReaderContentBlockView: View {
                             .frame(width: 2)
                     }
             }
-
-            if let annotation, !annotation.noteBody.isEmpty {
-                Button {
-                    onEditNote()
-                } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(annotation.color.tintColor)
-                            .frame(width: 2.5)
-                        Text(annotation.noteBody)
-                            .font(.footnote.italic())
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.top, 2)
-                }
-                .buttonStyle(.plain)
-            }
         }
-        .padding(.vertical, blockBackgroundColor == .clear ? 0 : 6)
-        .padding(.horizontal, blockBackgroundColor == .clear ? 0 : 8)
-        .background(blockBackgroundColor, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.vertical, blockBackgroundColor == .clear ? 0 : 4)
+        .padding(.horizontal, blockBackgroundColor == .clear ? 0 : 6)
+        .background(blockBackgroundColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture {
             if annotation != nil {
@@ -750,12 +1111,7 @@ private struct ReaderContentBlockView: View {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.accentColor)
                     .frame(width: 3)
-                    .offset(x: -6)
-            } else if isActiveLocator {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.accentColor.opacity(0.35))
-                    .frame(width: 2)
-                    .offset(x: -10)
+                    .offset(x: -8)
             }
         }
         .contextMenu {
@@ -774,25 +1130,25 @@ private struct ReaderContentBlockView: View {
             Button {
                 onEditNote()
             } label: {
-                Label(annotation == nil ? "Add Highlight & Note" : "Edit Note", systemImage: "square.and.pencil")
+                Label(annotation == nil ? "Add Note" : "Open Note", systemImage: "square.and.pencil")
             }
 
             Button {
                 onCopyText()
             } label: {
-                Label("Copy Passage", systemImage: "doc.on.doc")
+                Label("Copy", systemImage: "doc.on.doc")
             }
 
             Button {
                 onAskCoReader()
             } label: {
-                Label("Ask Co-Reader", systemImage: "sparkles")
+                Label("Co-Reader", systemImage: "sparkles")
             }
 
             Button {
                 onListenFromHere()
             } label: {
-                Label("Listen from Here", systemImage: "play.circle")
+                Label("Play from here", systemImage: "play")
             }
 
             if annotation != nil {
@@ -806,7 +1162,6 @@ private struct ReaderContentBlockView: View {
         }
     }
 
-    /// Matter / Figma inline Liquid Glass floating action bar above a highlighted block.
     private var highlightActionPopover: some View {
         HStack(spacing: 0) {
             popoverActionButton(title: "Note", systemImage: "square.and.pencil", action: onEditNote)
@@ -850,6 +1205,25 @@ private struct ReaderContentBlockView: View {
             .frame(width: 0.75, height: 16)
     }
 
+    private func highlightedAttributedString(_ text: String) -> AttributedString {
+        var attr = AttributedString(text)
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            var searchRange = attr.startIndex..<attr.endIndex
+            while let range = attr[searchRange].range(of: trimmed, options: [.caseInsensitive]) {
+                attr[range].backgroundColor = Color(red: 0.96, green: 0.82, blue: 0.24)
+                searchRange = range.upperBound..<attr.endIndex
+            }
+        }
+        if let annotation, !annotation.noteBody.isEmpty {
+            attr.underlineStyle = .single
+            #if canImport(UIKit)
+            attr.underlineColor = UIColor(annotation.color.tintColor)
+            #endif
+        }
+        return attr
+    }
+
     @ViewBuilder
     private var primaryBlockBody: some View {
         let displayText = (languageMode == .fullTranslation && targetLanguage != .en)
@@ -869,7 +1243,7 @@ private struct ReaderContentBlockView: View {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.accentColor.opacity(0.65))
                     .frame(width: 3)
-                Text(displayText)
+                Text(highlightedAttributedString(displayText))
                     .font(appearance.fontFamily.bodyFont(size: fontSize).italic())
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
@@ -892,7 +1266,7 @@ private struct ReaderContentBlockView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .accessibilityHidden(true)
-                Text(displayText)
+                Text(highlightedAttributedString(displayText))
                     .font(appearance.fontFamily.bodyFont(size: fontSize))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
@@ -932,12 +1306,549 @@ private struct ReaderContentBlockView: View {
             }
 
         default:
-            Text(displayText)
+            Text(highlightedAttributedString(displayText))
                 .font(appearance.fontFamily.bodyFont(size: fontSize))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .lineSpacing(CGFloat(appearance.lineSpacing))
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+// MARK: - Author Detail View (Figma `03C_author_detail`)
+
+public struct AuthorDetailView: View {
+    public let authorName: String
+    @Bindable var store: ReaderPodAppStore
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isFollowing: Bool = false
+    @State private var notificationsEnabled: Bool = false
+    @State private var toastMessage: String? = nil
+    @State private var pushedArticle: LibraryItemViewModel? = nil
+
+    public init(authorName: String, store: ReaderPodAppStore) {
+        self.authorName = authorName
+        self.store = store
+    }
+
+    private var initials: String {
+        let parts = authorName.split(separator: " ")
+        let chars = parts.prefix(2).compactMap { $0.first.map(String.init) }.joined()
+        return chars.isEmpty ? "A" : chars.uppercased()
+    }
+
+    private var authorEssays: [DiscoverCardItem] {
+        ArticleEditorialMetadata.authorEssays(for: authorName)
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottom) {
+            ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 14) {
+                    // Centered Rounded-Square Author Avatar
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .fill(Color(red: 0.36, green: 0.49, blue: 0.62).opacity(0.22))
+                            .frame(width: 82, height: 82)
+                        Text(initials)
+                            .font(.system(size: 30, weight: .bold))
+                            .foregroundStyle(Color(red: 0.24, green: 0.38, blue: 0.54))
+                    }
+                    .padding(.top, 12)
+
+                    Text(authorName)
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.primary)
+
+                    Button {
+                        withAnimation(.snappy) {
+                            isFollowing.toggle()
+                        }
+                        if isFollowing {
+                            showToast("Following \(authorName)")
+                        } else {
+                            notificationsEnabled = false
+                            showToast("Unfollowed \(authorName)")
+                        }
+                    } label: {
+                        Text(isFollowing ? "Following" : "Follow")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isFollowing ? Color(.systemBackground) : Color.primary)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 9)
+                            .background(
+                                isFollowing ? Color.primary : Color(.secondarySystemFill),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 12)
+
+                    // Author's Essays List
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        ForEach(authorEssays) { essay in
+                            Button {
+                                pushedArticle = store.saveDiscoverCard(essay)
+                            } label: {
+                                HStack(alignment: .top, spacing: 14) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color(.secondarySystemGroupedBackground))
+                                            .frame(width: 44, height: 44)
+                                        Text(String(essay.sourceName.prefix(1)).uppercased())
+                                            .font(.system(.title3, design: .serif).weight(.bold))
+                                            .foregroundStyle(Color(red: 0.78, green: 0.14, blue: 0.16))
+                                    }
+
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(essay.title)
+                                            .font(.headline.weight(.bold))
+                                            .foregroundStyle(.primary)
+                                            .multilineTextAlignment(.leading)
+
+                                        Text(essay.summary)
+                                            .font(.system(.subheadline, design: .serif))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(3)
+                                            .multilineTextAlignment(.leading)
+
+                                        Text("\(essay.sourceName) · \(essay.readingTimeMinutes) min")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .padding(.top, 2)
+                                    }
+
+                                    Spacer(minLength: 0)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 40)
+                }
+            }
+
+            if let toastMessage {
+                DiscoverDarkToastBar(message: toastMessage)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .navigationBarBackButtonHidden(true)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $pushedArticle) { article in
+            ArticleReaderView(item: article, store: store)
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("Back")
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        isFollowing.toggle()
+                        showToast(isFollowing ? "Following \(authorName)" : "Unfollowed \(authorName)")
+                    } label: {
+                        Label(isFollowing ? "Unfollow" : "Follow", systemImage: isFollowing ? "person.badge.minus" : "person.badge.plus")
+                    }
+
+                    Button {
+                        notificationsEnabled.toggle()
+                        if notificationsEnabled {
+                            isFollowing = true
+                        }
+                        showToast(notificationsEnabled ? "Notifications turned on" : "Notifications turned off")
+                    } label: {
+                        Label(
+                            notificationsEnabled ? "Turn off Notifications" : "Get Notifications",
+                            systemImage: notificationsEnabled ? "bell.slash" : "bell"
+                        )
+                    }
+
+                    Divider()
+
+                    Button {
+                        showToast("Report submitted")
+                    } label: {
+                        Label("Report issue", systemImage: "exclamationmark.bubble")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("Author options")
+            }
+        }
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(.snappy) {
+            toastMessage = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if toastMessage == message {
+                withAnimation(.snappy) {
+                    toastMessage = nil
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Add Tags Sheet (Figma `03B_tagging_sheet`)
+
+private struct AddTagsSheetView: View {
+    let existingTags: [String]
+    let onCommit: ([String]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var inputText: String = ""
+    @State private var committedTags: [String]
+
+    init(existingTags: [String], onCommit: @escaping ([String]) -> Void) {
+        self.existingTags = existingTags
+        self.onCommit = onCommit
+        self._committedTags = State(initialValue: existingTags)
+    }
+
+    private var sheetBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            : Color(red: 0.96, green: 0.96, blue: 0.97)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Add tags")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button("Done") {
+                    commitPendingInput()
+                    let newlyAdded = committedTags.filter { !existingTags.contains($0) }
+                    onCommit(newlyAdded.isEmpty ? committedTags : newlyAdded)
+                    dismiss()
+                }
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+            }
+            .padding(.top, 22)
+
+            TextField("Add tags, separated by commas", text: $inputText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .onChange(of: inputText) { _, newValue in
+                    if newValue.contains(",") {
+                        commitPendingInput()
+                    }
+                }
+                .onSubmit {
+                    commitPendingInput()
+                }
+
+            if !committedTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(committedTags, id: \.self) { tag in
+                            HStack(spacing: 5) {
+                                Text(tag)
+                                    .font(.subheadline.weight(.medium))
+                                Button {
+                                    committedTags.removeAll { $0 == tag }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .background(sheetBackground.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
+    }
+
+    private func commitPendingInput() {
+        let parts = inputText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        for part in parts where !committedTags.contains(part) {
+            committedTags.append(part)
+        }
+        inputText = ""
+    }
+}
+
+// MARK: - Summary Sheet (Figma `03E_summary_sheet`)
+
+private struct SummarySheetView: View {
+    let item: LibraryItemViewModel
+    let similarCandidates: [DiscoverCardItem]
+    @Bindable var store: ReaderPodAppStore
+    let onAskQuestion: (String) -> Void
+    let onOpenSimilar: (DiscoverCardItem) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isExpandedSummary: Bool = false
+    @State private var quickPrompt: String = ""
+
+    private var sheetBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            : Color(red: 0.95, green: 0.95, blue: 0.96)
+    }
+
+    private var groupedCardBackground: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.07)
+            : Color.black.opacity(0.045)
+    }
+
+    private var summaryProse: String {
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+        let firstTwo = blocks.prefix(2).map(\.plainText).joined(separator: " ")
+        if !firstTwo.isEmpty {
+            return firstTwo
+        }
+        return item.summary.isEmpty
+            ? "A long-form essay exploring core principles, clear thinking, and enduring craft."
+            : item.summary
+    }
+
+    private var relatedQuestions: [String] {
+        [
+            "What are the main takeaways from \"\(item.title)\"?",
+            "How does \(item.authorsDisplay) support this central claim?",
+            "Which counterarguments or trade-offs are worth considering?",
+            "How can a reader apply these principles in daily work?",
+            "What related essays expand on this perspective?"
+        ]
+    }
+
+    private var entityChips: [String] {
+        var chips = item.authors
+        let source = item.sourceDomain.replacingOccurrences(of: "www.", with: "")
+        if !source.isEmpty && !chips.contains(source) {
+            chips.append(source)
+        }
+        for tag in item.tags.prefix(3) where !chips.contains(tag) {
+            chips.append(tag)
+        }
+        return Array(chips.prefix(5))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Top-left circular X button
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                            .background(Color(.systemBackground), in: Circle())
+                            .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 14)
+
+                    // Summary Heading + Serif Prose + Show more
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Summary")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.primary)
+
+                        Text(summaryProse)
+                            .font(.system(.body, design: .serif))
+                            .lineSpacing(5)
+                            .foregroundStyle(.primary)
+                            .lineLimit(isExpandedSummary ? nil : 7)
+
+                        Button(isExpandedSummary ? "Show less" : "Show more") {
+                            withAnimation(.snappy) {
+                                isExpandedSummary.toggle()
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+
+                    // Related questions + Entity Chips + Grouped Container
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Related questions")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.primary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(entityChips, id: \.self) { chip in
+                                    Button {
+                                        onAskQuestion("Tell me more about \(chip) in \"\(item.title)\".")
+                                    } label: {
+                                        Text(chip)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .background(groupedCardBackground, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(relatedQuestions.enumerated()), id: \.offset) { idx, question in
+                                Button {
+                                    onAskQuestion(question)
+                                } label: {
+                                    Text(question)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 14)
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < relatedQuestions.count - 1 {
+                                    Divider()
+                                        .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+                        .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+
+                    // More like this horizontal match cards
+                    if !similarCandidates.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("More like this")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.primary)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(Array(similarCandidates.prefix(3).enumerated()), id: \.element.id) { idx, card in
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text("\(86 - idx * 3)% match")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+
+                                            ZStack(alignment: .bottomLeading) {
+                                                EditorialCardArtworkView(
+                                                    coverImageURL: card.coverImageURL,
+                                                    tone: card.editorialTone,
+                                                    seed: card.id
+                                                )
+                                                LinearGradient(
+                                                    colors: [.clear, Color.black.opacity(0.84)],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(card.primaryAuthor)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.white.opacity(0.82))
+                                                    Text(card.title)
+                                                        .font(.subheadline.weight(.bold))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(2)
+                                                }
+                                                .padding(12)
+                                            }
+                                            .frame(width: 200, height: 170)
+                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .onTapGesture {
+                                                onOpenSimilar(card)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 20)
+            }
+
+            // Bottom Glowing "Ask Co-Reader..." Pill
+            HStack(spacing: 10) {
+                TextField("Ask Co-Reader...", text: $quickPrompt)
+                    .font(.body)
+                    .onSubmit {
+                        let clean = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty else { return }
+                        onAskQuestion(clean)
+                    }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(sheetBackground, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.24, green: 0.56, blue: 0.98),
+                                Color(red: 0.62, green: 0.34, blue: 0.96),
+                                Color(red: 0.92, green: 0.32, blue: 0.66)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        lineWidth: 1.75
+                    )
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(sheetBackground.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
     }
 }
 

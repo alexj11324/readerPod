@@ -1,18 +1,19 @@
 import SwiftUI
 
-/// Matter / Figma `06 · Reader Appearance` compact floating sheet:
-/// - Theme: Match System toggle pill + swatch pills (White, Sepia, Dawn, Paper in Light; Carbon, Black in Dark)
-/// - Brightness: native Slider with sun icons
-/// - Font: dropdown menu pill (New York, SF Pro, PingFang, SF Mono)
-/// - Font Size: [A ▾] [A ▴] pill buttons
-/// - Spacing: [≡ ▾] [≡ ▴] pill buttons
-/// - Width: [Narrow] [Wide] pill buttons
+/// Matter / Figma `03F · Editing Appearance` sheet:
+/// - Clean neutral sheet background (prevents highlight bleed-through)
+/// - Theme mode selector (`Match System` / `Light` / `Dark`) + 4-column equal-width rounded-rect swatch grid
+///   (`White`, `Sepia`, `Dawn`, `Paper` in Light; `Carbon`, `Black`, `Winter`, `Forest` in Dark) with 2pt blue active border
+/// - Explicit `Brightness` label with primary-tinted slider
+/// - Font pill opening Figma's 10-font grouped picker sheet
+/// - Consistent icon stepper pills for Font Size, Spacing, and Width
 public struct AppearanceSheetView: View {
     @Binding var settings: ReaderAppearanceSettings
     @Binding var searchQuery: String
     public let onActivateSearch: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var isPresentingFontPicker: Bool = false
 
     public init(
         settings: Binding<ReaderAppearanceSettings>,
@@ -24,141 +25,193 @@ public struct AppearanceSheetView: View {
         self.onActivateSearch = onActivateSearch
     }
 
-    private var activeSwatches: [ReaderTheme] {
-        switch settings.theme {
-        case .carbon, .dark, .pureBlack:
-            return ReaderTheme.darkSwatches + ReaderTheme.lightSwatches
-        case .light, .sepia, .dawn, .paper:
-            return ReaderTheme.lightSwatches + ReaderTheme.darkSwatches
+    private enum AppearanceModeOption: String, CaseIterable {
+        case matchSystem = "Match System"
+        case light = "Light"
+        case dark = "Dark"
+    }
+
+    private var currentModeOption: AppearanceModeOption {
+        if settings.theme == .matchSystem {
+            return .matchSystem
+        }
+        return settings.theme.isDarkSwatch ? .dark : .light
+    }
+
+    private var isShowingDarkSwatches: Bool {
+        switch currentModeOption {
         case .matchSystem:
             return systemColorScheme == .dark
-                ? ReaderTheme.darkSwatches + ReaderTheme.lightSwatches
-                : ReaderTheme.lightSwatches + ReaderTheme.darkSwatches
+        case .light:
+            return false
+        case .dark:
+            return true
         }
+    }
+
+    private var activeSwatches: [ReaderTheme] {
+        isShowingDarkSwatches ? ReaderTheme.darkSwatches : ReaderTheme.lightSwatches
+    }
+
+    private var resolvedSelectedSwatch: ReaderTheme {
+        if settings.theme == .matchSystem {
+            return systemColorScheme == .dark ? .carbon : .light
+        }
+        if settings.theme == .dark {
+            return .carbon
+        }
+        return settings.theme
+    }
+
+    private var sheetBackground: Color {
+        isShowingDarkSwatches
+            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            : Color(red: 0.96, green: 0.96, blue: 0.97)
+    }
+
+    private var controlStroke: Color {
+        isShowingDarkSwatches ? Color.white.opacity(0.14) : Color.black.opacity(0.11)
+    }
+
+    private var controlFill: Color {
+        isShowingDarkSwatches ? Color.white.opacity(0.06) : Color.black.opacity(0.03)
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            // 1. Theme Row
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
+            // 1. Theme Mode Row + 4-Column Swatch Grid
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
                     Text("Theme")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 96, alignment: .leading)
 
-                    Spacer()
-
-                    Button {
-                        settings.theme = (settings.theme == .matchSystem)
-                            ? (systemColorScheme == .dark ? .carbon : .light)
-                            : .matchSystem
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "circle.lefthalf.filled")
-                                .font(.caption.weight(.semibold))
-                            Text("Match System")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            settings.theme == .matchSystem
-                                ? Color.primary
-                                : Color(.secondarySystemFill),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(
-                            settings.theme == .matchSystem
-                                ? Color(.systemBackground)
-                                : Color.primary
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(settings.theme == .matchSystem ? .isSelected : [])
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(activeSwatches) { theme in
-                            swatchPill(theme)
-                        }
-                    }
-                }
-            }
-
-            // 2. Brightness Row
-            HStack(spacing: 12) {
-                Image(systemName: "sun.min")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                Slider(value: $settings.brightness, in: 0.1...1.0)
-                    .accessibilityLabel("Brightness")
-
-                Image(systemName: "sun.max")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-
-            Divider()
-
-            // 3. Font Row
-            HStack {
-                Text("Font")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-
-                Spacer()
-
-                Menu {
-                    ForEach(ReaderFontFamily.allCases) { family in
+                    Menu {
                         Button {
-                            settings.fontFamily = family
+                            settings.theme = .matchSystem
                         } label: {
                             HStack {
-                                Text(family.label)
-                                if settings.fontFamily == family {
+                                Text("Match System")
+                                if currentModeOption == .matchSystem {
                                     Image(systemName: "checkmark")
                                 }
                             }
                         }
+
+                        Button {
+                            if settings.theme.isDarkSwatch || settings.theme == .matchSystem {
+                                settings.theme = .light
+                            }
+                        } label: {
+                            HStack {
+                                Text("Light")
+                                if currentModeOption == .light {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+
+                        Button {
+                            if !settings.theme.isDarkSwatch || settings.theme == .matchSystem {
+                                settings.theme = .carbon
+                            }
+                        } label: {
+                            HStack {
+                                Text("Dark")
+                                if currentModeOption == .dark {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(currentModeOption.rawValue)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 38)
+                            .background(controlFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(controlStroke, lineWidth: 1)
+                            )
                     }
+                    .accessibilityLabel("Theme mode: \(currentModeOption.rawValue)")
+                }
+
+                // 4-Column Equal-Width Rounded-Rect Theme Grid
+                HStack(spacing: 8) {
+                    ForEach(activeSwatches) { theme in
+                        swatchTile(theme)
+                    }
+                }
+            }
+
+            // 2. Brightness Row (Explicit Label + Primary-Tinted Slider)
+            HStack(spacing: 12) {
+                Text("Brightness")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 96, alignment: .leading)
+
+                Slider(value: $settings.brightness, in: 0.1...1.0)
+                    .tint(.primary)
+                    .accessibilityLabel("Brightness")
+            }
+
+            Divider()
+
+            // 3. Font Row (Opens 10-Font Grouped Picker Sheet)
+            HStack(spacing: 12) {
+                Text("Font")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 96, alignment: .leading)
+
+                Button {
+                    isPresentingFontPicker = true
                 } label: {
                     HStack(spacing: 6) {
                         Text(settings.fontFamily.label)
-                            .font(.subheadline.weight(.medium))
+                            .font(settings.fontFamily.bodyFont(size: 16))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                     }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemFill), in: Capsule())
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .background(controlFill, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(controlStroke, lineWidth: 1)
+                    )
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Font family: \(settings.fontFamily.label)")
             }
 
             // 4. Font Size Row
-            HStack {
+            HStack(spacing: 12) {
                 Text("Font Size")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 96, alignment: .leading)
 
-                Spacer()
-
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     stepperPill(
                         enabled: settings.fontSize > 14,
                         accessibilityLabel: "Decrease font size"
                     ) {
                         settings.fontSize = max(14, settings.fontSize - 1)
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 8) {
                             Text("A")
-                                .font(.footnote.weight(.semibold))
+                                .font(.system(size: 14, weight: .medium, design: .serif))
                             Image(systemName: "arrowtriangle.down.fill")
-                                .font(.system(size: 8))
+                                .font(.system(size: 7))
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -168,36 +221,37 @@ public struct AppearanceSheetView: View {
                     ) {
                         settings.fontSize = min(28, settings.fontSize + 1)
                     } label: {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 8) {
                             Text("A")
-                                .font(.callout.weight(.semibold))
+                                .font(.system(size: 19, weight: .medium, design: .serif))
                             Image(systemName: "arrowtriangle.up.fill")
-                                .font(.system(size: 8))
+                                .font(.system(size: 7))
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
 
             // 5. Spacing Row
-            HStack {
+            HStack(spacing: 12) {
                 Text("Spacing")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 96, alignment: .leading)
 
-                Spacer()
-
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     stepperPill(
                         enabled: settings.lineSpacing > 2,
                         accessibilityLabel: "Decrease line spacing"
                     ) {
                         settings.lineSpacing = max(2, settings.lineSpacing - 1)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 8) {
                             Image(systemName: "line.3.horizontal")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 14, weight: .medium))
                             Image(systemName: "arrowtriangle.down.fill")
-                                .font(.system(size: 8))
+                                .font(.system(size: 7))
+                                .foregroundStyle(.secondary)
                         }
                     }
 
@@ -207,67 +261,105 @@ public struct AppearanceSheetView: View {
                     ) {
                         settings.lineSpacing = min(14, settings.lineSpacing + 1)
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 8) {
                             Image(systemName: "line.3.horizontal")
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 16, weight: .regular))
                             Image(systemName: "arrowtriangle.up.fill")
-                                .font(.system(size: 8))
+                                .font(.system(size: 7))
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
             }
 
-            // 6. Width Row
-            HStack {
+            // 6. Width Row (Icon Steppers matching Figma 03F)
+            HStack(spacing: 12) {
                 Text("Width")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 96, alignment: .leading)
 
-                Spacer()
-
-                HStack(spacing: 8) {
-                    widthPill(
-                        title: "Narrow",
-                        isSelected: settings.marginWidth == .wide,
-                        action: { settings.marginWidth = .wide }
-                    )
-
-                    widthPill(
-                        title: "Wide",
-                        isSelected: settings.marginWidth == .compact || settings.marginWidth == .standard,
-                        action: {
-                            settings.marginWidth = (settings.marginWidth == .wide) ? .standard : .compact
+                HStack(spacing: 10) {
+                    stepperPill(
+                        enabled: settings.marginWidth != .wide,
+                        accessibilityLabel: "Narrower text width"
+                    ) {
+                        switch settings.marginWidth {
+                        case .compact: settings.marginWidth = .standard
+                        case .standard: settings.marginWidth = .wide
+                        case .wide: break
                         }
-                    )
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "text.alignleft")
+                                .font(.system(size: 14, weight: .medium))
+                            Image(systemName: "arrowtriangle.down.fill")
+                                .font(.system(size: 7))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    stepperPill(
+                        enabled: settings.marginWidth != .compact,
+                        accessibilityLabel: "Wider text width"
+                    ) {
+                        switch settings.marginWidth {
+                        case .wide: settings.marginWidth = .standard
+                        case .standard: settings.marginWidth = .compact
+                        case .compact: break
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "text.justify")
+                                .font(.system(size: 15, weight: .medium))
+                            Image(systemName: "arrowtriangle.up.fill")
+                                .font(.system(size: 7))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         }
         .padding(.horizontal, 20)
-        .padding(.top, 22)
-        .padding(.bottom, 18)
-        .presentationDetents([.height(370), .medium])
+        .padding(.top, 24)
+        .padding(.bottom, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(sheetBackground.ignoresSafeArea())
+        .preferredColorScheme(isShowingDarkSwatches ? .dark : .light)
+        .presentationDetents([.height(410), .medium])
         .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
+        .sheet(isPresented: $isPresentingFontPicker) {
+            FontPickerSheetView(
+                selectedFont: $settings.fontFamily,
+                isDark: isShowingDarkSwatches
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
     }
 
-    private func swatchPill(_ theme: ReaderTheme) -> some View {
-        let isSelected = settings.theme == theme
+    private func swatchTile(_ theme: ReaderTheme) -> some View {
+        let isSelected = resolvedSelectedSwatch == theme
         return Button {
             settings.theme = theme
         } label: {
             Text(theme.label)
-                .font(.caption.weight(.semibold))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
                 .background(
                     theme.backgroundColor(for: systemColorScheme),
-                    in: Capsule()
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
                 .overlay(
-                    Capsule()
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor : Color.primary.opacity(0.16),
-                            lineWidth: isSelected ? 2 : 1
+                            isSelected ? Color.accentColor : controlStroke,
+                            lineWidth: isSelected ? 2 : 0.75
                         )
                 )
         }
@@ -284,32 +376,74 @@ public struct AppearanceSheetView: View {
     ) -> some View {
         Button(action: action) {
             label()
-                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.45))
-                .frame(width: 68, height: 34)
-                .background(Color(.secondarySystemFill), in: Capsule())
+                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.4))
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(controlFill, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(controlStroke, lineWidth: 1)
+                )
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityLabel(accessibilityLabel)
     }
+}
 
-    private func widthPill(
-        title: String,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(isSelected ? Color(.systemBackground) : Color.primary)
-                .frame(width: 68, height: 34)
-                .background(
-                    isSelected ? Color.primary : Color(.secondarySystemFill),
-                    in: Capsule()
-                )
+// MARK: - 10-Font Grouped Picker Sheet (Figma `03F` 32:2871–32:2955)
+
+private struct FontPickerSheetView: View {
+    @Binding var selectedFont: ReaderFontFamily
+    let isDark: Bool
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                fontSection(title: "Serif", fonts: ReaderFontFamily.serifGroup)
+                fontSection(title: "Sans-Serif", fonts: ReaderFontFamily.sansGroup)
+                fontSection(title: "Accessibility", fonts: ReaderFontFamily.accessibilityGroup)
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Font")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .preferredColorScheme(isDark ? .dark : .light)
+    }
+
+    private func fontSection(title: String, fonts: [ReaderFontFamily]) -> some View {
+        Section(title) {
+            ForEach(fonts) { font in
+                Button {
+                    selectedFont = font
+                    dismiss()
+                } label: {
+                    HStack {
+                        Text(font.label)
+                            .font(font.bodyFont(size: 17))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if selectedFont == font {
+                            Image(systemName: "checkmark")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 }
 

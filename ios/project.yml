@@ -39,6 +39,13 @@ targets:
         product: PostHog
       - target: ShareExtension
         embed: true
+    info:
+      path: Apps/ReaderPodApp/Info.plist
+      properties:
+        CFBundleURLTypes:
+          - CFBundleURLName: app.readerpod.ios
+            CFBundleURLSchemes:
+              - readerpod
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios

@@ -2,54 +2,72 @@ import ReaderPodCore
 import SwiftUI
 import UIKit
 
-/// Mobbin Matter & Figma 12 · Profile + sub-screens:
-/// - 06A Account Settings (Change Email, Export My Data, Sign Out, Delete Account)
-/// - 06C Connections (Gmail Sync, Forwarding Address, Sync Highlights Out, 3-Step CSV Import, API & CLI Tokens)
+/// Mobbin Matter & Figma Profile + sub-screens:
+/// - 06A Profile & Account (`34:1569`–`34:2561`)
+/// - 06B Subscription Status (`33:1848`)
+/// - 06C Connections, Import a library & API and CLI (`33:422`–`33:1163`)
+/// - 06D Dark Mode, Interface Color & App Icon (`34:396`–`34:1375`)
+/// - 06E Customize, Notifications Overview & Writer Notifications (`33:1971`–`33:2682`)
 /// - 13 Language & Audio Settings
-/// - 06D App Appearance & App Icon Picker
-/// - 06E Customize (Start Tab, Notifications, Keep Screen Awake)
 public struct ProfileSheetView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage("readerpod.account.email") private var userEmail: String = "alex@readerpod.app"
     @State private var isPresentingFeedbackSheet: Bool = false
+    @State private var isPresentingReviewAlert: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
     }
 
+    private var todayReadMinutes: Int {
+        let calendar = Calendar.current
+        let total = store.items.reduce(0.0) { partial, item in
+            guard calendar.isDateInToday(item.savedAt), item.progressRatio > 0 else { return partial }
+            return partial + Double(item.estimatedMinutes) * item.progressRatio
+        }
+        return Int(total.rounded())
+    }
+
+    private var thisWeekReadMinutes: Int {
+        let weekAgo = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
+        let total = store.items.reduce(0.0) { partial, item in
+            guard item.savedAt >= weekAgo, item.progressRatio > 0 else { return partial }
+            return partial + Double(item.estimatedMinutes) * item.progressRatio
+        }
+        return max(todayReadMinutes, Int(total.rounded()))
+    }
+
     public var body: some View {
         NavigationStack {
             List {
-                // Sleek Black PRO Card
-                Section {
-                    proMembershipCard
-                        .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                        .listRowBackground(Color.clear)
+                // Free PRO upsell card (hidden when Pro is active per Figma 34:1672)
+                if !store.isProEntitled {
+                    Section {
+                        proMembershipCard
+                            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                            .listRowBackground(Color.clear)
+                    }
                 }
 
-                // Side-by-side Reading Stats cards
+                // Side-by-side Reading Stats cards (minimal: no icons, large number + baseline "min")
                 Section {
                     HStack(spacing: 12) {
                         ReadingStatCard(
                             title: "Today",
-                            value: "18 min",
-                            icon: "book.fill",
-                            tint: Color.blue
+                            minutes: todayReadMinutes
                         )
                         ReadingStatCard(
                             title: "This Week",
-                            value: "2h 14m",
-                            icon: "flame.fill",
-                            tint: Color.orange
+                            minutes: thisWeekReadMinutes
                         )
                     }
                     .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 0))
                     .listRowBackground(Color.clear)
                 }
 
-                // Core Settings Group
+                // Group 1 (standalone card): Account
                 Section {
                     NavigationLink {
                         AccountSettingsView(store: store, userEmail: $userEmail) {
@@ -58,41 +76,53 @@ public struct ProfileSheetView: View {
                     } label: {
                         ProfileSettingsRow(
                             icon: "person.fill",
-                            iconColor: Color.blue,
+                            iconColor: Color(red: 0.28, green: 0.64, blue: 0.96),
                             title: "Account",
                             subtitle: userEmail
                         )
+                    }
+                }
+
+                // Group 2 (unified card): [Pro when active], Connections, API and CLI, Appearance, Customize
+                Section {
+                    if store.isProEntitled {
+                        NavigationLink {
+                            SubscriptionStatusView(store: store)
+                        } label: {
+                            ProfileSettingsRow(
+                                icon: "checkmark.seal.fill",
+                                iconColor: Color(red: 0.88, green: 0.34, blue: 0.68),
+                                title: "Pro"
+                            )
+                        }
                     }
 
                     NavigationLink {
                         ConnectionsSettingsView(store: store)
                     } label: {
                         ProfileSettingsRow(
-                            icon: "link",
-                            iconColor: Color.indigo,
+                            icon: "cable.connector",
+                            iconColor: Color(red: 0.58, green: 0.28, blue: 0.88),
                             title: "Connections"
                         )
                     }
 
                     NavigationLink {
-                        LanguageAudioSettingsView(store: store)
+                        APIAndCLISettingsView()
                     } label: {
                         ProfileSettingsRow(
-                            icon: "globe",
-                            iconColor: Color.teal,
-                            title: "Language & Audio"
+                            icon: "terminal.fill",
+                            iconColor: Color(red: 0.16, green: 0.48, blue: 0.98),
+                            title: "API and CLI"
                         )
                     }
-                }
 
-                // Personalization Group
-                Section {
                     NavigationLink {
                         AppAppearanceSettingsView(store: store)
                     } label: {
                         ProfileSettingsRow(
-                            icon: "paintbrush.fill",
-                            iconColor: Color.pink,
+                            icon: "moon.stars.fill",
+                            iconColor: Color(red: 0.34, green: 0.36, blue: 0.86),
                             title: "Appearance"
                         )
                     }
@@ -101,22 +131,48 @@ public struct ProfileSheetView: View {
                         CustomizeSettingsView(store: store)
                     } label: {
                         ProfileSettingsRow(
-                            icon: "slider.horizontal.3",
-                            iconColor: Color.green,
+                            icon: "asterisk",
+                            iconColor: Color(red: 0.86, green: 0.56, blue: 0.10),
                             title: "Customize"
                         )
                     }
                 }
 
-                // Feedback Group
+                // Group 3 (unified card): Send feedback, Leave a review, Share ReaderPod
                 Section {
                     Button {
                         isPresentingFeedbackSheet = true
                     } label: {
+                        HStack {
+                            ProfileSettingsRow(
+                                icon: "paperplane.fill",
+                                iconColor: Color(red: 0.22, green: 0.80, blue: 0.40),
+                                title: "Send feedback"
+                            )
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        isPresentingReviewAlert = true
+                    } label: {
                         ProfileSettingsRow(
-                            icon: "envelope.fill",
-                            iconColor: Color.orange,
-                            title: "Send feedback"
+                            icon: "star.fill",
+                            iconColor: Color(red: 0.92, green: 0.76, blue: 0.20),
+                            title: "Leave a review"
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    ShareLink(item: URL(string: "https://readerpod.app")!) {
+                        ProfileSettingsRow(
+                            icon: "gift.fill",
+                            iconColor: Color(red: 0.92, green: 0.28, blue: 0.38),
+                            title: "Share ReaderPod"
                         )
                     }
                     .buttonStyle(.plain)
@@ -142,47 +198,51 @@ public struct ProfileSheetView: View {
             .sheet(isPresented: $isPresentingFeedbackSheet) {
                 SendFeedbackSheet()
             }
+            .alert("Enjoying ReaderPod?", isPresented: $isPresentingReviewAlert) {
+                Button("Rate on App Store") {}
+                Button("Not Now", role: .cancel) {}
+            } message: {
+                Text("Your review helps more readers discover ReaderPod.")
+            }
         }
     }
 
     private var proMembershipCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text("PRO")
-                            .font(.caption2.weight(.heavy))
-                            .tracking(1.0)
-                            .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.68))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule()
-                                    .fill(Color(red: 1.0, green: 0.42, blue: 0.68).opacity(0.14))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color(red: 1.0, green: 0.42, blue: 0.68).opacity(0.70), lineWidth: 1)
-                            )
+        VStack(alignment: .center, spacing: 12) {
+            Text("PRO")
+                .font(.caption.weight(.heavy))
+                .tracking(1.0)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.70, green: 0.40, blue: 0.90),
+                                    Color(red: 0.94, green: 0.38, blue: 0.66)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1.5
+                        )
+                )
 
-                        if store.isProEntitled {
-                            Text("Active")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color(red: 0.56, green: 0.90, blue: 0.66))
-                        }
-                    }
+            Text("Remove all limits")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
 
-                    Text(store.isProEntitled ? "ReaderPod Pro Active" : "Remove all limits")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(.white)
-
-                    Text("Unlimited translation, audio & Co-Reader")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.70))
-                }
-
-                Spacer(minLength: 12)
-            }
+            Text("One full-featured account, no limits")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.62))
+                .multilineTextAlignment(.center)
 
             Button {
                 dismiss()
@@ -191,36 +251,39 @@ public struct ProfileSheetView: View {
                     store.isPresentingProPaywall = true
                 }
             } label: {
-                Text(store.isProEntitled ? "Manage Plan" : "Go Pro")
-                    .font(.subheadline.weight(.semibold))
+                Text("Go Pro")
+                    .font(.headline.weight(.semibold))
                     .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
-                    .padding(.horizontal, 20)
-                    .frame(height: 38)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
                     .background(Color.white, in: Capsule())
             }
             .buttonStyle(.plain)
+            .padding(.top, 4)
         }
         .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            ZStack {
-                Color(red: 0.07, green: 0.07, blue: 0.09)
-                RadialGradient(
-                    colors: [
-                        Color(red: 0.58, green: 0.24, blue: 0.88).opacity(0.32),
-                        Color.clear
-                    ],
-                    center: .topTrailing,
-                    startRadius: 10,
-                    endRadius: 220
-                )
+        .frame(maxWidth: .infinity, alignment: .center)
+        .background(Color(red: 0.055, green: 0.055, blue: 0.065))
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+}
+
+// MARK: - 06B · Subscription Status (`33:1848`)
+
+struct SubscriptionStatusView: View {
+    @Bindable var store: ReaderPodAppStore
+
+    var body: some View {
+        List {
+            Section("Subscription Status") {
+                Text(store.isProEntitled ? "Current Plan: Premium" : "Current Plan: Free")
+                    .font(.body)
+                    .foregroundStyle(.primary)
             }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-        )
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Subscription")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -228,28 +291,26 @@ public struct ProfileSheetView: View {
 
 private struct ReadingStatCard: View {
     let title: String
-    let value: String
-    let icon: String
-    let tint: Color
+    let minutes: Int
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
+        VStack(alignment: .leading, spacing: 14) {
+            Text(title)
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
 
-            Text(value)
-                .font(.title2.weight(.bold).monospacedDigit())
-                .foregroundStyle(.primary)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text("\(minutes)")
+                    .font(.system(size: 32, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                Text("min")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .combine)
     }
 }
@@ -263,9 +324,9 @@ private struct ProfileSettingsRow: View {
     var body: some View {
         HStack(spacing: 12) {
             ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(iconColor)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
                 Image(systemName: icon)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
@@ -280,6 +341,7 @@ private struct ProfileSettingsRow: View {
                     Text(subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
         }
@@ -287,406 +349,580 @@ private struct ProfileSettingsRow: View {
     }
 }
 
-// MARK: - 06A · Account Settings
+// MARK: - 06A · Account Settings (`34:2050`–`34:2561`)
 
-private struct AccountSettingsView: View {
+struct AccountSettingsView: View {
     @Bindable var store: ReaderPodAppStore
     @Binding var userEmail: String
     let onAccountClosed: () -> Void
 
-    @State private var isPresentingChangeEmail: Bool = false
+    @State private var isPresentingChangeEmailAlert: Bool = false
+    @State private var pendingEmailInput: String = ""
+    @State private var isPresentingCheckEmailAlert: Bool = false
+    @State private var sentMagicLinkEmail: String = ""
     @State private var isPresentingExportSheet: Bool = false
-    @State private var isPresentingDeleteAccountSheet: Bool = false
-    @State private var isPresentingSignOutConfirm: Bool = false
+    @State private var isPresentingDeleteAlert: Bool = false
+    @State private var isPresentingSignOutAlert: Bool = false
 
     var body: some View {
         List {
-            Section("Email") {
-                Button {
-                    isPresentingChangeEmail = true
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Change Email")
-                                .foregroundStyle(.primary)
-                            Text(userEmail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .buttonStyle(.plain)
-            }
+            Section("Account Email") {
+                Text(userEmail)
+                    .font(.body)
+                    .foregroundStyle(.primary)
 
-            Section("Your Data") {
-                Button {
-                    isPresentingExportSheet = true
-                } label: {
-                    Label("Export My Data", systemImage: "square.and.arrow.up")
+                Button("Change email") {
+                    pendingEmailInput = ""
+                    isPresentingChangeEmailAlert = true
                 }
+                .foregroundStyle(Color.accentColor)
             }
 
             Section {
-                Button {
-                    isPresentingSignOutConfirm = true
-                } label: {
-                    Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
-                        .foregroundStyle(.primary)
+                Button("Export data") {
+                    isPresentingExportSheet = true
                 }
+                .foregroundStyle(Color.accentColor)
+            } footer: {
+                Text("Receive an email with a CSV of your ReaderPod library.")
+            }
 
+            Section {
                 Button(role: .destructive) {
-                    isPresentingDeleteAccountSheet = true
+                    isPresentingDeleteAlert = true
                 } label: {
-                    Label("Delete Account", systemImage: "trash")
+                    Label("Delete account", systemImage: "trash")
+                        .foregroundStyle(.red)
                 }
+            } footer: {
+                Text("Warning: Deleting your account will permanently delete all your content and data. This action cannot be undone.")
+            }
+
+            Section {
+                Button("Sign Out") {
+                    isPresentingSignOutAlert = true
+                }
+                .foregroundStyle(Color.accentColor)
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $isPresentingChangeEmail) {
-            ChangeEmailSheet(currentEmail: $userEmail)
-        }
         .sheet(isPresented: $isPresentingExportSheet) {
             PersonalDataExportSheet(store: store)
         }
-        .sheet(isPresented: $isPresentingDeleteAccountSheet) {
-            DeleteAccountConfirmationSheet(store: store) {
+        .alert("Enter your new email", isPresented: $isPresentingChangeEmailAlert) {
+            TextField("name@example.com", text: $pendingEmailInput)
+                .textContentType(.emailAddress)
+                .keyboardType(.emailAddress)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Email me a magic link") {
+                let trimmed = pendingEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.contains("@") && trimmed.contains(".") {
+                    userEmail = trimmed
+                    sentMagicLinkEmail = trimmed
+                    isPresentingCheckEmailAlert = true
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("We'll send you a magic sign-in link to confirm your email")
+        }
+        .alert("Next, check your email", isPresented: $isPresentingCheckEmailAlert) {
+            Button("Okay", role: .cancel) {}
+        } message: {
+            Text("To confirm your email, tap the link in the email we sent to \(sentMagicLinkEmail)")
+        }
+        .alert("Are you sure you want to delete your account?", isPresented: $isPresentingDeleteAlert) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                store.deleteAccountAndWipeLocalData()
                 onAccountClosed()
             }
+        } message: {
+            Text("This action cannot be undone")
         }
-        .confirmationDialog(
-            "Sign out of ReaderPod?",
-            isPresented: $isPresentingSignOutConfirm,
-            titleVisibility: .visible
-        ) {
+        .alert("Sign out of ReaderPod?", isPresented: $isPresentingSignOutAlert) {
+            Button("Cancel", role: .cancel) {}
             Button("Sign Out", role: .destructive) {
                 store.isAuthenticated = false
                 onAccountClosed()
             }
-            Button("Cancel", role: .cancel) {}
         } message: {
             Text("You can sign back in anytime to access your library and highlights.")
         }
     }
 }
 
-private struct ChangeEmailSheet: View {
-    @Binding var currentEmail: String
-    @Environment(\.dismiss) private var dismiss
+// MARK: - 06C · Connections, Import a library & API and CLI (`33:422`–`33:1163`)
 
-    @State private var newEmail: String = ""
-    @State private var confirmationSent: Bool = false
-
-    private var isValidEmail: Bool {
-        let trimmed = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.contains("@") && trimmed.contains(".") && trimmed != currentEmail
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if confirmationSent {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Email Updated", systemImage: "checkmark.circle.fill")
-                                .font(.headline)
-                                .foregroundStyle(.green)
-                            Text("Your account email has been updated to \(currentEmail).")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 6)
-                    }
-                } else {
-                    Section("Current Email") {
-                        Text(currentEmail)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Section("New Email Address") {
-                        TextField("name@example.com", text: $newEmail)
-                            .textContentType(.emailAddress)
-                            .keyboardType(.emailAddress)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                    }
-
-                    Section {
-                        Button("Update Email") {
-                            currentEmail = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-                            confirmationSent = true
-                        }
-                        .disabled(!isValidEmail)
-                    }
-                }
-            }
-            .navigationTitle("Change Email")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(confirmationSent ? "Done" : "Cancel") {
-                        dismiss()
-                    }
-                }
-            }
-        }
-        .presentationDetents([.medium])
-    }
-}
-
-// MARK: - 06C · Connections, Import & API Tokens
-
-private struct ConnectionsSettingsView: View {
+struct ConnectionsSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
-    @AppStorage("readerpod.connections.syncReadwise") private var syncReadwise: Bool = false
-    @AppStorage("readerpod.connections.syncNotion") private var syncNotion: Bool = false
-    @AppStorage("readerpod.connections.syncObsidian") private var syncObsidian: Bool = false
+    @State private var copiedSaveAddress: Bool = false
+    @State private var copiedSubsAddress: Bool = false
 
-    @State private var copiedAddress: Bool = false
-    @State private var isPresentingCSVImportSheet: Bool = false
-    @State private var isPresentingDocumentImportSheet: Bool = false
-    @State private var isPresentingAPITokensSheet: Bool = false
+    private var addressPrefix: String {
+        let raw = store.newsletterForwardingAddress
+        if let atIndex = raw.firstIndex(of: "@") {
+            return String(raw[..<atIndex])
+        }
+        return "reader-a7f2"
+    }
+
+    private var saveQueueAddress: String {
+        "\(addressPrefix)@save.readerpod.app"
+    }
+
+    private var inboxSubsAddress: String {
+        "\(addressPrefix)@subs.readerpod.app"
+    }
+
+    private let highlightProviders: [String] = [
+        "Notion",
+        "Obsidian",
+        "Readwise",
+        "Roam Research",
+        "Logseq"
+    ]
 
     var body: some View {
         List {
-            Section("Newsletters") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Gmail Newsletter Sync")
-                            .font(.body)
-                        Text(isGmailConnected ? "Connected · Syncing newsletters automatically" : "Automatically bring newsletters into your Inbox")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(isGmailConnected ? "Disconnect" : "Connect") {
-                        isGmailConnected.toggle()
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .tint(isGmailConnected ? .secondary : .primary)
+            // Section 1: Queue
+            Section("Queue") {
+                NavigationLink("Import a library") {
+                    ImportLibraryView(store: store)
                 }
-                .padding(.vertical, 2)
+            }
 
-                VStack(alignment: .leading, spacing: 8) {
+            Section {
+                CopyableAddressRow(
+                    address: saveQueueAddress,
+                    isCopied: copiedSaveAddress
+                ) {
+                    UIPasteboard.general.string = saveQueueAddress
+                    copiedSaveAddress = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedSaveAddress = false
+                    }
+                }
+            } footer: {
+                Text("Forward individual newsletters to this address to save them to your Queue.")
+            }
+
+            // Section 2: Inbox
+            Section {
+                NavigationLink {
+                    GmailConnectionDetailView(isConnected: $isGmailConnected)
+                } label: {
                     HStack {
-                        Text("Forwarding Address")
-                            .font(.body)
+                        Text("Connect Gmail")
+                            .foregroundStyle(.primary)
                         Spacer()
-                        if copiedAddress {
-                            Text("Copied")
-                                .font(.caption.weight(.semibold))
+                        if isGmailConnected {
+                            Text("Connected")
+                                .font(.body)
                                 .foregroundStyle(.green)
                         }
                     }
+                }
+            } header: {
+                Text("Inbox")
+            } footer: {
+                Text("Recommended way to sync newsletters.")
+            }
 
-                    Text(store.newsletterForwardingAddress)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            UIPasteboard.general.string = store.newsletterForwardingAddress
-                            copiedAddress = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2))
-                                copiedAddress = false
-                            }
-                        } label: {
-                            Label("Copy", systemImage: "doc.on.doc")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            store.rotateNewsletterAddress()
-                        } label: {
-                            Label("New Address", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.bordered)
+            Section {
+                CopyableAddressRow(
+                    address: inboxSubsAddress,
+                    isCopied: copiedSubsAddress
+                ) {
+                    UIPasteboard.general.string = inboxSubsAddress
+                    copiedSubsAddress = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedSubsAddress = false
                     }
                 }
-                .padding(.vertical, 4)
+            } footer: {
+                Text("As an alternative to connecting Gmail, you can forward newsletters to this address to sync them to your Inbox. ")
+                    + Text("Learn More.").underline()
             }
 
+            // Section 3: Send to Kindle
+            Section("Send to Kindle") {
+                NavigationLink("Send to Kindle") {
+                    SendToKindleDetailView()
+                }
+            }
+
+            // Section 4: Sync Highlights Out (5 NavigationLink rows)
             Section("Sync Highlights Out") {
-                Toggle("Readwise", isOn: $syncReadwise)
-                Toggle("Notion", isOn: $syncNotion)
-                Toggle("Obsidian", isOn: $syncObsidian)
-            }
-
-            Section("Import a Library") {
-                Button {
-                    isPresentingCSVImportSheet = true
-                } label: {
-                    Label("Import from Pocket, Instapaper, or CSV", systemImage: "square.and.arrow.down")
-                }
-
-                Button {
-                    isPresentingDocumentImportSheet = true
-                } label: {
-                    Label("Import EPUB or PDF", systemImage: "doc.badge.plus")
-                }
-            }
-
-            Section("Developer & Automation") {
-                Button {
-                    isPresentingAPITokensSheet = true
-                } label: {
-                    Label("API & CLI Tokens", systemImage: "key.fill")
+                ForEach(highlightProviders, id: \.self) { provider in
+                    NavigationLink(provider) {
+                        HighlightSyncProviderView(providerName: provider)
+                    }
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(12)
         .navigationTitle("Connections")
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $isPresentingCSVImportSheet) {
-            ImportLibraryGuideSheet(store: store)
-        }
-        .sheet(isPresented: $isPresentingDocumentImportSheet) {
-            PersonalDocumentImportSheet(store: store)
-        }
-        .sheet(isPresented: $isPresentingAPITokensSheet) {
-            APITokensSheet()
-        }
     }
 }
 
-private struct ImportLibraryGuideSheet: View {
+private struct CopyableAddressRow: View {
+    let address: String
+    let isCopied: Bool
+    let onCopy: () -> Void
+
+    var body: some View {
+        Button(action: onCopy) {
+            HStack(spacing: 10) {
+                Text(address)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.subheadline)
+                    .foregroundStyle(isCopied ? .green : .secondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Copy \(address)")
+    }
+}
+
+private struct GmailConnectionDetailView: View {
+    @Binding var isConnected: Bool
+
+    var body: some View {
+        List {
+            Section {
+                HStack {
+                    Text("Status")
+                    Spacer()
+                    Text(isConnected ? "Connected" : "Not Connected")
+                        .foregroundStyle(isConnected ? .green : .secondary)
+                }
+
+                Button(isConnected ? "Disconnect Gmail" : "Connect Gmail", role: isConnected ? .destructive : nil) {
+                    isConnected.toggle()
+                }
+            } footer: {
+                Text("ReaderPod scans only newsletter senders you approve and delivers new issues straight to your Inbox.")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Connect Gmail")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct SendToKindleDetailView: View {
+    @AppStorage("readerpod.connections.kindleEmail") private var kindleEmail: String = ""
+    @State private var savedConfirmation: Bool = false
+
+    var body: some View {
+        List {
+            Section {
+                TextField("yourname@kindle.com", text: $kindleEmail)
+                    .textContentType(.emailAddress)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                Button(savedConfirmation ? "Saved" : "Save Kindle Email") {
+                    savedConfirmation = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        savedConfirmation = false
+                    }
+                }
+                .disabled(kindleEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } header: {
+                Text("Kindle Email Address")
+            } footer: {
+                Text("Add send@readerpod.app to your Amazon Approved Personal Document E-mail List to send long-form articles to Kindle.")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Send to Kindle")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct HighlightSyncProviderView: View {
+    let providerName: String
+    @State private var isEnabled: Bool = false
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Sync highlights to \(providerName)", isOn: $isEnabled)
+            } footer: {
+                Text("Automatically export new highlights, notes, and article metadata to \(providerName).")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(providerName)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 06C · Import a library (`33:777`, pushed 4-card email-CSV guide)
+
+struct ImportLibraryView: View {
     @Bindable var store: ReaderPodAppStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var didQueueImport: Bool = false
+    @State private var emailRequested: Bool = false
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section("3-Step CSV Import") {
-                    ImportStepRow(number: "1", title: "Export your existing library", detail: "Download a CSV or HTML export file from Pocket, Instapaper, or Readwise Reader.")
-                    ImportStepRow(number: "2", title: "Select your export file", detail: "ReaderPod reads article links, tags, and favorites without modifying your original list.")
-                    ImportStepRow(number: "3", title: "Read in your Queue", detail: "Imported articles appear in your Queue ready for offline reading and translation.")
-                }
-
-                Section {
-                    Button {
-                        _ = store.saveURL("https://www.paulgraham.com/read.html", tags: ["imported"])
-                        didQueueImport = true
-                    } label: {
-                        Label(didQueueImport ? "Sample CSV Imported" : "Choose CSV File to Import", systemImage: didQueueImport ? "checkmark.circle.fill" : "folder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Import a Library")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-}
-
-private struct ImportStepRow: View {
-    let number: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(number)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.white)
-                .frame(width: 24, height: 24)
-                .background(Color.accentColor, in: Circle())
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(detail)
-                    .font(.caption)
+        ScrollView {
+            VStack(spacing: 14) {
+                // Intro card
+                Text("Import a library from Pocket, Instapaper, Readwise, or other services. We support any CSV format as long as one column contains URLs.")
+                    .font(.body)
                     .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-}
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    )
 
-private struct APITokensSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var token: String = "rp_live_9f4c2a8e1b7d3048a2c5f91e"
-    @State private var isRevealed: Bool = false
-    @State private var copied: Bool = false
-
-    private var maskedToken: String {
-        "rp_live_••••••••••••••••••••••••"
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Personal Access Token") {
-                    Text(isRevealed ? token : maskedToken)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-
-                    HStack(spacing: 12) {
-                        Button(isRevealed ? "Hide" : "Reveal") {
-                            isRevealed.toggle()
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button(copied ? "Copied" : "Copy") {
-                            UIPasteboard.general.string = token
-                            copied = true
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2))
-                                copied = false
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-
-                        Button("Regenerate") {
-                            let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(24)
-                            token = "rp_live_\(suffix)"
-                            copied = false
-                        }
-                        .buttonStyle(.bordered)
+                // Step 1 card
+                VStack(alignment: .leading, spacing: 0) {
+                    ImportStepCardHeader(number: "1", title: "We'll email you instructions")
+                    Divider()
+                        .padding(.vertical, 12)
+                    Button {
+                        emailRequested = true
+                    } label: {
+                        Text(emailRequested ? "Instructions emailed ✓" : "Request email")
+                            .font(.body)
+                            .foregroundStyle(emailRequested ? .green : Color.accentColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .buttonStyle(.plain)
                 }
+                .padding(18)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
 
-                Section {
-                    Text("Use your personal token to save links and export highlights from the ReaderPod CLI or automation shortcuts.")
-                        .font(.caption)
+                // Step 2 card
+                VStack(alignment: .leading, spacing: 0) {
+                    ImportStepCardHeader(number: "2", title: "Reply to the email with your CSV")
+                    Divider()
+                        .padding(.vertical, 12)
+                    Text("Reply to the email and attach the CSV containing the library you want to import.")
+                        .font(.body)
                         .foregroundStyle(.secondary)
                 }
+                .padding(18)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
+
+                // Step 3 card
+                VStack(alignment: .leading, spacing: 0) {
+                    ImportStepCardHeader(number: "3", title: "Wait for import to complete")
+                    Divider()
+                        .padding(.vertical, 12)
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("We'll send you a push notification when your import starts and ends. Libraries typically import within an hour.")
+                        Text("Note: Only the first 500 items will be imported to your Queue. The remainder will be imported to your Archive.")
+                    }
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(18)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
             }
-            .navigationTitle("API & CLI Tokens")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("Import a library")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ImportStepCardHeader: View {
+    let number: String
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(number)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(Color(.systemBackground))
+                .frame(width: 22, height: 22)
+                .background(Color.primary, in: Circle())
+
+            Text(title)
+                .font(.body.weight(.medium))
+                .foregroundStyle(.primary)
+        }
+    }
+}
+
+// MARK: - 06C · API and CLI (`33:956`, `33:1016`, `33:1090`, `33:1163`)
+
+struct APIAndCLISettingsView: View {
+    @AppStorage("readerpod.api.token") private var storedToken: String = ""
+    @State private var isTokenVisible: Bool = true
+    @State private var copiedToken: Bool = false
+    @State private var copiedCLI: Bool = false
+
+    private let cliInstallCommand = "curl -fsSL https://cli.readerpod.app/install.sh | sh"
+
+    private var maskedToken: String {
+        "rp_••••••••••••••••••••••••••••"
+    }
+
+    var body: some View {
+        List {
+            // Section 1: API Token
+            if storedToken.isEmpty {
+                Section {
+                    Button("Generate Token") {
+                        storedToken = Self.makeToken()
+                        isTokenVisible = true
+                    }
+                    .foregroundStyle(Color.accentColor)
+                } header: {
+                    Text("API Token")
+                } footer: {
+                    Text("Personal token for the ReaderPod Public API")
+                }
+            } else {
+                Section {
+                    Button {
+                        UIPasteboard.general.string = storedToken
+                        copiedToken = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedToken = false
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(isTokenVisible ? storedToken : maskedToken)
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            Image(systemName: copiedToken ? "checkmark" : "doc.on.doc")
+                                .font(.subheadline)
+                                .foregroundStyle(copiedToken ? .green : .secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                } header: {
+                    Text("API Token")
+                } footer: {
+                    Text("Personal token for the ReaderPod Public API")
+                }
+
+                Section {
+                    Button(isTokenVisible ? "Hide Token" : "Show Token") {
+                        isTokenVisible.toggle()
+                    }
+                    .foregroundStyle(Color.accentColor)
+
+                    Button("Regenerate Token") {
+                        storedToken = Self.makeToken()
+                        isTokenVisible = true
+                        copiedToken = false
+                    }
+                    .foregroundStyle(Color.accentColor)
                 }
             }
+
+            Section {
+                Link(destination: URL(string: "https://docs.readerpod.app/api")!) {
+                    HStack {
+                        Text("Docs")
+                            .foregroundStyle(Color.accentColor)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+
+            // Section 2: CLI
+            Section("CLI") {
+                Text("Install macOS / Linux:")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    UIPasteboard.general.string = cliInstallCommand
+                    copiedCLI = true
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(2))
+                        copiedCLI = false
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(cliInstallCommand)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        Image(systemName: copiedCLI ? "checkmark" : "doc.on.doc")
+                            .font(.subheadline)
+                            .foregroundStyle(copiedCLI ? .green : .secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+
+            Section {
+                Link(destination: URL(string: "https://docs.readerpod.app/cli")!) {
+                    HStack {
+                        Text("Docs")
+                            .foregroundStyle(Color.accentColor)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+            } footer: {
+                Text("CLI and interactive TUI for ReaderPod. Designed for humans and agents. Works with Claude Code, Codex, and other agents.")
+            }
         }
-        .presentationDetents([.medium])
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(12)
+        .navigationTitle("API and CLI")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private static func makeToken() -> String {
+        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(28)
+        return "rp_\(hex)"
     }
 }
 
 // MARK: - 13 · Language & Audio Settings
 
-private struct LanguageAudioSettingsView: View {
+struct LanguageAudioSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @AppStorage("readerpod.reader.defaultMode") private var defaultReaderModeRaw: String = ReaderLanguageMode.original.rawValue
@@ -751,7 +987,7 @@ private struct LanguageAudioSettingsView: View {
                     set: { store.audioPlayer.setPlaybackRate($0) }
                 )) {
                     ForEach(speedPresets, id: \.self) { rate in
-                        Text(String(format: "%.2gx", rate)).tag(rate)
+                        Text(formatPlaybackSpeed(rate)).tag(rate)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -774,139 +1010,458 @@ private struct LanguageAudioSettingsView: View {
     }
 }
 
-// MARK: - 06D · App Appearance & App Icon Picker
+private func formatPlaybackSpeed(_ rate: Double) -> String {
+    rate.formatted(.number.precision(.fractionLength(0...2))) + "x"
+}
 
-private struct AppAppearanceSettingsView: View {
+// MARK: - 06D · App Appearance & App Icon Picker (`34:396`–`34:1375`)
+
+struct AppAppearanceSettingsView: View {
     @Bindable var store: ReaderPodAppStore
+    @Environment(\.colorScheme) private var systemColorScheme
 
-    @AppStorage("readerpod.appearance.appTheme") private var selectedAppTheme: String = "system"
+    @AppStorage("readerpod.appearance.appTheme") private var selectedThemeMode: String = "light"
+    @AppStorage("readerpod.appearance.lightInterfaceColor") private var lightInterfaceColor: String = "white"
+    @AppStorage("readerpod.appearance.darkInterfaceColor") private var darkInterfaceColor: String = "carbon"
     @AppStorage("readerpod.appearance.appIcon") private var selectedAppIcon: String = "classic"
 
-    private let appThemes: [(id: String, title: String, subtitle: String, swatch: Color, accent: Color)] = [
-        ("system", "Match System", "Follows your iPhone appearance", Color(.systemGray5), Color.primary),
-        ("light_white", "Light White", "Crisp editorial paper", Color.white, Color.black),
-        ("dark_carbon", "Dark Carbon", "Soft low-glare charcoal", Color(red: 0.11, green: 0.11, blue: 0.13), Color.white),
-        ("dark_winter", "Dark Winter", "Deep midnight slate", Color(red: 0.08, green: 0.11, blue: 0.17), Color(red: 0.72, green: 0.84, blue: 1.0))
+    private struct InterfaceSwatch: Identifiable {
+        let id: String
+        let label: String
+        let fill: Color
+        let textColor: Color
+        let readerTheme: ReaderTheme
+    }
+
+    private struct AppIconChoice: Identifiable {
+        let id: String
+        let alternateIconName: String?
+        let style: IconVisualStyle
+    }
+
+    fileprivate enum IconVisualStyle {
+        case classicDark
+        case midnightStars
+        case lightMinimal
+        case auroraPastel
+        case cobaltIndigo
+    }
+
+    private let lightSwatches: [InterfaceSwatch] = [
+        InterfaceSwatch(id: "white", label: "White", fill: Color.white, textColor: Color(red: 0.12, green: 0.12, blue: 0.14), readerTheme: .light),
+        InterfaceSwatch(id: "sepia", label: "Sepia", fill: Color(red: 0.92, green: 0.88, blue: 0.81), textColor: Color(red: 0.22, green: 0.17, blue: 0.12), readerTheme: .sepia),
+        InterfaceSwatch(id: "dawn", label: "Dawn", fill: Color(red: 0.95, green: 0.92, blue: 0.89), textColor: Color(red: 0.20, green: 0.16, blue: 0.14), readerTheme: .dawn),
+        InterfaceSwatch(id: "paper", label: "Paper", fill: Color(red: 0.88, green: 0.88, blue: 0.89), textColor: Color(red: 0.14, green: 0.14, blue: 0.16), readerTheme: .paper)
     ]
 
-    private let appIcons: [(id: String, title: String, background: Color, symbol: Color)] = [
-        ("classic", "Classic", Color.white, Color.black),
-        ("midnight", "Midnight", Color(red: 0.08, green: 0.08, blue: 0.11), Color.white),
-        ("editorial", "Editorial", Color(red: 0.94, green: 0.90, blue: 0.83), Color(red: 0.22, green: 0.17, blue: 0.12)),
-        ("obsidian_pro", "Obsidian Pro", Color(red: 0.15, green: 0.10, blue: 0.24), Color(red: 0.96, green: 0.45, blue: 0.72))
+    private let darkSwatches: [InterfaceSwatch] = [
+        InterfaceSwatch(id: "carbon", label: "Carbon", fill: Color(red: 0.15, green: 0.15, blue: 0.16), textColor: .white, readerTheme: .carbon),
+        InterfaceSwatch(id: "black", label: "Black", fill: Color(red: 0.05, green: 0.05, blue: 0.06), textColor: .white, readerTheme: .pureBlack),
+        InterfaceSwatch(id: "winter", label: "Winter", fill: Color(red: 0.14, green: 0.16, blue: 0.22), textColor: .white, readerTheme: .dark),
+        InterfaceSwatch(id: "forest", label: "Forest", fill: Color(red: 0.13, green: 0.15, blue: 0.13), textColor: .white, readerTheme: .dark)
     ]
+
+    private let appIcons: [AppIconChoice] = [
+        AppIconChoice(id: "classic", alternateIconName: nil, style: .classicDark),
+        AppIconChoice(id: "midnight", alternateIconName: "AppIconMidnight", style: .midnightStars),
+        AppIconChoice(id: "light", alternateIconName: "AppIconLight", style: .lightMinimal),
+        AppIconChoice(id: "aurora", alternateIconName: "AppIconAurora", style: .auroraPastel),
+        AppIconChoice(id: "cobalt", alternateIconName: "AppIconCobalt", style: .cobaltIndigo)
+    ]
+
+    private var isEffectiveDark: Bool {
+        switch selectedThemeMode {
+        case "dark": return true
+        case "light": return false
+        default: return systemColorScheme == .dark
+        }
+    }
+
+    private var activeSwatches: [InterfaceSwatch] {
+        isEffectiveDark ? darkSwatches : lightSwatches
+    }
+
+    private var activeInterfaceColorID: String {
+        isEffectiveDark ? darkInterfaceColor : lightInterfaceColor
+    }
+
+    private var forcedColorScheme: ColorScheme? {
+        switch selectedThemeMode {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
 
     var body: some View {
-        List {
-            Section("App Theme") {
-                ForEach(appThemes, id: \.id) { theme in
-                    Button {
-                        selectedAppTheme = theme.id
-                        switch theme.id {
-                        case "light_white":
-                            store.appearance.theme = .light
-                        case "dark_carbon":
-                            store.appearance.theme = .dark
-                        case "dark_winter":
-                            store.appearance.theme = .pureBlack
-                        default:
-                            break
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(theme.swatch)
-                                .frame(width: 34, height: 34)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(Color.secondary.opacity(0.25), lineWidth: 1)
-                                )
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(theme.title)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                Text(theme.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Spacer()
-
-                            if selectedAppTheme == theme.id {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                // Top: 3-column Ag mini-page visual preview cards
+                HStack(spacing: 12) {
+                    ThemeModePreviewCard(
+                        title: "System",
+                        mode: .system,
+                        isSelected: selectedThemeMode == "system"
+                    ) {
+                        selectedThemeMode = "system"
+                        store.appearance.theme = .matchSystem
                     }
-                    .buttonStyle(.plain)
-                }
-            }
 
-            Section("App Icon") {
-                ForEach(appIcons, id: \.id) { icon in
-                    Button {
-                        selectedAppIcon = icon.id
-                    } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(icon.background)
-                                    .frame(width: 40, height: 40)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
+                    ThemeModePreviewCard(
+                        title: "Light",
+                        mode: .light,
+                        isSelected: selectedThemeMode == "light"
+                    ) {
+                        selectedThemeMode = "light"
+                        applyCurrentSwatchTheme()
+                    }
+
+                    ThemeModePreviewCard(
+                        title: "Dark",
+                        mode: .dark,
+                        isSelected: selectedThemeMode == "dark"
+                    ) {
+                        selectedThemeMode = "dark"
+                        applyCurrentSwatchTheme()
+                    }
+                }
+                .padding(16)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                )
+
+                // Middle: Dynamic 4-pill Interface Color bar
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Interface Color")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
+                    HStack(spacing: 8) {
+                        ForEach(activeSwatches) { swatch in
+                            let isSelected = activeInterfaceColorID == swatch.id
+                            Button {
+                                if isEffectiveDark {
+                                    darkInterfaceColor = swatch.id
+                                } else {
+                                    lightInterfaceColor = swatch.id
+                                }
+                                store.appearance.theme = swatch.readerTheme
+                            } label: {
+                                Text(swatch.label)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(swatch.textColor)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(swatch.fill)
                                     )
-                                Image(systemName: "square.3.layers.3d.top.filled")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(icon.symbol)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .strokeBorder(
+                                                isSelected ? Color.blue : Color.primary.opacity(0.08),
+                                                lineWidth: isSelected ? 2 : 0.75
+                                            )
+                                    )
                             }
-
-                            Text(icon.title)
-                                .font(.body)
-                                .foregroundStyle(.primary)
-
-                            Spacer()
-
-                            if selectedAppIcon == icon.id {
-                                Image(systemName: "checkmark")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .padding(12)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    )
+                }
+
+                // Bottom: 3-column 5-icon visual App Icon grid
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("App Icon")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+
+                    let columns = [
+                        GridItem(.flexible(), spacing: 18),
+                        GridItem(.flexible(), spacing: 18),
+                        GridItem(.flexible(), spacing: 18)
+                    ]
+
+                    LazyVGrid(columns: columns, spacing: 20) {
+                        ForEach(appIcons) { icon in
+                            let isSelected = selectedAppIcon == icon.id
+                            Button {
+                                selectedAppIcon = icon.id
+                                applyAlternateAppIcon(icon.alternateIconName)
+                            } label: {
+                                AppIconTilePreview(style: icon.style, isSelected: isSelected)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(icon.id.capitalized) App Icon")
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                    .padding(20)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    )
                 }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 16)
         }
-        .listStyle(.insetGrouped)
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("Appearance")
         .navigationBarTitleDisplayMode(.inline)
+        .preferredColorScheme(forcedColorScheme)
+    }
+
+    private func applyCurrentSwatchTheme() {
+        if let match = activeSwatches.first(where: { $0.id == activeInterfaceColorID }) {
+            store.appearance.theme = match.readerTheme
+        }
+    }
+
+    private func applyAlternateAppIcon(_ alternateName: String?) {
+        guard UIApplication.shared.supportsAlternateIcons else { return }
+        guard UIApplication.shared.alternateIconName != alternateName else { return }
+        UIApplication.shared.setAlternateIconName(alternateName) { _ in }
     }
 }
 
-// MARK: - 06E · Customize Settings
+private struct ThemeModePreviewCard: View {
+    enum Mode {
+        case system
+        case light
+        case dark
+    }
 
-private struct CustomizeSettingsView: View {
+    let title: String
+    let mode: Mode
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                ZStack {
+                    switch mode {
+                    case .light:
+                        miniPageContent(isDark: false)
+                    case .dark:
+                        miniPageContent(isDark: true)
+                    case .system:
+                        ZStack {
+                            miniPageContent(isDark: false)
+                            miniPageContent(isDark: true)
+                                .mask(DiagonalBottomRightTriangle())
+                        }
+                    }
+                }
+                .frame(height: 128)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? Color.blue : Color.primary.opacity(0.10),
+                            lineWidth: isSelected ? 2 : 1
+                        )
+                )
+
+                Text(title)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+            }
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func miniPageContent(isDark: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Ag")
+                .font(.system(size: 22, weight: .regular))
+                .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color(red: 0.12, green: 0.12, blue: 0.14))
+                .padding(.bottom, 2)
+
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.70) : Color.black.opacity(0.75))
+                .frame(width: 48, height: 3.5)
+
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.35) : Color.black.opacity(0.45))
+                .frame(maxWidth: .infinity)
+                .frame(height: 3.5)
+
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.35) : Color.black.opacity(0.45))
+                .frame(maxWidth: .infinity)
+                .frame(height: 3.5)
+
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.25) : Color.black.opacity(0.30))
+                .frame(width: 56, height: 3.5)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(isDark ? Color(red: 0.21, green: 0.21, blue: 0.22) : Color(red: 0.97, green: 0.97, blue: 0.98))
+    }
+}
+
+private struct DiagonalBottomRightTriangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct AppIconTilePreview: View {
+    let style: AppAppearanceSettingsView.IconVisualStyle
+    let isSelected: Bool
+
+    var body: some View {
+        ZStack {
+            iconBackground
+            emblemMark
+        }
+        .frame(width: 72, height: 72)
+        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+        .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 17, style: .continuous)
+                .strokeBorder(isSelected ? Color.blue : Color.primary.opacity(0.06), lineWidth: isSelected ? 2.5 : 0.75)
+        )
+    }
+
+    @ViewBuilder
+    private var iconBackground: some View {
+        switch style {
+        case .classicDark:
+            ZStack(alignment: .bottom) {
+                Color(red: 0.04, green: 0.04, blue: 0.05)
+                VStack(spacing: 3) {
+                    ForEach(0..<6, id: \.self) { _ in
+                        Rectangle()
+                            .fill(Color(red: 0.12, green: 0.42, blue: 0.72).opacity(0.32))
+                            .frame(height: 1.5)
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+        case .midnightStars:
+            ZStack {
+                Color(red: 0.15, green: 0.16, blue: 0.28)
+                Circle().fill(Color.white.opacity(0.45)).frame(width: 2.5, height: 2.5).offset(x: -22, y: -18)
+                Circle().fill(Color.white.opacity(0.35)).frame(width: 2, height: 2).offset(x: 20, y: -22)
+                Circle().fill(Color.white.opacity(0.30)).frame(width: 2, height: 2).offset(x: 24, y: 8)
+                Circle().fill(Color.white.opacity(0.35)).frame(width: 2, height: 2).offset(x: -24, y: 14)
+            }
+        case .lightMinimal:
+            Color(red: 0.97, green: 0.97, blue: 0.98)
+        case .auroraPastel:
+            LinearGradient(
+                colors: [
+                    Color(red: 0.46, green: 0.74, blue: 0.94),
+                    Color(red: 0.62, green: 0.85, blue: 0.76),
+                    Color(red: 0.86, green: 0.88, blue: 0.62)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        case .cobaltIndigo:
+            LinearGradient(
+                colors: [
+                    Color(red: 0.44, green: 0.45, blue: 0.90),
+                    Color(red: 0.28, green: 0.27, blue: 0.68)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        }
+    }
+
+    private var emblemMark: some View {
+        let fg: Color = (style == .lightMinimal) ? Color(red: 0.08, green: 0.08, blue: 0.10) : .white
+        return ZStack {
+            Path { path in
+                path.move(to: CGPoint(x: 20, y: 48))
+                path.addLine(to: CGPoint(x: 26, y: 26))
+                path.addLine(to: CGPoint(x: 36, y: 38))
+                path.addLine(to: CGPoint(x: 46, y: 26))
+                path.addLine(to: CGPoint(x: 52, y: 48))
+            }
+            .stroke(fg, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+
+            ForEach(
+                [
+                    CGPoint(x: 20, y: 48),
+                    CGPoint(x: 26, y: 26),
+                    CGPoint(x: 36, y: 38),
+                    CGPoint(x: 46, y: 26),
+                    CGPoint(x: 52, y: 48)
+                ],
+                id: \.x
+            ) { pt in
+                Circle()
+                    .fill(fg)
+                    .frame(width: 6.5, height: 6.5)
+                    .position(pt)
+            }
+        }
+        .frame(width: 72, height: 72)
+    }
+}
+
+// MARK: - 06E · Customize Settings & Notifications Flow (`33:1971`–`33:2682`)
+
+struct CustomizeSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @AppStorage("readerpod.customize.startTab") private var startTabRaw: String = PrimaryDestination.queue.rawValue
-    @AppStorage("readerpod.customize.pushEnabled") private var pushNotificationsEnabled: Bool = true
-    @AppStorage("readerpod.customize.dailyDigest") private var dailyDigestEnabled: Bool = true
-    @AppStorage("readerpod.customize.writerNotifs") private var writerNotificationsEnabled: Bool = true
+    @AppStorage("readerpod.customize.showLengthIn") private var showLengthIn: String = "Reading time"
     @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
+    @AppStorage("readerpod.customize.ttsAutoDetect") private var ttsAutoDetectLanguage: Bool = true
+    @AppStorage("readerpod.customize.ttsVoice") private var ttsVoice: String = "Yichen · Chinese"
+    @AppStorage("readerpod.customize.headphoneDouble") private var doubleSqueezeAction: String = "Highlight text"
+    @AppStorage("readerpod.customize.headphoneTriple") private var tripleSqueezeAction: String = "Jump back"
 
-    private let startTabOptions: [PrimaryDestination] = [.discover, .inbox, .queue]
+    private let startTabOptions: [PrimaryDestination] = [.queue, .inbox, .discover]
+    private let lengthOptions: [String] = ["Reading time", "Word count"]
+    private let voiceOptions: [String] = [
+        "Yichen · Chinese",
+        "Elena · English",
+        "Marcus · Editorial",
+        "Sora · Bilingual"
+    ]
+    private let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+    private let headphoneActions: [String] = [
+        "Highlight text",
+        "Jump back",
+        "Jump forward",
+        "Play / Pause",
+        "None"
+    ]
 
     var body: some View {
         List {
-            Section("Start Tab") {
-                Picker("Open ReaderPod To", selection: $startTabRaw) {
+            // 1. Navigation
+            Section("Navigation") {
+                Picker("Start tab", selection: $startTabRaw) {
                     ForEach(startTabOptions) { tab in
                         Text(tab.title).tag(tab.rawValue)
                     }
                 }
+                .pickerStyle(.menu)
                 .onChange(of: startTabRaw) { _, newValue in
                     if let destination = PrimaryDestination(rawValue: newValue) {
                         store.selectedPrimaryTab = destination
@@ -914,21 +1469,335 @@ private struct CustomizeSettingsView: View {
                 }
             }
 
-            Section("Notifications") {
-                Toggle("Push Notifications", isOn: $pushNotificationsEnabled)
-                Toggle("Daily Reading Digest", isOn: $dailyDigestEnabled)
-                    .disabled(!pushNotificationsEnabled)
-                Toggle("New Essays from Followed Writers", isOn: $writerNotificationsEnabled)
-                    .disabled(!pushNotificationsEnabled)
+            // 2. Alerts
+            Section("Alerts") {
+                NavigationLink("Push notifications") {
+                    NotificationsOverviewView(store: store)
+                }
             }
 
-            Section("Reading") {
-                Toggle("Keep Screen Awake While Reading", isOn: $keepScreenAwake)
+            // 3. Reading Options
+            Section("Reading Options") {
+                Picker("Show length in", selection: $showLengthIn) {
+                    ForEach(lengthOptions, id: \.self) { option in
+                        Text(option).tag(option)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Toggle("Keep screen awake", isOn: $keepScreenAwake)
+                    .onChange(of: keepScreenAwake) { _, newValue in
+                        UIApplication.shared.isIdleTimerDisabled = newValue
+                    }
+            }
+
+            // 4. Text to Speech
+            Section("Text to Speech") {
+                Toggle("Auto-detect language", isOn: $ttsAutoDetectLanguage)
+
+                Picker("Voice", selection: $ttsVoice) {
+                    ForEach(voiceOptions, id: \.self) { voice in
+                        Text(voice).tag(voice)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Picker("Speed", selection: Binding(
+                    get: { store.audioPlayer.playbackRate },
+                    set: { store.audioPlayer.setPlaybackRate($0) }
+                )) {
+                    ForEach(speedPresets, id: \.self) { rate in
+                        Text(formatPlaybackSpeed(rate)).tag(rate)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            // 5. Headphone Gestures
+            Section("Headphone Gestures") {
+                Picker("Double Squeeze", selection: $doubleSqueezeAction) {
+                    ForEach(headphoneActions, id: \.self) { action in
+                        Text(action).tag(action)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Picker("Triple Squeeze", selection: $tripleSqueezeAction) {
+                    ForEach(headphoneActions, id: \.self) { action in
+                        Text(action).tag(action)
+                    }
+                }
+                .pickerStyle(.menu)
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Customize")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
+        }
+    }
+}
+
+// MARK: - 06E · Notifications Overview (`33:2381`)
+
+struct NotificationsOverviewView: View {
+    @Bindable var store: ReaderPodAppStore
+    @AppStorage("readerpod.customize.pushEnabled") private var pushNotificationsEnabled: Bool = true
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    pushNotificationsEnabled.toggle()
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Push Notifications")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                            Text(pushNotificationsEnabled ? "Enabled" : "Disabled")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: pushNotificationsEnabled ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(pushNotificationsEnabled ? .green : .secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                NavigationLink {
+                    WriterNotificationsListView(store: store)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("New post from writers")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        Text("Get notifications from any specific writer")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 06E · Writer Notifications List (`33:2410`, `33:2478`, `33:2545`)
+
+struct WriterNotificationsListView: View {
+    @Bindable var store: ReaderPodAppStore
+
+    private enum FeedCategory: String, CaseIterable, Identifiable {
+        case newsletters = "Newsletters"
+        case writerFeeds = "Writer Feeds"
+        case rssFeeds = "RSS Feeds"
+
+        var id: String { rawValue }
+    }
+
+    private struct FollowedWriterNotification: Identifiable {
+        let id: String
+        let name: String
+        let subtitle: String
+        let category: FeedCategory
+        let avatarColor: Color
+        let initials: String
+        var isEnabled: Bool
+    }
+
+    @State private var selectedCategory: FeedCategory? = nil
+    @State private var searchText: String = ""
+    @State private var toastMessage: String? = nil
+    @State private var writers: [FollowedWriterNotification] = [
+        FollowedWriterNotification(
+            id: "tiago-forte",
+            name: "Tiago Forte",
+            subtitle: "Writer Feed · Apr 07",
+            category: .writerFeeds,
+            avatarColor: Color(red: 0.16, green: 0.16, blue: 0.18),
+            initials: "TF",
+            isEnabled: true
+        ),
+        FollowedWriterNotification(
+            id: "tim-urban",
+            name: "Tim Urban",
+            subtitle: "Writer Feed · Nov 2025",
+            category: .writerFeeds,
+            avatarColor: Color(red: 0.85, green: 0.65, blue: 0.16),
+            initials: "TU",
+            isEnabled: false
+        ),
+        FollowedWriterNotification(
+            id: "esther-perel",
+            name: "Esther Perel",
+            subtitle: "Writer Feed",
+            category: .writerFeeds,
+            avatarColor: Color(red: 0.78, green: 0.73, blue: 0.66),
+            initials: "EP",
+            isEnabled: true
+        ),
+        FollowedWriterNotification(
+            id: "nytimes-rss",
+            name: "www.nytimes.com",
+            subtitle: "RSS Feed",
+            category: .rssFeeds,
+            avatarColor: Color(.systemGray4),
+            initials: "NY",
+            isEnabled: false
+        ),
+        FollowedWriterNotification(
+            id: "stratechery-newsletter",
+            name: "updates@stratechery.com",
+            subtitle: "Newsletter",
+            category: .newsletters,
+            avatarColor: Color(.systemGray4),
+            initials: "ST",
+            isEnabled: false
+        )
+    ]
+
+    private var filteredWriters: [FollowedWriterNotification] {
+        writers.filter { writer in
+            let matchesCategory = selectedCategory == nil || writer.category == selectedCategory
+            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchesSearch = query.isEmpty
+                || writer.name.localizedCaseInsensitiveContains(query)
+                || writer.subtitle.localizedCaseInsensitiveContains(query)
+            return matchesCategory && matchesSearch
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Top filter pills
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(FeedCategory.allCases) { category in
+                                let isActive = selectedCategory == category
+                                Button {
+                                    selectedCategory = isActive ? nil : category
+                                } label: {
+                                    Text(category.rawValue)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(isActive ? Color(.systemBackground) : .primary)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 9)
+                                        .background(
+                                            isActive ? Color.primary : Color(.secondarySystemGroupedBackground),
+                                            in: Capsule()
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+
+                    // Followed writer rows
+                    VStack(spacing: 18) {
+                        ForEach(filteredWriters) { writer in
+                            HStack(spacing: 14) {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(writer.avatarColor)
+                                    .frame(width: 44, height: 44)
+                                    .overlay(
+                                        Text(writer.initials)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white.opacity(0.92))
+                                    )
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(writer.name)
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(writer.subtitle)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer()
+
+                                Button {
+                                    toggleWriterNotification(id: writer.id)
+                                } label: {
+                                    Image(systemName: writer.isEnabled ? "bell.fill" : "bell")
+                                        .font(.body)
+                                        .foregroundStyle(writer.isEnabled ? .primary : .secondary)
+                                        .frame(width: 36, height: 36)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(writer.isEnabled ? "Disable notifications for \(writer.name)" : "Enable notifications for \(writer.name)")
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
+                }
+                .padding(.top, 12)
+                .padding(.bottom, 108)
+            }
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+
+            // Bottom toast + floating Search Following pill
+            VStack(spacing: 10) {
+                if let toastMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark")
+                            .font(.caption.weight(.bold))
+                        Text(toastMessage)
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color(red: 0.12, green: 0.12, blue: 0.14), in: Capsule())
+                    .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    TextField("Search Following", text: $searchText)
+                        .font(.body)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 46)
+                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 12)
+            }
+        }
+        .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func toggleWriterNotification(id: String) {
+        guard let index = writers.firstIndex(where: { $0.id == id }) else { return }
+        writers[index].isEnabled.toggle()
+        let enabled = writers[index].isEnabled
+        withAnimation(.easeInOut(duration: 0.2)) {
+            toastMessage = enabled ? "Notifications turned on" : "Notifications turned off"
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                toastMessage = nil
+            }
+        }
     }
 }
 
@@ -1051,126 +1920,6 @@ private struct PersonalDataExportSheet: View {
             }
         }
         .presentationDetents([.large])
-    }
-}
-
-// MARK: - Clean Delete Account Confirmation Sheet
-
-private struct DeleteAccountConfirmationSheet: View {
-    @Bindable var store: ReaderPodAppStore
-    let onDeleted: () -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var confirmationPhrase: String = ""
-
-    private var canConfirm: Bool {
-        confirmationPhrase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "DELETE"
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("Delete Your Account", systemImage: "exclamationmark.triangle.fill")
-                            .font(.headline)
-                            .foregroundStyle(.red)
-                        Text("This permanently deletes your saved articles, highlights, notes, subscriptions, and reading history from ReaderPod and this device. This action cannot be undone.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-                }
-
-                Section("Type DELETE to Confirm") {
-                    TextField("DELETE", text: $confirmationPhrase)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                }
-
-                Section {
-                    Button("Permanently Delete Account", role: .destructive) {
-                        store.deleteAccountAndWipeLocalData()
-                        dismiss()
-                        onDeleted()
-                    }
-                    .disabled(!canConfirm)
-                }
-            }
-            .navigationTitle("Delete Account")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium])
-    }
-}
-
-// MARK: - Clean Personal EPUB / PDF Import Sheet
-
-private struct PersonalDocumentImportSheet: View {
-    @Bindable var store: ReaderPodAppStore
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var selectedKind: P1DocumentKind = .epub
-    @State private var documentTitle: String = ""
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Document Format") {
-                    Picker("Format", selection: $selectedKind) {
-                        ForEach(P1DocumentKind.allCases) { kind in
-                            Label(kind.rawValue, systemImage: kind.systemImage).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
-                    Text(selectedKind.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("Document Details") {
-                    TextField(
-                        selectedKind == .epub ? "Book title (e.g., The Art of Doing Science)" : "Paper title (e.g., Local-First Software)",
-                        text: $documentTitle
-                    )
-
-                    Text("DRM-free EPUB and unlocked PDF files are kept strictly private to your library.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section {
-                    Button {
-                        let fallbackTitle = selectedKind == .epub
-                            ? "Sample EPUB Essay Collection"
-                            : "Sample Research Whitepaper (PDF)"
-                        _ = store.importP1Document(
-                            title: documentTitle.isEmpty ? fallbackTitle : documentTitle,
-                            kind: selectedKind
-                        )
-                        dismiss()
-                    } label: {
-                        Label("Import \(selectedKind.rawValue) to Queue", systemImage: "arrow.down.doc")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            }
-            .navigationTitle("Import EPUB / PDF")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-        }
-        .presentationDetents([.medium])
     }
 }
 

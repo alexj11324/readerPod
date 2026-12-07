@@ -1,15 +1,28 @@
 import SwiftUI
 
-/// Mobbin Matter & Figma 06B Pro Paywall:
-/// Dark obsidian canvas with ambient purple radial glow, ReaderPod [PRO] lockup,
-/// editorial publication marquee, Annual ("MOST POPULAR" + "SAVE 62%") & Monthly plan cards,
-/// crisp white Subscribe pill, Restore Purchases, and expandable See benefits comparison.
+/// Mobbin Matter & Figma 06B Pro Paywall (`33:1326`–`33:1560`):
+/// Dark obsidian canvas with ambient purple/magenta radial glow, left-aligned ReaderPod [PRO] lockup
+/// aligned with circular close button, editorial display publication marquee, bold SF Pro headline,
+/// horizontal paging hero plan cards (~345pt wide with adjacent peek, 3 checkmark bullets, price + SAVE 62%
+/// badge, in-card white Subscribe pill with processing spinner & "No payment due now" state),
+/// and full 11-row Features | Free | Pro comparison matrix (`33:1433`) with Restore · Privacy · Terms footer.
 public struct ProPaywallView: View {
     public enum PlanOption: String, CaseIterable, Identifiable, Sendable {
         case annual
         case monthly
 
         public var id: String { rawValue }
+
+        var badgeText: String {
+            switch self {
+            case .annual: return "MOST POPULAR"
+            case .monthly: return "MOST FLEXIBLE"
+            }
+        }
+
+        var showsCrown: Bool {
+            self == .annual
+        }
 
         var title: String {
             switch self {
@@ -18,16 +31,16 @@ public struct ProPaywallView: View {
             }
         }
 
-        var priceDisplay: String {
+        var headlinePrice: String {
             switch self {
-            case .annual: return "$49.99 / year"
-            case .monthly: return "$10.99 / month"
+            case .annual: return "$7.49"
+            case .monthly: return "$14.99"
             }
         }
 
-        var monthlyEquivalent: String {
+        var billingCaption: String {
             switch self {
-            case .annual: return "$4.17 / month, billed annually"
+            case .annual: return "$89.98 billed annually"
             case .monthly: return "Billed monthly, cancel anytime"
             }
         }
@@ -38,6 +51,21 @@ public struct ProPaywallView: View {
             case .monthly: return nil
             }
         }
+
+        var highlights: [String] {
+            [
+                "Ultra-realistic text to speech",
+                "Tailored recommendations",
+                "Full access to all benefits"
+            ]
+        }
+    }
+
+    private struct ComparisonRow: Identifiable {
+        let id = UUID()
+        let feature: String
+        let inFree: Bool
+        let inPro: Bool
     }
 
     public let isProEntitled: Bool
@@ -45,24 +73,30 @@ public struct ProPaywallView: View {
     public let onDismiss: () -> Void
 
     @State private var selectedPlan: PlanOption = .annual
-    @State private var isShowingBenefits: Bool = false
+    @State private var purchasingPlan: PlanOption? = nil
     @State private var statusNote: String?
 
-    private let marqueePublications: [String] = [
-        "THE ATLANTIC",
-        "STRATECHERY",
-        "PAUL GRAHAM",
-        "THE NEW YORKER",
-        "WORKS IN PROGRESS"
+    private let marqueePublications: [(name: String, serif: Bool)] = [
+        ("ACQUIRED", false),
+        ("FAST COMPANY", true),
+        ("THE ATLANTIC", true),
+        ("STRATECHERY", false),
+        ("WALL STREET JOURNAL", true),
+        ("THE NEW YORKER", true)
     ]
 
-    private let proBenefits: [(icon: String, title: String, subtitle: String)] = [
-        ("globe", "Unlimited Cross-Language Reading", "Read any article side-by-side or fully translated with natural phrasing."),
-        ("waveform", "Natural AI Audio Narration", "Listen to long-form essays, newsletters, and transcripts with expressive voices."),
-        ("sparkles", "Unlimited AI Co-Reader", "Ask questions, summarize chapters, and explore ideas grounded in what you read."),
-        ("arrow.triangle.2.circlepath", "Highlight Sync & Exports", "Sync highlights to Readwise, Notion, or Obsidian and export anytime."),
-        ("envelope.open", "Priority Newsletter & Feed Sync", "Instant delivery for Gmail newsletters, RSS feeds, and podcasts."),
-        ("paintbrush", "Custom Themes & App Icons", "Unlock Dark Carbon, Dark Winter, and custom Midnight app icons.")
+    private let comparisonRows: [ComparisonRow] = [
+        ComparisonRow(feature: "Unlimited saves", inFree: true, inPro: true),
+        ComparisonRow(feature: "Offline reader mode", inFree: true, inPro: true),
+        ComparisonRow(feature: "Tags", inFree: true, inPro: true),
+        ComparisonRow(feature: "Text to speech", inFree: false, inPro: true),
+        ComparisonRow(feature: "Co-Reader", inFree: false, inPro: true),
+        ComparisonRow(feature: "Recommendations", inFree: false, inPro: true),
+        ComparisonRow(feature: "Highlights & annotations", inFree: false, inPro: true),
+        ComparisonRow(feature: "Sync newsletters", inFree: false, inPro: true),
+        ComparisonRow(feature: "Follow writers and feeds", inFree: false, inPro: true),
+        ComparisonRow(feature: "Podcast & YouTube transcription", inFree: false, inPro: true),
+        ComparisonRow(feature: "API & CLI", inFree: false, inPro: true)
     ]
 
     public init(
@@ -76,283 +110,428 @@ public struct ProPaywallView: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            ZStack {
-                // Dark obsidian background
-                Color(red: 0.047, green: 0.047, blue: 0.059)
-                    .ignoresSafeArea()
-
-                // Ambient purple/magenta radial glow
-                RadialGradient(
-                    colors: [
-                        Color(red: 0.56, green: 0.24, blue: 0.86).opacity(0.38),
-                        Color(red: 0.88, green: 0.26, blue: 0.54).opacity(0.14),
-                        Color.clear
-                    ],
-                    center: UnitPoint(x: 0.5, y: 0.06),
-                    startRadius: 16,
-                    endRadius: 380
-                )
+        ZStack {
+            // Deep obsidian canvas
+            Color(red: 0.047, green: 0.047, blue: 0.059)
                 .ignoresSafeArea()
-                .accessibilityHidden(true)
 
-                ScrollView {
-                    VStack(spacing: 24) {
-                        // ReaderPod [PRO] Lockup
-                        HStack(spacing: 8) {
-                            Text("ReaderPod")
-                                .font(.title2.weight(.bold))
-                                .foregroundStyle(.white)
+            // Ambient purple/magenta radial glow behind marquee & hero headline
+            RadialGradient(
+                colors: [
+                    Color(red: 0.56, green: 0.18, blue: 0.58).opacity(0.55),
+                    Color(red: 0.34, green: 0.12, blue: 0.46).opacity(0.28),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.48, y: 0.18),
+                startRadius: 12,
+                endRadius: 340
+            )
+            .ignoresSafeArea()
+            .accessibilityHidden(true)
 
-                            Text("PRO")
-                                .font(.caption2.weight(.heavy))
-                                .tracking(1.1)
-                                .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.68))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    Capsule()
-                                        .fill(Color(red: 1.0, green: 0.42, blue: 0.68).opacity(0.14))
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color(red: 1.0, green: 0.42, blue: 0.68).opacity(0.65), lineWidth: 1)
-                                )
-                        }
-                        .padding(.top, 8)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        // MARK: Page 1 — Plans Hero
+                        VStack(spacing: 0) {
+                            topBar
+                                .padding(.horizontal, 20)
+                                .padding(.top, 14)
 
-                        // Publication marquee
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 12) {
-                                ForEach(marqueePublications, id: \.self) { pub in
-                                    Text(pub)
-                                        .font(.caption2.weight(.semibold))
-                                        .tracking(1.4)
-                                        .foregroundStyle(.white.opacity(0.50))
-                                    if pub != marqueePublications.last {
-                                        Text("·")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(.white.opacity(0.28))
+                            // Display-scale editorial publication marquee
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 36) {
+                                    ForEach(marqueePublications, id: \.name) { pub in
+                                        Text(pub.name)
+                                            .font(
+                                                .system(
+                                                    size: 22,
+                                                    weight: pub.serif ? .bold : .semibold,
+                                                    design: pub.serif ? .serif : .default
+                                                )
+                                            )
+                                            .tracking(pub.serif ? 0.6 : 2.2)
+                                            .foregroundStyle(.white.opacity(0.54))
                                     }
                                 }
+                                .padding(.horizontal, 20)
                             }
-                            .padding(.horizontal, 24)
-                        }
-                        .accessibilityHidden(true)
+                            .padding(.top, 22)
+                            .accessibilityHidden(true)
 
-                        // Hero Headline
-                        VStack(spacing: 10) {
+                            // Bold SF Pro sans-serif Hero Headline (no subtitle paragraph)
                             Text("Get your reading\nsuperpowers with Pro")
-                                .font(.system(size: 30, weight: .bold, design: .serif))
+                                .font(.system(size: 32, weight: .bold))
                                 .multilineTextAlignment(.center)
                                 .foregroundStyle(.white)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 24)
+                                .padding(.top, 46)
+                                .padding(.bottom, 42)
 
-                            Text("Unlimited translation, natural audio narration, and AI Co-Reader across every article you save.")
-                                .font(.subheadline)
-                                .multilineTextAlignment(.center)
-                                .foregroundStyle(.white.opacity(0.66))
-                                .padding(.horizontal, 12)
-                        }
-
-                        // Plan cards
-                        VStack(spacing: 12) {
-                            ForEach(PlanOption.allCases) { plan in
-                                PlanOptionCard(
-                                    plan: plan,
-                                    isSelected: selectedPlan == plan,
-                                    onSelect: { selectedPlan = plan }
-                                )
-                            }
-                        }
-
-                        if let statusNote {
-                            Text(statusNote)
-                                .font(.footnote)
-                                .foregroundStyle(.white.opacity(0.72))
-                                .multilineTextAlignment(.center)
-                        }
-
-                        // Primary CTA & Restore Purchases
-                        VStack(spacing: 14) {
-                            Button {
-                                onActivatePro()
-                            } label: {
-                                Text(isProEntitled ? "ReaderPod Pro Active" : "Subscribe")
-                                    .font(.headline.weight(.semibold))
-                                    .foregroundStyle(Color(red: 0.05, green: 0.05, blue: 0.07))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 54)
-                                    .background(isProEntitled ? Color.white.opacity(0.45) : Color.white, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isProEntitled)
-
-                            Button("Restore Purchases") {
-                                statusNote = "Checked your App Store account for active subscriptions."
-                            }
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.65))
-                        }
-
-                        // Expandable See benefits section
-                        VStack(spacing: 14) {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.22)) {
-                                    isShowingBenefits.toggle()
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: isShowingBenefits ? "chevron.up" : "chevron.down")
-                                        .font(.caption.weight(.semibold))
-                                    Text("See benefits")
-                                        .font(.subheadline.weight(.semibold))
-                                    Image(systemName: isShowingBenefits ? "chevron.up" : "chevron.down")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundStyle(.white.opacity(0.78))
-                                .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-
-                            if isShowingBenefits {
-                                VStack(alignment: .leading, spacing: 16) {
-                                    ForEach(proBenefits, id: \.title) { benefit in
-                                        HStack(alignment: .top, spacing: 14) {
-                                            Image(systemName: benefit.icon)
-                                                .font(.body.weight(.semibold))
-                                                .foregroundStyle(Color(red: 0.84, green: 0.66, blue: 1.0))
-                                                .frame(width: 24, height: 24)
-                                                .accessibilityHidden(true)
-
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                Text(benefit.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.white)
-                                                Text(benefit.subtitle)
-                                                    .font(.caption)
-                                                    .foregroundStyle(.white.opacity(0.64))
-                                                    .fixedSize(horizontal: false, vertical: true)
+                            // Horizontal paging hero plan cards (~345pt wide with adjacent peek)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 14) {
+                                    ForEach(PlanOption.allCases) { plan in
+                                        PaywallHeroPlanCard(
+                                            plan: plan,
+                                            isProEntitled: isProEntitled,
+                                            isPurchasing: purchasingPlan == plan,
+                                            anyPurchasing: purchasingPlan != nil,
+                                            onSubscribe: {
+                                                selectedPlan = plan
+                                                triggerSubscribe(for: plan)
                                             }
+                                        )
+                                        .containerRelativeFrame(.horizontal) { width, _ in
+                                            min(max(width - 44, 290), 345)
                                         }
-                                        .accessibilityElement(children: .combine)
                                     }
                                 }
-                                .padding(18)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .fill(Color.white.opacity(0.06))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
-                                )
-                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .scrollTargetLayout()
                             }
-                        }
+                            .contentMargins(.horizontal, 20, for: .scrollContent)
+                            .scrollTargetBehavior(.viewAligned)
 
-                        Text("Subscriptions renew automatically unless canceled at least 24 hours before the end of the current period. Manage anytime in Apple ID Settings.")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.40))
+                            if let statusNote {
+                                Text(statusNote)
+                                    .font(.footnote)
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 24)
+                                    .padding(.top, 14)
+                            }
+
+                            // See benefits anchor
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.35)) {
+                                    proxy.scrollTo("benefits-section", anchor: .top)
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "arrow.down")
+                                        .font(.caption.weight(.semibold))
+                                    Text("See benefits")
+                                        .font(.subheadline.weight(.medium))
+                                    Image(systemName: "arrow.down")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(.white.opacity(0.62))
+                                .padding(.vertical, 10)
+                                .padding(.horizontal, 16)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 26)
+                            .padding(.bottom, 32)
+                        }
+                        .id("plans-section")
+
+                        // MARK: Page 2 — Free vs Pro Benefits Comparison Matrix (`33:1433`)
+                        VStack(spacing: 22) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.35)) {
+                                    proxy.scrollTo("plans-section", anchor: .top)
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "arrow.up")
+                                        .font(.caption.weight(.semibold))
+                                    Text("Return to Plans")
+                                        .font(.subheadline.weight(.medium))
+                                    Image(systemName: "arrow.up")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(.white.opacity(0.62))
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+
+                            VStack(spacing: 8) {
+                                Text("Remove all limits")
+                                    .font(.system(size: 30, weight: .bold))
+                                    .foregroundStyle(.white)
+                                Text("One full-featured account, no limits")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.58))
+                            }
                             .multilineTextAlignment(.center)
-                            .padding(.top, 4)
+
+                            // 11-row Features | Free | Pro table
+                            VStack(spacing: 0) {
+                                HStack {
+                                    Text("Features")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                    Spacer()
+                                    Text("Free")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                        .frame(width: 50, alignment: .center)
+                                    Text("Pro")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 50, alignment: .center)
+                                }
+                                .padding(.horizontal, 18)
+                                .padding(.top, 18)
+                                .padding(.bottom, 12)
+
+                                ForEach(comparisonRows) { row in
+                                    HStack {
+                                        Text(row.feature)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.white.opacity(0.88))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Spacer(minLength: 8)
+                                        Group {
+                                            if row.inFree {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.white.opacity(0.82))
+                                            } else {
+                                                Color.clear.frame(width: 12, height: 12)
+                                            }
+                                        }
+                                        .frame(width: 50, alignment: .center)
+
+                                        Group {
+                                            if row.inPro {
+                                                Image(systemName: "checkmark")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.white)
+                                            } else {
+                                                Color.clear.frame(width: 12, height: 12)
+                                            }
+                                        }
+                                        .frame(width: 50, alignment: .center)
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 11)
+                                }
+                            }
+                            .padding(.bottom, 10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .fill(Color(red: 0.10, green: 0.10, blue: 0.12))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                            )
+                            .padding(.horizontal, 20)
+
+                            // Bottom footer: Restore Purchase · Privacy · Terms
+                            HStack(spacing: 24) {
+                                Button("Restore Purchase") {
+                                    statusNote = "Checked your App Store account for active subscriptions."
+                                }
+                                Link("Privacy", destination: URL(string: "https://readerpod.app/privacy")!)
+                                Link("Terms", destination: URL(string: "https://readerpod.app/terms")!)
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.56))
+                            .padding(.top, 8)
+                            .padding(.bottom, 36)
+                        }
+                        .padding(.top, 20)
+                        .id("benefits-section")
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 36)
-                    .frame(maxWidth: 500)
+                    .frame(maxWidth: 520)
                     .frame(maxWidth: .infinity)
-                }
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: onDismiss) {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white.opacity(0.85))
-                            .frame(width: 30, height: 30)
-                            .background(Color.white.opacity(0.12), in: Circle())
-                    }
-                    .accessibilityLabel("Close")
                 }
             }
         }
         .preferredColorScheme(.dark)
     }
+
+    private var topBar: some View {
+        HStack(alignment: .center) {
+            // Left-aligned ReaderPod [PRO] lockup
+            HStack(spacing: 10) {
+                Text("ReaderPod")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white)
+
+                Text("PRO")
+                    .font(.system(size: 12, weight: .heavy))
+                    .tracking(0.8)
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.72, green: 0.42, blue: 0.90),
+                                        Color(red: 0.94, green: 0.38, blue: 0.66)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                lineWidth: 1.5
+                            )
+                    )
+            }
+
+            Spacer()
+
+            // Right-aligned circular close button
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .frame(width: 36, height: 36)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close")
+        }
+    }
+
+    private func triggerSubscribe(for plan: PlanOption) {
+        guard !isProEntitled, purchasingPlan == nil else { return }
+        purchasingPlan = plan
+        statusNote = nil
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(750))
+            purchasingPlan = nil
+            onActivatePro()
+        }
+    }
 }
 
-private struct PlanOptionCard: View {
+private struct PaywallHeroPlanCard: View {
     let plan: ProPaywallView.PlanOption
-    let isSelected: Bool
-    let onSelect: () -> Void
+    let isProEntitled: Bool
+    let isPurchasing: Bool
+    let anyPurchasing: Bool
+    let onSubscribe: () -> Void
 
     var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 10) {
-                if plan == .annual {
-                    HStack(spacing: 8) {
-                        Text("MOST POPULAR")
-                            .font(.caption2.weight(.heavy))
-                            .tracking(0.9)
-                            .foregroundStyle(.white.opacity(0.82))
-
-                        if let savings = plan.savingsBadge {
-                            Text(savings)
-                                .font(.caption2.weight(.heavy))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    Color(red: 0.95, green: 0.28, blue: 0.56),
-                                    in: Capsule()
-                                )
-                        }
-
-                        Spacer()
-                    }
+        VStack(alignment: .leading, spacing: 0) {
+            // Badge pill
+            HStack(spacing: 6) {
+                if plan.showsCrown {
+                    Image(systemName: "crown.fill")
+                        .font(.system(size: 10, weight: .semibold))
                 }
+                Text(plan.badgeText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(0.8)
+            }
+            .foregroundStyle(.white.opacity(0.76))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.08), in: Capsule())
 
-                HStack(alignment: .center) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(plan.title)
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.white)
-                        Text(plan.monthlyEquivalent)
-                            .font(.caption)
-                            .foregroundStyle(.white.opacity(0.60))
-                    }
+            // Plan title
+            Text(plan.title)
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.top, 16)
 
-                    Spacer()
-
-                    VStack(alignment: .trailing, spacing: 3) {
-                        Text(plan.priceDisplay)
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
-
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(.body)
-                            .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.30))
+            // 3 checkmark feature bullets
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(plan.highlights, id: \.self) { bullet in
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text(bullet)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.72))
                     }
                 }
             }
-            .padding(16)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(isSelected ? Color.white.opacity(0.11) : Color.white.opacity(0.05))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(
-                        isSelected
-                            ? Color(red: 0.85, green: 0.62, blue: 1.0).opacity(0.90)
-                            : Color.white.opacity(0.12),
-                        lineWidth: isSelected ? 1.75 : 1
-                    )
-            )
+            .padding(.top, 14)
+
+            Spacer(minLength: 20)
+
+            // Price row + pink savings pill
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(plan.headlinePrice)
+                            .font(.system(size: 24, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                        Text("/ month")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+
+                    Text(plan.billingCaption)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.56))
+                }
+
+                Spacer()
+
+                if let savings = plan.savingsBadge {
+                    Text(savings)
+                        .font(.system(size: 11, weight: .heavy))
+                        .tracking(0.4)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            Color(red: 0.90, green: 0.30, blue: 0.62),
+                            in: Capsule()
+                        )
+                }
+            }
+
+            // In-card full-width Subscribe pill (with processing state `33:1560`)
+            Button(action: onSubscribe) {
+                Group {
+                    if isPurchasing {
+                        ProgressView()
+                            .tint(.white)
+                    } else {
+                        Text(isProEntitled ? "ReaderPod Pro Active" : "Subscribe")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
+                .background(
+                    isPurchasing
+                        ? Color.white.opacity(0.18)
+                        : (isProEntitled ? Color.white.opacity(0.45) : Color.white),
+                    in: Capsule()
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isProEntitled || anyPurchasing)
+            .padding(.top, 16)
+
+            if isPurchasing {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.caption)
+                    Text("No payment due now")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.white.opacity(0.72))
+                .frame(maxWidth: .infinity)
+                .padding(.top, 8)
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .padding(20)
+        .frame(minHeight: 322, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(Color(red: 0.11, green: 0.11, blue: 0.13))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+        )
     }
 }
 

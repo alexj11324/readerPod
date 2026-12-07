@@ -1,18 +1,23 @@
 import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
-/// Secondary Notebook center (never a 5th primary tab):
-/// Displays all highlights and notes across articles with search, color filter,
-/// inline note editing/deletion, and one-tap jump back to the exact `locatorID`.
+/// Matter / Figma `03D · Notebook` screen:
+/// Preserves `NotebookView(store:usesSplitDetailSelection:onJumpCompleted:)` while rendering
+/// Figma's exact Notebook visual layout:
+/// - Centered `Notebook` title + article title subtitle + top-right circular `...` button
+/// - Top article-level note field (`| Take a note...`)
+/// - Highlight blocks with reading `%` + `...` 6-item context menu (`Go to highlight`, `Copy highlight`,
+///   `Delete highlight`, `Copy note`, `Edit note`, `Delete note`)
+/// - Vertical yellow bar quote + inline `| Notes` editor directly below
 public struct NotebookView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
     public let onJumpCompleted: (() -> Void)?
 
-    @State private var searchText: String = ""
-    @State private var selectedColor: HighlightColor? = nil
     @State private var pushedArticle: LibraryItemViewModel? = nil
-    @State private var editingAnnotation: ReaderAnnotation? = nil
 
     public init(
         store: ReaderPodAppStore,
@@ -24,64 +29,220 @@ public struct NotebookView: View {
         self.onJumpCompleted = onJumpCompleted
     }
 
-    private var filteredAnnotations: [ReaderAnnotation] {
-        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return store.annotations.filter { ann in
-            if let selectedColor, ann.color != selectedColor {
-                return false
-            }
-            if needle.isEmpty {
-                return true
-            }
-            return ann.quotedText.lowercased().contains(needle)
-                || ann.noteBody.lowercased().contains(needle)
-                || ann.articleTitle.lowercased().contains(needle)
-                || ann.locatorID.lowercased().contains(needle)
+    private var activeArticle: LibraryItemViewModel? {
+        if let selectedID = store.selectedArticleID,
+           let item = store.items.first(where: { $0.id == selectedID }) {
+            return item
         }
+        if let firstAnn = store.annotations.first,
+           let item = store.items.first(where: { $0.id == firstAnn.itemID || $0.articleID == firstAnn.articleID }) {
+            return item
+        }
+        return store.items.first(where: { !$0.isTranscriptItem }) ?? store.items.first
     }
 
     public var body: some View {
-        Group {
-            if filteredAnnotations.isEmpty {
-                ContentUnavailableView {
-                    Label("No Highlights or Notes", systemImage: "highlighter")
-                } description: {
-                    Text(
-                        store.annotations.isEmpty
-                            ? "Saved highlights and notes from your reading."
-                            : "No highlights match your current search or color filter."
-                    )
-                } actions: {
-                    if selectedColor != nil || !searchText.isEmpty {
-                        Button("Clear Filter") {
-                            selectedColor = nil
-                            searchText = ""
-                        }
-                        .buttonStyle(.bordered)
-                    }
+        ArticleNotebookContentView(
+            item: activeArticle,
+            store: store,
+            isPresentedAsSheet: false,
+            onJumpToHighlight: { ann in
+                guard let targetItem = store.items.first(where: { $0.id == ann.itemID || $0.articleID == ann.articleID }) else {
+                    return
                 }
-            } else {
-                List {
-                    Section {
-                        colorFilterRow
-                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                    }
-
-                    Section("\(filteredAnnotations.count) Annotation\(filteredAnnotations.count == 1 ? "" : "s")") {
-                        ForEach(filteredAnnotations) { ann in
-                            annotationRow(ann)
-                        }
-                    }
+                store.pendingJumpLocatorID = ann.locatorID
+                if usesSplitDetailSelection {
+                    store.selectedArticleID = targetItem.id
+                    onJumpCompleted?()
+                } else {
+                    pushedArticle = targetItem
                 }
-                .listStyle(.insetGrouped)
             }
-        }
-        .navigationTitle("Notebook")
-        .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, prompt: "Search highlights, notes, or articles")
+        )
         .navigationDestination(item: $pushedArticle) { article in
             ArticleReaderView(item: article, store: store)
         }
+    }
+}
+
+/// In-article Notebook modal sheet opened from `Open notebook` or highlight `Note` (Figma `03D`).
+public struct ArticleNotebookSheetView: View {
+    public let item: LibraryItemViewModel
+    @Bindable var store: ReaderPodAppStore
+    public let onJumpToLocator: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    public init(
+        item: LibraryItemViewModel,
+        store: ReaderPodAppStore,
+        onJumpToLocator: @escaping (String) -> Void
+    ) {
+        self.item = item
+        self.store = store
+        self.onJumpToLocator = onJumpToLocator
+    }
+
+    public var body: some View {
+        ArticleNotebookContentView(
+            item: item,
+            store: store,
+            isPresentedAsSheet: true,
+            onJumpToHighlight: { ann in
+                dismiss()
+                onJumpToLocator(ann.locatorID)
+            }
+        )
+        .presentationDetents([.large])
+        .presentationDragIndicator(.hidden)
+    }
+}
+
+// MARK: - Shared Figma 03D Notebook Body
+
+private struct ArticleNotebookContentView: View {
+    let item: LibraryItemViewModel?
+    @Bindable var store: ReaderPodAppStore
+    let isPresentedAsSheet: Bool
+    let onJumpToHighlight: (ReaderAnnotation) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @State private var articleNoteDraft: String = ""
+    @State private var editingAnnotation: ReaderAnnotation? = nil
+
+    private var surfaceBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.11, green: 0.11, blue: 0.12)
+            : Color(red: 0.96, green: 0.96, blue: 0.965)
+    }
+
+    private var scopedAnnotations: [ReaderAnnotation] {
+        guard let item else { return store.annotations }
+        let matching = store.annotations.filter { $0.itemID == item.id || $0.articleID == item.articleID }
+        return matching.isEmpty ? store.annotations : matching
+    }
+
+    private func readingPercent(for ann: ReaderAnnotation, index: Int) -> Int {
+        if let item {
+            let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+            if let pos = blocks.firstIndex(where: { $0.locatorID == ann.locatorID }) {
+                let pct = Int(round((Double(pos + 1) / Double(max(blocks.count, 1))) * 100.0))
+                return max(1, min(99, pct))
+            }
+        }
+        let parts = ann.locatorID.split(separator: "_")
+        if parts.count >= 3, let idx = Int(parts[2]) {
+            return max(1, min(99, (idx + 1) * 12))
+        }
+        return max(1, (index + 1) * 8)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Centered Header: Notebook + Article Title Subtitle + Top-Right Circular `...`
+            ZStack {
+                VStack(spacing: 3) {
+                    Text("Notebook")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.primary)
+
+                    if let item {
+                        Text(item.title)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 54)
+
+                HStack {
+                    if isPresentedAsSheet {
+                        Button {
+                            dismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Close Notebook")
+                    }
+
+                    Spacer()
+
+                    Menu {
+                        Button {
+                            copyAllHighlights()
+                        } label: {
+                            Label("Copy all highlights", systemImage: "doc.on.doc")
+                        }
+
+                        if !scopedAnnotations.isEmpty {
+                            Button(role: .destructive) {
+                                for ann in scopedAnnotations {
+                                    store.deleteAnnotation(id: ann.id)
+                                }
+                            } label: {
+                                Label("Clear all highlights", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1.4)
+                            )
+                    }
+                    .accessibilityLabel("Notebook options")
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 18)
+            .padding(.bottom, 16)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) {
+                    // Top Article-Level Note Field (`| Take a note...`)
+                    HStack(alignment: .center, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.secondary.opacity(0.65))
+                            .frame(width: 2.5, height: 20)
+
+                        TextField("Take a note...", text: $articleNoteDraft, axis: .vertical)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1...4)
+                    }
+
+                    if scopedAnnotations.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("No highlights yet")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("Highlight any passage in the article to capture quotes and margin notes here.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 12)
+                    } else {
+                        ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
+                            highlightEntryRow(ann, percent: readingPercent(for: ann, index: index))
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 32)
+            }
+        }
+        .background(surfaceBackground.ignoresSafeArea())
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $editingAnnotation) { ann in
             NotebookNoteEditSheet(
                 annotation: ann,
@@ -92,136 +253,118 @@ public struct NotebookView: View {
         }
     }
 
-    private var colorFilterRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                Button {
-                    selectedColor = nil
-                } label: {
-                    Text("All")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            selectedColor == nil ? Color.accentColor.opacity(0.16) : Color(.secondarySystemBackground),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(selectedColor == nil ? Color.accentColor : .secondary)
-                }
-                .buttonStyle(.plain)
+    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Percentage + 6-item Context Menu (`...`)
+            HStack {
+                Text("\(percent)%")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
 
-                ForEach(HighlightColor.allCases) { color in
+                Spacer()
+
+                Menu {
                     Button {
-                        selectedColor = selectedColor == color ? nil : color
+                        onJumpToHighlight(ann)
                     } label: {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(color.tintColor)
-                                .frame(width: 8, height: 8)
-                            Text(color.label)
-                                .font(.caption.weight(.medium))
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            selectedColor == color ? color.fillColor : Color(.secondarySystemBackground),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(.primary)
+                        Label("Go to highlight", systemImage: "arrow.turn.up.right")
                     }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
 
-    private func annotationRow(_ ann: ReaderAnnotation) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Circle()
-                    .fill(ann.color.tintColor)
-                    .frame(width: 9, height: 9)
-                Text(ann.articleTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Spacer()
-                Text(ann.createdAt, style: .relative)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = ann.quotedText
+                        #endif
+                    } label: {
+                        Label("Copy highlight", systemImage: "doc.on.doc")
+                    }
 
-            HStack(alignment: .top, spacing: 8) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(ann.color.tintColor)
-                    .frame(width: 3)
-                Text("“\(ann.quotedText)”")
-                    .font(.footnote)
-                    .foregroundStyle(.primary)
-                    .lineLimit(4)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+                    Button(role: .destructive) {
+                        store.deleteAnnotation(id: ann.id)
+                    } label: {
+                        Label("Delete highlight", systemImage: "trash")
+                    }
 
-            if !ann.noteBody.isEmpty {
-                Text(ann.noteBody)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
+                    Divider()
 
-            HStack {
-                Text(humanReadablePassageLabel(for: ann.locatorID))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = ann.noteBody
+                        #endif
+                    } label: {
+                        Label("Copy note", systemImage: "doc.on.doc")
+                    }
+                    .disabled(ann.noteBody.isEmpty)
 
-                Spacer()
+                    Button {
+                        editingAnnotation = ann
+                    } label: {
+                        Label("Edit note", systemImage: "pencil")
+                    }
 
-                Button {
-                    jumpToSource(ann)
+                    Button(role: .destructive) {
+                        store.updateAnnotationNote(id: ann.id, noteBody: "")
+                    } label: {
+                        Label("Delete note", systemImage: "trash")
+                    }
+                    .disabled(ann.noteBody.isEmpty)
                 } label: {
-                    Label("Jump to Passage", systemImage: "arrow.turn.up.right")
-                        .font(.caption.weight(.semibold))
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 24)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
-            }
-        }
-        .padding(.vertical, 4)
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                store.deleteAnnotation(id: ann.id)
-            } label: {
-                Label("Delete", systemImage: "trash")
+                .accessibilityLabel("Highlight actions")
             }
 
+            // Vertical Yellow Bar Quote
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color(red: 0.90, green: 0.78, blue: 0.25))
+                    .frame(width: 3)
+
+                Text(ann.quotedText)
+                    .font(.body)
+                    .lineSpacing(3)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onJumpToHighlight(ann)
+                    }
+            }
+
+            // Inline `| Notes` Row Directly Below
             Button {
                 editingAnnotation = ann
             } label: {
-                Label("Edit Note", systemImage: "pencil")
+                HStack(alignment: .center, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.secondary.opacity(0.65))
+                        .frame(width: 2.5, height: 18)
+
+                    Text(ann.noteBody.isEmpty ? "Notes" : ann.noteBody)
+                        .font(.body)
+                        .foregroundStyle(ann.noteBody.isEmpty ? .secondary : .primary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
+                .contentShape(Rectangle())
             }
-            .tint(.blue)
+            .buttonStyle(.plain)
         }
     }
 
-    private func humanReadablePassageLabel(for locatorID: String) -> String {
-        let parts = locatorID.split(separator: "_")
-        if parts.count >= 3, let idx = Int(parts[2]) {
-            return "Paragraph \(idx + 1)"
-        }
-        return "Saved passage"
-    }
-
-    private func jumpToSource(_ ann: ReaderAnnotation) {
-        guard let targetItem = store.items.first(where: { $0.id == ann.itemID || $0.articleID == ann.articleID }) else {
-            return
-        }
-        store.pendingJumpLocatorID = ann.locatorID
-        if usesSplitDetailSelection {
-            store.selectedArticleID = targetItem.id
-            onJumpCompleted?()
-        } else {
-            pushedArticle = targetItem
-        }
+    private func copyAllHighlights() {
+        let joined = scopedAnnotations.map { ann in
+            ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
+        }.joined(separator: "\n\n")
+        #if canImport(UIKit)
+        UIPasteboard.general.string = joined
+        #endif
     }
 }
 
@@ -238,21 +381,14 @@ private struct NotebookNoteEditSheet: View {
         self._noteText = State(initialValue: annotation.noteBody)
     }
 
-    private var passageLabel: String {
-        let parts = annotation.locatorID.split(separator: "_")
-        if parts.count >= 3, let idx = Int(parts[2]) {
-            return "Paragraph \(idx + 1)"
-        }
-        return "Saved Passage"
-    }
-
     var body: some View {
         NavigationStack {
             Form {
-                Section(passageLabel) {
+                Section("Highlight") {
                     Text(annotation.quotedText)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                        .lineLimit(5)
                 }
                 Section("Note") {
                     TextEditor(text: $noteText)
