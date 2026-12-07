@@ -428,17 +428,31 @@ public struct FullAudioPlayerSheet: View {
 
     private func compactTranscriptHeader(for item: LibraryItemViewModel) -> some View {
         HStack(spacing: 12) {
-            EditorialCardArtworkView(
-                coverImageURL: ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString,
-                tone: .cobalt,
-                seed: item.id
-            )
-            .frame(width: 44, height: 44)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-            )
+            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
+                FixedAspectImage(
+                    url: heroURL,
+                    fillsParentFrame: true,
+                    cornerRadius: 10,
+                    contentMode: .fill,
+                    placeholder: { Color.secondary.opacity(0.12) },
+                    failure: {
+                        SourceFaviconView(
+                            domain: item.sourceDomain,
+                            fallbackTitle: item.title,
+                            size: 44,
+                            cornerRadius: 10
+                        )
+                    }
+                )
+                .frame(width: 44, height: 44)
+            } else {
+                SourceFaviconView(
+                    domain: item.sourceDomain,
+                    fallbackTitle: item.title,
+                    size: 44,
+                    cornerRadius: 10
+                )
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -530,11 +544,20 @@ public struct FullAudioPlayerSheet: View {
     }
 
     private func editorialArtwork(for item: LibraryItemViewModel) -> some View {
-        EditorialCardArtworkView(
-            coverImageURL: ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString,
-            tone: .cobalt,
-            seed: item.id
-        )
+        Group {
+            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
+                FixedAspectImage(
+                    url: heroURL,
+                    fillsParentFrame: true,
+                    cornerRadius: 22,
+                    contentMode: .fill,
+                    placeholder: { Color.secondary.opacity(0.10) },
+                    failure: { typographicCoverCard(for: item) }
+                )
+            } else {
+                typographicCoverCard(for: item)
+            }
+        }
         .aspectRatio(1, contentMode: .fit)
         .frame(maxWidth: 320)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -542,7 +565,37 @@ public struct FullAudioPlayerSheet: View {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.5)
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14), radius: 22, y: 12)
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 20, y: 10)
+    }
+
+    private func typographicCoverCard(for item: LibraryItemViewModel) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            (colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white)
+
+            VStack(alignment: .leading, spacing: 14) {
+                SourceFaviconView(
+                    domain: item.sourceDomain,
+                    fallbackTitle: item.title,
+                    size: 44,
+                    cornerRadius: 10
+                )
+                Spacer()
+                Text(publicationName(for: item.sourceDomain).uppercased())
+                    .font(.caption.weight(.semibold))
+                    .tracking(1.1)
+                    .foregroundStyle(secondaryInk)
+                Text(item.title)
+                    .font(.system(size: 24, weight: .bold, design: .serif))
+                    .foregroundStyle(primaryInk)
+                    .lineLimit(4)
+                    .multilineTextAlignment(.leading)
+                Text(item.authorsDisplay)
+                    .font(.subheadline)
+                    .foregroundStyle(secondaryInk)
+                    .lineLimit(1)
+            }
+            .padding(24)
+        }
     }
 
     private func formatTime(_ seconds: Double) -> String {

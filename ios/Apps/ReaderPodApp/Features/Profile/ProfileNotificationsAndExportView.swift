@@ -461,7 +461,7 @@ struct SendFeedbackSheet: View {
 
 // MARK: - Data Portability Export Preview Sheet (JSON / Markdown)
 
-private struct PersonalDataExportSheet: View {
+struct PersonalDataExportSheet: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
     @State private var selectedFormat: Int = 0

@@ -95,7 +95,7 @@ struct LanguageAudioSettingsView: View {
     }
 }
 
-private func formatPlaybackSpeed(_ rate: Double) -> String {
+func formatPlaybackSpeed(_ rate: Double) -> String {
     rate.formatted(.number.precision(.fractionLength(0...2))) + "x"
 }
 
@@ -416,7 +416,7 @@ struct DiagonalBottomRightTriangle: Shape {
     }
 }
 
-struct AppIconTilePreview: View {
+private struct AppIconTilePreview: View {
     let style: AppAppearanceSettingsView.IconVisualStyle
     let isSelected: Bool
 

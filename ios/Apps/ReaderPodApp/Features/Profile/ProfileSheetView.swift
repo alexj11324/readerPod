@@ -503,7 +503,7 @@ struct AccountSettingsView: View {
     }
 }
 
-private func isValidEmailAddress(_ raw: String) -> Bool {
+func isValidEmailAddress(_ raw: String) -> Bool {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
     let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)

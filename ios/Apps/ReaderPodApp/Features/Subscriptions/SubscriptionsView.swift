@@ -504,7 +504,7 @@ enum FeedDetailTarget: Hashable, Sendable {
     }
 }
 
-private enum DiscoverWritersCatalog {
+enum DiscoverWritersCatalog {
     static let all: [SuggestedWriter] = [
         // Popular on ReaderPod (Figma 32:1454 & 32:1785)
         SuggestedWriter(id: "pop-1", name: "Tim Urban", domain: "waitbutwhy.com", feedURL: "https://waitbutwhy.com/feed", category: .popular),

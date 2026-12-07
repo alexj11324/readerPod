@@ -920,26 +920,34 @@ public struct ArticleReaderView: View {
             Divider()
                 .padding(.vertical, 4)
 
-            // Hero Editorial Artwork + Italic Credit Caption (Zero gray domain preview box!)
-            VStack(alignment: .leading, spacing: 10) {
-                Color.clear
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 220)
-                    .overlay {
-                        EditorialCardArtworkView(
-                            coverImageURL: ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
-                            tone: .navy,
-                            seed: liveItem.id
-                        )
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            // Render hero image ONLY when the article actually has a real extracted image
+            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: liveItem) {
+                VStack(alignment: .leading, spacing: 10) {
+                    FixedAspectImage(
+                        url: heroURL,
+                        height: 220,
+                        cornerRadius: 10,
+                        contentMode: .fill,
+                        placeholder: {
+                            ZStack {
+                                theme.secondarySurfaceColor(for: systemColorScheme)
+                                ProgressView()
+                            }
+                        },
+                        failure: {
+                            EmptyView()
+                        }
+                    )
 
-                Text(ArticleEditorialMetadata.heroCaption(for: liveItem))
-                    .font(.system(size: 14, weight: .regular, design: .serif).italic())
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
+                    if let caption = ArticleEditorialMetadata.heroCaption(for: liveItem) {
+                        Text(caption)
+                            .font(.system(size: 14, weight: .regular, design: .serif).italic())
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.bottom, 6)
             }
-            .padding(.bottom, 6)
         }
     }
 

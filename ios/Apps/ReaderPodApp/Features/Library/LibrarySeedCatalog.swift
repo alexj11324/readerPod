@@ -14,7 +14,7 @@ public extension ReaderPodAppStore {
         return Calendar(identifier: .gregorian).date(from: components) ?? Date()
     }
 
-    private static func makeBlocks(
+    static func makeBlocks(
         title: String,
         paragraphs: [(type: String, text: String)]
     ) -> [ContentBlock] {

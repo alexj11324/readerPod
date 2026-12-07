@@ -540,19 +540,24 @@ public enum DiscoverCuratedCatalog {
 }
 
 public enum ArticleEditorialMetadata {
+    /// Returns a hero image URL ONLY if the article itself actually contains an extracted image
+    /// block (`mediaRef`). Never fabricates or substitutes unrelated stock photography for
+    /// text-only essays (e.g., andymatuschak.org/books/).
     public static func heroImageURL(for item: LibraryItemViewModel) -> URL? {
-        if let card = DiscoverCuratedCatalog.allCards.first(where: {
-            $0.canonicalURL.caseInsensitiveCompare(item.canonicalURL) == .orderedSame
-                || $0.title.caseInsensitiveCompare(item.title) == .orderedSame
-        }), let urlString = card.coverImageURL {
-            return URL(string: urlString)
+        if let imageBlock = item.blocks.first(where: { $0.blockType == "image" }),
+           let mediaRef = imageBlock.mediaRef,
+           let url = URL(string: mediaRef) {
+            return url
         }
-        return URL(string: "https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?auto=format&fit=crop&w=1000&q=80")
+        return nil
     }
 
-    public static func heroCaption(for item: LibraryItemViewModel) -> String {
-        let domain = item.sourceDomain.replacingOccurrences(of: "www.", with: "")
-        return "Editorial illustration · \(item.authorsDisplay) / \(domain)"
+    public static func heroCaption(for item: LibraryItemViewModel) -> String? {
+        guard let imageBlock = item.blocks.first(where: { $0.blockType == "image" }) else {
+            return nil
+        }
+        let caption = imageBlock.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return caption.isEmpty ? nil : caption
     }
 
     /// Enriches short seed stub items (e.g. 3-paragraph preview) with the real extracted long-form blocks.
