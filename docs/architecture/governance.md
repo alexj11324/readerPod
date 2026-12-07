@@ -1,0 +1,116 @@
+# ReaderPod Architecture Governance
+
+This document operationalizes the [ReaderPod Constitution](../../.specify/memory/constitution.md) into concrete ownership boundaries, decision rules, and review checklists for engineering and coding agents.
+
+## 1. Decided Baseline vs. Unverified Technical Candidates
+
+ReaderPod strictly separates **locked architectural decisions** from **unverified technical candidates**. Candidates MUST NOT be treated as final choices or hardcoded across modules until validated via an ADR (`docs/adr/`) and spike/prototype evidence.
+
+| Layer | Decided Baseline (Enforced Now) | Unverified Candidates (Require ADR + Verification) | Explicitly Prohibited |
+| :--- | :--- | :--- | :--- |
+| **Client Platform** | Native iOS & iPadOS in one shared Swift project (`SwiftUI` default + selective `UIKit`/`WebKit`/`TextKit`, restrained Liquid Glass) | macOS native client (post-MVP spec only) | Flutter, React Native, KMP, full-app WebView shells, Android/Windows/Linux/standalone Web readers |
+| **Client Local Storage** | Offline-capable local persistence with strict user-data isolation and export/delete support | Local-only Realm Swift (maintained fork/edition) vs. SwiftData vs. GRDB/SQLite | Unmaintained Realm Sync cloud assumptions; blocking offline reading on network state |
+| **Backend Runtime** | Python + Django REST API (DRF where needed) | Async task granularity between Django endpoints and CF Workers/Workflows | Disabling Django async safety checks; warping ORM onto D1/SQLite (`django-cf`) |
+| **Primary Database** | PostgreSQL (`pgvector` evaluated as needed) | Non-AWS managed PostgreSQL host (e.g., Neon, Supabase, Crunchy, Aiven, etc. — verify latency to CF, pricing, backups) | AWS RDS / Aurora; treating Cloudflare Hyperdrive as a hosted database |
+| **Cloud Runtime & Infra** | Cloudflare-first: CF Containers + Workers entrypoint, R2, Queues, Workflows, Cron Triggers, Cache/KV | CF Containers cold-start/hibernation profile, concurrency limits, SKU & post-credit cost | Any AWS service (EC2, ECS, Lambda, S3, RDS, ElastiCache); always-on polling bots |
+| **Article Extraction** | Structured HTML-to-block parsing preserving headings, links, quotes, images, and fallback to source URL | Mozilla Readability vs. Defuddle (license, parsing fidelity on real English long-form articles, runtime fit) | Paywall bypass scrapers; dropping paragraph structure |
+| **Discovery & Ranking** | Zero-user cold start (compliant RSS, HN API, curated feeds), explainable lightweight recall + rerank, anti-bot trending | PostgreSQL + `pgvector` vs. Google Agent Search / Ranking API / Media Recommendations (verify SKU, credit scope, event thresholds, portability) | Fabricated popularity rankings; assuming Google credits cover all services |
+| **Translation, TTS & AI** | Provider-agnostic interfaces, on-demand segmented generation, cost/quota logging, verifiable citations | Translation LLMs/MT engines, TTS providers, STT providers (each evaluated independently) | Default pre-translating the web; assuming Google GenAI App Builder credits cover TTS/STT/translation; fabricated citations |
+| **Internal Operations** | Django Admin first | React internal curation tools (ONLY if Django Admin proves insufficient) | Building a custom React admin SPA prematurely |
+
+---
+
+## 2. Module Ownership & Shared vs. Platform-Specific Boundaries
+
+### Apple Client (`ios/`)
+- **`Packages/ReaderPodCore/` (Shared iOS + iPadOS)**:
+  - Domain models (`Article`, `ContentBlock`, `Locator`, `LibraryItem`, `TranslationSegment`, `AudioTrack`, `Annotation`).
+  - API client & idempotent sync engine.
+  - Local persistence & offline cache manager.
+  - Audio playback state machine & text-audio locator mapper.
+  - **Rule**: Zero `UIKit`/`SwiftUI` layout assumptions (e.g., no hardcoded iPhone tab bar or iPad split-column assumptions).
+- **`Apps/ReaderPodApp/` (Platform-Adaptive Presentation)**:
+  - `iPhone/`: Native tab navigation, compact reader chrome, Share Extension, Spotlight/system search integration.
+  - `iPad/`: Responsive `NavigationSplitView` / multi-column sidebar, Split View & Stage Manager ergonomics, keyboard shortcut commands.
+  - `SharedUI/`: Design tokens, typography controls, Dynamic Type / VoiceOver / Reduce Motion primitives, Liquid Glass surfaces.
+
+### Backend (`backend/`)
+Each Django app owns its tables, domain services, and serializers. Cross-app access MUST go through explicit service functions or events, never direct foreign-table mutations:
+
+| Django App | Owns | Must Not Own |
+| :--- | :--- | :--- |
+| `ingestion` | Public source directory, RSS/HN fetchers, dedup, language detection, dead-link checks, editorial curation | User private library state |
+| `extraction` | URL fetch (authorized/public), Readability/Defuddle normalization, canonical block + `locator_id` generation | Paywall credential storage |
+| `library` | User `Inbox`, `Queue`, `Archive`, favorites, tags, full-text search index, RSS subscriptions, author follows | Public discovery ranking weights |
+| `discovery` | Discover sections, cold-start curation, anti-bot trending aggregation, explainable recall/rerank, negative feedback | Private user article full text |
+| `translation` | On-demand segmented translation, terminology consistency, translation versions, permission-scoped cache | Unbounded background web pre-translation |
+| `audio` | On-demand Original/Translated TTS synthesis, segment audio files in R2, word/paragraph timestamps, cost & quota tracking | Bypassing per-user quota checks |
+| `ai_companion` | Co-Reader Q&A, term/background explanations, strict locator-grounded citations, in-article vs. external retrieval separation | Unverified/fabricated citations |
+| `sync` | iPhone/iPad delta sync, conflict resolution, reading/listening progress, full user data export & hard deletion | Cross-tenant data sharing |
+
+### Infrastructure (`infra/`)
+- `workers/`: Cloudflare Workers edge gateway (routing, auth validation, cache headers, queue producers).
+- `containers/`: Cloudflare Containers Dockerfile & config for Django + PostgreSQL runtime.
+- `workflows/`: Cloudflare Queues / Workflows / Cron Triggers definitions with idempotency, retries, and dead-letter handling.
+
+---
+
+## 3. Interface Contracts & Stable Locator Policy
+
+1. **Contract-First**: Every new or modified API endpoint, queue message, or sync payload MUST be specified in `specs/<feature>/contracts/` (OpenAPI YAML or JSON Schema) before implementation.
+2. **Idempotency**: All mutating endpoints (`POST /import`, `POST /translate`, `POST /audio`, queue consumers, sync writes) MUST accept or derive deterministic idempotency keys to guarantee safe retries.
+3. **Stable `locator_id`**: Every canonical content block has a deterministic, versioned `locator_id` (e.g., `blk_v1_<index>_<hash8>`). Original text, translations, bilingual pairs, highlights, notes, AI citations, and TTS timestamps MUST reference `locator_id` rather than brittle DOM offsets or character indices alone.
+
+---
+
+## 4. Database Migration Policy
+
+1. All PostgreSQL schema changes MUST be authored as Django migrations (`manage.py makemigrations`) and committed alongside the model change.
+2. Live production migrations MUST follow **expand-contract**: add nullable/defaulted columns or new tables first, backfill asynchronously via Cloudflare Workflows/Queues, switch reads/writes, then drop obsolete columns in a subsequent release.
+3. Never disable Django's `ATOMIC_REQUESTS` / transaction guarantees or async safety checks to accommodate an incompatible storage backend.
+
+---
+
+## 5. Dependency & License Review Policy
+
+Before adding any Swift Package, Python package, JS/Worker dependency, or adopting patterns from reference open-source projects (e.g., Readability, Defuddle, Foliate.js, Readium, Anx Reader, Readest):
+1. **License Check**: Verify SPDX license compatibility (permissive licenses like MIT/Apache-2.0/BSD preferred; GPL/AGPL/LGPL dependencies MUST NOT be vendored or copied into proprietary or incompatible modules without explicit legal/ADR approval).
+2. **Maintenance & Security**: Confirm active maintenance, recent releases, and absence of known unpatched critical CVEs.
+3. **Portability & Cost**: Document lock-in risk, pricing tier, credit applicability, and exit path in the feature's `research.md` or an ADR.
+
+---
+
+## 6. AI & Search Provider Abstraction Policy
+
+All external AI/Search/TTS/Translation capabilities MUST be wrapped behind narrow domain interfaces:
+- `TranslationProvider` (`translate_segments`, language pair support, version tag, token/character cost report)
+- `TTSProvider` (`synthesize_segment`, voice/language/speed, audio format + timestamps, character/second cost report)
+- `LLMProvider` (`answer_with_citations`, strict citation grounding schema, token cost report)
+- `RankingProvider` (optional external reranker fallback to PostgreSQL/rule-based ranking)
+
+Every provider adapter MUST implement:
+- Configurable timeouts, bounded retries with exponential backoff, and user-initiated cancellation.
+- Structured cost & latency telemetry per article and per user.
+- Explicit quota enforcement before invoking paid APIs.
+- Graceful degradation (e.g., fallback to original text, fallback to rule-based Discover ranking).
+
+---
+
+## 7. Privacy, Permissions & Three-Zone Data Isolation
+
+| Zone | Contents | R2 Prefix / DB Scope | Caching & Sharing Rule |
+| :--- | :--- | :--- | :--- |
+| **Zone A: Public Catalog** | Public RSS/HN metadata, public headlines/summaries, editorial picks, anonymized/deduped trending signals | `r2://public-catalog/...` / `visibility=public` | Cacheable at edge; translated titles/summaries labeled as machine-translated |
+| **Zone B: User Private Library** | User's saved URLs, Inbox/Queue/Archive state, highlights, notes, tags, reading/listening progress, history | `user_id` row-level scoping | Strictly authenticated per-user; exportable & deletable on demand |
+| **Zone C: Authorized Full Text & Derivatives** | Full extracted text, full translations, and TTS audio for user-saved or paywalled articles | `r2://private/<user_id>/<article_hash>/...` (or shared ONLY when license/public-domain authorization is verified) | Private content cache MUST be isolated by `(user_id, article_version, lang)`; NEVER leaked to Zone A |
+
+---
+
+## 8. ADR Policy
+
+Create an ADR in `docs/adr/NNNN-short-title.md` using [docs/adr/0000-template.md](../adr/0000-template.md) whenever a decision affects:
+- Cloud topology, hosting SKU, credit assumptions, or cost model (e.g., Cloudflare Containers + PostgreSQL).
+- Core storage, parser, or client persistence engine.
+- AI, translation, TTS, or search/ranking vendor selection.
+- Cross-cutting security, privacy, or data-isolation contracts.
+- Breaking API or locator protocol changes.
