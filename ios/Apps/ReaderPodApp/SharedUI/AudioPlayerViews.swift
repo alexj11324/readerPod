@@ -7,10 +7,15 @@ import SwiftUI
 public struct AudioMiniPlayerView: View {
     @Bindable var controller: AudioPlayerController
     public let onExpand: () -> Void
+    @State private var isPresentingVoicePicker: Bool = false
 
     public init(controller: AudioPlayerController, onExpand: @escaping () -> Void) {
         self.controller = controller
         self.onExpand = onExpand
+    }
+
+    private var activeVoice: TTSVoiceOption {
+        TTSVoiceCatalog.voice(named: controller.selectedVoiceName)
     }
 
     private var progressRatio: Double {
@@ -18,28 +23,19 @@ public struct AudioMiniPlayerView: View {
         return min(max(controller.elapsedSeconds / controller.totalSeconds, 0), 1)
     }
 
-    private func monogram(for domain: String) -> String {
-        let cleaned = domain
-            .replacingOccurrences(of: "www.", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(cleaned.prefix(1)).uppercased()
-    }
-
     public var body: some View {
         if let item = controller.activeItem {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Button {
                     onExpand()
                 } label: {
                     HStack(spacing: 10) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color(red: 0.96, green: 0.96, blue: 0.97))
-                                .frame(width: 36, height: 36)
-                            Text(monogram(for: item.sourceDomain))
-                                .font(.system(.callout, design: .serif).weight(.bold))
-                                .foregroundStyle(Color(red: 0.10, green: 0.10, blue: 0.12))
-                        }
+                        SourceFaviconView(
+                            domain: item.sourceDomain,
+                            fallbackTitle: item.title,
+                            size: 36,
+                            cornerRadius: 8
+                        )
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.title)
@@ -58,17 +54,35 @@ public struct AudioMiniPlayerView: View {
 
                 Spacer(minLength: 4)
 
+                // Play / Pause shifted left to make room for Voice Orb selector
                 Button {
                     controller.togglePlayPause()
                 } label: {
                     Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 36, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(controller.isPlaying ? "Pause audio" : "Play audio")
+
+                // Animated Voice Orb Selector (Fish Audio / Xiaomi MiMo / Edge TTS)
+                Button {
+                    isPresentingVoicePicker = true
+                } label: {
+                    VoiceOrbView(
+                        primaryColor: activeVoice.primaryColor,
+                        secondaryColor: activeVoice.secondaryColor,
+                        accentColor: activeVoice.accentColor,
+                        size: 28,
+                        isAnimating: controller.isPlaying
+                    )
+                    .frame(width: 36, height: 40)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Choose voice: \(activeVoice.displayName)")
 
                 Button {
                     controller.stop()
@@ -76,14 +90,14 @@ public struct AudioMiniPlayerView: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
+                        .frame(width: 34, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close mini player")
             }
-            .padding(.leading, 14)
-            .padding(.trailing, 6)
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
             .padding(.vertical, 6)
             .overlay(alignment: .bottom) {
                 GeometryReader { geo in
@@ -96,6 +110,9 @@ public struct AudioMiniPlayerView: View {
                 .padding(.horizontal, 16)
             }
             .modifier(LiquidGlassCapsuleModifier())
+            .sheet(isPresented: $isPresentingVoicePicker) {
+                VoicePickerSheet(controller: controller)
+            }
         }
     }
 }
@@ -113,6 +130,12 @@ public struct FullAudioPlayerSheet: View {
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
     @State private var isShowingLiveTranscript: Bool = false
+    @State private var isPresentingVoicePicker: Bool = false
+    @State private var isChaptersExpanded: Bool = false
+
+    private var activeVoice: TTSVoiceOption {
+        TTSVoiceCatalog.voice(named: controller.selectedVoiceName)
+    }
 
     private var playerBackground: Color {
         colorScheme == .dark
@@ -169,11 +192,20 @@ public struct FullAudioPlayerSheet: View {
                             .padding(.top, 20)
                             .padding(.bottom, 8)
 
-                        // Full-height, high-readability progressive word-by-word transcript (~60% of screen)
-                        liveTranscriptView
-                            .padding(.horizontal, 24)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .transition(.opacity)
+                        // Real-headings-only Chapters pill (hidden if article has < 2 real headings)
+                        if !controller.realChapters.isEmpty {
+                            chaptersHeaderAndDrawer
+                                .padding(.horizontal, 24)
+                                .padding(.bottom, 8)
+                        }
+
+                        if !isChaptersExpanded {
+                            // Full-height, high-readability progressive word-by-word transcript
+                            liveTranscriptView
+                                .padding(.horizontal, 24)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.opacity)
+                        }
                     } else {
                         Spacer(minLength: 24)
 
@@ -233,50 +265,14 @@ public struct FullAudioPlayerSheet: View {
                         .padding(.horizontal, 28)
                         .padding(.top, 8)
 
-                        // Transport Controls: -15 | Pause/Play | +15
-                        HStack(spacing: 48) {
-                            Button {
-                                controller.skip(seconds: -15)
-                            } label: {
-                                Image(systemName: "gobackward.15")
-                                    .font(.system(size: 28, weight: .regular))
-                                    .foregroundStyle(primaryInk)
-                                    .frame(width: 48, height: 48)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Skip back 15 seconds")
-
-                            Button {
-                                controller.togglePlayPause()
-                            } label: {
-                                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                                    .font(.system(size: 38, weight: .semibold))
-                                    .foregroundStyle(primaryInk)
-                                    .frame(width: 56, height: 56)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
-
-                            Button {
-                                controller.skip(seconds: 15)
-                            } label: {
-                                Image(systemName: "goforward.15")
-                                    .font(.system(size: 28, weight: .regular))
-                                    .foregroundStyle(primaryInk)
-                                    .frame(width: 48, height: 48)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Skip forward 15 seconds")
-                        }
-                        .padding(.top, 12)
-
-                        // Bottom Control Bar: Speed | Transcript | Voice | AirPlay | Sleep Timer
+                        // Row 1 — Apple Podcasts 5-Item Main Transport Row: [1x] [↺15] [▶/⏸] [↻30] [🌙]
                         HStack {
-                            // 1. Speed (11-step 0.5x–3.0x)
+                            // Speed + Enhance Dialogue Menu (far left, matching Apple Podcasts)
                             Menu {
+                                Toggle(isOn: $controller.enhanceDialogue) {
+                                    Label("Enhance Dialogue", systemImage: "wand.and.stars")
+                                }
+                                Divider()
                                 ForEach(AudioPlayerController.availableRates, id: \.self) { rate in
                                     Button {
                                         controller.setPlaybackRate(rate)
@@ -290,25 +286,150 @@ public struct FullAudioPlayerSheet: View {
                                     }
                                 }
                             } label: {
-                                Text(String(format: "%.1fx", controller.playbackRate))
-                                    .font(.subheadline.monospacedDigit().weight(.medium))
-                                    .foregroundStyle(controlInk)
-                                    .frame(width: 52, height: 44)
+                                VStack(spacing: 2) {
+                                    Text(String(format: "%.1fx", controller.playbackRate))
+                                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(primaryInk)
+                                    Circle()
+                                        .fill(controller.enhanceDialogue ? primaryInk.opacity(0.6) : Color.clear)
+                                        .frame(width: 4, height: 4)
+                                }
+                                .frame(width: 48, height: 48)
+                                .contentShape(Rectangle())
                             }
                             .accessibilityLabel("Playback speed \(String(format: "%.1fx", controller.playbackRate))")
 
                             Spacer()
 
-                            // 2. Live Word-by-Word Transcript Toggle (Apple Podcasts pill style)
+                            Button {
+                                controller.skip(seconds: -15)
+                            } label: {
+                                Image(systemName: "gobackward.15")
+                                    .font(.system(size: 28, weight: .regular))
+                                    .foregroundStyle(primaryInk)
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Skip back 15 seconds")
+
+                            Spacer()
+
+                            Button {
+                                controller.togglePlayPause()
+                            } label: {
+                                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 38, weight: .semibold))
+                                    .foregroundStyle(primaryInk)
+                                    .frame(width: 56, height: 56)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+
+                            Spacer()
+
+                            Button {
+                                controller.skip(seconds: 30)
+                            } label: {
+                                Image(systemName: "goforward.30")
+                                    .font(.system(size: 28, weight: .regular))
+                                    .foregroundStyle(primaryInk)
+                                    .frame(width: 48, height: 48)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Skip forward 30 seconds")
+
+                            Spacer()
+
+                            // Complete Sleep Timer Menu (far right, matching Apple Podcasts 1:1)
+                            Menu {
+                                if !controller.realChapters.isEmpty {
+                                    Button {
+                                        controller.setSleepTimer(option: .endOfSection)
+                                    } label: {
+                                        HStack {
+                                            Text("When section ends")
+                                            if controller.sleepTimerOption == .endOfSection {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Button {
+                                    controller.setSleepTimer(option: .endOfArticle)
+                                } label: {
+                                    HStack {
+                                        Text("When article ends")
+                                        if controller.sleepTimerOption == .endOfArticle {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+
+                                Divider()
+
+                                ForEach(AudioPlayerController.availableSleepTimers.reversed(), id: \.self) { mins in
+                                    Button {
+                                        controller.setSleepTimer(option: .minutes(mins))
+                                    } label: {
+                                        HStack {
+                                            Text(mins == 60 ? "1 hour" : "\(mins) minutes")
+                                            if controller.sleepTimerOption == .minutes(mins) {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Divider()
+
+                                Button {
+                                    controller.setSleepTimer(option: .off)
+                                } label: {
+                                    HStack {
+                                        Text("Off")
+                                        if controller.sleepTimerOption == .off {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(systemName: "moon.zzz")
+                                        .font(.system(size: 20, weight: .medium))
+                                        .foregroundStyle(controller.sleepTimerOption == .off ? controlInk : Color.accentColor)
+                                    if let badge = controller.sleepTimerOption.shortBadge {
+                                        Text(badge)
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .frame(width: 48, height: 48)
+                                .contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("Sleep timer")
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.top, 14)
+
+                        // Row 2 — Spacious Bottom Utility Bar (Apple Podcasts 3-slot airy rhythm)
+                        HStack {
+                            Spacer()
+
+                            // 1. Live Transcript Toggle
                             Button {
                                 withAnimation(.easeInOut(duration: 0.25)) {
                                     isShowingLiveTranscript.toggle()
+                                    if !isShowingLiveTranscript { isChaptersExpanded = false }
                                 }
                             } label: {
                                 Image(systemName: isShowingLiveTranscript ? "quote.bubble.fill" : "quote.bubble")
-                                    .font(.body.weight(.medium))
+                                    .font(.title3.weight(.medium))
                                     .foregroundStyle(isShowingLiveTranscript ? primaryInk : controlInk)
-                                    .frame(width: 40, height: 40)
+                                    .frame(width: 44, height: 44)
                                     .background(
                                         Circle()
                                             .fill(isShowingLiveTranscript ? primaryInk.opacity(0.12) : Color.clear)
@@ -319,96 +440,33 @@ public struct FullAudioPlayerSheet: View {
 
                             Spacer()
 
-                            // 3. Voice Picker + Track Language
-                            Menu {
-                                Section("Voice") {
-                                    ForEach(AudioPlayerController.availableVoices, id: \.self) { voice in
-                                        Button {
-                                            controller.selectVoice(voice)
-                                        } label: {
-                                            HStack {
-                                                Text(voice)
-                                                if controller.selectedVoiceName == voice {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Section("Language") {
-                                    ForEach(AudioTrackMode.allCases) { mode in
-                                        Button {
-                                            controller.switchAudioMode(to: mode)
-                                        } label: {
-                                            HStack {
-                                                Text(mode == .translated ? controller.targetLanguage.humanName : mode.shortLabel)
-                                                if controller.audioMode == mode {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                            // 2. Voice Orb Picker (Fish Audio / Xiaomi MiMo / Edge TTS)
+                            Button {
+                                isPresentingVoicePicker = true
                             } label: {
-                                Image(systemName: "person.wave.2.fill")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(controlInk)
-                                    .frame(width: 44, height: 44)
+                                VoiceOrbView(
+                                    primaryColor: activeVoice.primaryColor,
+                                    secondaryColor: activeVoice.secondaryColor,
+                                    accentColor: activeVoice.accentColor,
+                                    size: 30,
+                                    isAnimating: controller.isPlaying
+                                )
+                                .frame(width: 44, height: 44)
                             }
-                            .accessibilityLabel("Voice: \(controller.selectedVoiceName)")
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Voice: \(activeVoice.displayName)")
 
                             Spacer()
 
-                            // 4. AirPlay
+                            // 3. AirPlay
                             AirPlayRouteButton()
                                 .frame(width: 44, height: 44)
                                 .accessibilityLabel("AirPlay audio output")
 
                             Spacer()
-
-                            // 5. Sleep Timer
-                            Menu {
-                                Button {
-                                    controller.setSleepTimer(minutes: nil)
-                                } label: {
-                                    HStack {
-                                        Text("Off")
-                                        if controller.sleepTimerMinutes == nil {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-
-                                ForEach(AudioPlayerController.availableSleepTimers, id: \.self) { mins in
-                                    Button {
-                                        controller.setSleepTimer(minutes: mins)
-                                    } label: {
-                                        HStack {
-                                            Text("\(mins) minutes")
-                                            if controller.sleepTimerMinutes == mins {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "moon.stars.fill")
-                                        .font(.body.weight(.medium))
-                                    if let mins = controller.sleepTimerMinutes {
-                                        Text("\(mins)m")
-                                            .font(.caption2.monospacedDigit().weight(.semibold))
-                                    }
-                                }
-                                .foregroundStyle(controlInk)
-                                .frame(width: 52, height: 44)
-                            }
-                            .accessibilityLabel(
-                                controller.sleepTimerMinutes.map { "Sleep timer \($0) minutes" } ?? "Sleep timer off"
-                            )
                         }
                         .padding(.horizontal, 24)
-                        .padding(.top, 14)
+                        .padding(.top, 18)
                         .padding(.bottom, 16)
                     }
                 }
@@ -424,6 +482,9 @@ public struct FullAudioPlayerSheet: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(playerBackground)
+        .sheet(isPresented: $isPresentingVoicePicker) {
+            VoicePickerSheet(controller: controller)
+        }
     }
 
     private func compactTranscriptHeader(for item: LibraryItemViewModel) -> some View {
@@ -468,20 +529,123 @@ public struct FullAudioPlayerSheet: View {
 
             Spacer(minLength: 8)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    isShowingLiveTranscript = false
+            Menu {
+                Button {
+                    isPresentingVoicePicker = true
+                } label: {
+                    Label("Choose Voice (\(activeVoice.displayName))", systemImage: "waveform.circle")
+                }
+
+                Menu {
+                    ForEach(AudioTrackMode.allCases) { mode in
+                        Button {
+                            controller.switchAudioMode(to: mode)
+                        } label: {
+                            HStack {
+                                Text(mode == .translated ? controller.targetLanguage.humanName : mode.shortLabel)
+                                if controller.audioMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Audio Language", systemImage: "globe")
+                }
+
+                if let shareURL = URL(string: item.canonicalURL) {
+                    ShareLink(item: shareURL, subject: Text(item.title)) {
+                        Label("Share Article", systemImage: "square.and.arrow.up")
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        isShowingLiveTranscript = false
+                    }
+                } label: {
+                    Label("Show Cover Art", systemImage: "photo")
+                }
+
+                Button(role: .destructive) {
+                    controller.stop()
+                    dismiss()
+                } label: {
+                    Label("Stop Listening", systemImage: "stop.circle")
                 }
             } label: {
-                Image(systemName: "photo")
+                Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(secondaryInk)
-                    .frame(width: 32, height: 32)
+                    .foregroundStyle(primaryInk)
+                    .frame(width: 34, height: 34)
                     .background(primaryInk.opacity(0.08), in: Circle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Return to artwork view")
+            .accessibilityLabel("More audio options")
         }
+    }
+
+    private var chaptersHeaderAndDrawer: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.snappy(duration: 0.25)) {
+                    isChaptersExpanded.toggle()
+                }
+            } label: {
+                HStack {
+                    Text(isChaptersExpanded ? "Sections" : (controller.currentChapter?.title ?? "Sections"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(primaryInk)
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: isChaptersExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(secondaryInk)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 11)
+            }
+            .buttonStyle(.plain)
+
+            if isChaptersExpanded {
+                Divider()
+                    .padding(.horizontal, 16)
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(controller.realChapters) { chapter in
+                            let isCurrent = controller.currentChapter?.id == chapter.id
+                            Button {
+                                controller.seekToLocator(chapter.locatorID)
+                                withAnimation(.snappy(duration: 0.25)) {
+                                    isChaptersExpanded = false
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Text("\(chapter.index)")
+                                        .font(.subheadline.monospacedDigit())
+                                        .foregroundStyle(isCurrent ? primaryInk : secondaryInk)
+                                        .frame(width: 22, alignment: .leading)
+                                    Text(chapter.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(isCurrent ? primaryInk : secondaryInk)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+                .frame(maxHeight: 320)
+            }
+        }
+        .background(primaryInk.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
     private var liveTranscriptView: some View {

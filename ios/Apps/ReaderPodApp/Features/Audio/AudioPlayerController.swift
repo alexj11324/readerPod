@@ -27,6 +27,30 @@ public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum SleepTimerOption: Equatable, Sendable {
+    case off
+    case minutes(Int)
+    case endOfSection
+    case endOfArticle
+
+    public var shortBadge: String? {
+        switch self {
+        case .off: return nil
+        case .minutes(let m): return m == 60 ? "1h" : "\(m)m"
+        case .endOfSection: return "Sec"
+        case .endOfArticle: return "End"
+        }
+    }
+}
+
+public struct AudioSectionChapter: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let index: Int
+    public let title: String
+    public let locatorID: String
+    public let blockIndex: Int
+}
+
 @MainActor
 @Observable
 public final class AudioPlayerController: NSObject {
@@ -35,13 +59,15 @@ public final class AudioPlayerController: NSObject {
     public var targetLanguage: SupportedLanguage = .zhHans
     public var isPlaying: Bool = false
     public var playbackRate: Double = 1.0
+    public var enhanceDialogue: Bool = true
     public var currentBlockIndex: Int = 0
     public var activeLocatorID: String?
     public var totalSeconds: Double = 0
     public var isOfflinePreviewFallback: Bool = true
     public var isExpandedPlayerPresented: Bool = false
-    public var selectedVoiceName: String = "Natural"
+    public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice.displayName
     public var sleepTimerMinutes: Int? = nil
+    public var sleepTimerOption: SleepTimerOption = .off
 
     /// High-frequency (5–10Hz) playback tick state isolated from low-frequency session state
     /// so parent views observing `isPlaying` / `activeLocatorID` never re-render on every word tick.
@@ -57,9 +83,29 @@ public final class AudioPlayerController: NSObject {
         set { tickState.activeSpokenRange = newValue }
     }
 
-    public static let availableRates: [Double] = [0.5, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.5, 3.0]
-    public static let availableVoices: [String] = ["Natural", "Aria", "Marcus", "Clara"]
-    public static let availableSleepTimers: [Int] = [15, 30, 45, 60]
+    public static let availableRates: [Double] = [0.5, 0.8, 1.0, 1.2, 1.3, 1.5, 1.8, 2.0, 2.5, 3.0]
+    public static var availableVoices: [String] { TTSVoiceCatalog.allVoices.map(\.displayName) }
+    public static let availableSleepTimers: [Int] = [5, 10, 15, 30, 45, 60]
+
+    /// Real extracted section chapters ONLY from actual `heading` blocks in the article.
+    /// Returns empty if the article has fewer than 2 real headings (never fabricates chapters).
+    public var realChapters: [AudioSectionChapter] {
+        let headings = spokenBlocks.enumerated().filter { $0.element.blockType == "heading" }
+        guard headings.count >= 2 else { return [] }
+        return headings.enumerated().map { chapterIdx, entry in
+            AudioSectionChapter(
+                id: entry.element.locatorID,
+                index: chapterIdx + 1,
+                title: entry.element.plainText,
+                locatorID: entry.element.locatorID,
+                blockIndex: entry.offset
+            )
+        }
+    }
+
+    public var currentChapter: AudioSectionChapter? {
+        realChapters.last(where: { $0.blockIndex <= currentBlockIndex }) ?? realChapters.first
+    }
 
     public var remainingSeconds: Double {
         max(0, totalSeconds - elapsedSeconds)
@@ -177,10 +223,24 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func setSleepTimer(minutes: Int?) {
-        sleepTimerMinutes = minutes
         if let minutes, minutes > 0 {
-            sleepDeadline = Date().addingTimeInterval(Double(minutes) * 60.0)
+            setSleepTimer(option: .minutes(minutes))
         } else {
+            setSleepTimer(option: .off)
+        }
+    }
+
+    public func setSleepTimer(option: SleepTimerOption) {
+        sleepTimerOption = option
+        switch option {
+        case .off:
+            sleepTimerMinutes = nil
+            sleepDeadline = nil
+        case .minutes(let mins):
+            sleepTimerMinutes = mins
+            sleepDeadline = Date().addingTimeInterval(Double(mins) * 60.0)
+        case .endOfSection, .endOfArticle:
+            sleepTimerMinutes = nil
             sleepDeadline = nil
         }
     }
@@ -461,9 +521,19 @@ extension AudioPlayerController: AVSpeechSynthesizerDelegate {
             guard self.isPlaying else { return }
             self.activeSpokenRange = nil
             if self.currentBlockIndex + 1 < self.spokenBlocks.count {
-                self.currentBlockIndex += 1
+                let nextIndex = self.currentBlockIndex + 1
+                if self.sleepTimerOption == .endOfSection,
+                   self.spokenBlocks[nextIndex].blockType == "heading" {
+                    self.sleepTimerOption = .off
+                    self.pause()
+                    return
+                }
+                self.currentBlockIndex = nextIndex
                 self.speakCurrentBlock()
             } else {
+                if self.sleepTimerOption == .endOfArticle || self.sleepTimerOption == .endOfSection {
+                    self.sleepTimerOption = .off
+                }
                 self.isPlaying = false
                 self.elapsedSeconds = self.totalSeconds
                 self.stopProgressTimer()

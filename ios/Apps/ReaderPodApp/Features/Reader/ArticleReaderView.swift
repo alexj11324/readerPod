@@ -216,9 +216,10 @@ public struct ArticleReaderView: View {
                         } else {
                             ForEach(displayBlocks) { block in
                                 let annotation = store.annotation(for: liveItem.id, locatorID: block.locatorID)
+                                // Keep active paragraph highlight + progressive word highlight even when paused
+                                // so the reader always sees their exact listening position until dismissed.
                                 let isAudioActive = store.audioPlayer.activeItem?.id == liveItem.id
                                     && store.audioPlayer.activeLocatorID == block.locatorID
-                                    && store.audioPlayer.isPlaying
                                 let isCenteredAudioPreview = isScrolledAwayFromAudio
                                     && centeredBlockLocatorID == block.locatorID
                                     && !isAudioActive
@@ -628,14 +629,49 @@ public struct ArticleReaderView: View {
             }
             .accessibilityLabel("Listen to article")
 
-            // ↑ Share
-            if let shareURL = URL(string: liveItem.canonicalURL) {
-                ShareLink(item: shareURL, subject: Text(liveItem.title)) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.subheadline.weight(.medium))
+            // 🌐 Translate (replaces Share in top-level pill; Share moved to ••• menu)
+            Menu {
+                Section("Display Mode") {
+                    ForEach(ReaderLanguageMode.allCases) { mode in
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                languageMode = mode
+                            }
+                        } label: {
+                            HStack {
+                                Text(mode.fullLabel)
+                                if languageMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
                 }
-                .accessibilityLabel("Share article")
+                Section("Target Language") {
+                    ForEach(SupportedLanguage.allCases.filter { $0 != .en }) { lang in
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                store.languagePreferences.preferredReadLanguage = lang
+                                if languageMode == .original {
+                                    languageMode = .bilingual
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Text(lang.humanName)
+                                if targetLanguage == lang {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "translate")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(languageMode == .original ? .primary : Color.accentColor)
             }
+            .accessibilityLabel("Translate article")
 
             // 🔖 Bookmark / Save (Figma 03B)
             Button {
@@ -657,8 +693,14 @@ public struct ArticleReaderView: View {
 
             // ••• More (All Figma 03B + 03C + 03E grouped items)
             Menu {
-                // Group 1: Web view & Report
+                // Group 1: Share, Web view & Report
                 Section {
+                    if let shareURL = URL(string: liveItem.canonicalURL) {
+                        ShareLink(item: shareURL, subject: Text(liveItem.title)) {
+                            Label("Share", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
                     Button {
                         presentWebView()
                     } label: {
@@ -977,67 +1019,40 @@ public struct ArticleReaderView: View {
     // MARK: - Keyboard-Docked Bottom In-Article Find Bar (Figma `03C_in_article_search`)
 
     private func inArticleBottomSearchBar(proxy: ScrollViewProxy) -> some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 12) {
-                TextField("Search in article...", text: $inArticleSearchQuery)
-                    .focused($isSearchFieldFocused)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.body)
-                    .onChange(of: inArticleSearchQuery) { _, _ in
-                        currentSearchMatchIndex = 0
-                        if let first = searchMatchingBlocks.first {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                proxy.scrollTo(first.locatorID, anchor: .center)
-                            }
-                        }
-                    }
-
-                if !inArticleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(searchMatchingBlocks.isEmpty ? "0/0" : "\(currentSearchMatchIndex + 1)/\(searchMatchingBlocks.count)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                Button {
-                    guard !searchMatchingBlocks.isEmpty else { return }
-                    currentSearchMatchIndex = (currentSearchMatchIndex - 1 + searchMatchingBlocks.count) % searchMatchingBlocks.count
+        ReaderFindBarView(
+            query: $inArticleSearchQuery,
+            currentMatchIndex: $currentSearchMatchIndex,
+            matchCount: searchMatchingBlocks.count,
+            isFocused: $isSearchFieldFocused,
+            backgroundColor: theme.backgroundColor(for: systemColorScheme),
+            onQueryChanged: {
+                currentSearchMatchIndex = 0
+                if let first = searchMatchingBlocks.first {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
+                        proxy.scrollTo(first.locatorID, anchor: .center)
                     }
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(searchMatchingBlocks.isEmpty ? Color.secondary.opacity(0.4) : Color.accentColor)
                 }
-                .disabled(searchMatchingBlocks.isEmpty)
-
-                Button {
-                    guard !searchMatchingBlocks.isEmpty else { return }
-                    currentSearchMatchIndex = (currentSearchMatchIndex + 1) % searchMatchingBlocks.count
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
-                    }
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(searchMatchingBlocks.isEmpty ? Color.secondary.opacity(0.4) : Color.accentColor)
+            },
+            onPreviousMatch: {
+                guard !searchMatchingBlocks.isEmpty else { return }
+                currentSearchMatchIndex = (currentSearchMatchIndex - 1 + searchMatchingBlocks.count) % searchMatchingBlocks.count
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
                 }
-                .disabled(searchMatchingBlocks.isEmpty)
-
-                Button("Done") {
-                    isSearchFieldFocused = false
-                    isShowingSearchBar = false
-                    inArticleSearchQuery = ""
+            },
+            onNextMatch: {
+                guard !searchMatchingBlocks.isEmpty else { return }
+                currentSearchMatchIndex = (currentSearchMatchIndex + 1) % searchMatchingBlocks.count
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center)
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
+            },
+            onDone: {
+                isSearchFieldFocused = false
+                isShowingSearchBar = false
+                inArticleSearchQuery = ""
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(theme.backgroundColor(for: systemColorScheme))
-        }
+        )
     }
 
     // MARK: - Helpers

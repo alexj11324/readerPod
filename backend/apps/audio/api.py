@@ -749,3 +749,15 @@ def replace_audio_playback_queue(
 def get_audio_quota(request: Any):
     user = _get_current_user(request)
     return Status(200, AudioQuotaSnapshotSchema(**get_audio_quota_snapshot(user)))
+
+
+@router.get("/audio/voices", auth=None)
+def list_official_tts_voices(request: Any) -> dict[str, Any]:
+    """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare secret status."""
+    from apps.audio.tts_providers import UnifiedTTSService
+
+    service = UnifiedTTSService()
+    return {
+        "providers": service.provider_status(),
+        "voices": service.list_voices(),
+    }

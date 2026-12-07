@@ -14,6 +14,11 @@ export interface Env extends IngestionEnv {
   DATABASE_URL?: string;
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
+  FISH_API_KEY?: string;
+  MIMO_API_KEY?: string;
+  CF_ACCOUNT_ID?: string;
+  CF_AIG_GATEWAY_ID?: string;
+  CF_AIG_TOKEN?: string;
 }
 
 export class DjangoBackendContainer extends Container<Env> {
@@ -29,6 +34,11 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
       ...(env.POSTHOG_PROJECT_TOKEN ? { POSTHOG_PROJECT_TOKEN: env.POSTHOG_PROJECT_TOKEN } : {}),
       ...(env.POSTHOG_HOST ? { POSTHOG_HOST: env.POSTHOG_HOST } : {}),
+      ...(env.FISH_API_KEY ? { FISH_API_KEY: env.FISH_API_KEY } : {}),
+      ...(env.MIMO_API_KEY ? { MIMO_API_KEY: env.MIMO_API_KEY } : {}),
+      ...(env.CF_ACCOUNT_ID ? { CF_ACCOUNT_ID: env.CF_ACCOUNT_ID } : {}),
+      ...(env.CF_AIG_GATEWAY_ID ? { CF_AIG_GATEWAY_ID: env.CF_AIG_GATEWAY_ID } : {}),
+      ...(env.CF_AIG_TOKEN ? { CF_AIG_TOKEN: env.CF_AIG_TOKEN } : {}),
     };
   }
 }
