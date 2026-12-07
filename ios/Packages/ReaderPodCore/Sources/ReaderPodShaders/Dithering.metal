@@ -189,18 +189,11 @@ static float getBayerValue(float2 uv, int size) {
     dithering -= 0.5;
     float resMask = step(0.5, shape + dithering);
 
-    half3 fgColor = colorFront.rgb * colorFront.a;
-    half fgOpacity = colorFront.a;
-    half3 bgColor = colorBack.rgb * colorBack.a;
-    half bgOpacity = colorBack.a;
-
-    half3 color = fgColor * half(resMask);
-    half opacity = fgOpacity * half(resMask);
-
-    color += bgColor * (half(1.0) - opacity);
-    opacity += bgOpacity * (half(1.0) - opacity);
-
-    return half4(color, opacity);
+    // SwiftUI `.color(...)` arguments arrive premultiplied in Metal.
+    // Composite `colorFront` over `colorBack` cleanly without double-multiplying alpha.
+    half3 fgOverBg = colorFront.rgb + colorBack.rgb * (half(1.0) - colorFront.a);
+    half3 outRgb = mix(colorBack.rgb, fgOverBg, half(resMask));
+    return half4(outRgb, half(1.0));
 }
 
 /// Backwards-compatible entry point delegating to `paperDithering` (warp + 4x4 Bayer).

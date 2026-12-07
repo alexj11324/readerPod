@@ -73,12 +73,12 @@ public struct OnboardingView: View {
             // Full-screen native Metal Paper Shaders Dithering (`simplex` + 4x4 Bayer, exact Default #00b2ff on pure #000000)
             PaperDitheringView(
                 colorBack: .black,
-                colorFront: Color(red: 0.0, green: 0.698, blue: 1.0).opacity(0.28),
+                colorFront: Color(red: 0.0, green: 0.698, blue: 1.0).opacity(0.42),
                 shape: .simplex,
                 type: .bayer4x4,
-                pixelSize: 2.0,
+                pixelSize: 2.2,
                 scale: 0.60,
-                speed: 0.60
+                speed: 0.65
             )
             .ignoresSafeArea()
             .accessibilityHidden(true)
