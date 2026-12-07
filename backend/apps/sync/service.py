@@ -1,0 +1,1531 @@
+import hashlib
+import io
+import json
+import re
+import secrets
+import zipfile
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import quote
+from uuid import UUID, uuid4
+from xml.sax.saxutils import escape as xml_escape
+
+import boto3
+from botocore.exceptions import ClientError
+from django.conf import settings
+from django.db import connection, transaction
+from django.db.models import Max
+from django.utils import timezone
+
+from apps.accounts.models import UserProfile
+from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.ingestion.models import FeedSubscription
+from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.sync.models import (
+    EntitlementEvent,
+    ErasureAuditReceipt,
+    ErasureRequest,
+    ExportJob,
+    Highlight,
+    ListeningProgress,
+    Note,
+    ReadingHistoryEvent,
+    SyncChangeLog,
+    SyncCursor,
+    UserEntitlement,
+)
+
+TOMBSTONE_RETENTION_DAYS = 30
+EXPORT_TTL_HOURS = 24
+REQUIRED_CONFIRMATION_PHRASE = "DELETE MY ACCOUNT"
+
+
+class ExportArchiveStore:
+    """Binary Cloudflare R2 store for portability ZIPs with in-memory fallback for tests."""
+
+    def __init__(self) -> None:
+        self._memory: dict[str, bytes] = {}
+
+    def _r2_enabled(self) -> bool:
+        return bool(
+            settings.CLOUDFLARE_R2_ENDPOINT
+            and settings.CLOUDFLARE_R2_ACCESS_KEY_ID
+            and settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY
+        )
+
+    def _client(self) -> Any:
+        return boto3.client(
+            "s3",
+            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
+            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
+            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
+            region_name="auto",
+        )
+
+    def put_bytes(
+        self, key: str, data: bytes, content_type: str = "application/octet-stream"
+    ) -> None:
+        if self._r2_enabled():
+            self._client().put_object(
+                Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                Key=key,
+                Body=data,
+                ContentType=content_type,
+            )
+            return
+        self._memory[key] = data
+
+    def get_bytes(self, key: str) -> bytes | None:
+        if self._r2_enabled():
+            try:
+                resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+                return resp["Body"].read()
+            except ClientError:
+                return None
+        return self._memory.get(key)
+
+    def list_prefix(self, prefix: str) -> list[str]:
+        if self._r2_enabled():
+            keys: list[str] = []
+            paginator = self._client().get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=settings.CLOUDFLARE_R2_BUCKET, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    keys.append(obj["Key"])
+            return keys
+        return sorted(k for k in self._memory if k.startswith(prefix))
+
+    def delete_prefix(self, prefix: str) -> int:
+        keys = self.list_prefix(prefix)
+        if not keys:
+            return 0
+        if self._r2_enabled():
+            client = self._client()
+            for key in keys:
+                client.delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+            return len(keys)
+        for key in keys:
+            self._memory.pop(key, None)
+        return len(keys)
+
+    def build_signed_download_url(self, key: str, expires_in: int = 900) -> str:
+        if self._r2_enabled():
+            return self._client().generate_presigned_url(
+                "get_object",
+                Params={"Bucket": settings.CLOUDFLARE_R2_BUCKET, "Key": key},
+                ExpiresIn=expires_in,
+            )
+        return f"https://r2.readerpod.example/{quote(key)}?expires_in={expires_in}"
+
+    def clear_memory(self) -> None:
+        self._memory.clear()
+
+
+export_archive_store = ExportArchiveStore()
+
+
+def _normalize_tags(tags: list[str]) -> list[str]:
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in tags:
+        clean = str(raw).strip().lower()
+        if clean and clean not in seen:
+            seen.add(clean)
+            normalized.append(clean)
+    return normalized
+
+
+def _parse_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    return timezone.now()
+
+
+def _serialize_highlight(h: Highlight) -> dict[str, Any]:
+    return {
+        "id": str(h.id),
+        "library_item_id": str(h.library_item_id),
+        "article_id": str(h.article_id),
+        "locator_id": h.locator_id,
+        "start_offset": h.start_offset,
+        "end_offset": h.end_offset,
+        "quoted_text": h.quoted_text,
+        "color": h.color,
+        "version": h.version,
+        "created_at": h.created_at.isoformat() if h.created_at else None,
+        "updated_at": h.updated_at.isoformat() if h.updated_at else None,
+        "deleted_at": h.deleted_at.isoformat() if h.deleted_at else None,
+    }
+
+
+def _serialize_note(n: Note) -> dict[str, Any]:
+    return {
+        "id": str(n.id),
+        "library_item_id": str(n.library_item_id),
+        "highlight_id": str(n.highlight_id) if n.highlight_id else None,
+        "locator_id": n.locator_id,
+        "body": n.body,
+        "version": n.version,
+        "has_conflict": n.has_conflict,
+        "conflict_merged_at": n.conflict_merged_at.isoformat() if n.conflict_merged_at else None,
+        "created_at": n.created_at.isoformat() if n.created_at else None,
+        "updated_at": n.updated_at.isoformat() if n.updated_at else None,
+        "deleted_at": n.deleted_at.isoformat() if n.deleted_at else None,
+    }
+
+
+def _serialize_library_item_sync(item: LibraryItem) -> dict[str, Any]:
+    return {
+        "id": str(item.id),
+        "article_id": str(item.article_id),
+        "state": item.state,
+        "queue_order": item.queue_order,
+        "is_pinned": item.is_pinned,
+        "is_favorite": item.is_favorite,
+        "tags": list(item.tags or []),
+        "note": item.note or "",
+        "progress_locator_id": item.progress_locator_id,
+        "progress_ratio": item.progress_ratio,
+        "saved_via": item.saved_via,
+        "import_status": item.import_status,
+        "saved_at": item.saved_at.isoformat() if item.saved_at else None,
+        "archived_at": item.archived_at.isoformat() if item.archived_at else None,
+    }
+
+
+def _serialize_listening_progress(lp: ListeningProgress) -> dict[str, Any]:
+    return {
+        "id": str(lp.id),
+        "library_item_id": str(lp.library_item_id),
+        "locator_id": lp.locator_id,
+        "audio_language": lp.audio_language,
+        "audio_position_ms": lp.audio_position_ms,
+        "playback_rate": lp.playback_rate,
+        "is_explicit_seek": lp.is_explicit_seek,
+        "version": lp.version,
+        "updated_at": lp.updated_at.isoformat() if lp.updated_at else None,
+    }
+
+
+def _serialize_history_event(ev: ReadingHistoryEvent) -> dict[str, Any]:
+    return {
+        "id": str(ev.id),
+        "library_item_id": str(ev.library_item_id),
+        "event_type": ev.event_type,
+        "locator_id": ev.locator_id,
+        "duration_seconds": ev.duration_seconds,
+        "occurred_at": ev.occurred_at.isoformat() if ev.occurred_at else None,
+    }
+
+
+def get_current_server_cursor(user: UserProfile) -> int:
+    max_seq = SyncChangeLog.objects.filter(user=user).aggregate(m=Max("seq")).get("m")
+    return int(max_seq or 0)
+
+
+def compute_min_valid_cursor(user: UserProfile) -> int:
+    cutoff = timezone.now() - timedelta(days=TOMBSTONE_RETENTION_DAYS)
+    oldest_expired = (
+        SyncChangeLog.objects.filter(user=user, created_at__lt=cutoff)
+        .aggregate(m=Max("seq"))
+        .get("m")
+    )
+    return int(oldest_expired or 0)
+
+
+def _apply_highlight_mutation(
+    *,
+    user: UserProfile,
+    entity_id: UUID,
+    operation: str,
+    base_version: int | None,
+    payload: dict[str, Any],
+) -> tuple[str, int, dict[str, Any], str | None]:
+    existing = Highlight.objects.filter(id=entity_id, user=user).first()
+    if operation == SyncChangeLog.Operation.DELETE:
+        if existing is None:
+            return "rejected", 0, {}, "highlight_not_found"
+        if base_version is not None and base_version < existing.version:
+            # Never discard a newer highlight edit on stale delete.
+            existing.deleted_at = None
+            existing.version += 1
+            existing.save(update_fields=["deleted_at", "version", "updated_at"])
+            return "conflict_merged", existing.version, _serialize_highlight(existing), None
+        existing.deleted_at = timezone.now()
+        existing.version += 1
+        existing.save(update_fields=["deleted_at", "version", "updated_at"])
+        return "applied", existing.version, _serialize_highlight(existing), None
+
+    # Upsert: additive by client UUID; overlapping ranges coexist.
+    if existing is not None:
+        status = "applied"
+        if base_version is not None and base_version < existing.version:
+            # Concurrent edit on the same highlight: preserve quoted_text & offsets,
+            # apply non-destructive metadata update (color), and clear any tombstone.
+            if payload.get("color"):
+                existing.color = str(payload["color"])
+            existing.deleted_at = None
+            existing.version += 1
+            existing.save(update_fields=["color", "deleted_at", "version", "updated_at"])
+            status = "conflict_merged"
+        else:
+            if payload.get("color"):
+                existing.color = str(payload["color"])
+            if payload.get("quoted_text"):
+                existing.quoted_text = str(payload["quoted_text"])
+            if "start_offset" in payload and "end_offset" in payload:
+                start = int(payload["start_offset"])
+                end = int(payload["end_offset"])
+                if end > start >= 0:
+                    existing.start_offset = start
+                    existing.end_offset = end
+            existing.deleted_at = None
+            existing.version += 1
+            existing.save(
+                update_fields=[
+                    "color",
+                    "quoted_text",
+                    "start_offset",
+                    "end_offset",
+                    "deleted_at",
+                    "version",
+                    "updated_at",
+                ]
+            )
+        return status, existing.version, _serialize_highlight(existing), None
+
+    library_item_id = payload.get("library_item_id")
+    if not library_item_id:
+        return "rejected", 0, {}, "missing_library_item_id"
+    item = LibraryItem.objects.select_related("article").filter(
+        id=library_item_id, user=user
+    ).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+
+    start_offset = int(payload.get("start_offset", 0))
+    end_offset = int(payload.get("end_offset", 0))
+    if start_offset < 0 or end_offset <= start_offset:
+        return "rejected", 0, {}, "invalid_highlight_offsets"
+
+    highlight = Highlight.objects.create(
+        id=entity_id,
+        user=user,
+        library_item=item,
+        article=item.article,
+        locator_id=str(payload.get("locator_id", "")),
+        start_offset=start_offset,
+        end_offset=end_offset,
+        quoted_text=str(payload.get("quoted_text", "")),
+        color=str(payload.get("color", Highlight.Color.YELLOW)),
+        version=1,
+    )
+    return "applied", highlight.version, _serialize_highlight(highlight), None
+
+
+def _apply_note_mutation(
+    *,
+    user: UserProfile,
+    entity_id: UUID,
+    operation: str,
+    base_version: int | None,
+    payload: dict[str, Any],
+    device_label: str,
+) -> tuple[str, int, dict[str, Any], str | None]:
+    existing = Note.objects.filter(id=entity_id, user=user).first()
+    if operation == SyncChangeLog.Operation.DELETE:
+        if existing is None:
+            return "rejected", 0, {}, "note_not_found"
+        if base_version is not None and base_version < existing.version:
+            # Never discard a newer concurrent note edit on stale delete.
+            existing.deleted_at = None
+            existing.has_conflict = True
+            existing.conflict_merged_at = timezone.now()
+            existing.version += 1
+            existing.save(
+                update_fields=[
+                    "deleted_at",
+                    "has_conflict",
+                    "conflict_merged_at",
+                    "version",
+                    "updated_at",
+                ]
+            )
+            return "conflict_merged", existing.version, _serialize_note(existing), None
+        existing.deleted_at = timezone.now()
+        existing.version += 1
+        existing.save(update_fields=["deleted_at", "version", "updated_at"])
+        return "applied", existing.version, _serialize_note(existing), None
+
+    incoming_body = str(payload.get("body", ""))
+    if existing is not None:
+        if (
+            base_version is not None
+            and base_version < existing.version
+            and incoming_body.strip() != existing.body.strip()
+        ):
+            # Non-destructive conflict preservation: NEVER discard either version.
+            divider = f"\n\n---\n[Conflict merged from {device_label}]\n"
+            existing.body = f"{existing.body}{divider}{incoming_body}"
+            existing.has_conflict = True
+            existing.conflict_merged_at = timezone.now()
+            existing.deleted_at = None
+            existing.version += 1
+            existing.save(
+                update_fields=[
+                    "body",
+                    "has_conflict",
+                    "conflict_merged_at",
+                    "deleted_at",
+                    "version",
+                    "updated_at",
+                ]
+            )
+            return "conflict_merged", existing.version, _serialize_note(existing), None
+
+        existing.body = incoming_body
+        existing.deleted_at = None
+        if "locator_id" in payload:
+            existing.locator_id = payload.get("locator_id")
+        existing.version += 1
+        existing.save(update_fields=["body", "deleted_at", "locator_id", "version", "updated_at"])
+        return "applied", existing.version, _serialize_note(existing), None
+
+    library_item_id = payload.get("library_item_id")
+    if not library_item_id:
+        return "rejected", 0, {}, "missing_library_item_id"
+    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+
+    highlight_obj: Highlight | None = None
+    highlight_id = payload.get("highlight_id")
+    if highlight_id:
+        highlight_obj = Highlight.objects.filter(id=highlight_id, user=user).first()
+
+    note = Note.objects.create(
+        id=entity_id,
+        user=user,
+        library_item=item,
+        highlight=highlight_obj,
+        locator_id=payload.get("locator_id")
+        or (highlight_obj.locator_id if highlight_obj else None),
+        body=incoming_body,
+        version=1,
+    )
+    return "applied", note.version, _serialize_note(note), None
+
+
+def _apply_library_item_mutation(
+    *,
+    user: UserProfile,
+    entity_id: UUID,
+    operation: str,
+    base_version: int | None,
+    payload: dict[str, Any],
+    device_label: str,
+) -> tuple[str, int, dict[str, Any], str | None]:
+    item = LibraryItem.objects.filter(id=entity_id, user=user).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+
+    if operation == SyncChangeLog.Operation.DELETE:
+        snapshot = _serialize_library_item_sync(item)
+        item.delete()
+        return "applied", 1, snapshot, None
+
+    status = "applied"
+    update_fields: list[str] = []
+
+    if "state" in payload and payload["state"] in {
+        LibraryItem.State.INBOX,
+        LibraryItem.State.QUEUE,
+        LibraryItem.State.ARCHIVE,
+    }:
+        item.state = payload["state"]
+        update_fields.append("state")
+        item.archived_at = timezone.now() if item.state == LibraryItem.State.ARCHIVE else None
+        update_fields.append("archived_at")
+
+    if "queue_order" in payload and payload["queue_order"] is not None:
+        item.queue_order = float(payload["queue_order"])
+        update_fields.append("queue_order")
+
+    if "is_pinned" in payload and payload["is_pinned"] is not None:
+        item.is_pinned = bool(payload["is_pinned"])
+        update_fields.append("is_pinned")
+
+    if "is_favorite" in payload and payload["is_favorite"] is not None:
+        item.is_favorite = bool(payload["is_favorite"])
+        update_fields.append("is_favorite")
+
+    # Tombstone-aware add-wins tag union.
+    if "tags" in payload or "added_tags" in payload or "removed_tags" in payload:
+        existing_tags = _normalize_tags(list(item.tags or []))
+        incoming_tags = _normalize_tags(list(payload.get("tags") or []))
+        added_tags = _normalize_tags(list(payload.get("added_tags") or []))
+        removed_tags = set(_normalize_tags(list(payload.get("removed_tags") or [])))
+        add_set = set(added_tags) | set(incoming_tags)
+        effective_removed = removed_tags - add_set
+        merged_tags = [
+            t for t in _normalize_tags(existing_tags + incoming_tags + added_tags)
+            if t not in effective_removed
+        ]
+        item.tags = merged_tags
+        update_fields.append("tags")
+
+    if "note" in payload and payload["note"] is not None:
+        incoming_note = str(payload["note"])
+        if (
+            base_version is not None
+            and item.note
+            and incoming_note
+            and item.note.strip() != incoming_note.strip()
+        ):
+            item.note = f"{item.note}\n\n---\n[Conflict merged from {device_label}]\n{incoming_note}"
+            status = "conflict_merged"
+        else:
+            item.note = incoming_note
+        update_fields.append("note")
+
+    if "progress_ratio" in payload and payload["progress_ratio"] is not None:
+        incoming_ratio = max(0.0, min(1.0, float(payload["progress_ratio"])))
+        is_explicit_seek = bool(payload.get("is_explicit_seek", False))
+        if is_explicit_seek or incoming_ratio >= item.progress_ratio:
+            item.progress_ratio = incoming_ratio
+            update_fields.append("progress_ratio")
+            if "progress_locator_id" in payload:
+                item.progress_locator_id = payload.get("progress_locator_id")
+                update_fields.append("progress_locator_id")
+
+    if update_fields:
+        item.save(update_fields=list(dict.fromkeys(update_fields)))
+
+    version = (base_version or 0) + 1
+    return status, version, _serialize_library_item_sync(item), None
+
+
+def _apply_reading_progress_mutation(
+    *,
+    user: UserProfile,
+    entity_id: UUID,
+    payload: dict[str, Any],
+) -> tuple[str, int, dict[str, Any], str | None]:
+    library_item_id = payload.get("library_item_id") or entity_id
+    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+
+    incoming_ratio = max(0.0, min(1.0, float(payload.get("progress_ratio", 0.0))))
+    is_explicit_seek = bool(payload.get("is_explicit_seek", False))
+    if is_explicit_seek or incoming_ratio >= item.progress_ratio:
+        item.progress_ratio = incoming_ratio
+        if "locator_id" in payload:
+            item.progress_locator_id = payload.get("locator_id")
+        elif "progress_locator_id" in payload:
+            item.progress_locator_id = payload.get("progress_locator_id")
+        item.save(update_fields=["progress_ratio", "progress_locator_id"])
+
+    return (
+        "applied",
+        1,
+        {
+            "library_item_id": str(item.id),
+            "progress_locator_id": item.progress_locator_id,
+            "progress_ratio": item.progress_ratio,
+        },
+        None,
+    )
+
+
+def _apply_listening_progress_mutation(
+    *,
+    user: UserProfile,
+    entity_id: UUID,
+    payload: dict[str, Any],
+) -> tuple[str, int, dict[str, Any], str | None]:
+    library_item_id = payload.get("library_item_id") or entity_id
+    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+
+    pos_ms = max(0, int(payload.get("audio_position_ms", 0)))
+    is_explicit_seek = bool(payload.get("is_explicit_seek", False))
+    locator_id = str(payload.get("locator_id", ""))
+    audio_lang = str(payload.get("audio_language", "en"))
+    playback_rate = float(payload.get("playback_rate", 1.0))
+
+    existing = ListeningProgress.objects.filter(user=user, library_item=item).first()
+    if existing is None:
+        lp = ListeningProgress.objects.create(
+            id=entity_id,
+            user=user,
+            library_item=item,
+            locator_id=locator_id,
+            audio_language=audio_lang,
+            audio_position_ms=pos_ms,
+            playback_rate=playback_rate,
+            is_explicit_seek=is_explicit_seek,
+            version=1,
+        )
+        return "applied", lp.version, _serialize_listening_progress(lp), None
+
+    if is_explicit_seek or pos_ms >= existing.audio_position_ms:
+        existing.audio_position_ms = pos_ms
+        existing.locator_id = locator_id or existing.locator_id
+        existing.audio_language = audio_lang or existing.audio_language
+        existing.playback_rate = playback_rate
+        existing.is_explicit_seek = is_explicit_seek
+        existing.version += 1
+        existing.save(
+            update_fields=[
+                "audio_position_ms",
+                "locator_id",
+                "audio_language",
+                "playback_rate",
+                "is_explicit_seek",
+                "version",
+                "updated_at",
+            ]
+        )
+    return "applied", existing.version, _serialize_listening_progress(existing), None
+
+
+def _apply_history_event_mutation(
+    *,
+    user: UserProfile,
+    entity_id: UUID,
+    payload: dict[str, Any],
+) -> tuple[str, int, dict[str, Any], str | None]:
+    library_item_id = payload.get("library_item_id")
+    if not library_item_id:
+        return "rejected", 0, {}, "missing_library_item_id"
+    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    if item is None:
+        return "rejected", 0, {}, "library_item_not_found"
+
+    ev, _ = ReadingHistoryEvent.objects.get_or_create(
+        id=entity_id,
+        defaults={
+            "user": user,
+            "library_item": item,
+            "event_type": str(payload.get("event_type", ReadingHistoryEvent.EventType.OPENED)),
+            "locator_id": payload.get("locator_id"),
+            "duration_seconds": max(0, int(payload.get("duration_seconds", 0))),
+            "occurred_at": _parse_dt(payload.get("occurred_at")),
+        },
+    )
+    return "applied", 1, _serialize_history_event(ev), None
+
+
+def push_sync_mutations(
+    *,
+    user: UserProfile,
+    device_id: str,
+    platform: str,
+    app_version: str,
+    mutations: list[dict[str, Any]],
+    device_name: str = "",
+) -> dict[str, Any]:
+    """Apply a batch of offline mutations idempotently with non-destructive conflict resolution."""
+    device_label = device_name or device_id
+    results: list[dict[str, Any]] = []
+
+    with transaction.atomic():
+        cursor_obj, _ = SyncCursor.objects.update_or_create(
+            user=user,
+            device_id=device_id,
+            defaults={
+                "platform": platform,
+                "device_name": device_name,
+                "app_version": app_version,
+            },
+        )
+
+        for mut in mutations:
+            mutation_id = UUID(str(mut["mutation_id"]))
+            entity_type = str(mut["entity_type"])
+            entity_id = UUID(str(mut["entity_id"]))
+            operation = str(mut["operation"])
+            base_version = mut.get("base_version")
+            payload = dict(mut.get("payload") or {})
+
+            existing_log = SyncChangeLog.objects.filter(
+                user=user, mutation_id=mutation_id
+            ).first()
+            if existing_log is not None:
+                results.append(
+                    {
+                        "mutation_id": mutation_id,
+                        "status": "duplicate_ignored",
+                        "server_seq": existing_log.seq,
+                        "entity_version": existing_log.entity_version,
+                        "merged_payload": existing_log.payload_json,
+                        "error_code": None,
+                    }
+                )
+                continue
+
+            if entity_type == SyncChangeLog.EntityType.HIGHLIGHT:
+                status, ver, snap, err = _apply_highlight_mutation(
+                    user=user,
+                    entity_id=entity_id,
+                    operation=operation,
+                    base_version=base_version,
+                    payload=payload,
+                )
+            elif entity_type == SyncChangeLog.EntityType.NOTE:
+                status, ver, snap, err = _apply_note_mutation(
+                    user=user,
+                    entity_id=entity_id,
+                    operation=operation,
+                    base_version=base_version,
+                    payload=payload,
+                    device_label=device_label,
+                )
+            elif entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM:
+                status, ver, snap, err = _apply_library_item_mutation(
+                    user=user,
+                    entity_id=entity_id,
+                    operation=operation,
+                    base_version=base_version,
+                    payload=payload,
+                    device_label=device_label,
+                )
+            elif entity_type == SyncChangeLog.EntityType.READING_PROGRESS:
+                status, ver, snap, err = _apply_reading_progress_mutation(
+                    user=user,
+                    entity_id=entity_id,
+                    payload=payload,
+                )
+            elif entity_type == SyncChangeLog.EntityType.LISTENING_PROGRESS:
+                status, ver, snap, err = _apply_listening_progress_mutation(
+                    user=user,
+                    entity_id=entity_id,
+                    payload=payload,
+                )
+            elif entity_type == SyncChangeLog.EntityType.HISTORY_EVENT:
+                status, ver, snap, err = _apply_history_event_mutation(
+                    user=user,
+                    entity_id=entity_id,
+                    payload=payload,
+                )
+            else:
+                status, ver, snap, err = "rejected", 0, {}, "unsupported_entity_type"
+
+            if status == "rejected":
+                results.append(
+                    {
+                        "mutation_id": mutation_id,
+                        "status": "rejected",
+                        "server_seq": None,
+                        "entity_version": None,
+                        "merged_payload": None,
+                        "error_code": err,
+                    }
+                )
+                continue
+
+            log_entry = SyncChangeLog.objects.create(
+                user=user,
+                entity_type=entity_type,
+                entity_id=entity_id,
+                operation=operation,
+                entity_version=ver,
+                payload_json=snap,
+                origin_device_id=device_id,
+                mutation_id=mutation_id,
+            )
+            results.append(
+                {
+                    "mutation_id": mutation_id,
+                    "status": status,
+                    "server_seq": log_entry.seq,
+                    "entity_version": ver,
+                    "merged_payload": snap if status == "conflict_merged" else None,
+                    "error_code": None,
+                }
+            )
+
+        server_cursor = get_current_server_cursor(user)
+        if server_cursor > cursor_obj.last_synced_cursor:
+            cursor_obj.last_synced_cursor = server_cursor
+            cursor_obj.save(update_fields=["last_synced_cursor", "last_seen_at"])
+
+    return {"server_cursor": server_cursor, "results": results}
+
+
+def pull_sync_deltas(
+    *,
+    user: UserProfile,
+    cursor: int,
+    device_id: str,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Pull strictly monotonic changes after cursor, flagging resync if cursor is stale."""
+    min_valid = compute_min_valid_cursor(user)
+    if cursor > 0 and min_valid > 0 and cursor < min_valid:
+        return {
+            "resync_required": True,
+            "min_valid_cursor": min_valid,
+            "next_cursor": cursor,
+            "has_more": False,
+            "changes": [],
+        }
+
+    rows = list(
+        SyncChangeLog.objects.filter(user=user, seq__gt=cursor).order_by("seq")[: limit + 1]
+    )
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = page[-1].seq if page else cursor
+
+    SyncCursor.objects.update_or_create(
+        user=user,
+        device_id=device_id,
+        defaults={"last_synced_cursor": next_cursor},
+    )
+
+    changes = [
+        {
+            "seq": row.seq,
+            "entity_type": row.entity_type,
+            "entity_id": row.entity_id,
+            "operation": row.operation,
+            "entity_version": row.entity_version,
+            "payload": row.payload_json,
+            "origin_device_id": row.origin_device_id,
+            "created_at": row.created_at,
+        }
+        for row in page
+    ]
+    return {
+        "resync_required": False,
+        "min_valid_cursor": min_valid,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+        "changes": changes,
+    }
+
+
+def get_sync_snapshot(
+    *,
+    user: UserProfile,
+    entity_type: str,
+    page_token: str | None = None,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Return paginated authoritative snapshot pinned to the user's current server cursor."""
+    offset = int(page_token) if page_token and page_token.isdigit() else 0
+    snapshot_cursor = get_current_server_cursor(user)
+
+    if entity_type == "library_item":
+        qs = LibraryItem.objects.filter(user=user).order_by("saved_at", "id")
+        rows = list(qs[offset : offset + limit + 1])
+        items = [_serialize_library_item_sync(r) for r in rows[:limit]]
+    elif entity_type == "highlight":
+        qs = Highlight.objects.filter(user=user, deleted_at__isnull=True).order_by(
+            "created_at", "id"
+        )
+        rows = list(qs[offset : offset + limit + 1])
+        items = [_serialize_highlight(r) for r in rows[:limit]]
+    elif entity_type == "note":
+        qs = Note.objects.filter(user=user, deleted_at__isnull=True).order_by("created_at", "id")
+        rows = list(qs[offset : offset + limit + 1])
+        items = [_serialize_note(r) for r in rows[:limit]]
+    elif entity_type == "listening_progress":
+        qs = ListeningProgress.objects.filter(user=user).order_by("updated_at", "id")
+        rows = list(qs[offset : offset + limit + 1])
+        items = [_serialize_listening_progress(r) for r in rows[:limit]]
+    elif entity_type == "history_event":
+        qs = ReadingHistoryEvent.objects.filter(user=user).order_by("occurred_at", "id")
+        rows = list(qs[offset : offset + limit + 1])
+        items = [_serialize_history_event(r) for r in rows[:limit]]
+    else:
+        rows = []
+        items = []
+
+    next_token = str(offset + limit) if len(rows) > limit else None
+    return {
+        "snapshot_cursor": snapshot_cursor,
+        "entity_type": entity_type,
+        "next_page_token": next_token,
+        "items": items,
+    }
+
+
+def _make_snippet(text: str, query_lower: str, radius: int = 60) -> str:
+    idx = text.lower().find(query_lower)
+    if idx < 0:
+        return text[: radius * 2]
+    start = max(0, idx - radius)
+    end = min(len(text), idx + len(query_lower) + radius)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(text) else ""
+    return f"{prefix}{text[start:end]}{suffix}"
+
+
+def search_user_library(
+    *,
+    user: UserProfile,
+    q: str,
+    scope: str = "all",
+    state: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Strict tenant-scoped full-text search across user's Zone B + authorized Zone C content."""
+    query_lower = q.strip().lower()
+    hits: list[dict[str, Any]] = []
+
+    item_qs = LibraryItem.objects.select_related("article").filter(user=user)
+    if state:
+        item_qs = item_qs.filter(state=state)
+    items = list(item_qs)
+    item_by_id = {item.id: item for item in items}
+
+    if scope in {"all", "articles"}:
+        for item in items:
+            article = item.article
+            try:
+                assert_can_read_article(
+                    visibility_zone=article.visibility_zone,
+                    owner_user_id=article.owner_user_id,
+                    requesting_user_id=user.id,
+                )
+            except TenantIsolationError:
+                continue
+
+            authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (article.authors or [])]
+            if query_lower in (article.title or "").lower():
+                hits.append(
+                    {
+                        "hit_type": "article",
+                        "library_item_id": item.id,
+                        "article_id": article.id,
+                        "locator_id": None,
+                        "title": article.title,
+                        "authors": authors,
+                        "state": item.state,
+                        "snippet": _make_snippet(article.title, query_lower),
+                        "score": 10.0,
+                    }
+                )
+            elif article.r2_content_key:
+                raw = content_store.get_json(article.r2_content_key)
+                if raw:
+                    for blk in raw.get("blocks", []):
+                        text = str(blk.get("plain_text", ""))
+                        if query_lower in text.lower():
+                            hits.append(
+                                {
+                                    "hit_type": "article",
+                                    "library_item_id": item.id,
+                                    "article_id": article.id,
+                                    "locator_id": blk.get("locator_id"),
+                                    "title": article.title,
+                                    "authors": authors,
+                                    "state": item.state,
+                                    "snippet": _make_snippet(text, query_lower),
+                                    "score": 6.0,
+                                }
+                            )
+                            break
+
+    if scope in {"all", "highlights"}:
+        hl_qs = Highlight.objects.select_related("library_item__article").filter(
+            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id.keys()
+        )
+        for hl in hl_qs:
+            if query_lower in (hl.quoted_text or "").lower():
+                art = hl.library_item.article
+                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (art.authors or [])]
+                hits.append(
+                    {
+                        "hit_type": "highlight",
+                        "library_item_id": hl.library_item_id,
+                        "article_id": hl.article_id,
+                        "locator_id": hl.locator_id,
+                        "title": art.title,
+                        "authors": authors,
+                        "state": hl.library_item.state,
+                        "snippet": _make_snippet(hl.quoted_text, query_lower),
+                        "score": 8.0,
+                    }
+                )
+
+    if scope in {"all", "notes"}:
+        note_qs = Note.objects.select_related("library_item__article").filter(
+            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id.keys()
+        )
+        for note in note_qs:
+            if query_lower in (note.body or "").lower():
+                art = note.library_item.article
+                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (art.authors or [])]
+                hits.append(
+                    {
+                        "hit_type": "note",
+                        "library_item_id": note.library_item_id,
+                        "article_id": art.id,
+                        "locator_id": note.locator_id,
+                        "title": art.title,
+                        "authors": authors,
+                        "state": note.library_item.state,
+                        "snippet": _make_snippet(note.body, query_lower),
+                        "score": 7.5,
+                    }
+                )
+
+    hits.sort(key=lambda h: (-h["score"], h["title"].lower()))
+    total = len(hits)
+    return {"query": q, "total": total, "hits": hits[offset : offset + limit]}
+
+
+def get_or_create_entitlement(user: UserProfile) -> UserEntitlement:
+    entitlement, _ = UserEntitlement.objects.get_or_create(
+        user=user,
+        defaults={
+            "tier": UserEntitlement.Tier.PRO
+            if user.pro_entitlement_active
+            else UserEntitlement.Tier.FREE,
+            "status": UserEntitlement.Status.ACTIVE
+            if user.pro_entitlement_active
+            else UserEntitlement.Status.EXPIRED,
+            "revenuecat_app_user_id": str(user.id),
+            "store": UserEntitlement.Store.NONE,
+        },
+    )
+    return entitlement
+
+
+def serialize_entitlement(entitlement: UserEntitlement, user: UserProfile) -> dict[str, Any]:
+    return {
+        "tier": entitlement.tier,
+        "status": entitlement.status,
+        "pro_entitlement_active": bool(user.pro_entitlement_active),
+        "product_id": entitlement.product_id,
+        "expires_at": entitlement.expires_at,
+        "grace_period_expires_at": entitlement.grace_period_expires_at,
+        "verified_at": timezone.now(),
+    }
+
+
+def _resolve_user_for_revenuecat(app_user_id: str) -> UserProfile | None:
+    ent = (
+        UserEntitlement.objects.select_related("user")
+        .filter(revenuecat_app_user_id=app_user_id)
+        .first()
+    )
+    if ent is not None:
+        return ent.user
+    try:
+        uid = UUID(app_user_id)
+        user = UserProfile.objects.filter(id=uid).first()
+        if user is not None:
+            return user
+    except ValueError:
+        pass
+    return UserProfile.objects.filter(clerk_user_id=app_user_id).first()
+
+
+def _ms_to_dt(ms: int | None) -> datetime | None:
+    if ms is None:
+        return None
+    return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
+
+
+def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
+    """Idempotently process RevenueCat StoreKit 2 lifecycle events with zero data loss."""
+    event_id = str(event["id"])
+    event_type = str(event["type"]).upper()
+    app_user_id = str(event["app_user_id"])
+    event_ts_ms = int(event["event_timestamp_ms"])
+    expiration_ms = event.get("expiration_at_ms")
+    product_id = event.get("product_id")
+    raw_store = str(event.get("store", "APP_STORE")).lower()
+
+    store_map = {
+        "app_store": UserEntitlement.Store.APP_STORE,
+        "promotional": UserEntitlement.Store.PROMOTIONAL,
+    }
+    store = store_map.get(raw_store, UserEntitlement.Store.APP_STORE)
+
+    with transaction.atomic():
+        if EntitlementEvent.objects.filter(event_id=event_id).exists():
+            return {"status": "ignored_duplicate", "event_id": event_id}
+
+        user = _resolve_user_for_revenuecat(app_user_id)
+        if user is None:
+            EntitlementEvent.objects.create(
+                event_id=event_id,
+                user=None,
+                event_type=event_type,
+                event_timestamp_ms=event_ts_ms,
+                processed_status=EntitlementEvent.ProcessedStatus.FAILED,
+            )
+            return {"status": "ignored_stale", "event_id": event_id}
+
+        entitlement = get_or_create_entitlement(user)
+        if event_ts_ms < entitlement.last_event_timestamp_ms:
+            EntitlementEvent.objects.create(
+                event_id=event_id,
+                user=user,
+                event_type=event_type,
+                event_timestamp_ms=event_ts_ms,
+                processed_status=EntitlementEvent.ProcessedStatus.IGNORED_STALE,
+            )
+            return {"status": "ignored_stale", "event_id": event_id}
+
+        expires_at = _ms_to_dt(expiration_ms)
+        now = timezone.now()
+
+        if event_type in {
+            "INITIAL_PURCHASE",
+            "RENEWAL",
+            "UNCANCELLATION",
+            "PRODUCT_CHANGE",
+            "NON_RENEWING_PURCHASE",
+        }:
+            entitlement.tier = UserEntitlement.Tier.PRO
+            entitlement.status = UserEntitlement.Status.ACTIVE
+            entitlement.expires_at = expires_at
+            entitlement.grace_period_expires_at = None
+            pro_active = True
+        elif event_type == "BILLING_ISSUE":
+            entitlement.tier = UserEntitlement.Tier.PRO
+            entitlement.status = UserEntitlement.Status.GRACE_PERIOD
+            entitlement.grace_period_expires_at = expires_at or (now + timedelta(days=7))
+            pro_active = True
+        elif event_type == "CANCELLATION":
+            # User stays Pro until current paid period ends; zero data loss.
+            still_valid = bool(expires_at and expires_at > now)
+            entitlement.tier = UserEntitlement.Tier.PRO if still_valid else UserEntitlement.Tier.FREE
+            entitlement.status = (
+                UserEntitlement.Status.ACTIVE if still_valid else UserEntitlement.Status.EXPIRED
+            )
+            entitlement.expires_at = expires_at
+            pro_active = still_valid
+        elif event_type in {"REFUND", "SUBSCRIPTION_REVOKED"}:
+            entitlement.tier = UserEntitlement.Tier.FREE
+            entitlement.status = UserEntitlement.Status.REVOKED
+            entitlement.expires_at = expires_at or now
+            pro_active = False
+        else:
+            # EXPIRATION or unknown downgrade: downgrade to free with ZERO data loss.
+            entitlement.tier = UserEntitlement.Tier.FREE
+            entitlement.status = UserEntitlement.Status.EXPIRED
+            entitlement.expires_at = expires_at or now
+            pro_active = False
+
+        if product_id:
+            entitlement.product_id = str(product_id)
+        entitlement.store = store
+        entitlement.last_event_id = event_id
+        entitlement.last_event_timestamp_ms = event_ts_ms
+        entitlement.save()
+
+        if user.pro_entitlement_active != pro_active:
+            user.pro_entitlement_active = pro_active
+            user.save(update_fields=["pro_entitlement_active", "updated_at"])
+
+        EntitlementEvent.objects.create(
+            event_id=event_id,
+            user=user,
+            event_type=event_type,
+            event_timestamp_ms=event_ts_ms,
+            processed_status=EntitlementEvent.ProcessedStatus.APPLIED,
+        )
+
+    return {"status": "applied", "event_id": event_id}
+
+
+def _slugify(title: str, fallback: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return (slug[:60] or fallback).strip("-")
+
+
+def build_opml_xml(user: UserProfile) -> str:
+    subs = FeedSubscription.objects.select_related("feed").filter(user=user).order_by("created_at")
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<opml version="2.0">',
+        "  <head>",
+        "    <title>ReaderPod Subscriptions</title>",
+        f"    <dateCreated>{timezone.now().isoformat()}</dateCreated>",
+        "  </head>",
+        "  <body>",
+    ]
+    for sub in subs:
+        feed = sub.feed
+        title = xml_escape(feed.title or feed.canonical_feed_url, {'"': "&quot;"})
+        xml_url = xml_escape(feed.canonical_feed_url, {'"': "&quot;"})
+        html_url = xml_escape(feed.site_url or "", {'"': "&quot;"})
+        lines.append(
+            f'    <outline text="{title}" title="{title}" type="rss" '
+            f'xmlUrl="{xml_url}" htmlUrl="{html_url}" />'
+        )
+    lines.extend(["  </body>", "</opml>"])
+    return "\n".join(lines) + "\n"
+
+
+def _build_item_markdown(
+    item: LibraryItem,
+    highlights: list[Highlight],
+    notes: list[Note],
+) -> str:
+    article = item.article
+    tags_yaml = json.dumps(list(item.tags or []))
+    lines = [
+        "---",
+        f"title: {json.dumps(article.title)}",
+        f"url: {json.dumps(article.canonical_url)}",
+        f"source_type: {json.dumps(article.source_type)}",
+        f"state: {json.dumps(item.state)}",
+        f"tags: {tags_yaml}",
+        f"saved_at: {json.dumps(item.saved_at.isoformat() if item.saved_at else '')}",
+        "---",
+        "",
+        f"# {article.title}",
+        "",
+        f"Source: {article.canonical_url}",
+        "",
+    ]
+    if item.note:
+        lines.extend(["## Article Note", "", item.note, ""])
+    if highlights:
+        lines.append("## Highlights")
+        lines.append("")
+        for hl in highlights:
+            lines.append(f"> {hl.quoted_text}")
+            lines.append(f"<!-- locator_id: {hl.locator_id} | color: {hl.color} -->")
+            lines.append("")
+    if notes:
+        lines.append("## Notes")
+        lines.append("")
+        for note in notes:
+            anchor = f" ({note.locator_id})" if note.locator_id else ""
+            lines.append(f"-{anchor} {note.body}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def create_and_build_export(
+    *,
+    user: UserProfile,
+    idempotency_key: str,
+    include_markdown: bool = True,
+) -> tuple[ExportJob, bool]:
+    """Idempotently build an open JSON + Markdown + OPML ZIP archive in R2."""
+    existing = ExportJob.objects.filter(user=user, idempotency_key=idempotency_key).first()
+    if existing is not None:
+        return existing, True
+
+    job = ExportJob.objects.create(
+        user=user,
+        idempotency_key=idempotency_key,
+        format="zip_json_markdown",
+        include_markdown=include_markdown,
+        status=ExportJob.Status.RUNNING,
+    )
+
+    items = list(
+        LibraryItem.objects.select_related("article").filter(user=user).order_by("saved_at")
+    )
+    highlights = list(
+        Highlight.objects.filter(user=user, deleted_at__isnull=True).order_by("created_at")
+    )
+    notes = list(Note.objects.filter(user=user, deleted_at__isnull=True).order_by("created_at"))
+    listening = list(ListeningProgress.objects.filter(user=user))
+    history = list(ReadingHistoryEvent.objects.filter(user=user).order_by("occurred_at"))
+
+    hl_by_item: dict[UUID, list[Highlight]] = {}
+    for hl in highlights:
+        hl_by_item.setdefault(hl.library_item_id, []).append(hl)
+    notes_by_item: dict[UUID, list[Note]] = {}
+    for note in notes:
+        notes_by_item.setdefault(note.library_item_id, []).append(note)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        manifest = {
+            "schema_version": 1,
+            "exported_at": timezone.now().isoformat(),
+            "user_id": str(user.id),
+            "counts": {
+                "library_items": len(items),
+                "highlights": len(highlights),
+                "notes": len(notes),
+                "listening_progress": len(listening),
+                "history_events": len(history),
+            },
+        }
+        zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+
+        library_payload = [
+            {
+                **_serialize_library_item_sync(item),
+                "article": {
+                    "id": str(item.article.id),
+                    "source_type": item.article.source_type,
+                    "canonical_url": item.article.canonical_url,
+                    "source_domain": item.article.source_domain,
+                    "title": item.article.title,
+                    "authors": list(item.article.authors or []),
+                    "detected_language": item.article.detected_language,
+                },
+            }
+            for item in items
+        ]
+        zf.writestr("library.json", json.dumps(library_payload, indent=2, ensure_ascii=False))
+        zf.writestr(
+            "highlights.json",
+            json.dumps([_serialize_highlight(h) for h in highlights], indent=2, ensure_ascii=False),
+        )
+        zf.writestr(
+            "notes.json",
+            json.dumps([_serialize_note(n) for n in notes], indent=2, ensure_ascii=False),
+        )
+        zf.writestr(
+            "listening_progress.json",
+            json.dumps(
+                [_serialize_listening_progress(lp) for lp in listening],
+                indent=2,
+                ensure_ascii=False,
+            ),
+        )
+        zf.writestr(
+            "reading_history.json",
+            json.dumps([_serialize_history_event(ev) for ev in history], indent=2, ensure_ascii=False),
+        )
+        zf.writestr("subscriptions.opml", build_opml_xml(user))
+
+        if include_markdown:
+            used_names: set[str] = set()
+            for idx, item in enumerate(items, start=1):
+                base = _slugify(item.article.title, f"article-{idx}")
+                name = base
+                counter = 2
+                while name in used_names:
+                    name = f"{base}-{counter}"
+                    counter += 1
+                used_names.add(name)
+                md = _build_item_markdown(
+                    item,
+                    hl_by_item.get(item.id, []),
+                    notes_by_item.get(item.id, []),
+                )
+                zf.writestr(f"markdown/{name}.md", md)
+
+    zip_bytes = buf.getvalue()
+    checksum = hashlib.sha256(zip_bytes).hexdigest()
+    r2_key = f"exports/{user.id}/{job.id}.zip"
+    export_archive_store.put_bytes(r2_key, zip_bytes, content_type="application/zip")
+
+    now = timezone.now()
+    job.status = ExportJob.Status.READY
+    job.r2_object_key = r2_key
+    job.file_size_bytes = len(zip_bytes)
+    job.sha256_checksum = checksum
+    job.completed_at = now
+    job.expires_at = now + timedelta(hours=EXPORT_TTL_HOURS)
+    job.save(
+        update_fields=[
+            "status",
+            "r2_object_key",
+            "file_size_bytes",
+            "sha256_checksum",
+            "completed_at",
+            "expires_at",
+        ]
+    )
+    return job, False
+
+
+def serialize_export_job(job: ExportJob) -> dict[str, Any]:
+    download_url: str | None = None
+    if job.status == ExportJob.Status.READY and job.r2_object_key:
+        download_url = export_archive_store.build_signed_download_url(job.r2_object_key)
+    return {
+        "id": job.id,
+        "status": job.status,
+        "format": job.format,
+        "download_url": download_url,
+        "file_size_bytes": job.file_size_bytes,
+        "sha256_checksum": job.sha256_checksum,
+        "expires_at": job.expires_at,
+        "created_at": job.created_at,
+        "completed_at": job.completed_at,
+    }
+
+
+def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
+    prefixes = [f"private/{user_id}/", f"exports/{user_id}/"]
+    total_deleted = 0
+
+    for prefix in prefixes:
+        # Purge JSON content_store (in-memory or R2).
+        if content_store._r2_enabled():
+            client = content_store._client()
+            paginator = client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=settings.CLOUDFLARE_R2_BUCKET, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    client.delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=obj["Key"])
+                    total_deleted += 1
+        else:
+            matching_keys = [k for k in list(content_store._memory.keys()) if k.startswith(prefix)]
+            for key in matching_keys:
+                content_store.delete_object(key)
+                total_deleted += 1
+
+        # Purge binary export_archive_store.
+        total_deleted += export_archive_store.delete_prefix(prefix)
+
+    # Verify 0 objects remain under user's Zone C / export prefixes.
+    verified_empty = True
+    for prefix in prefixes:
+        if export_archive_store.list_prefix(prefix):
+            verified_empty = False
+        if not content_store._r2_enabled() and any(
+            k.startswith(prefix) for k in content_store._memory
+        ):
+            verified_empty = False
+
+    return prefixes, total_deleted, verified_empty
+
+
+def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
+    """Purge 007 extended-sources Zone B/C tables if installed in the DB."""
+    deleted: dict[str, int] = {}
+    existing_tables = set(connection.introspection.table_names())
+    try:
+        from apps.extended.models import (
+            AiPodcastEpisode,
+            BrowserExtensionToken,
+            ExportDeliveryLog,
+            ExportIntegration,
+            ExtendedDocument,
+            GmailConnection,
+            NewsletterAlias,
+        )
+    except ImportError:
+        return deleted
+
+    for label, model, field in (
+        ("extended_delivery_log", ExportDeliveryLog, "integration__user_id"),
+        ("extended_export_integration", ExportIntegration, "user_id"),
+        ("extended_ai_podcast", AiPodcastEpisode, "user_id"),
+        ("extended_document", ExtendedDocument, "user_id"),
+        ("extended_browser_token", BrowserExtensionToken, "user_id"),
+        ("extended_gmail_connection", GmailConnection, "user_id"),
+        ("extended_newsletter_alias", NewsletterAlias, "user_id"),
+    ):
+        if model._meta.db_table in existing_tables:
+            count, _ = model.objects.filter(**{field: user_id}).delete()
+            if count:
+                deleted[label] = count
+    return deleted
+
+
+def initiate_and_execute_erasure(
+    *,
+    user: UserProfile,
+    confirmation_phrase: str,
+    recent_auth_token: str,
+) -> tuple[ErasureRequest, ErasureAuditReceipt, str]:
+    """Execute verifiable permanent erasure of Zone B rows, Zone C private assets, and R2 prefixes."""
+    if confirmation_phrase != REQUIRED_CONFIRMATION_PHRASE:
+        raise ValueError("Confirmation phrase must match 'DELETE MY ACCOUNT' exactly.")
+    if not recent_auth_token or len(recent_auth_token.strip()) < 8 or "expired" in recent_auth_token.lower():
+        raise ValueError("Recent step-up authentication token is missing or stale.")
+
+    user_id = user.id
+    clerk_user_id = user.clerk_user_id
+    receipt_token = secrets.token_urlsafe(32)
+    receipt_token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
+    user_id_sha256 = hashlib.sha256(f"readerpod-erasure:{user_id}".encode()).hexdigest()
+
+    with transaction.atomic():
+        erasure_req = ErasureRequest.objects.create(
+            user_id=user_id,
+            clerk_user_id=clerk_user_id,
+            status=ErasureRequest.Status.PURGING_PG,
+            receipt_token_hash=receipt_token_hash,
+            workflow_instance_id=f"wf-erasure-{uuid4().hex[:12]}",
+        )
+
+        pg_deleted: dict[str, int] = {}
+        for label, qs in (
+            ("notes", Note.objects.filter(user_id=user_id)),
+            ("highlights", Highlight.objects.filter(user_id=user_id)),
+            ("listening_progress", ListeningProgress.objects.filter(user_id=user_id)),
+            ("reading_history", ReadingHistoryEvent.objects.filter(user_id=user_id)),
+            ("sync_change_log", SyncChangeLog.objects.filter(user_id=user_id)),
+            ("sync_cursor", SyncCursor.objects.filter(user_id=user_id)),
+            ("export_jobs", ExportJob.objects.filter(user_id=user_id)),
+            ("entitlement_events", EntitlementEvent.objects.filter(user_id=user_id)),
+            ("user_entitlement", UserEntitlement.objects.filter(user_id=user_id)),
+            ("feed_subscriptions", FeedSubscription.objects.filter(user_id=user_id)),
+            ("import_jobs", ImportJob.objects.filter(user_id=user_id)),
+            ("library_items", LibraryItem.objects.filter(user_id=user_id)),
+            (
+                "private_transcripts",
+                TranscriptDocument.objects.filter(
+                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                    owner_user_id=user_id,
+                ),
+            ),
+            (
+                "private_articles",
+                CanonicalArticle.objects.filter(
+                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                    owner_user_id=user_id,
+                ),
+            ),
+        ):
+            count, _ = qs.delete()
+            pg_deleted[label] = count
+
+        pg_deleted.update(_purge_extended_app_rows_if_present(user_id))
+
+        # Delete UserProfile itself (Zone B identity).
+        user_count, _ = UserProfile.objects.filter(id=user_id).delete()
+        pg_deleted["user_profile"] = user_count
+
+        erasure_req.status = ErasureRequest.Status.PURGING_R2
+        erasure_req.save(update_fields=["status", "updated_at"])
+
+        deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
+            user_id
+        )
+
+        erasure_req.status = ErasureRequest.Status.COMPLETED
+        erasure_req.clerk_user_id = ""  # Strip PII on completion
+        erasure_req.save(update_fields=["status", "clerk_user_id", "updated_at"])
+
+        receipt = ErasureAuditReceipt.objects.create(
+            erasure_request_id=erasure_req.id,
+            user_id_sha256=user_id_sha256,
+            pg_rows_deleted_json=pg_deleted,
+            r2_deleted_prefixes_json=deleted_prefixes,
+            r2_objects_deleted=r2_deleted_count,
+            r2_verified_empty=r2_verified_empty,
+            clerk_deleted=True,
+        )
+
+    return erasure_req, receipt, receipt_token
+
+
+def get_erasure_status_by_token(
+    *, job_id: UUID, receipt_token: str
+) -> tuple[ErasureRequest, ErasureAuditReceipt | None] | None:
+    erasure_req = ErasureRequest.objects.filter(id=job_id).first()
+    if erasure_req is None or not receipt_token:
+        return None
+    token_hash = hashlib.sha256(receipt_token.encode("utf-8")).hexdigest()
+    if not secrets.compare_digest(token_hash, erasure_req.receipt_token_hash):
+        return None
+    receipt = ErasureAuditReceipt.objects.filter(erasure_request_id=erasure_req.id).first()
+    return erasure_req, receipt

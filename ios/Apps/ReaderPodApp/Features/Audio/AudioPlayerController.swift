@@ -1,0 +1,583 @@
+import AVFoundation
+import Foundation
+import MediaPlayer
+import ReaderPodCore
+import SwiftUI
+
+// MARK: - 004 Audio Player Controller (Original/Translated TTS + AVSpeechSynthesizer Fallback)
+
+public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
+    case original
+    case translated
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .original: return "Original"
+        case .translated: return "Translated"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .original: return "Original"
+        case .translated: return "Translated"
+        }
+    }
+}
+
+public enum SleepTimerOption: Equatable, Sendable {
+    case off
+    case minutes(Int)
+    case endOfSection
+    case endOfArticle
+
+    public var shortBadge: String? {
+        switch self {
+        case .off: return nil
+        case .minutes(let m): return m == 60 ? "1h" : "\(m)m"
+        case .endOfSection: return "Sec"
+        case .endOfArticle: return "End"
+        }
+    }
+}
+
+public struct AudioSectionChapter: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let index: Int
+    public let title: String
+    public let locatorID: String
+    public let blockIndex: Int
+}
+
+@MainActor
+@Observable
+public final class AudioPlayerController: NSObject {
+    public var activeItem: LibraryItemViewModel?
+    public var audioMode: AudioTrackMode = .original
+    public var targetLanguage: SupportedLanguage = .zhHans
+    public var isPlaying: Bool = false
+    public var playbackRate: Double = 1.0
+    public var enhanceDialogue: Bool = true
+    public var currentBlockIndex: Int = 0
+    public var activeLocatorID: String?
+    public var totalSeconds: Double = 0
+    public var isOfflinePreviewFallback: Bool = true
+    public var isExpandedPlayerPresented: Bool = false
+    public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice.displayName
+    public var sleepTimerMinutes: Int? = nil
+    public var sleepTimerOption: SleepTimerOption = .off
+
+    /// High-frequency (5–10Hz) playback tick state isolated from low-frequency session state
+    /// so parent views observing `isPlaying` / `activeLocatorID` never re-render on every word tick.
+    public let tickState = AudioPlaybackTickState()
+
+    public var elapsedSeconds: Double {
+        get { tickState.elapsedSeconds }
+        set { tickState.elapsedSeconds = newValue }
+    }
+
+    public var activeSpokenRange: NSRange? {
+        get { tickState.activeSpokenRange }
+        set { tickState.activeSpokenRange = newValue }
+    }
+
+    public static let availableRates: [Double] = [0.5, 0.8, 1.0, 1.2, 1.3, 1.5, 1.8, 2.0, 2.5, 3.0]
+    public static var availableVoices: [String] { TTSVoiceCatalog.allVoices.map(\.displayName) }
+    public static let availableSleepTimers: [Int] = [5, 10, 15, 30, 45, 60]
+
+    /// Real extracted section chapters ONLY from actual `heading` blocks in the article.
+    /// Returns empty if the article has fewer than 2 real headings (never fabricates chapters).
+    public var realChapters: [AudioSectionChapter] {
+        let headings = spokenBlocks.enumerated().filter { $0.element.blockType == "heading" }
+        guard headings.count >= 2 else { return [] }
+        return headings.enumerated().map { chapterIdx, entry in
+            AudioSectionChapter(
+                id: entry.element.locatorID,
+                index: chapterIdx + 1,
+                title: entry.element.plainText,
+                locatorID: entry.element.locatorID,
+                blockIndex: entry.offset
+            )
+        }
+    }
+
+    public var currentChapter: AudioSectionChapter? {
+        realChapters.last(where: { $0.blockIndex <= currentBlockIndex }) ?? realChapters.first
+    }
+
+    public var remainingSeconds: Double {
+        max(0, totalSeconds - elapsedSeconds)
+    }
+
+    public var remainingMinutesLabel: String {
+        let mins = max(1, Int(ceil(remainingSeconds / 60.0)))
+        return "\(mins) min left"
+    }
+
+    private let synthesizer = AVSpeechSynthesizer()
+    private var progressTimer: Timer?
+    private var blockDurations: [Double] = []
+    private var sleepDeadline: Date?
+
+    public override init() {
+        super.init()
+        synthesizer.delegate = self
+        configureRemoteCommands()
+    }
+
+    public var hasActiveSession: Bool {
+        activeItem != nil
+    }
+
+    public var spokenBlocks: [ContentBlock] {
+        guard let item = activeItem else { return [] }
+        return ArticleEditorialMetadata.enrichedBlocks(for: item)
+            .filter { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    public func startListening(
+        item: LibraryItemViewModel,
+        mode: AudioTrackMode? = nil,
+        targetLanguage: SupportedLanguage = .zhHans,
+        startingAtLocatorID: String? = nil
+    ) {
+        self.targetLanguage = targetLanguage
+        if let mode {
+            self.audioMode = mode
+        }
+        let isSameItem = activeItem?.id == item.id
+        activeItem = item
+        recalculateDurations()
+
+        if let startingAtLocatorID,
+           let idx = spokenBlocks.firstIndex(where: { $0.locatorID == startingAtLocatorID }) {
+            currentBlockIndex = idx
+        } else if !isSameItem {
+            if let saved = item.progressLocatorID,
+               item.progressRatio > 0.01,
+               item.progressRatio < 0.95,
+               let idx = spokenBlocks.firstIndex(where: { $0.locatorID == saved }) {
+                currentBlockIndex = idx
+            } else {
+                currentBlockIndex = 0
+            }
+        } else if elapsedSeconds >= max(totalSeconds - 1.5, 0) || currentBlockIndex >= max(spokenBlocks.count - 1, 0) {
+            // Restart from the beginning if previous playback already reached the end.
+            currentBlockIndex = 0
+            elapsedSeconds = 0
+        }
+
+        if currentBlockIndex < spokenBlocks.count {
+            activeLocatorID = spokenBlocks[currentBlockIndex].locatorID
+            elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
+        }
+        configureAudioSession()
+        speakCurrentBlock()
+    }
+
+    public func togglePlayPause() {
+        guard activeItem != nil else { return }
+        if isPlaying {
+            pause()
+        } else {
+            if synthesizer.isPaused {
+                synthesizer.continueSpeaking()
+                isPlaying = true
+                startProgressTimer()
+                updateNowPlayingInfo()
+            } else {
+                if elapsedSeconds >= max(totalSeconds - 1.5, 0) || currentBlockIndex >= spokenBlocks.count {
+                    currentBlockIndex = 0
+                    elapsedSeconds = 0
+                }
+                speakCurrentBlock()
+            }
+        }
+    }
+
+    public func pause() {
+        if synthesizer.isSpeaking {
+            synthesizer.pauseSpeaking(at: .word)
+        }
+        isPlaying = false
+        stopProgressTimer()
+        updateNowPlayingInfo()
+    }
+
+    public func stop() {
+        synthesizer.stopSpeaking(at: .immediate)
+        isPlaying = false
+        stopProgressTimer()
+        sleepDeadline = nil
+        sleepTimerMinutes = nil
+        activeItem = nil
+        activeLocatorID = nil
+        activeSpokenRange = nil
+        currentBlockIndex = 0
+        elapsedSeconds = 0
+        totalSeconds = 0
+        isExpandedPlayerPresented = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    public func setSleepTimer(minutes: Int?) {
+        if let minutes, minutes > 0 {
+            setSleepTimer(option: .minutes(minutes))
+        } else {
+            setSleepTimer(option: .off)
+        }
+    }
+
+    public func setSleepTimer(option: SleepTimerOption) {
+        sleepTimerOption = option
+        switch option {
+        case .off:
+            sleepTimerMinutes = nil
+            sleepDeadline = nil
+        case .minutes(let mins):
+            sleepTimerMinutes = mins
+            sleepDeadline = Date().addingTimeInterval(Double(mins) * 60.0)
+        case .endOfSection, .endOfArticle:
+            sleepTimerMinutes = nil
+            sleepDeadline = nil
+        }
+    }
+
+    public func selectVoice(_ name: String) {
+        selectedVoiceName = name
+        if isPlaying {
+            synthesizer.stopSpeaking(at: .immediate)
+            speakCurrentBlock()
+        }
+    }
+
+    public func switchAudioMode(to newMode: AudioTrackMode) {
+        guard audioMode != newMode else { return }
+        let preservedLocator = activeLocatorID
+        let wasPlaying = isPlaying
+        synthesizer.stopSpeaking(at: .immediate)
+        audioMode = newMode
+        recalculateDurations()
+        if let preservedLocator,
+           let idx = spokenBlocks.firstIndex(where: { $0.locatorID == preservedLocator }) {
+            currentBlockIndex = idx
+            activeLocatorID = preservedLocator
+            elapsedSeconds = cumulativeDuration(before: idx)
+        }
+        if wasPlaying {
+            speakCurrentBlock()
+        } else {
+            updateNowPlayingInfo()
+        }
+    }
+
+    public func setPlaybackRate(_ newRate: Double) {
+        playbackRate = min(max(newRate, 0.5), 3.0)
+        if isPlaying {
+            synthesizer.stopSpeaking(at: .immediate)
+            speakCurrentBlock()
+        } else {
+            updateNowPlayingInfo()
+        }
+    }
+
+    public func seekToLocator(_ locatorID: String) {
+        guard let idx = spokenBlocks.firstIndex(where: { $0.locatorID == locatorID }) else { return }
+        let wasPlaying = isPlaying
+        synthesizer.stopSpeaking(at: .immediate)
+        currentBlockIndex = idx
+        activeLocatorID = locatorID
+        elapsedSeconds = cumulativeDuration(before: idx)
+        if wasPlaying {
+            speakCurrentBlock()
+        } else {
+            updateNowPlayingInfo()
+        }
+    }
+
+    public func skip(seconds delta: Double) {
+        guard !spokenBlocks.isEmpty else { return }
+        let targetTime = min(max(elapsedSeconds + delta, 0), max(totalSeconds - 1, 0))
+        var running: Double = 0
+        var targetIndex = 0
+        for (idx, dur) in blockDurations.enumerated() {
+            if running + dur >= targetTime {
+                targetIndex = idx
+                break
+            }
+            running += dur
+            targetIndex = idx
+        }
+        if delta > 0 && targetIndex == currentBlockIndex && currentBlockIndex + 1 < spokenBlocks.count {
+            let nextIndex = currentBlockIndex + 1
+            seek(to: cumulativeDuration(before: nextIndex))
+            return
+        }
+        seek(to: targetTime)
+    }
+
+    public func seek(to targetSeconds: Double) {
+        guard !spokenBlocks.isEmpty else { return }
+        let targetTime = min(max(targetSeconds, 0), max(totalSeconds - 1, 0))
+        var running: Double = 0
+        var targetIndex = 0
+        for (idx, dur) in blockDurations.enumerated() {
+            if running + dur >= targetTime {
+                targetIndex = idx
+                break
+            }
+            running += dur
+            targetIndex = idx
+        }
+        let wasPlaying = isPlaying
+        synthesizer.stopSpeaking(at: .immediate)
+        currentBlockIndex = targetIndex
+        activeLocatorID = spokenBlocks[targetIndex].locatorID
+        elapsedSeconds = targetTime
+        if wasPlaying {
+            speakCurrentBlock()
+        } else {
+            updateNowPlayingInfo()
+        }
+    }
+
+    public func textToSpeak(for block: ContentBlock) -> String {
+        switch audioMode {
+        case .original:
+            return block.plainText
+        case .translated:
+            return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+        }
+    }
+
+    // MARK: - Private Speech & Media Session
+
+    private func recalculateDurations() {
+        let isCJK = audioMode == .translated && (targetLanguage == .zhHans || targetLanguage == .ja || targetLanguage == .ko)
+        let charsPerSecond: Double = isCJK ? 4.5 : 14.0
+        blockDurations = spokenBlocks.map { block in
+            let text = textToSpeak(for: block)
+            let wordEstimate = max(4.0, Double(text.count) / charsPerSecond)
+            return wordEstimate
+        }
+        totalSeconds = max(1, blockDurations.reduce(0, +))
+    }
+
+    private func cumulativeDuration(before index: Int) -> Double {
+        guard index > 0 else { return 0 }
+        return blockDurations.prefix(min(index, blockDurations.count)).reduce(0, +)
+    }
+
+    private func resolvedVoiceAndPitch(for localeID: String) -> (AVSpeechSynthesisVoice?, Float) {
+        let langPrefix = String(localeID.prefix(2)).lowercased()
+        let exactMatches = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.caseInsensitiveCompare(localeID) == .orderedSame
+        }
+        let prefixMatches = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix(langPrefix)
+        }
+        let candidates = !exactMatches.isEmpty ? exactMatches : prefixMatches
+        let voiceIndex = Self.availableVoices.firstIndex(of: selectedVoiceName) ?? 0
+
+        if candidates.count > 1 {
+            return (candidates[voiceIndex % candidates.count], 1.0)
+        }
+        let pitchVariants: [Float] = [1.0, 1.08, 0.90, 1.04]
+        let voice = candidates.first ?? AVSpeechSynthesisVoice(language: localeID)
+        return (voice, pitchVariants[voiceIndex % pitchVariants.count])
+    }
+
+    private func speakCurrentBlock() {
+        guard currentBlockIndex < spokenBlocks.count else {
+            isPlaying = false
+            stopProgressTimer()
+            return
+        }
+        let block = spokenBlocks[currentBlockIndex]
+        activeLocatorID = block.locatorID
+        activeSpokenRange = nil
+        elapsedSeconds = cumulativeDuration(before: currentBlockIndex)
+
+        let text = textToSpeak(for: block)
+        let utterance = AVSpeechUtterance(string: text)
+        let localeID = audioMode == .translated ? targetLanguage.speechLocaleIdentifier : "en-US"
+        let (voice, pitch) = resolvedVoiceAndPitch(for: localeID)
+        utterance.voice = voice
+        utterance.pitchMultiplier = pitch
+
+        // Map 0.5x–3.0x piecewise across [min, default, max] so 2.0x–3.0x remain distinct.
+        let minRate = Double(AVSpeechUtteranceMinimumSpeechRate)
+        let defaultRate = Double(AVSpeechUtteranceDefaultSpeechRate)
+        let maxRate = Double(AVSpeechUtteranceMaximumSpeechRate)
+        let mappedDouble: Double
+        if playbackRate <= 1.0 {
+            let t = max(0, min(1, (playbackRate - 0.5) / 0.5))
+            mappedDouble = minRate + t * (defaultRate - minRate)
+        } else {
+            let t = max(0, min(1, (playbackRate - 1.0) / 2.0))
+            mappedDouble = defaultRate + t * (maxRate - defaultRate)
+        }
+        utterance.rate = Float(min(max(mappedDouble, minRate), maxRate))
+
+        synthesizer.stopSpeaking(at: .immediate)
+        synthesizer.speak(utterance)
+        isPlaying = true
+        startProgressTimer()
+        updateNowPlayingInfo()
+    }
+
+    private func configureAudioSession() {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.allowBluetoothA2DP])
+        try? session.setActive(true)
+        #endif
+    }
+
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.togglePlayPause() }
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.skipForwardCommand.preferredIntervals = [15]
+        center.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(seconds: 15) }
+            return .success
+        }
+        center.skipBackwardCommand.preferredIntervals = [15]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skip(seconds: -15) }
+            return .success
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        guard let item = activeItem else { return }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: item.title,
+            MPMediaItemPropertyArtist: item.authorsDisplay,
+            MPMediaItemPropertyAlbumTitle: audioMode.label,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsedSeconds,
+            MPMediaItemPropertyPlaybackDuration: totalSeconds,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? playbackRate : 0.0
+        ]
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = playbackRate
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func startProgressTimer() {
+        stopProgressTimer()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isPlaying else { return }
+                if let deadline = self.sleepDeadline, Date() >= deadline {
+                    self.sleepDeadline = nil
+                    self.sleepTimerMinutes = nil
+                    self.pause()
+                    return
+                }
+                self.elapsedSeconds = min(self.totalSeconds, self.elapsedSeconds + 0.5 * self.playbackRate)
+            }
+        }
+    }
+
+    private func stopProgressTimer() {
+        progressTimer?.invalidate()
+        progressTimer = nil
+    }
+}
+
+extension AudioPlayerController: AVSpeechSynthesizerDelegate {
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        willSpeakRangeOfSpeechString characterRange: NSRange,
+        utterance: AVSpeechUtterance
+    ) {
+        let totalLength = max(1, (utterance.speechString as NSString).length)
+        Task { @MainActor in
+            guard self.isPlaying else { return }
+            self.activeSpokenRange = characterRange
+            if self.currentBlockIndex < self.blockDurations.count {
+                let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
+                let blockDur = self.blockDurations[self.currentBlockIndex]
+                let fraction = min(1.0, max(0.0, Double(characterRange.location) / Double(totalLength)))
+                self.elapsedSeconds = min(self.totalSeconds, blockStart + blockDur * fraction)
+            }
+        }
+    }
+
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didFinish utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor in
+            guard self.isPlaying else { return }
+            self.activeSpokenRange = nil
+            if self.currentBlockIndex + 1 < self.spokenBlocks.count {
+                let nextIndex = self.currentBlockIndex + 1
+                if self.sleepTimerOption == .endOfSection,
+                   self.spokenBlocks[nextIndex].blockType == "heading" {
+                    self.sleepTimerOption = .off
+                    self.pause()
+                    return
+                }
+                self.currentBlockIndex = nextIndex
+                self.speakCurrentBlock()
+            } else {
+                if self.sleepTimerOption == .endOfArticle || self.sleepTimerOption == .endOfSection {
+                    self.sleepTimerOption = .off
+                }
+                self.isPlaying = false
+                self.elapsedSeconds = self.totalSeconds
+                self.stopProgressTimer()
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+}
+
+/// Apple Podcasts-style progressive word-by-word highlighter for spoken passages.
+public enum SpokenTextHighlighter {
+    public static func attributedText(
+        _ text: String,
+        spokenRange: NSRange?,
+        primaryColor: Color,
+        dimmedColor: Color
+    ) -> AttributedString {
+        var attr = AttributedString(text)
+        apply(to: &attr, sourceText: text, spokenRange: spokenRange, primaryColor: primaryColor, dimmedColor: dimmedColor)
+        return attr
+    }
+
+    public static func apply(
+        to attr: inout AttributedString,
+        sourceText: String,
+        spokenRange: NSRange?,
+        primaryColor: Color,
+        dimmedColor: Color
+    ) {
+        guard let spokenRange, spokenRange.location != NSNotFound else {
+            attr.foregroundColor = primaryColor
+            return
+        }
+        let nsText = sourceText as NSString
+        let safeUpper = min(nsText.length, max(0, spokenRange.location + spokenRange.length))
+        guard let swiftRange = Range(NSRange(location: 0, length: safeUpper), in: sourceText),
+              let attrSplit = AttributedString.Index(swiftRange.upperBound, within: attr) else {
+            attr.foregroundColor = primaryColor
+            return
+        }
+        attr.foregroundColor = dimmedColor
+        if attr.startIndex < attrSplit {
+            attr[attr.startIndex..<attrSplit].foregroundColor = primaryColor
+        }
+    }
+}
+

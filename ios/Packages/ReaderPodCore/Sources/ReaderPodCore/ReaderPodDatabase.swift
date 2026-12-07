@@ -1,0 +1,848 @@
+import Foundation
+import GRDB
+
+public enum ReaderPodDatabaseError: Error, Equatable, Sendable {
+    case appGroupContainerUnavailable(identifier: String)
+    case itemNotFound(id: String)
+    case invalidStateTransition(String)
+}
+
+public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable, Identifiable {
+    public static let databaseTableName = "local_library_items"
+
+    public var id: String
+    public var articleID: String
+    public var sourceType: String
+    public var canonicalURL: String
+    public var sourceDomain: String
+    public var title: String
+    public var authorsText: String
+    public var state: String
+    public var queueOrder: Double
+    public var isPinned: Bool
+    public var isFavorite: Bool
+    public var tagsText: String
+    public var tagsJSON: String
+    public var note: String
+    public var accessState: String
+    public var fallbackReason: String?
+    public var progressLocatorID: String?
+    public var progressRatio: Double
+    public var savedVia: String
+    public var importStatus: String
+    public var wordCount: Int
+    public var durationSeconds: Int?
+    public var detectedLanguage: String
+    public var contentVersion: Int
+    public var publishedAt: Date?
+    public var savedAt: Date
+    public var archivedAt: Date?
+    public var cachedContentText: String
+
+    public init(
+        id: String,
+        articleID: String,
+        sourceType: String = "web",
+        canonicalURL: String,
+        sourceDomain: String = "",
+        title: String,
+        authorsText: String = "",
+        state: String = "queue",
+        queueOrder: Double = 0,
+        isPinned: Bool = false,
+        isFavorite: Bool = false,
+        tagsText: String = "",
+        tagsJSON: String? = nil,
+        note: String = "",
+        accessState: String = "public_full",
+        fallbackReason: String? = nil,
+        progressLocatorID: String? = nil,
+        progressRatio: Double = 0,
+        savedVia: String = "manual",
+        importStatus: String = "ready",
+        wordCount: Int = 0,
+        durationSeconds: Int? = nil,
+        detectedLanguage: String = "en",
+        contentVersion: Int = 1,
+        publishedAt: Date? = nil,
+        savedAt: Date = Date(),
+        archivedAt: Date? = nil,
+        cachedContentText: String = ""
+    ) {
+        self.id = id
+        self.articleID = articleID
+        self.sourceType = sourceType
+        self.canonicalURL = canonicalURL
+        self.sourceDomain = sourceDomain
+        self.title = title
+        self.authorsText = authorsText
+        self.state = state
+        self.queueOrder = queueOrder
+        self.isPinned = isPinned
+        self.isFavorite = isFavorite
+
+        if let tagsJSON {
+            self.tagsJSON = tagsJSON
+            if tagsText.isEmpty, let decoded = Self.decodeTagsJSON(tagsJSON) {
+                self.tagsText = decoded.joined(separator: " ")
+            } else {
+                self.tagsText = tagsText
+            }
+        } else {
+            let normalizedTags = Self.normalizeTags(
+                tagsText.split(whereSeparator: \.isWhitespace).map(String.init)
+            )
+            self.tagsJSON = Self.encodeTagsJSON(normalizedTags)
+            self.tagsText = tagsText
+        }
+
+        self.note = note
+        self.accessState = accessState
+        self.fallbackReason = fallbackReason
+        self.progressLocatorID = progressLocatorID
+        self.progressRatio = min(max(progressRatio, 0), 1)
+        self.savedVia = savedVia
+        self.importStatus = importStatus
+        self.wordCount = wordCount
+        self.durationSeconds = durationSeconds
+        self.detectedLanguage = detectedLanguage
+        self.contentVersion = contentVersion
+        self.publishedAt = publishedAt
+        self.savedAt = savedAt
+        self.archivedAt = archivedAt
+        self.cachedContentText = cachedContentText
+    }
+
+    public init(from dto: LibraryItemDTO, cachedContentText: String = "") {
+        let normalizedTags = Self.normalizeTags(dto.tags)
+        self.init(
+            id: dto.id,
+            articleID: dto.articleID,
+            sourceType: dto.article.sourceType.rawValue,
+            canonicalURL: dto.article.canonicalURL,
+            sourceDomain: dto.article.sourceDomain,
+            title: dto.article.title,
+            authorsText: dto.article.authors.joined(separator: ", "),
+            state: dto.state.rawValue,
+            queueOrder: dto.queueOrder,
+            isPinned: dto.isPinned,
+            isFavorite: dto.isFavorite,
+            tagsText: normalizedTags.joined(separator: " "),
+            tagsJSON: Self.encodeTagsJSON(normalizedTags),
+            note: dto.note,
+            accessState: dto.article.accessState.rawValue,
+            fallbackReason: dto.article.fallbackReason,
+            progressLocatorID: dto.progressLocatorID,
+            progressRatio: dto.progressRatio,
+            savedVia: dto.savedVia.rawValue,
+            importStatus: dto.importStatus.rawValue,
+            wordCount: dto.article.wordCount,
+            durationSeconds: dto.article.durationSeconds,
+            detectedLanguage: dto.article.detectedLanguage,
+            contentVersion: dto.article.contentVersion,
+            publishedAt: dto.article.publishedAt,
+            savedAt: dto.savedAt,
+            archivedAt: dto.state == .archive ? Date() : nil,
+            cachedContentText: cachedContentText
+        )
+    }
+
+    public var tags: [String] {
+        get {
+            if let decoded = Self.decodeTagsJSON(tagsJSON), !decoded.isEmpty {
+                return decoded
+            }
+            return Self.normalizeTags(
+                tagsText.split(whereSeparator: \.isWhitespace).map(String.init)
+            )
+        }
+        set {
+            let normalized = Self.normalizeTags(newValue)
+            tagsJSON = Self.encodeTagsJSON(normalized)
+            tagsText = normalized.joined(separator: " ")
+        }
+    }
+
+    public var libraryState: LibraryState {
+        get { LibraryState(rawValue: state) ?? .queue }
+        set { state = newValue.rawValue }
+    }
+
+    public var estimatedMinutes: Int {
+        if let durationSeconds, durationSeconds > 0 {
+            return max(1, Int(ceil(Double(durationSeconds) / 60.0)))
+        }
+        guard wordCount > 0 else { return 1 }
+        return max(1, Int(ceil(Double(wordCount) / 220.0)))
+    }
+
+    public static func normalizeTags(_ raw: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for tag in raw {
+            let cleaned = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleaned.isEmpty, !seen.contains(cleaned) else { continue }
+            seen.insert(cleaned)
+            result.append(cleaned)
+        }
+        return result
+    }
+
+    public static func encodeTagsJSON(_ tags: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(tags),
+              let str = String(data: data, encoding: .utf8)
+        else {
+            return "[]"
+        }
+        return str
+    }
+
+    public static func decodeTagsJSON(_ json: String) -> [String]? {
+        guard let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data)
+        else {
+            return nil
+        }
+        return decoded
+    }
+}
+
+public struct LocalContentBlockRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
+    public static let databaseTableName = "local_content_blocks"
+
+    public var articleID: String
+    public var locatorID: String
+    public var position: Int
+    public var blockType: String
+    public var level: Int?
+    public var plainText: String
+    public var richSpansJSON: String
+    public var mediaRef: String?
+    public var localMediaPath: String?
+
+    public init(
+        articleID: String,
+        locatorID: String,
+        position: Int,
+        blockType: String,
+        level: Int? = nil,
+        plainText: String,
+        richSpansJSON: String = "[]",
+        mediaRef: String? = nil,
+        localMediaPath: String? = nil
+    ) {
+        self.articleID = articleID
+        self.locatorID = locatorID
+        self.position = position
+        self.blockType = blockType
+        self.level = level
+        self.plainText = plainText
+        self.richSpansJSON = richSpansJSON
+        self.mediaRef = mediaRef
+        self.localMediaPath = localMediaPath
+    }
+
+    public init(articleID: String, block: ContentBlock, richSpansJSON: String = "[]", localMediaPath: String? = nil) {
+        self.init(
+            articleID: articleID,
+            locatorID: block.locatorID,
+            position: block.position,
+            blockType: block.blockType,
+            level: block.level,
+            plainText: block.plainText,
+            richSpansJSON: richSpansJSON,
+            mediaRef: block.mediaRef,
+            localMediaPath: localMediaPath
+        )
+    }
+
+    public func toContentBlock() -> ContentBlock {
+        ContentBlock(
+            locatorID: locatorID,
+            position: position,
+            blockType: blockType,
+            level: level,
+            plainText: plainText,
+            mediaRef: mediaRef
+        )
+    }
+}
+
+public struct LocalTranscriptSegmentRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
+    public static let databaseTableName = "local_transcript_segments"
+
+    public var articleID: String
+    public var locatorID: String
+    public var position: Int
+    public var startMS: Int
+    public var endMS: Int
+    public var speaker: String?
+    public var text: String
+
+    public init(
+        articleID: String,
+        locatorID: String,
+        position: Int,
+        startMS: Int,
+        endMS: Int,
+        speaker: String? = nil,
+        text: String
+    ) {
+        self.articleID = articleID
+        self.locatorID = locatorID
+        self.position = position
+        self.startMS = startMS
+        self.endMS = endMS
+        self.speaker = speaker
+        self.text = text
+    }
+
+    public init(articleID: String, position: Int, segment: TranscriptSegment) {
+        self.init(
+            articleID: articleID,
+            locatorID: segment.locatorID,
+            position: position,
+            startMS: segment.startMS,
+            endMS: segment.endMS,
+            speaker: segment.speaker,
+            text: segment.text
+        )
+    }
+
+    public func toTranscriptSegment() -> TranscriptSegment {
+        TranscriptSegment(
+            locatorID: locatorID,
+            startMS: startMS,
+            endMS: endMS,
+            speaker: speaker,
+            text: text
+        )
+    }
+}
+
+public struct PendingImportRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable, Identifiable {
+    public static let databaseTableName = "pending_import_queue"
+
+    public var id: String { idempotencyKey }
+    public var idempotencyKey: String
+    public var submittedURL: String
+    public var savedVia: String
+    public var tagsJSON: String
+    public var note: String
+    public var xSaveMode: String?
+    public var createdAt: Date
+    public var retryCount: Int
+    public var lastError: String?
+
+    public init(
+        idempotencyKey: String,
+        submittedURL: String,
+        savedVia: String = SavedVia.shareExtension.rawValue,
+        tags: [String] = [],
+        note: String = "",
+        xSaveMode: String? = nil,
+        createdAt: Date = Date(),
+        retryCount: Int = 0,
+        lastError: String? = nil
+    ) {
+        self.idempotencyKey = idempotencyKey
+        self.submittedURL = submittedURL
+        self.savedVia = savedVia
+        self.tagsJSON = LocalLibraryRecord.encodeTagsJSON(LocalLibraryRecord.normalizeTags(tags))
+        self.note = note
+        self.xSaveMode = xSaveMode
+        self.createdAt = createdAt
+        self.retryCount = retryCount
+        self.lastError = lastError
+    }
+
+    public var tags: [String] {
+        LocalLibraryRecord.decodeTagsJSON(tagsJSON) ?? []
+    }
+}
+
+public final class ReaderPodDatabase: Sendable {
+    public let dbWriter: any DatabaseWriter
+
+    public init(dbWriter: any DatabaseWriter) throws {
+        self.dbWriter = dbWriter
+        try Self.migrator.migrate(dbWriter)
+    }
+
+    public static func inMemory() throws -> ReaderPodDatabase {
+        try ReaderPodDatabase(dbWriter: DatabaseQueue())
+    }
+
+    /// Opens a WAL-mode SQLite `DatabasePool` at an explicit filesystem path.
+    /// Safe for concurrent reads/writes across processes (Main App + Share Extension).
+    public static func atPath(_ path: String) throws -> ReaderPodDatabase {
+        let url = URL(fileURLWithPath: path)
+        let parent = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        var config = Configuration()
+        config.foreignKeysEnabled = true
+        config.busyMode = .timeout(5.0)
+        config.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA journal_mode = WAL")
+            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+        }
+
+        let pool = try DatabasePool(path: path, configuration: config)
+        return try ReaderPodDatabase(dbWriter: pool)
+    }
+
+    /// Opens the shared App Group SQLite WAL database for Main App + Share Extension concurrency.
+    public static func appGroup(
+        identifier: String,
+        filename: String = "readerpod.sqlite",
+        containerURLProvider: (String) -> URL? = {
+            FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+        }
+    ) throws -> ReaderPodDatabase {
+        guard let containerURL = containerURLProvider(identifier) else {
+            throw ReaderPodDatabaseError.appGroupContainerUnavailable(identifier: identifier)
+        }
+        let dbURL = containerURL
+            .appendingPathComponent("Database", isDirectory: true)
+            .appendingPathComponent(filename, isDirectory: false)
+        return try atPath(dbURL.path)
+    }
+
+    public static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v1_initial_library_and_fts5") { db in
+            try db.create(table: "local_library_items") { t in
+                t.primaryKey("id", .text)
+                t.column("articleID", .text).notNull().indexed()
+                t.column("sourceType", .text).notNull()
+                t.column("canonicalURL", .text).notNull()
+                t.column("title", .text).notNull()
+                t.column("authorsText", .text).notNull().defaults(to: "")
+                t.column("state", .text).notNull().indexed()
+                t.column("queueOrder", .double).notNull().defaults(to: 0)
+                t.column("isPinned", .boolean).notNull().defaults(to: false)
+                t.column("isFavorite", .boolean).notNull().defaults(to: false)
+                t.column("tagsText", .text).notNull().defaults(to: "")
+                t.column("note", .text).notNull().defaults(to: "")
+                t.column("accessState", .text).notNull().defaults(to: "public_full")
+                t.column("progressLocatorID", .text)
+                t.column("progressRatio", .double).notNull().defaults(to: 0)
+            }
+
+            try db.create(table: "pending_import_queue") { t in
+                t.primaryKey("idempotencyKey", .text)
+                t.column("submittedURL", .text).notNull()
+                t.column("tagsJSON", .text).notNull().defaults(to: "[]")
+                t.column("note", .text).notNull().defaults(to: "")
+                t.column("xSaveMode", .text)
+                t.column("createdAt", .datetime).notNull()
+                t.column("retryCount", .integer).notNull().defaults(to: 0)
+            }
+
+            try db.create(virtualTable: "local_search_fts", using: FTS5()) { t in
+                t.synchronize(withTable: "local_library_items")
+                t.column("title")
+                t.column("authorsText")
+                t.column("tagsText")
+                t.column("note")
+            }
+        }
+
+        migrator.registerMigration("v2_content_blocks_transcripts_and_fts5") { db in
+            try db.alter(table: "local_library_items") { t in
+                t.add(column: "sourceDomain", .text).notNull().defaults(to: "")
+                t.add(column: "tagsJSON", .text).notNull().defaults(to: "[]")
+                t.add(column: "fallbackReason", .text)
+                t.add(column: "savedVia", .text).notNull().defaults(to: "manual")
+                t.add(column: "importStatus", .text).notNull().defaults(to: "ready")
+                t.add(column: "wordCount", .integer).notNull().defaults(to: 0)
+                t.add(column: "durationSeconds", .integer)
+                t.add(column: "detectedLanguage", .text).notNull().defaults(to: "en")
+                t.add(column: "contentVersion", .integer).notNull().defaults(to: 1)
+                t.add(column: "publishedAt", .datetime)
+                t.add(column: "savedAt", .datetime).notNull().defaults(to: "1970-01-01 00:00:00")
+                t.add(column: "archivedAt", .datetime)
+                t.add(column: "cachedContentText", .text).notNull().defaults(to: "")
+            }
+            try db.execute(
+                sql: "UPDATE local_library_items SET savedAt = CURRENT_TIMESTAMP WHERE savedAt = '1970-01-01 00:00:00'"
+            )
+
+            try db.alter(table: "pending_import_queue") { t in
+                t.add(column: "savedVia", .text).notNull().defaults(to: "share_extension")
+                t.add(column: "lastError", .text)
+            }
+
+            try db.create(table: "local_content_blocks") { t in
+                t.column("articleID", .text).notNull().indexed()
+                t.column("locatorID", .text).notNull()
+                t.column("position", .integer).notNull()
+                t.column("blockType", .text).notNull()
+                t.column("level", .integer)
+                t.column("plainText", .text).notNull()
+                t.column("richSpansJSON", .text).notNull().defaults(to: "[]")
+                t.column("mediaRef", .text)
+                t.column("localMediaPath", .text)
+                t.primaryKey(["articleID", "locatorID"])
+            }
+            try db.create(
+                index: "idx_local_content_blocks_article_position",
+                on: "local_content_blocks",
+                columns: ["articleID", "position"]
+            )
+
+            try db.create(table: "local_transcript_segments") { t in
+                t.column("articleID", .text).notNull().indexed()
+                t.column("locatorID", .text).notNull()
+                t.column("position", .integer).notNull()
+                t.column("startMS", .integer).notNull()
+                t.column("endMS", .integer).notNull()
+                t.column("speaker", .text)
+                t.column("text", .text).notNull()
+                t.primaryKey(["articleID", "locatorID"])
+            }
+            try db.create(
+                index: "idx_local_transcript_segments_article_position",
+                on: "local_transcript_segments",
+                columns: ["articleID", "position"]
+            )
+
+            // Rebuild local_search_fts to include cachedContentText (blocks + transcripts)
+            try db.dropFTS5SynchronizationTriggers(forTable: "local_search_fts")
+            try db.drop(table: "local_search_fts")
+            try db.create(virtualTable: "local_search_fts", using: FTS5()) { t in
+                t.synchronize(withTable: "local_library_items")
+                t.column("title")
+                t.column("authorsText")
+                t.column("tagsText")
+                t.column("note")
+                t.column("cachedContentText")
+            }
+            try db.execute(sql: "INSERT INTO local_search_fts(local_search_fts) VALUES('rebuild')")
+        }
+
+        migrator.registerMigration("v2_highlights_translations_sync") { db in
+            try db.create(table: "local_highlights") { t in
+                t.primaryKey("id", .text)
+                t.column("libraryItemID", .text).notNull().indexed()
+                t.column("articleID", .text).notNull().indexed()
+                t.column("contentVersion", .integer).notNull().defaults(to: 1)
+                t.column("kind", .text).notNull().defaults(to: "highlight")
+                t.column("startLocatorID", .text).notNull()
+                t.column("endLocatorID", .text).notNull()
+                t.column("startOffset", .integer).notNull().defaults(to: 0)
+                t.column("endOffset", .integer).notNull().defaults(to: 0)
+                t.column("quotedText", .text).notNull().defaults(to: "")
+                t.column("noteBody", .text).notNull().defaults(to: "")
+                t.column("color", .text).notNull().defaults(to: "yellow")
+                t.column("viewLanguage", .text).notNull().defaults(to: "en")
+                t.column("viewMode", .text).notNull().defaults(to: "original")
+                t.column("version", .integer).notNull().defaults(to: 1)
+                t.column("hasConflict", .boolean).notNull().defaults(to: false)
+                t.column("syncStatus", .text).notNull().defaults(to: "pending_upsert")
+                t.column("createdAt", .datetime).notNull()
+                t.column("updatedAt", .datetime).notNull()
+                t.column("deletedAt", .datetime)
+            }
+            try db.create(
+                index: "idx_local_highlights_item_locator",
+                on: "local_highlights",
+                columns: ["libraryItemID", "startLocatorID"]
+            )
+            try db.create(
+                index: "idx_local_highlights_article_updated",
+                on: "local_highlights",
+                columns: ["articleID", "updatedAt"]
+            )
+
+            try db.create(table: "local_translations") { t in
+                t.column("articleID", .text).notNull()
+                t.column("contentVersion", .integer).notNull()
+                t.column("targetLanguage", .text).notNull()
+                t.column("locatorID", .text).notNull()
+                t.column("segmentIndex", .integer).notNull().defaults(to: 0)
+                t.column("status", .text).notNull().defaults(to: "pending")
+                t.column("isPassthrough", .boolean).notNull().defaults(to: false)
+                t.column("translatedText", .text)
+                t.column("translatedRichSpansJSON", .text).notNull().defaults(to: "[]")
+                t.column("updatedAt", .datetime).notNull()
+                t.primaryKey(["articleID", "contentVersion", "targetLanguage", "locatorID"])
+            }
+            try db.create(
+                index: "idx_local_translations_article_lang_segment",
+                on: "local_translations",
+                columns: ["articleID", "targetLanguage", "segmentIndex"]
+            )
+
+            try db.create(table: "local_sync_cursor") { t in
+                t.primaryKey("id", .text)
+                t.column("deviceID", .text).notNull()
+                t.column("lastSyncedCursor", .integer).notNull().defaults(to: 0)
+                t.column("minValidCursor", .integer).notNull().defaults(to: 0)
+                t.column("resyncRequired", .boolean).notNull().defaults(to: false)
+                t.column("lastSyncedAt", .datetime)
+                t.column("updatedAt", .datetime).notNull()
+            }
+        }
+        return migrator
+    }
+
+    // MARK: - Library Items
+
+    public func upsert(_ item: LocalLibraryRecord) throws {
+        try dbWriter.write { db in
+            var record = item
+            if record.cachedContentText.isEmpty {
+                record.cachedContentText = try Self.aggregateCachedText(db: db, articleID: record.articleID)
+            }
+            try record.save(db)
+        }
+    }
+
+    public func fetchItem(id: String) throws -> LocalLibraryRecord? {
+        try dbWriter.read { db in
+            try LocalLibraryRecord.fetchOne(db, key: id)
+        }
+    }
+
+    // MARK: - Content Blocks & Transcript Segments
+
+    public func saveContentBlocks(
+        articleID: String,
+        blocks: [ContentBlock],
+        localMediaPaths: [String: String] = [:]
+    ) throws {
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM local_content_blocks WHERE articleID = ?",
+                arguments: [articleID]
+            )
+            for block in blocks {
+                let record = LocalContentBlockRecord(
+                    articleID: articleID,
+                    block: block,
+                    localMediaPath: localMediaPaths[block.locatorID]
+                )
+                try record.insert(db)
+            }
+            try Self.refreshCachedContentText(db: db, articleID: articleID)
+        }
+    }
+
+    public func fetchContentBlocks(articleID: String) throws -> [ContentBlock] {
+        try dbWriter.read { db in
+            let records = try LocalContentBlockRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM local_content_blocks WHERE articleID = ? ORDER BY position ASC",
+                arguments: [articleID]
+            )
+            return records.map { $0.toContentBlock() }
+        }
+    }
+
+    public func saveTranscriptSegments(articleID: String, segments: [TranscriptSegment]) throws {
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM local_transcript_segments WHERE articleID = ?",
+                arguments: [articleID]
+            )
+            for (index, segment) in segments.enumerated() {
+                let record = LocalTranscriptSegmentRecord(
+                    articleID: articleID,
+                    position: index,
+                    segment: segment
+                )
+                try record.insert(db)
+            }
+            try Self.refreshCachedContentText(db: db, articleID: articleID)
+        }
+    }
+
+    public func fetchTranscriptSegments(articleID: String) throws -> [TranscriptSegment] {
+        try dbWriter.read { db in
+            let records = try LocalTranscriptSegmentRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM local_transcript_segments WHERE articleID = ? ORDER BY position ASC, startMS ASC",
+                arguments: [articleID]
+            )
+            return records.map { $0.toTranscriptSegment() }
+        }
+    }
+
+    // MARK: - Full-Text Offline Search (FTS5)
+
+    public func searchOffline(query: String, state: LibraryState? = nil) throws -> [LocalLibraryRecord] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return try dbWriter.read { db in
+            guard let pattern = FTS5Pattern(matchingAllPrefixesIn: trimmed) else {
+                return []
+            }
+            if let state {
+                let sql = """
+                    SELECT local_library_items.*
+                    FROM local_library_items
+                    JOIN local_search_fts ON local_search_fts.rowid = local_library_items.rowid
+                    WHERE local_search_fts MATCH ? AND local_library_items.state = ?
+                    ORDER BY local_library_items.isPinned DESC, local_library_items.queueOrder ASC, local_library_items.savedAt DESC
+                """
+                return try LocalLibraryRecord.fetchAll(db, sql: sql, arguments: [pattern, state.rawValue])
+            } else {
+                let sql = """
+                    SELECT local_library_items.*
+                    FROM local_library_items
+                    JOIN local_search_fts ON local_search_fts.rowid = local_library_items.rowid
+                    WHERE local_search_fts MATCH ?
+                    ORDER BY local_library_items.isPinned DESC, local_library_items.queueOrder ASC, local_library_items.savedAt DESC
+                """
+                return try LocalLibraryRecord.fetchAll(db, sql: sql, arguments: [pattern])
+            }
+        }
+    }
+
+    // MARK: - Pending Import Queue
+
+    public func enqueuePendingImport(_ record: PendingImportRecord) throws {
+        try dbWriter.write { db in
+            try record.save(db)
+        }
+    }
+
+    public func fetchPendingImports() throws -> [PendingImportRecord] {
+        try dbWriter.read { db in
+            try PendingImportRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM pending_import_queue ORDER BY createdAt ASC"
+            )
+        }
+    }
+
+    public func deletePendingImport(idempotencyKey: String) throws {
+        try dbWriter.write { db in
+            _ = try PendingImportRecord.deleteOne(db, key: idempotencyKey)
+        }
+    }
+
+    public func recordPendingImportFailure(idempotencyKey: String, error: String) throws {
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE pending_import_queue SET retryCount = retryCount + 1, lastError = ? WHERE idempotencyKey = ?",
+                arguments: [error, idempotencyKey]
+            )
+        }
+    }
+
+    // MARK: - Highlights, Translations & Sync Cursor (v2)
+
+    public func upsertHighlight(_ highlight: HighlightRecord) throws {
+        try dbWriter.write { db in
+            try highlight.save(db)
+        }
+    }
+
+    public func fetchHighlights(libraryItemID: String, includeDeleted: Bool = false) throws -> [HighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM local_highlights WHERE libraryItemID = ? ORDER BY createdAt ASC"
+                : "SELECT * FROM local_highlights WHERE libraryItemID = ? AND deletedAt IS NULL ORDER BY createdAt ASC"
+            return try HighlightRecord.fetchAll(db, sql: sql, arguments: [libraryItemID])
+        }
+    }
+
+    public func fetchAllHighlights(includeDeleted: Bool = false) throws -> [HighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM local_highlights ORDER BY createdAt ASC"
+                : "SELECT * FROM local_highlights WHERE deletedAt IS NULL ORDER BY createdAt ASC"
+            return try HighlightRecord.fetchAll(db, sql: sql)
+        }
+    }
+
+    public func softDeleteHighlight(id: String, at deletedAt: Date = Date()) throws {
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "UPDATE local_highlights SET deletedAt = ?, updatedAt = ?, syncStatus = 'pending_delete' WHERE id = ?",
+                arguments: [deletedAt, deletedAt, id]
+            )
+        }
+    }
+
+    public func saveTranslatedBlocks(
+        articleID: String,
+        contentVersion: Int,
+        targetLanguage: String,
+        blocks: [TranslatedBlock]
+    ) throws {
+        try dbWriter.write { db in
+            let now = Date()
+            for block in blocks {
+                let record = LocalTranslationRecord(
+                    articleID: articleID,
+                    contentVersion: contentVersion,
+                    targetLanguage: targetLanguage,
+                    block: block,
+                    updatedAt: now
+                )
+                try record.save(db)
+            }
+        }
+    }
+
+    public func fetchTranslatedBlocks(
+        articleID: String,
+        contentVersion: Int,
+        targetLanguage: String
+    ) throws -> [TranslatedBlock] {
+        try dbWriter.read { db in
+            let records = try LocalTranslationRecord.fetchAll(
+                db,
+                sql: """
+                    SELECT * FROM local_translations
+                    WHERE articleID = ? AND contentVersion = ? AND targetLanguage = ?
+                    ORDER BY segmentIndex ASC, locatorID ASC
+                """,
+                arguments: [articleID, contentVersion, targetLanguage]
+            )
+            return records.map { $0.toTranslatedBlock() }
+        }
+    }
+
+    public func saveSyncCursor(_ cursor: LocalSyncCursorRecord) throws {
+        try dbWriter.write { db in
+            try cursor.save(db)
+        }
+    }
+
+    public func fetchSyncCursor(id: String = "singleton") throws -> LocalSyncCursorRecord? {
+        try dbWriter.read { db in
+            try LocalSyncCursorRecord.fetchOne(db, key: id)
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private static func aggregateCachedText(db: Database, articleID: String) throws -> String {
+        let blockTexts = try String.fetchAll(
+            db,
+            sql: "SELECT plainText FROM local_content_blocks WHERE articleID = ? ORDER BY position ASC",
+            arguments: [articleID]
+        )
+        let transcriptTexts = try String.fetchAll(
+            db,
+            sql: "SELECT text FROM local_transcript_segments WHERE articleID = ? ORDER BY position ASC, startMS ASC",
+            arguments: [articleID]
+        )
+        return (blockTexts + transcriptTexts)
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private static func refreshCachedContentText(db: Database, articleID: String) throws {
+        let aggregated = try aggregateCachedText(db: db, articleID: articleID)
+        try db.execute(
+            sql: "UPDATE local_library_items SET cachedContentText = ? WHERE articleID = ?",
+            arguments: [aggregated, articleID]
+        )
+    }
+}

@@ -1,0 +1,804 @@
+from datetime import datetime
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from django.db import transaction
+from django.utils import timezone
+from ninja import Header, Query, Router, Schema, Status
+from pydantic import Field
+
+from apps.accounts.models import UserProfile
+from apps.audio.models import AudioPlaybackQueueItem, AudioSegment, AudioTrack, Highlight
+from apps.audio.service import (
+    AudioNotFoundError,
+    AudioQuotaExceededError,
+    AudioValidationError,
+    audio_store,
+    cancel_audio_track,
+    create_or_upsert_highlight,
+    get_audio_quota_snapshot,
+    get_authorized_audio_track,
+    get_related_articles,
+    get_tts_provider,
+    list_notebook_entries,
+    request_audio_track,
+    retry_audio_segment,
+    soft_delete_highlight,
+    update_highlight,
+    update_reading_progress,
+)
+from apps.library.models import LibraryItem
+
+router = Router(tags=["reader-audio"])
+
+AnnotationKindLiteral = Literal["highlight", "note", "bookmark"]
+HighlightColorLiteral = Literal["yellow", "blue", "green", "pink", "purple"]
+ViewModeLiteral = Literal["original", "translated", "bilingual"]
+AudioModeLiteral = Literal["original", "translated"]
+VisibilityZoneLiteral = Literal["public", "private"]
+AudioTrackStatusLiteral = Literal["queued", "synthesizing", "partial", "ready", "failed", "cancelled"]
+AudioSegmentStatusLiteral = Literal["queued", "synthesizing", "ready", "failed", "cancelled"]
+AudioFormatLiteral = Literal["aac", "mp3", "opus"]
+
+
+class ErrorResponseSchema(Schema):
+    code: str
+    message: str
+    request_id: str | None = None
+
+
+class AnnotationCreateRequestSchema(Schema):
+    id: UUID
+    kind: AnnotationKindLiteral
+    content_version: int = Field(ge=1)
+    start_locator_id: str
+    end_locator_id: str
+    start_offset: int = Field(ge=0)
+    end_offset: int = Field(ge=0)
+    quoted_text: str = Field(default="", max_length=8000)
+    note_body: str = Field(default="", max_length=16000)
+    color: HighlightColorLiteral = "yellow"
+    view_language: str
+    view_mode: ViewModeLiteral = "original"
+
+
+class AnnotationUpdateRequestSchema(Schema):
+    note_body: str | None = Field(default=None, max_length=16000)
+    color: HighlightColorLiteral | None = None
+
+
+class AnnotationSchema(Schema):
+    id: UUID
+    library_item_id: UUID
+    article_id: UUID
+    content_version: int
+    kind: AnnotationKindLiteral
+    start_locator_id: str
+    end_locator_id: str
+    start_offset: int
+    end_offset: int
+    quoted_text: str
+    note_body: str
+    color: HighlightColorLiteral
+    view_language: str
+    view_mode: ViewModeLiteral
+    created_at: datetime
+    updated_at: datetime
+
+
+class AnnotationListResponseSchema(Schema):
+    items: list[AnnotationSchema]
+
+
+class NotebookEntrySchema(Schema):
+    annotation: AnnotationSchema
+    article_title: str
+    source_domain: str
+    tags: list[str] = Field(default_factory=list)
+
+
+class NotebookListResponseSchema(Schema):
+    items: list[NotebookEntrySchema]
+    next_cursor: str | None = None
+
+
+class ProgressUpdateRequestSchema(Schema):
+    progress_locator_id: str
+    progress_ratio: float = Field(ge=0.0, le=1.0)
+    audio_track_id: UUID | None = None
+    audio_offset_ms: int | None = Field(default=None, ge=0)
+
+
+class ProgressUpdateResponseSchema(Schema):
+    progress_locator_id: str
+    progress_ratio: float
+    audio_offset_ms: int | None = None
+    updated_at: datetime
+
+
+class RelatedArticleCardSchema(Schema):
+    article_id: UUID
+    title: str
+    translated_title: str | None = None
+    source_domain: str
+    author_name: str | None = None
+    reason_label: str
+    in_user_library: bool
+
+
+class RelatedArticlesResponseSchema(Schema):
+    items: list[RelatedArticleCardSchema]
+
+
+class TTSVoiceSchema(Schema):
+    voice_id: str
+    display_name: str
+    language: str
+    provider_name: str
+    supports_word_timestamps: bool
+    preview_url: str | None = None
+
+
+class TTSVoicesResponseSchema(Schema):
+    voices: list[TTSVoiceSchema]
+
+
+class AudioTrackCreateRequestSchema(Schema):
+    library_item_id: UUID
+    audio_mode: AudioModeLiteral
+    language: str
+    voice_id: str | None = None
+    start_locator_id: str | None = None
+
+
+class AudioTimestampCueSchema(Schema):
+    locator_id: str
+    start_ms: int
+    end_ms: int
+
+
+class AudioSegmentSchema(Schema):
+    segment_index: int
+    locator_ids: list[str]
+    status: AudioSegmentStatusLiteral
+    audio_format: AudioFormatLiteral
+    duration_ms: int
+    signed_audio_url: str | None = None
+    signed_url_expires_at: datetime | None = None
+    error_code: str | None = None
+    timestamp_cues: list[AudioTimestampCueSchema]
+
+
+class AudioTrackResponseSchema(Schema):
+    id: UUID
+    article_id: UUID
+    content_version: int
+    translation_version: int | None = None
+    audio_mode: AudioModeLiteral
+    language: str
+    voice_id: str
+    provider_name: str
+    visibility_zone: VisibilityZoneLiteral
+    status: AudioTrackStatusLiteral
+    total_segments: int
+    ready_segments: int
+    total_duration_ms: int
+    cache_hit: bool
+    segments: list[AudioSegmentSchema]
+
+
+class AudioPlaybackQueueItemSchema(Schema):
+    library_item_id: UUID
+    article_title: str
+    audio_mode: AudioModeLiteral
+    language: str
+    voice_id: str | None = None
+    queue_order: float
+    last_locator_id: str | None = None
+    last_offset_ms: int = 0
+
+
+class AudioPlaybackQueueResponseSchema(Schema):
+    items: list[AudioPlaybackQueueItemSchema]
+
+
+class AudioPlaybackQueuePutItemSchema(Schema):
+    library_item_id: UUID
+    audio_mode: AudioModeLiteral
+    language: str
+    voice_id: str | None = None
+    queue_order: float
+
+
+class AudioPlaybackQueuePutRequestSchema(Schema):
+    items: list[AudioPlaybackQueuePutItemSchema]
+
+
+class AudioQuotaSnapshotSchema(Schema):
+    billing_period: str
+    tier: Literal["free", "pro"]
+    chars_used: int
+    chars_limit: int
+    remaining_chars: int
+    reset_at: datetime
+
+
+class QuotaExceededErrorSchema(Schema):
+    code: Literal["quota_exceeded"] = "quota_exceeded"
+    message: str
+    quota: AudioQuotaSnapshotSchema
+    request_id: str | None = None
+
+
+def _get_current_user(request: Any) -> UserProfile:
+    user = getattr(request, "auth", None)
+    if not isinstance(user, UserProfile):
+        raise PermissionError("Authenticated UserProfile required")
+    return user
+
+
+def _validate_idempotency_key(raw: str | None) -> str | None:
+    if not raw or not (8 <= len(raw.strip()) <= 128):
+        return None
+    return raw.strip()
+
+
+def _serialize_annotation(h: Highlight) -> AnnotationSchema:
+    return AnnotationSchema(
+        id=h.id,
+        library_item_id=h.library_item_id,
+        article_id=h.article_id,
+        content_version=h.content_version,
+        kind=h.kind,  # type: ignore[arg-type]
+        start_locator_id=h.start_locator_id,
+        end_locator_id=h.end_locator_id,
+        start_offset=h.start_offset,
+        end_offset=h.end_offset,
+        quoted_text=h.quoted_text or "",
+        note_body=h.note_body or "",
+        color=h.color,  # type: ignore[arg-type]
+        view_language=h.view_language,
+        view_mode=h.view_mode,  # type: ignore[arg-type]
+        created_at=h.created_at,
+        updated_at=h.updated_at,
+    )
+
+
+def _serialize_segment(seg: AudioSegment, user: UserProfile) -> AudioSegmentSchema:
+    signed_url: str | None = None
+    expires_at: datetime | None = None
+    if seg.status == AudioSegment.Status.READY and seg.r2_audio_key:
+        signed_url, expires_at = audio_store.generate_signed_url(
+            seg.r2_audio_key, user_id=user.id
+        )
+    cues = [
+        AudioTimestampCueSchema(
+            locator_id=c["locator_id"],
+            start_ms=int(c["start_ms"]),
+            end_ms=int(c["end_ms"]),
+        )
+        for c in (seg.timestamp_cues or [])
+    ]
+    return AudioSegmentSchema(
+        segment_index=seg.segment_index,
+        locator_ids=list(seg.locator_ids or []),
+        status=seg.status,  # type: ignore[arg-type]
+        audio_format=seg.audio_format,  # type: ignore[arg-type]
+        duration_ms=seg.duration_ms,
+        signed_audio_url=signed_url,
+        signed_url_expires_at=expires_at,
+        error_code=seg.error_code,
+        timestamp_cues=cues,
+    )
+
+
+def _serialize_track(
+    track: AudioTrack, user: UserProfile, *, cache_hit: bool = False
+) -> AudioTrackResponseSchema:
+    segments = [
+        _serialize_segment(seg, user) for seg in track.segments.all().order_by("segment_index")
+    ]
+    return AudioTrackResponseSchema(
+        id=track.id,
+        article_id=track.article_id,
+        content_version=track.content_version,
+        translation_version=track.translation_version,
+        audio_mode=track.audio_mode,  # type: ignore[arg-type]
+        language=track.language,
+        voice_id=track.voice_id,
+        provider_name=track.provider_name,
+        visibility_zone=track.visibility_zone,  # type: ignore[arg-type]
+        status=track.status,  # type: ignore[arg-type]
+        total_segments=track.total_segments,
+        ready_segments=track.ready_segments,
+        total_duration_ms=track.total_duration_ms,
+        cache_hit=cache_hit,
+        segments=segments,
+    )
+
+
+@router.get(
+    "/library/items/{item_id}/annotations",
+    response={200: AnnotationListResponseSchema, 404: ErrorResponseSchema},
+    operation_id="listItemAnnotations",
+)
+def list_item_annotations(
+    request: Any,
+    item_id: UUID,
+    kind: AnnotationKindLiteral | None = None,
+):
+    user = _get_current_user(request)
+    if not LibraryItem.objects.filter(id=item_id, user=user).exists():
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+
+    qs = Highlight.objects.filter(
+        user=user, library_item_id=item_id, deleted_at__isnull=True
+    ).order_by("created_at")
+    if kind:
+        qs = qs.filter(kind=kind)
+    return Status(200, AnnotationListResponseSchema(items=[_serialize_annotation(h) for h in qs]))
+
+
+@router.post(
+    "/library/items/{item_id}/annotations",
+    response={
+        200: AnnotationSchema,
+        201: AnnotationSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="createItemAnnotation",
+)
+def create_item_annotation(
+    request: Any,
+    item_id: UUID,
+    payload: AnnotationCreateRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    idem_key = _validate_idempotency_key(idempotency_key)
+    if idem_key is None:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_idempotency_key",
+                message="Idempotency-Key header is required and must be 8-128 characters.",
+            ),
+        )
+    try:
+        highlight, created = create_or_upsert_highlight(
+            user=user,
+            library_item_id=item_id,
+            annotation_id=payload.id,
+            kind=payload.kind,
+            content_version=payload.content_version,
+            start_locator_id=payload.start_locator_id,
+            end_locator_id=payload.end_locator_id,
+            start_offset=payload.start_offset,
+            end_offset=payload.end_offset,
+            quoted_text=payload.quoted_text,
+            note_body=payload.note_body,
+            color=payload.color,
+            view_language=payload.view_language,
+            view_mode=payload.view_mode,
+            idempotency_key=idem_key,
+        )
+    except AudioValidationError as exc:
+        return Status(400, ErrorResponseSchema(code="invalid_annotation", message=str(exc)))
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+
+    return Status(201 if created else 200, _serialize_annotation(highlight))
+
+
+@router.patch(
+    "/library/items/{item_id}/annotations/{annotation_id}",
+    response={200: AnnotationSchema, 404: ErrorResponseSchema},
+    operation_id="updateItemAnnotation",
+)
+def update_item_annotation(
+    request: Any,
+    item_id: UUID,
+    annotation_id: UUID,
+    payload: AnnotationUpdateRequestSchema,
+):
+    user = _get_current_user(request)
+    try:
+        highlight = update_highlight(
+            user=user,
+            library_item_id=item_id,
+            annotation_id=annotation_id,
+            note_body=payload.note_body,
+            color=payload.color,
+        )
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+    return Status(200, _serialize_annotation(highlight))
+
+
+@router.delete(
+    "/library/items/{item_id}/annotations/{annotation_id}",
+    response={204: None, 404: ErrorResponseSchema},
+    operation_id="deleteItemAnnotation",
+)
+def delete_item_annotation(request: Any, item_id: UUID, annotation_id: UUID):
+    user = _get_current_user(request)
+    try:
+        soft_delete_highlight(user=user, library_item_id=item_id, annotation_id=annotation_id)
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+    return Status(204, None)
+
+
+@router.get(
+    "/notebook/annotations",
+    response={200: NotebookListResponseSchema, 400: ErrorResponseSchema},
+    operation_id="listNotebookAnnotations",
+)
+def list_notebook_annotations(
+    request: Any,
+    q: str | None = None,
+    kind: AnnotationKindLiteral | None = None,
+    color: HighlightColorLiteral | None = None,
+    tag: str | None = None,
+    cursor: str | None = None,
+):
+    user = _get_current_user(request)
+    try:
+        rows, next_cursor = list_notebook_entries(
+            user=user, q=q, kind=kind, color=color, tag=tag, cursor=cursor
+        )
+    except AudioValidationError as exc:
+        return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
+
+    entries = [
+        NotebookEntrySchema(
+            annotation=_serialize_annotation(h),
+            article_title=h.article.title,
+            source_domain=h.article.source_domain,
+            tags=list(h.library_item.tags or []),
+        )
+        for h in rows
+    ]
+    return Status(200, NotebookListResponseSchema(items=entries, next_cursor=next_cursor))
+
+
+@router.patch(
+    "/library/items/{item_id}/progress",
+    response={200: ProgressUpdateResponseSchema, 400: ErrorResponseSchema, 404: ErrorResponseSchema},
+    operation_id="updateReadingListeningProgress",
+)
+def update_reading_listening_progress(
+    request: Any,
+    item_id: UUID,
+    payload: ProgressUpdateRequestSchema,
+):
+    user = _get_current_user(request)
+    try:
+        item, offset_ms = update_reading_progress(
+            user=user,
+            library_item_id=item_id,
+            progress_locator_id=payload.progress_locator_id,
+            progress_ratio=payload.progress_ratio,
+            audio_track_id=payload.audio_track_id,
+            audio_offset_ms=payload.audio_offset_ms,
+        )
+    except AudioValidationError as exc:
+        return Status(400, ErrorResponseSchema(code="invalid_locator", message=str(exc)))
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+
+    return Status(
+        200,
+        ProgressUpdateResponseSchema(
+            progress_locator_id=item.progress_locator_id or payload.progress_locator_id,
+            progress_ratio=item.progress_ratio,
+            audio_offset_ms=offset_ms,
+            updated_at=timezone.now(),
+        ),
+    )
+
+
+@router.get(
+    "/articles/{article_id}/related",
+    response={200: RelatedArticlesResponseSchema},
+    operation_id="getMoreLikeThis",
+)
+def get_more_like_this(
+    request: Any,
+    article_id: UUID,
+    limit: Annotated[int, Query(ge=1, le=10)] = 5,
+):
+    user = _get_current_user(request)
+    items = get_related_articles(user=user, article_id=article_id, limit=limit)
+    return Status(
+        200,
+        RelatedArticlesResponseSchema(items=[RelatedArticleCardSchema(**item) for item in items]),
+    )
+
+
+@router.get(
+    "/audio/voices",
+    response={200: TTSVoicesResponseSchema},
+    operation_id="listAudioVoices",
+)
+def list_audio_voices(request: Any, language: str | None = None):
+    _get_current_user(request)
+    voices = get_tts_provider().list_voices(language=language)
+    return Status(
+        200,
+        TTSVoicesResponseSchema(
+            voices=[
+                TTSVoiceSchema(
+                    voice_id=v.voice_id,
+                    display_name=v.display_name,
+                    language=v.language,
+                    provider_name=v.provider_name,
+                    supports_word_timestamps=v.supports_word_timestamps,
+                    preview_url=v.preview_url,
+                )
+                for v in voices
+            ]
+        ),
+    )
+
+
+@router.post(
+    "/audio/tracks",
+    response={
+        200: AudioTrackResponseSchema,
+        202: AudioTrackResponseSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        429: QuotaExceededErrorSchema,
+    },
+    operation_id="requestAudioTrack",
+)
+def request_audio_track_endpoint(
+    request: Any,
+    payload: AudioTrackCreateRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    idem_key = _validate_idempotency_key(idempotency_key)
+    if idem_key is None:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_idempotency_key",
+                message="Idempotency-Key header is required and must be 8-128 characters.",
+            ),
+        )
+    try:
+        track, cache_hit = request_audio_track(
+            user=user,
+            library_item_id=payload.library_item_id,
+            audio_mode=payload.audio_mode,
+            language=payload.language,
+            voice_id=payload.voice_id,
+            start_locator_id=payload.start_locator_id,
+            idempotency_key=idem_key,
+        )
+    except AudioValidationError as exc:
+        return Status(400, ErrorResponseSchema(code="invalid_request", message=str(exc)))
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+    except AudioQuotaExceededError as exc:
+        return Status(
+            429,
+            QuotaExceededErrorSchema(
+                code="quota_exceeded",
+                message=exc.message,
+                quota=AudioQuotaSnapshotSchema(**exc.snapshot),
+            ),
+        )
+
+    status_code = 200 if cache_hit else 202
+    return Status(status_code, _serialize_track(track, user, cache_hit=cache_hit))
+
+
+@router.get(
+    "/audio/tracks/{track_id}",
+    response={200: AudioTrackResponseSchema, 404: ErrorResponseSchema},
+    operation_id="getAudioTrack",
+)
+def get_audio_track_endpoint(request: Any, track_id: UUID):
+    user = _get_current_user(request)
+    try:
+        track = get_authorized_audio_track(user, track_id)
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+    return Status(200, _serialize_track(track, user, cache_hit=False))
+
+
+@router.post(
+    "/audio/tracks/{track_id}/segments/{segment_index}/retry",
+    response={
+        202: AudioSegmentSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        429: QuotaExceededErrorSchema,
+    },
+    operation_id="retryAudioSegment",
+)
+def retry_audio_segment_endpoint(request: Any, track_id: UUID, segment_index: int):
+    user = _get_current_user(request)
+    try:
+        segment = retry_audio_segment(user=user, track_id=track_id, segment_index=segment_index)
+    except AudioValidationError as exc:
+        return Status(400, ErrorResponseSchema(code="invalid_request", message=str(exc)))
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+    except AudioQuotaExceededError as exc:
+        return Status(
+            429,
+            QuotaExceededErrorSchema(
+                code="quota_exceeded",
+                message=exc.message,
+                quota=AudioQuotaSnapshotSchema(**exc.snapshot),
+            ),
+        )
+    return Status(202, _serialize_segment(segment, user))
+
+
+@router.post(
+    "/audio/tracks/{track_id}/cancel",
+    response={200: AudioTrackResponseSchema, 404: ErrorResponseSchema},
+    operation_id="cancelAudioTrackSynthesis",
+)
+def cancel_audio_track_endpoint(request: Any, track_id: UUID):
+    user = _get_current_user(request)
+    try:
+        track = cancel_audio_track(user=user, track_id=track_id)
+    except AudioNotFoundError as exc:
+        return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
+    return Status(200, _serialize_track(track, user, cache_hit=False))
+
+
+@router.get(
+    "/audio/queue",
+    response={200: AudioPlaybackQueueResponseSchema},
+    operation_id="getAudioPlaybackQueue",
+)
+def get_audio_playback_queue(request: Any):
+    user = _get_current_user(request)
+    rows = (
+        AudioPlaybackQueueItem.objects.select_related("library_item__article")
+        .filter(user=user)
+        .order_by("queue_order")
+    )
+    items = [
+        AudioPlaybackQueueItemSchema(
+            library_item_id=row.library_item_id,
+            article_title=row.library_item.article.title,
+            audio_mode=row.audio_mode,  # type: ignore[arg-type]
+            language=row.language,
+            voice_id=row.voice_id,
+            queue_order=row.queue_order,
+            last_locator_id=row.last_locator_id,
+            last_offset_ms=row.last_offset_ms,
+        )
+        for row in rows
+    ]
+    return Status(200, AudioPlaybackQueueResponseSchema(items=items))
+
+
+@router.put(
+    "/audio/queue",
+    response={200: AudioPlaybackQueueResponseSchema, 400: ErrorResponseSchema},
+    operation_id="replaceAudioPlaybackQueue",
+)
+def replace_audio_playback_queue(
+    request: Any,
+    payload: AudioPlaybackQueuePutRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    if _validate_idempotency_key(idempotency_key) is None:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_idempotency_key",
+                message="Idempotency-Key header is required and must be 8-128 characters.",
+            ),
+        )
+
+    requested_ids = [entry.library_item_id for entry in payload.items]
+    owned_items = {
+        item.id: item
+        for item in LibraryItem.objects.select_related("article").filter(
+            user=user, id__in=requested_ids
+        )
+    }
+    if len(owned_items) != len(set(requested_ids)):
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_library_item",
+                message="One or more library items do not belong to the user.",
+            ),
+        )
+
+    with transaction.atomic():
+        existing_positions = {
+            q.library_item_id: (q.last_locator_id, q.last_offset_ms)
+            for q in AudioPlaybackQueueItem.objects.filter(user=user)
+        }
+        AudioPlaybackQueueItem.objects.filter(user=user).delete()
+        for entry in payload.items:
+            last_loc, last_ms = existing_positions.get(entry.library_item_id, (None, 0))
+            AudioPlaybackQueueItem.objects.create(
+                user=user,
+                library_item=owned_items[entry.library_item_id],
+                audio_mode=entry.audio_mode,
+                language=entry.language,
+                voice_id=entry.voice_id,
+                queue_order=entry.queue_order,
+                last_locator_id=last_loc,
+                last_offset_ms=last_ms,
+            )
+
+    return get_audio_playback_queue(request)
+
+
+@router.get(
+    "/audio/quota",
+    response={200: AudioQuotaSnapshotSchema},
+    operation_id="getAudioQuota",
+)
+def get_audio_quota(request: Any):
+    user = _get_current_user(request)
+    return Status(200, AudioQuotaSnapshotSchema(**get_audio_quota_snapshot(user)))
+
+
+@router.get("/audio/voices", auth=None)
+def list_official_tts_voices(request: Any) -> dict[str, Any]:
+    """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway STT/TTS status."""
+    from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
+
+    service = UnifiedTTSService()
+    stt = FishAudioSTTService()
+    return {
+        "providers": service.provider_status(),
+        "stt": {
+            "provider": "fish_audio",
+            "model": stt.MODEL_ID,
+            "routed_via": "cloudflare_ai_gateway",
+            "configured": stt.is_configured,
+        },
+        "voices": service.list_voices(),
+    }
+
+
+class TranscribeRequestSchema(Schema):
+    audio_url: str
+    language: str | None = None
+    verbatim: bool = False
+
+
+@router.post("/audio/transcribe")
+def transcribe_missing_transcript(
+    request: Any,
+    payload: TranscribeRequestSchema,
+) -> tuple[int, dict[str, Any]]:
+    """Fallback STT via Fish Audio `transcribe-2-pro` routed through Cloudflare AI Gateway."""
+    from apps.audio.tts_providers import FishAudioSTTService
+
+    stt = FishAudioSTTService()
+    if not stt.is_configured:
+        return 503, {
+            "code": "STT_GATEWAY_NOT_CONFIGURED",
+            "message": "Cloudflare AI Gateway credentials are not configured for Fish Audio transcribe-2-pro.",
+        }
+    try:
+        result = stt.transcribe_audio_url(
+            payload.audio_url,
+            language=payload.language,
+            verbatim=payload.verbatim,
+        )
+        return 200, result
+    except Exception as exc:
+        return 502, {
+            "code": "STT_UPSTREAM_ERROR",
+            "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
+        }

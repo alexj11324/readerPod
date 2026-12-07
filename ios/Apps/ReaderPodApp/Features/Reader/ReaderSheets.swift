@@ -1,0 +1,443 @@
+import ReaderPodCore
+import SwiftUI
+#if canImport(UIKit)
+import SafariServices
+import UIKit
+#endif
+
+// MARK: - Add Tags Sheet (Figma `03B_tagging_sheet`)
+
+struct AddTagsSheetView: View {
+    let existingTags: [String]
+    let onCommit: ([String]) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var inputText: String = ""
+    @State private var committedTags: [String]
+
+    init(existingTags: [String], onCommit: @escaping ([String]) -> Void) {
+        self.existingTags = existingTags
+        self.onCommit = onCommit
+        self._committedTags = State(initialValue: existingTags)
+    }
+
+    private var sheetBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            : Color(red: 0.96, green: 0.96, blue: 0.97)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Add tags")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button("Done") {
+                    commitPendingInput()
+                    onCommit(committedTags)
+                    dismiss()
+                }
+                .font(.body.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+            }
+            .padding(.top, 22)
+
+            TextField("Add tags, separated by commas", text: $inputText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .onChange(of: inputText) { _, newValue in
+                    if newValue.contains(",") {
+                        commitPendingInput()
+                    }
+                }
+                .onSubmit {
+                    commitPendingInput()
+                }
+
+            if !committedTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(committedTags, id: \.self) { tag in
+                            HStack(spacing: 5) {
+                                Text(tag)
+                                    .font(.subheadline.weight(.medium))
+                                Button {
+                                    committedTags.removeAll { $0 == tag }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .background(sheetBackground.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
+    }
+
+    private func commitPendingInput() {
+        let parts = inputText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        for part in parts where !committedTags.contains(part) {
+            committedTags.append(part)
+        }
+        inputText = ""
+    }
+}
+
+// MARK: - Summary Sheet (Figma `03E_summary_sheet`)
+
+struct SummarySheetView: View {
+    let item: LibraryItemViewModel
+    let similarCandidates: [DiscoverCardItem]
+    @Bindable var store: ReaderPodAppStore
+    let onAskQuestion: (String) -> Void
+    let onOpenSimilar: (DiscoverCardItem) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isExpandedSummary: Bool = false
+    @State private var quickPrompt: String = ""
+
+    private var sheetBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            : Color(red: 0.95, green: 0.95, blue: 0.96)
+    }
+
+    private var groupedCardBackground: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.07)
+            : Color.black.opacity(0.045)
+    }
+
+    private var summaryProse: String {
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+        let firstTwo = blocks.prefix(2).map(\.plainText).joined(separator: " ")
+        if !firstTwo.isEmpty {
+            return firstTwo
+        }
+        return item.summary.isEmpty
+            ? "A long-form essay exploring core principles, clear thinking, and enduring craft."
+            : item.summary
+    }
+
+    private var relatedQuestions: [String] {
+        [
+            "What are the main takeaways from \"\(item.title)\"?",
+            "How does \(item.authorsDisplay) support this central claim?",
+            "Which counterarguments or trade-offs are worth considering?",
+            "How can a reader apply these principles in daily work?",
+            "What related essays expand on this perspective?"
+        ]
+    }
+
+    private var entityChips: [String] {
+        var chips = item.authors
+        let source = item.sourceDomain.replacingOccurrences(of: "www.", with: "")
+        if !source.isEmpty && !chips.contains(source) {
+            chips.append(source)
+        }
+        for tag in item.tags.prefix(3) where !chips.contains(tag) {
+            chips.append(tag)
+        }
+        return Array(chips.prefix(5))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Top-left circular X button
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 36, height: 36)
+                            .background(Color(.systemBackground), in: Circle())
+                            .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 14)
+
+                    // Summary Heading + Serif Prose + Show more
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Summary")
+                            .font(.title2.weight(.bold))
+                            .foregroundStyle(.primary)
+
+                        Text(summaryProse)
+                            .font(.system(.body, design: .serif))
+                            .lineSpacing(5)
+                            .foregroundStyle(.primary)
+                            .lineLimit(isExpandedSummary ? nil : 7)
+
+                        Button(isExpandedSummary ? "Show less" : "Show more") {
+                            withAnimation(.snappy) {
+                                isExpandedSummary.toggle()
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                    }
+
+                    // Related questions + Entity Chips + Grouped Container
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Related questions")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.primary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(entityChips, id: \.self) { chip in
+                                    Button {
+                                        onAskQuestion("Tell me more about \(chip) in \"\(item.title)\".")
+                                    } label: {
+                                        Text(chip)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 8)
+                                            .background(groupedCardBackground, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(relatedQuestions.enumerated()), id: \.offset) { idx, question in
+                                Button {
+                                    onAskQuestion(question)
+                                } label: {
+                                    Text(question)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 14)
+                                }
+                                .buttonStyle(.plain)
+
+                                if idx < relatedQuestions.count - 1 {
+                                    Divider()
+                                        .padding(.horizontal, 16)
+                                }
+                            }
+                        }
+                        .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+
+                    // More like this horizontal match cards
+                    if !similarCandidates.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("More like this")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.primary)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(Array(similarCandidates.prefix(3).enumerated()), id: \.element.id) { idx, card in
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text("\(86 - idx * 3)% match")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(.secondary)
+
+                                            ZStack(alignment: .bottomLeading) {
+                                                EditorialCardArtworkView(
+                                                    coverImageURL: card.coverImageURL,
+                                                    tone: card.editorialTone,
+                                                    seed: card.id
+                                                )
+                                                LinearGradient(
+                                                    colors: [.clear, Color.black.opacity(0.84)],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(card.primaryAuthor)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.white.opacity(0.82))
+                                                    Text(card.title)
+                                                        .font(.subheadline.weight(.bold))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(2)
+                                                }
+                                                .padding(12)
+                                            }
+                                            .frame(width: 200, height: 170)
+                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .onTapGesture {
+                                                onOpenSimilar(card)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 20)
+            }
+
+            // Bottom Glowing "Ask Co-Reader..." Pill
+            HStack(spacing: 10) {
+                TextField("Ask Co-Reader...", text: $quickPrompt)
+                    .font(.body)
+                    .onSubmit {
+                        let clean = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clean.isEmpty else { return }
+                        onAskQuestion(clean)
+                    }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(sheetBackground, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.24, green: 0.56, blue: 0.98),
+                                Color(red: 0.62, green: 0.34, blue: 0.96),
+                                Color(red: 0.92, green: 0.32, blue: 0.66)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        lineWidth: 1.75
+                    )
+            )
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+        .background(sheetBackground.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
+    }
+}
+
+// MARK: - Block Highlight & Note Editor Sheet
+
+struct BlockAnnotationEditorSheet: View {
+    let item: LibraryItemViewModel
+    let block: ContentBlock
+    let existing: ReaderAnnotation?
+    let viewLanguage: String
+    let onSave: (HighlightColor, String) -> Void
+    let onDelete: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedColor: HighlightColor
+    @State private var noteText: String
+
+    init(
+        item: LibraryItemViewModel,
+        block: ContentBlock,
+        existing: ReaderAnnotation?,
+        viewLanguage: String,
+        onSave: @escaping (HighlightColor, String) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.item = item
+        self.block = block
+        self.existing = existing
+        self.viewLanguage = viewLanguage
+        self.onSave = onSave
+        self.onDelete = onDelete
+        self._selectedColor = State(initialValue: existing?.color ?? .yellow)
+        self._noteText = State(initialValue: existing?.noteBody ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Highlighted Passage") {
+                    Text(block.plainText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                }
+
+                Section("Highlight Color") {
+                    HStack(spacing: 14) {
+                        ForEach(HighlightColor.allCases) { color in
+                            Button {
+                                selectedColor = color
+                            } label: {
+                                Circle()
+                                    .fill(color.tintColor)
+                                    .frame(width: 28, height: 28)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(Color.primary, lineWidth: selectedColor == color ? 2.5 : 0)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(color.label)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Note") {
+                    TextEditor(text: $noteText)
+                        .frame(minHeight: 110)
+                }
+
+                if existing != nil {
+                    Section {
+                        Button("Remove Highlight & Note", role: .destructive) {
+                            onDelete()
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(existing == nil ? "Add Highlight" : "Edit Highlight")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(selectedColor, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+

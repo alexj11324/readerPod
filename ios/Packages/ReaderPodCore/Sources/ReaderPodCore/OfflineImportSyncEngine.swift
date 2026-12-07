@@ -1,0 +1,161 @@
+import Foundation
+import GRDB
+
+public enum OfflineImportError: Error, Equatable, Sendable {
+    case emptyURL
+    case invalidIdempotencyKey(String)
+}
+
+public struct OfflineFlushReport: Equatable, Sendable {
+    public let succeeded: [ImportResponseDTO]
+    public let deferredKeys: [String]
+    public let permanentlyFailedKeys: [String]
+    public let skippedMaxRetriesKeys: [String]
+
+    public init(
+        succeeded: [ImportResponseDTO] = [],
+        deferredKeys: [String] = [],
+        permanentlyFailedKeys: [String] = [],
+        skippedMaxRetriesKeys: [String] = []
+    ) {
+        self.succeeded = succeeded
+        self.deferredKeys = deferredKeys
+        self.permanentlyFailedKeys = permanentlyFailedKeys
+        self.skippedMaxRetriesKeys = skippedMaxRetriesKeys
+    }
+}
+
+public actor OfflineImportSyncEngine {
+    public let database: ReaderPodDatabase
+    private let apiClient: any ImportSubmitting
+
+    public init(database: ReaderPodDatabase, apiClient: any ImportSubmitting) {
+        self.database = database
+        self.apiClient = apiClient
+    }
+
+    /// Synchronously enqueues a URL save into `pending_import_queue` (< 1s Share Extension budget).
+    /// Marked `nonisolated` so Share Extensions can invoke it synchronously without hopping actors.
+    @discardableResult
+    public nonisolated func enqueueSave(
+        url: String,
+        savedVia: SavedVia = .shareExtension,
+        tags: [String] = [],
+        note: String = "",
+        xSaveMode: XSaveMode? = nil,
+        idempotencyKey: String? = nil,
+        createdAt: Date = Date()
+    ) throws -> PendingImportRecord {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else {
+            throw OfflineImportError.emptyURL
+        }
+
+        let key = idempotencyKey ?? "imp_\(UUID().uuidString.lowercased())"
+        guard (8...128).contains(key.count) else {
+            throw OfflineImportError.invalidIdempotencyKey(key)
+        }
+
+        let record = PendingImportRecord(
+            idempotencyKey: key,
+            submittedURL: trimmedURL,
+            savedVia: savedVia.rawValue,
+            tags: tags,
+            note: note,
+            xSaveMode: xSaveMode?.rawValue,
+            createdAt: createdAt
+        )
+        try database.enqueuePendingImport(record)
+        return record
+    }
+
+    public nonisolated func pendingCount() throws -> Int {
+        try database.fetchPendingImports().count
+    }
+
+    /// Flushes queued offline saves idempotently when connectivity resumes.
+    /// Actor isolation guarantees only one flush runs at a time.
+    public func flushPendingImports(maxRetries: Int = 5) async -> OfflineFlushReport {
+        let pending: [PendingImportRecord]
+        do {
+            pending = try database.fetchPendingImports()
+        } catch {
+            return OfflineFlushReport()
+        }
+
+        var succeeded: [ImportResponseDTO] = []
+        var deferredKeys: [String] = []
+        var permanentlyFailedKeys: [String] = []
+        var skippedMaxRetriesKeys: [String] = []
+
+        for item in pending {
+            if item.retryCount >= maxRetries {
+                skippedMaxRetriesKeys.append(item.idempotencyKey)
+                continue
+            }
+
+            let savedVia = SavedVia(rawValue: item.savedVia) ?? .shareExtension
+            let effectiveSavedVia: SavedVia = (savedVia == .rss) ? .manual : savedVia
+            let request = ImportContentRequest(
+                url: item.submittedURL,
+                savedVia: effectiveSavedVia,
+                tags: item.tags.isEmpty ? nil : item.tags,
+                note: item.note.isEmpty ? nil : item.note,
+                xSaveMode: item.xSaveMode.flatMap(XSaveMode.init(rawValue:))
+            )
+
+            do {
+                let response = try await apiClient.importContentUrl(
+                    request,
+                    idempotencyKey: item.idempotencyKey
+                )
+                let localRecord = LocalLibraryRecord(from: response.libraryItem)
+                try await database.dbWriter.write { db in
+                    var record = localRecord
+                    if let existing = try LocalLibraryRecord.fetchOne(db, key: record.id),
+                       record.cachedContentText.isEmpty {
+                        record.cachedContentText = existing.cachedContentText
+                    }
+                    try record.save(db)
+                    _ = try PendingImportRecord.deleteOne(db, key: item.idempotencyKey)
+                }
+                succeeded.append(response)
+            } catch let apiError as ReaderPodAPIError {
+                if Self.isPermanentFailure(apiError) {
+                    try? database.deletePendingImport(idempotencyKey: item.idempotencyKey)
+                    permanentlyFailedKeys.append(item.idempotencyKey)
+                } else {
+                    try? database.recordPendingImportFailure(
+                        idempotencyKey: item.idempotencyKey,
+                        error: String(describing: apiError)
+                    )
+                    deferredKeys.append(item.idempotencyKey)
+                }
+            } catch {
+                try? database.recordPendingImportFailure(
+                    idempotencyKey: item.idempotencyKey,
+                    error: String(describing: error)
+                )
+                deferredKeys.append(item.idempotencyKey)
+            }
+        }
+
+        return OfflineFlushReport(
+            succeeded: succeeded,
+            deferredKeys: deferredKeys,
+            permanentlyFailedKeys: permanentlyFailedKeys,
+            skippedMaxRetriesKeys: skippedMaxRetriesKeys
+        )
+    }
+
+    private static func isPermanentFailure(_ error: ReaderPodAPIError) -> Bool {
+        switch error {
+        case .serverError(let statusCode, _), .unexpectedStatusCode(let statusCode, _):
+            return statusCode == 400 || statusCode == 422
+        case .invalidURL, .invalidIdempotencyKey:
+            return true
+        case .missingAuthToken, .invalidHTTPResponse, .decodingFailed:
+            return false
+        }
+    }
+}

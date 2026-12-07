@@ -1,0 +1,798 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Extended Ingestion Sources, Podcasts, Exports & EPUB API (P1)
+  version: 0.1.0
+  description: >
+    Django Ninja OpenAPI 3.1 contract for P1 post-MVP feature 007-extended-sources-and-epub.
+    Covers Cloudflare Email Routing newsletter forwarding, optional Gmail OAuth sync,
+    import-only desktop browser extensions (Safari/Chrome/Firefox), DRM-free PDF & EPUB
+    document ingestion with CFI/locator bridges, PKM exports (Notion/Readwise/Obsidian/Kindle),
+    native podcast offset sync, and optional Pro-gated AI dual-host podcasts distinct from
+    faithful TTS (004).
+servers:
+  - url: https://api.readerpod.example/v1
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (PlanetScale Postgres)
+security:
+  - clerkBearerAuth: []
+
+paths:
+  /newsletters/alias:
+    get:
+      operationId: getNewsletterAlias
+      summary: Get or provision the user's dedicated Cloudflare Email Routing forwarding address
+      responses:
+        '200':
+          description: Active newsletter forwarding alias and blocked sender list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NewsletterAlias'
+    post:
+      operationId: rotateNewsletterAlias
+      summary: Rotate forwarding address (immediately invalidates previous alias)
+      responses:
+        '201':
+          description: Newly provisioned active alias
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NewsletterAlias'
+
+  /newsletters/alias/blocked-senders:
+    post:
+      operationId: updateBlockedNewsletterSenders
+      summary: Add or remove blocked newsletter sender emails or domains
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, sender]
+              properties:
+                action:
+                  type: string
+                  enum: [block, unblock]
+                sender:
+                  type: string
+                  maxLength: 255
+      responses:
+        '200':
+          description: Updated alias configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NewsletterAlias'
+
+  /internal/newsletters/inbound:
+    post:
+      operationId: ingestInboundNewsletterEmail
+      summary: Internal Cloudflare Email Routing Worker webhook delivering SPF/DKIM-checked inbound email
+      security:
+        - emailWorkerSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InboundNewsletterPayload'
+      responses:
+        '202':
+          description: Inbound newsletter accepted for Zone C extraction and Inbox delivery
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, job_id]
+                properties:
+                  status:
+                    type: string
+                    enum: [queued, rejected_blocked_sender, ignored_duplicate]
+                  job_id:
+                    type: string
+                    format: uuid
+                    nullable: true
+
+  /newsletters/gmail:
+    get:
+      operationId: getGmailConnectionStatus
+      summary: Get optional Gmail OAuth newsletter sync status and sender/label filters
+      responses:
+        '200':
+          description: Current Gmail connection state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GmailConnection'
+    post:
+      operationId: connectGmailOAuth
+      summary: Exchange Gmail OAuth authorization code (minimal gmail.readonly scope) and save newsletter filters
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [authorization_code, redirect_uri]
+              properties:
+                authorization_code:
+                  type: string
+                redirect_uri:
+                  type: string
+                  format: uri
+                selected_senders:
+                  type: array
+                  items:
+                    type: string
+                selected_labels:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          description: Gmail OAuth connected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GmailConnection'
+    delete:
+      operationId: disconnectGmailOAuth
+      summary: Revoke Gmail OAuth token and purge stored credentials while preserving imported newsletters
+      responses:
+        '204':
+          description: Gmail disconnected and tokens purged
+
+  /extensions/tokens:
+    get:
+      operationId: listBrowserExtensionTokens
+      summary: List active import-only desktop browser extension tokens
+      responses:
+        '200':
+          description: Active browser extension tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tokens]
+                properties:
+                  tokens:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/BrowserExtensionTokenInfo'
+    post:
+      operationId: issueBrowserExtensionToken
+      summary: Issue an import-only token for Safari, Chrome, or Firefox browser extension
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [browser, label]
+              properties:
+                browser:
+                  type: string
+                  enum: [safari, chrome, firefox]
+                label:
+                  type: string
+                  maxLength: 128
+      responses:
+        '201':
+          description: Newly issued import-only token (plaintext returned once)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token_info, access_token]
+                properties:
+                  token_info:
+                    $ref: '#/components/schemas/BrowserExtensionTokenInfo'
+                  access_token:
+                    type: string
+
+  /extensions/tokens/{token_id}:
+    delete:
+      operationId: revokeBrowserExtensionToken
+      summary: Immediately revoke a browser extension token
+      parameters:
+        - name: token_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Token revoked
+
+  /extensions/imports:
+    post:
+      operationId: importFromBrowserExtension
+      summary: Import a URL or explicit user-authorized active-tab DOM snapshot from Safari/Chrome/Firefox
+      security:
+        - extensionImportAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BrowserExtensionImportRequest'
+      responses:
+        '201':
+          description: Item queued/extracted into user's Queue (Zone C if DOM snapshot supplied)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentImportResponse'
+        '200':
+          description: Existing item returned idempotently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentImportResponse'
+
+  /documents/uploads:
+    post:
+      operationId: createDocumentUpload
+      summary: Request a short-lived signed Zone C R2 upload URL for a DRM-free PDF or EPUB file
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset_kind, filename, file_size_bytes, sha256]
+              properties:
+                asset_kind:
+                  type: string
+                  enum: [pdf, epub]
+                filename:
+                  type: string
+                  maxLength: 255
+                file_size_bytes:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                sha256:
+                  type: string
+                  minLength: 64
+                  maxLength: 64
+                tags:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '201':
+          description: Signed R2 PUT upload URL and document job ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentUploadSession'
+        '413':
+          description: File exceeds size limit (50 MB PDF / 100 MB EPUB)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /documents/{document_id}/complete:
+    post:
+      operationId: completeDocumentUpload
+      summary: Finalize R2 upload and trigger Cloudflare Workflow DRM check, TOC/text extraction, and CFI mapping
+      parameters:
+        - name: document_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: Document ingestion workflow queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentAssetStatus'
+
+  /documents/{document_id}:
+    get:
+      operationId: getDocumentAsset
+      summary: Fetch PDF or EPUB metadata, TOC, DRM status, locator mapping URL, and short-lived Zone C binary URL
+      parameters:
+        - name: document_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: DocumentAsset detail scoped strictly to owner_user_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentAssetStatus'
+        '404':
+          description: Document not found for user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /exports/integrations:
+    get:
+      operationId: listExportIntegrations
+      summary: List configured PKM/export connectors (Notion, Readwise, Obsidian, Kindle)
+      responses:
+        '200':
+          description: User's export integrations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [integrations]
+                properties:
+                  integrations:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ExportIntegration'
+
+  /exports/integrations/{provider}:
+    put:
+      operationId: configureExportIntegration
+      summary: Connect or update Notion, Readwise, Obsidian, or Send-to-Kindle settings
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [notion, readwise, obsidian, kindle]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                oauth_code:
+                  type: string
+                api_token:
+                  type: string
+                auto_sync_enabled:
+                  type: boolean
+                config:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Integration saved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportIntegration'
+    delete:
+      operationId: disconnectExportIntegration
+      summary: Revoke and purge stored connector credentials without deleting ReaderPod data
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [notion, readwise, obsidian, kindle]
+      responses:
+        '204':
+          description: Integration disconnected and credentials purged
+
+  /exports/integrations/{provider}/trigger:
+    post:
+      operationId: triggerExportSync
+      summary: Trigger idempotent export to Notion, Readwise, or Send-to-Kindle for selected items or all unsynced highlights
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [notion, readwise, kindle]
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                library_item_ids:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+      responses:
+        '202':
+          description: Export job enqueued on Cloudflare Queues
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job_id, status]
+                properties:
+                  job_id:
+                    type: string
+                    format: uuid
+                  status:
+                    type: string
+                    enum: [queued]
+
+  /audio/ai-podcasts:
+    post:
+      operationId: generateAiDualHostPodcast
+      summary: Generate an optional, Pro-gated AI Dual-Host Podcast discussion (distinct from faithful full-text TTS)
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [article_id, target_language]
+              properties:
+                article_id:
+                  type: string
+                  format: uuid
+                target_language:
+                  type: string
+                  description: BCP-47 language tag (e.g., en, zh-Hans)
+      responses:
+        '202':
+          description: AI Dual-Host Podcast workflow queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AiPodcastEpisode'
+        '403':
+          description: Pro entitlement required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Monthly AI Dual-Host Podcast quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /audio/ai-podcasts/{episode_id}:
+    get:
+      operationId: getAiDualHostPodcast
+      summary: Poll AI Dual-Host Podcast generation status and fetch short-lived Zone C audio/script URLs
+      parameters:
+        - name: episode_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: AI Dual-Host Podcast episode with mandatory non-faithful-reading disclosure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AiPodcastEpisode'
+
+components:
+  securitySchemes:
+    clerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    extensionImportAuth:
+      type: http
+      scheme: bearer
+      description: Import-only opaque bearer token issued by /v1/extensions/tokens
+    emailWorkerSecretAuth:
+      type: http
+      scheme: bearer
+      description: Shared secret between Cloudflare Email Routing Worker and Django ingest endpoint
+
+  schemas:
+    NewsletterAlias:
+      type: object
+      required: [id, address, status, blocked_senders, forward_confirmations, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        address:
+          type: string
+          format: email
+        status:
+          type: string
+          enum: [active, rotated, disabled]
+        blocked_senders:
+          type: array
+          items:
+            type: string
+        forward_confirmations:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    InboundNewsletterPayload:
+      type: object
+      required: [recipient_local_part, sender_email, message_id, subject, spf_pass, dkim_pass]
+      properties:
+        recipient_local_part:
+          type: string
+        sender_email:
+          type: string
+          format: email
+        sender_name:
+          type: string
+          nullable: true
+        message_id:
+          type: string
+        subject:
+          type: string
+        html_body:
+          type: string
+          nullable: true
+        text_body:
+          type: string
+          nullable: true
+        spf_pass:
+          type: boolean
+        dkim_pass:
+          type: boolean
+        received_at:
+          type: string
+          format: date-time
+
+    GmailConnection:
+      type: object
+      required: [status, selected_senders, selected_labels]
+      properties:
+        gmail_address:
+          type: string
+          format: email
+          nullable: true
+        status:
+          type: string
+          enum: [disconnected, active, revoked, error]
+        selected_senders:
+          type: array
+          items:
+            type: string
+        selected_labels:
+          type: array
+          items:
+            type: string
+        last_synced_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_error_code:
+          type: string
+          nullable: true
+
+    BrowserExtensionTokenInfo:
+      type: object
+      required: [id, browser, label, scopes, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        browser:
+          type: string
+          enum: [safari, chrome, firefox]
+        label:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    BrowserExtensionImportRequest:
+      type: object
+      required: [url, capture_mode]
+      properties:
+        url:
+          type: string
+          format: uri
+        capture_mode:
+          type: string
+          enum: [url_only, authorized_dom]
+        page_title:
+          type: string
+          nullable: true
+        dom_html:
+          type: string
+          nullable: true
+          description: Sanitized active-tab DOM supplied only when user explicitly selects authorized_dom; stored strictly in Zone C
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+          maxLength: 4000
+
+    DocumentImportResponse:
+      type: object
+      required: [library_item_id, article_id, import_status, visibility_zone]
+      properties:
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        import_status:
+          type: string
+          enum: [queued, processing, ready, fallback, failed]
+        visibility_zone:
+          type: string
+          enum: [public, private]
+
+    DocumentUploadSession:
+      type: object
+      required: [document_id, upload_url, expires_at]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        upload_url:
+          type: string
+          format: uri
+        expires_at:
+          type: string
+          format: date-time
+
+    DocumentAssetStatus:
+      type: object
+      required: [document_id, article_id, asset_kind, status, drm_status]
+      properties:
+        document_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+          nullable: true
+        asset_kind:
+          type: string
+          enum: [pdf, epub]
+        status:
+          type: string
+          enum: [uploading, processing, ready, fallback_original_only, failed]
+        drm_status:
+          type: string
+          enum: [pending, drm_free, drm_rejected]
+        has_text_layer:
+          type: boolean
+        page_or_spine_count:
+          type: integer
+        toc:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        signed_binary_url:
+          type: string
+          format: uri
+          nullable: true
+        signed_locator_map_url:
+          type: string
+          format: uri
+          nullable: true
+        error_code:
+          type: string
+          nullable: true
+
+    ExportIntegration:
+      type: object
+      required: [provider, status, auto_sync_enabled]
+      properties:
+        provider:
+          type: string
+          enum: [notion, readwise, obsidian, kindle]
+        status:
+          type: string
+          enum: [disconnected, active, paused, revoked, error]
+        auto_sync_enabled:
+          type: boolean
+        config:
+          type: object
+          additionalProperties: true
+        last_synced_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_error_code:
+          type: string
+          nullable: true
+
+    AiPodcastEpisode:
+      type: object
+      required: [id, article_id, target_language, status, disclosure_label, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        target_language:
+          type: string
+        status:
+          type: string
+          enum: [queued, scripting, synthesizing, ready, failed]
+        disclosure_label:
+          type: string
+          description: Mandatory disclosure distinguishing AI discussion from faithful full-text TTS
+        signed_audio_url:
+          type: string
+          format: uri
+          nullable: true
+        signed_script_url:
+          type: string
+          format: uri
+          nullable: true
+        duration_seconds:
+          type: integer
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [error_code, message]
+      properties:
+        error_code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+          nullable: true

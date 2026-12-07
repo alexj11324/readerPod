@@ -1,0 +1,16 @@
+{
+  "name": "@readerpod/emulate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Vercel emulate setup for ReaderPod third-party API testing (Clerk, Google, Apple, AI)",
+  "scripts": {
+    "start": "emulate start --service clerk,google,apple,ai --config ./emulate.config.yaml --port 4000 --host 127.0.0.1",
+    "start:clerk": "emulate start --service clerk --config ./emulate.config.yaml --port 4000 --host 127.0.0.1",
+    "start:google": "emulate start --service google --config ./emulate.config.yaml --port 4000 --host 127.0.0.1",
+    "list": "emulate list",
+    "smoke": "bash ./emulate.sh smoke"
+  },
+  "devDependencies": {
+    "emulate": "^0.15.0"
+  }
+}

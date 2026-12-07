@@ -1,0 +1,469 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Grounded AI Co-Reader API
+  version: 0.1.0
+  description: >
+    Django Ninja OpenAPI 3.1 contract for feature 005-ai-co-reader.
+    Authenticated via Clerk Bearer JWTs (ADR 0003). All LLM requests route through
+    Cloudflare AI Gateway (/compat/chat/completions) via the official openai Python SDK
+    behind ReaderPod's narrow LLMProvider abstraction (ADR 0004; no LiteLLM).
+    Enforces strict locator_id citation grounding (stripping/flagging hallucinated
+    citations before render), explicit in-article vs. external evidence separation,
+    Zone B/C tenant isolation, cancellation, and RevenueCat-backed quota enforcement.
+servers:
+  - url: https://api.readerpod.example/v1
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime -> Cloudflare AI Gateway (/compat)
+security:
+  - clerkBearerAuth: []
+
+paths:
+  /co-reader/threads:
+    get:
+      operationId: listCoReaderThreads
+      summary: List user's Co-Reader conversation threads for a specific library item
+      parameters:
+        - name: library_item_id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: User's Co-Reader threads for the article
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CoReaderThreadSummary'
+    post:
+      operationId: createCoReaderThread
+      summary: Create a new Co-Reader thread scoped to a library item and its current content_version
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [library_item_id]
+              properties:
+                library_item_id:
+                  type: string
+                  format: uuid
+                allow_external_context:
+                  type: boolean
+                  default: true
+                  description: Set false for strict Article-Only mode
+                title:
+                  type: string
+                  maxLength: 255
+      responses:
+        '201':
+          description: Thread created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoReaderThreadDetail'
+        '404':
+          description: Library item not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /co-reader/threads/{thread_id}:
+    get:
+      operationId: getCoReaderThread
+      summary: Retrieve a Co-Reader thread and all verified messages/citations
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Thread detail with ordered messages and verified citations
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoReaderThreadDetail'
+        '404':
+          description: Thread not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteCoReaderThread
+      summary: Soft-delete a Co-Reader thread and its messages
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Thread deleted
+
+  /co-reader/threads/{thread_id}/messages:
+    post:
+      operationId: sendCoReaderMessage
+      summary: Submit a selected-text or whole-article Co-Reader query (JSON or SSE stream) routed via Cloudflare AI Gateway /compat
+      parameters:
+        - name: thread_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+        - name: Accept
+          in: header
+          required: false
+          description: Send `text/event-stream` for progressive SSE streaming or `application/json` for complete grounded response
+          schema:
+            type: string
+            enum: [application/json, text/event-stream]
+            default: application/json
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CoReaderMessageRequest'
+      responses:
+        '200':
+          description: Grounded Co-Reader assistant message (JSON or SSE event stream ending with final verified payload)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoReaderMessageResponse'
+            text/event-stream:
+              schema:
+                type: string
+                description: >
+                  Server-Sent Events stream with event types: `delta` (text token chunk),
+                  `section` (evidence_kind transition), `verified_final` (authoritative
+                  Citation Grounding Gate output matching CoReaderMessageResponse), and `error`.
+        '429':
+          description: User Co-Reader quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoReaderQuotaExceededError'
+        '504':
+          description: Upstream Cloudflare AI Gateway / LLM provider timeout
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /co-reader/messages/{message_id}/cancel:
+    post:
+      operationId: cancelCoReaderMessage
+      summary: Cancel an in-flight streaming Co-Reader generation
+      parameters:
+        - name: message_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Generation cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message_id, status]
+                properties:
+                  message_id:
+                    type: string
+                    format: uuid
+                  status:
+                    type: string
+                    enum: [cancelled, completed]
+
+  /co-reader/quota:
+    get:
+      operationId: getCoReaderQuota
+      summary: Retrieve user's current billing-period Co-Reader message/token quota and usage summary
+      responses:
+        '200':
+          description: Co-Reader quota snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CoReaderQuotaSnapshot'
+
+components:
+  securitySchemes:
+    clerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk-issued JWT verified via Clerk JWKS
+
+  schemas:
+    CoReaderThreadSummary:
+      type: object
+      required: [id, library_item_id, article_id, content_version, title, allow_external_context, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        content_version:
+          type: integer
+        title:
+          type: string
+        allow_external_context:
+          type: boolean
+        message_count:
+          type: integer
+        updated_at:
+          type: string
+          format: date-time
+
+    CoReaderThreadDetail:
+      type: object
+      required: [thread, messages]
+      properties:
+        thread:
+          $ref: '#/components/schemas/CoReaderThreadSummary'
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/CoReaderMessage'
+
+    CoReaderMessageRequest:
+      type: object
+      required: [action_kind, prompt, response_language]
+      properties:
+        action_kind:
+          type: string
+          enum: [qa, explain_term, background, followup]
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        response_language:
+          type: string
+          description: BCP-47 language tag for the assistant answer (e.g., zh-Hans, en, ja)
+        selected_locator_ids:
+          type: array
+          items:
+            type: string
+            pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+          default: []
+        selected_quote:
+          type: string
+          maxLength: 4000
+        allow_external_context:
+          type: boolean
+          nullable: true
+          description: Optional per-message override; defaults to thread setting
+
+    CoReaderMessageResponse:
+      type: object
+      required: [user_message, assistant_message]
+      properties:
+        user_message:
+          $ref: '#/components/schemas/CoReaderMessage'
+        assistant_message:
+          $ref: '#/components/schemas/CoReaderMessage'
+
+    CoReaderMessage:
+      type: object
+      required: [id, thread_id, role, action_kind, response_language, content_markdown, answer_sections, citations, external_sources, status, verification_status, stripped_citation_count, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        thread_id:
+          type: string
+          format: uuid
+        role:
+          type: string
+          enum: [user, assistant]
+        action_kind:
+          type: string
+          enum: [qa, explain_term, background, followup]
+        response_language:
+          type: string
+        selected_locator_ids:
+          type: array
+          items:
+            type: string
+            pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        selected_quote:
+          type: string
+        content_markdown:
+          type: string
+        answer_sections:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnswerSection'
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/CitationClaim'
+        external_sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExternalSourceRef'
+        status:
+          type: string
+          enum: [streaming, completed, cancelled, failed]
+        verification_status:
+          type: string
+          enum: [all_verified, stripped_invalid, no_citations, not_applicable]
+        stripped_citation_count:
+          type: integer
+          minimum: 0
+        error_code:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    AnswerSection:
+      type: object
+      required: [evidence_kind, body_markdown, citation_indices]
+      properties:
+        evidence_kind:
+          type: string
+          enum: [in_article, external_retrieval, general_context]
+        body_markdown:
+          type: string
+        citation_indices:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+        external_ref_indices:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+          default: []
+        unverified_flag:
+          type: boolean
+          default: false
+          description: True when one or more hallucinated citations were stripped from this section
+
+    CitationClaim:
+      type: object
+      required: [citation_index, locator_id, evidence_kind, quoted_snippet, verified]
+      properties:
+        citation_index:
+          type: integer
+          minimum: 1
+        locator_id:
+          type: string
+          pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        evidence_kind:
+          type: string
+          enum: [in_article]
+        quoted_snippet:
+          type: string
+          maxLength: 1000
+        verified:
+          type: boolean
+          const: true
+
+    ExternalSourceRef:
+      type: object
+      required: [ref_index, evidence_kind, title, disclaimer]
+      properties:
+        ref_index:
+          type: integer
+          minimum: 1
+        evidence_kind:
+          type: string
+          enum: [external_retrieval, general_context]
+        title:
+          type: string
+        url:
+          type: string
+          format: uri
+          nullable: true
+        domain:
+          type: string
+          nullable: true
+        disclaimer:
+          type: string
+
+    CoReaderQuotaSnapshot:
+      type: object
+      required: [billing_period, tier, messages_used, messages_limit, remaining_messages, reset_at]
+      properties:
+        billing_period:
+          type: string
+        tier:
+          type: string
+          enum: [free, pro]
+        messages_used:
+          type: integer
+        messages_limit:
+          type: integer
+        remaining_messages:
+          type: integer
+        reset_at:
+          type: string
+          format: date-time
+
+    CoReaderQuotaExceededError:
+      type: object
+      required: [code, message, quota]
+      properties:
+        code:
+          type: string
+          enum: [quota_exceeded]
+        message:
+          type: string
+        quota:
+          $ref: '#/components/schemas/CoReaderQuotaSnapshot'
+        request_id:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string

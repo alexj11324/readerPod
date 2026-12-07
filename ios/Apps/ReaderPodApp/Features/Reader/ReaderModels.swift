@@ -1,0 +1,674 @@
+import AVFoundation
+import Foundation
+import MediaPlayer
+import Observation
+import ReaderPodCore
+import SwiftUI
+
+// MARK: - 002 Discover Models
+
+public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
+    case topPicks = "top_picks"
+    case forYou = "for_you"
+    case becauseYouRead = "because_you_read"
+    case trending = "trending"
+    case favoriteAuthors = "favorite_authors"
+    case timelessClassics = "timeless_classics"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .topPicks: return "Top Picks"
+        case .forYou: return "For You"
+        case .becauseYouRead: return "Because You Read"
+        case .trending: return "Trending"
+        case .favoriteAuthors: return "Favorite Authors"
+        case .timelessClassics: return "Timeless Classics"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .topPicks: return "Curated long-form essays from our editors"
+        case .forYou: return "Matched to your reading topics and saved authors"
+        case .becauseYouRead: return "Connected to articles you recently read"
+        case .trending: return "External hotlists and verified reader activity"
+        case .favoriteAuthors: return "Recent essays from writers you follow"
+        case .timelessClassics: return "Enduring essays worth revisiting"
+        }
+    }
+
+    public var isPersonalized: Bool {
+        switch self {
+        case .forYou, .becauseYouRead, .favoriteAuthors:
+            return true
+        case .topPicks, .trending, .timelessClassics:
+            return false
+        }
+    }
+}
+
+public enum DiscoverReasonKind: String, Sendable {
+    case editorialPick = "editorial_pick"
+    case externalTrending = "external_trending"
+    case platformTrending = "platform_trending"
+    case becauseYouRead = "because_you_read"
+    case favoriteAuthor = "favorite_author"
+    case topicMatch = "topic_match"
+    case timelessClassic = "timeless_classic"
+
+    public var iconName: String {
+        switch self {
+        case .editorialPick: return "bookmark.fill"
+        case .externalTrending: return "flame"
+        case .platformTrending: return "chart.line.uptrend.xyaxis"
+        case .becauseYouRead: return "text.book.closed"
+        case .favoriteAuthor: return "person.crop.circle"
+        case .topicMatch: return "tag"
+        case .timelessClassic: return "clock.arrow.circlepath"
+        }
+    }
+}
+
+public enum NotInterestedTarget: Equatable, Hashable, Sendable {
+    case article(String)
+    case author(String)
+    case source(String)
+    case topic(String)
+
+    public var label: String {
+        switch self {
+        case .article: return "This article"
+        case .author(let name): return "Author: \(name)"
+        case .source(let domain): return "Source: \(domain)"
+        case .topic(let topic): return "Topic: #\(topic)"
+        }
+    }
+}
+
+public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let articleID: String
+    public let canonicalURL: String
+    public let sourceName: String
+    public let sourceDomain: String
+    public let authors: [String]
+    public let title: String
+    public let summary: String
+    public let detectedLanguage: String
+    public let translatedTitle: String?
+    public let translatedSummary: String?
+    public let readingTimeMinutes: Int
+    public let coverImageURL: String?
+    public let editorialTone: EditorialCoverTone
+    public let topics: [String]
+    public let reasonKind: DiscoverReasonKind
+    public let reasonLabel: String
+    public let publishedAt: Date
+    public let blocks: [ContentBlock]
+
+    public var primaryAuthor: String {
+        authors.first ?? sourceName
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+
+    public func toLibraryItemViewModel() -> LibraryItemViewModel {
+        LibraryItemViewModel(
+            id: "discover-\(id)",
+            articleID: articleID,
+            sourceType: .web,
+            canonicalURL: canonicalURL,
+            sourceDomain: sourceDomain,
+            title: title,
+            authors: authors,
+            summary: summary,
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: topics,
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: readingTimeMinutes,
+            publishedAt: publishedAt,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+    }
+}
+
+/// Restrained publication artwork palette used only as clean typographic cover fallback
+/// when an article has no remote cover image (zero decorative rainbow gradients).
+public enum EditorialCoverTone: String, Sendable {
+    case slate
+    case warmPaper
+    case deepInk
+    case sage
+    case terracotta
+    case navy
+
+    public var backgroundColor: Color {
+        switch self {
+        case .slate: return Color(red: 0.19, green: 0.22, blue: 0.27)
+        case .warmPaper: return Color(red: 0.92, green: 0.89, blue: 0.84)
+        case .deepInk: return Color(red: 0.12, green: 0.13, blue: 0.16)
+        case .sage: return Color(red: 0.22, green: 0.30, blue: 0.26)
+        case .terracotta: return Color(red: 0.42, green: 0.24, blue: 0.20)
+        case .navy: return Color(red: 0.14, green: 0.21, blue: 0.32)
+        }
+    }
+
+    public var foregroundColor: Color {
+        switch self {
+        case .warmPaper: return Color(red: 0.16, green: 0.15, blue: 0.14)
+        default: return Color.white
+        }
+    }
+}
+
+public struct DiscoverSectionModel: Identifiable, Equatable, Sendable {
+    public var id: DiscoverSectionKey { key }
+    public let key: DiscoverSectionKey
+    public let items: [DiscoverCardItem]
+}
+
+// MARK: - 003 Cross-Language Models
+
+public enum ReaderLanguageMode: String, CaseIterable, Identifiable, Sendable {
+    case original
+    case fullTranslation = "full_translation"
+    case bilingual
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .original: return "Original"
+        case .fullTranslation: return "Translated"
+        case .bilingual: return "Bilingual"
+        }
+    }
+
+    public var fullLabel: String {
+        switch self {
+        case .original: return "Original Text"
+        case .fullTranslation: return "Full Translation"
+        case .bilingual: return "Paragraph Bilingual"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .original: return "doc.plaintext"
+        case .fullTranslation: return "globe"
+        case .bilingual: return "text.alignleft"
+        }
+    }
+}
+
+public enum SupportedLanguage: String, CaseIterable, Identifiable, Sendable {
+    case zhHans = "zh-Hans"
+    case en = "en"
+    case ja = "ja"
+    case ko = "ko"
+    case es = "es"
+    case fr = "fr"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .zhHans: return "简体中文"
+        case .en: return "English"
+        case .ja: return "日本語"
+        case .ko: return "한국어"
+        case .es: return "Español"
+        case .fr: return "Français"
+        }
+    }
+
+    public var humanName: String {
+        switch self {
+        case .zhHans: return "Chinese"
+        case .en: return "English"
+        case .ja: return "Japanese"
+        case .ko: return "Korean"
+        case .es: return "Spanish"
+        case .fr: return "French"
+        }
+    }
+
+    public var shortCode: String {
+        switch self {
+        case .zhHans: return "ZH"
+        case .en: return "EN"
+        case .ja: return "JA"
+        case .ko: return "KO"
+        case .es: return "ES"
+        case .fr: return "FR"
+        }
+    }
+
+    public var speechLocaleIdentifier: String {
+        switch self {
+        case .zhHans: return "zh-CN"
+        case .en: return "en-US"
+        case .ja: return "ja-JP"
+        case .ko: return "ko-KR"
+        case .es: return "es-ES"
+        case .fr: return "fr-FR"
+        }
+    }
+}
+
+public struct LanguageAudioPreferences: Equatable, Sendable {
+    public var preferredReadLanguage: SupportedLanguage = .zhHans
+    public var autoTranslateArticles: Bool = false
+    public var translateDiscoverCards: Bool = false
+    public var ttsFollowsReadingLanguage: Bool = true
+    public var preferredAudioLanguage: SupportedLanguage = .zhHans
+}
+
+// MARK: - 004 Reader Appearance & Annotations
+
+public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
+    case matchSystem = "match_system"
+    case light
+    case sepia
+    case dawn
+    case paper
+    case carbon
+    case dark
+    case pureBlack = "pure_black"
+    case winter
+    case forest
+
+    public static let lightSwatches: [ReaderTheme] = [.light, .sepia, .dawn, .paper]
+    public static let darkSwatches: [ReaderTheme] = [.carbon, .pureBlack, .winter, .forest]
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .matchSystem: return "Match System"
+        case .light: return "White"
+        case .sepia: return "Sepia"
+        case .dawn: return "Dawn"
+        case .paper: return "Paper"
+        case .carbon: return "Carbon"
+        case .dark: return "Dark"
+        case .pureBlack: return "Black"
+        case .winter: return "Winter"
+        case .forest: return "Forest"
+        }
+    }
+
+    public var isDarkSwatch: Bool {
+        switch self {
+        case .carbon, .dark, .pureBlack, .winter, .forest:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func resolved(for systemScheme: ColorScheme) -> ReaderTheme {
+        if self == .matchSystem {
+            return systemScheme == .dark ? .carbon : .light
+        }
+        return self
+    }
+
+    public func backgroundColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.99, green: 0.99, blue: 0.99)
+        case .sepia: return Color(red: 0.96, green: 0.93, blue: 0.86)
+        case .dawn: return Color(red: 0.97, green: 0.94, blue: 0.91)
+        case .paper: return Color(red: 0.93, green: 0.93, blue: 0.92)
+        case .carbon: return Color(red: 0.14, green: 0.14, blue: 0.15)
+        case .dark: return Color(red: 0.13, green: 0.13, blue: 0.15)
+        case .pureBlack: return Color.black
+        case .winter: return Color(red: 0.08, green: 0.11, blue: 0.16)
+        case .forest: return Color(red: 0.07, green: 0.12, blue: 0.09)
+        }
+    }
+
+    public func secondarySurfaceColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.94, green: 0.94, blue: 0.96)
+        case .sepia: return Color(red: 0.91, green: 0.87, blue: 0.78)
+        case .dawn: return Color(red: 0.93, green: 0.89, blue: 0.85)
+        case .paper: return Color(red: 0.88, green: 0.88, blue: 0.86)
+        case .carbon: return Color(red: 0.20, green: 0.20, blue: 0.22)
+        case .dark: return Color(red: 0.19, green: 0.19, blue: 0.21)
+        case .pureBlack: return Color(red: 0.10, green: 0.10, blue: 0.11)
+        case .winter: return Color(red: 0.13, green: 0.17, blue: 0.24)
+        case .forest: return Color(red: 0.11, green: 0.18, blue: 0.14)
+        }
+    }
+
+    public func primaryTextColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.11, green: 0.11, blue: 0.13)
+        case .sepia: return Color(red: 0.24, green: 0.19, blue: 0.14)
+        case .dawn: return Color(red: 0.22, green: 0.17, blue: 0.16)
+        case .paper: return Color(red: 0.15, green: 0.15, blue: 0.14)
+        case .carbon: return Color(red: 0.93, green: 0.93, blue: 0.95)
+        case .dark: return Color(red: 0.93, green: 0.93, blue: 0.95)
+        case .pureBlack: return Color(red: 0.95, green: 0.95, blue: 0.96)
+        case .winter: return Color(red: 0.91, green: 0.94, blue: 0.98)
+        case .forest: return Color(red: 0.90, green: 0.95, blue: 0.91)
+        }
+    }
+
+    public func secondaryTextColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.42, green: 0.43, blue: 0.47)
+        case .sepia: return Color(red: 0.46, green: 0.39, blue: 0.31)
+        case .dawn: return Color(red: 0.47, green: 0.39, blue: 0.37)
+        case .paper: return Color(red: 0.42, green: 0.42, blue: 0.40)
+        case .carbon: return Color(red: 0.64, green: 0.65, blue: 0.69)
+        case .dark: return Color(red: 0.64, green: 0.65, blue: 0.69)
+        case .pureBlack: return Color(red: 0.62, green: 0.62, blue: 0.66)
+        case .winter: return Color(red: 0.58, green: 0.65, blue: 0.76)
+        case .forest: return Color(red: 0.56, green: 0.68, blue: 0.60)
+        }
+    }
+
+    public var backgroundColor: Color { backgroundColor(for: .light) }
+    public var secondarySurfaceColor: Color { secondarySurfaceColor(for: .light) }
+    public var primaryTextColor: Color { primaryTextColor(for: .light) }
+    public var secondaryTextColor: Color { secondaryTextColor(for: .light) }
+
+    public var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .matchSystem: return nil
+        case .light, .sepia, .dawn, .paper: return .light
+        case .carbon, .dark, .pureBlack, .winter, .forest: return .dark
+        }
+    }
+}
+
+public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
+    case newYork = "new_york"
+    case valkyrie
+    case lyon
+    case signifier
+    case literata
+    case sfPro = "sf_pro"
+    case inter
+    case avenirNext = "avenir_next"
+    case atkinson
+    case openDyslexic = "open_dyslexic"
+    case pingFang = "ping_fang"
+    case mono = "sf_mono"
+
+    public static let serifGroup: [ReaderFontFamily] = [.newYork, .valkyrie, .lyon, .signifier, .literata]
+    public static let sansGroup: [ReaderFontFamily] = [.sfPro, .inter, .avenirNext]
+    public static let accessibilityGroup: [ReaderFontFamily] = [.atkinson, .openDyslexic]
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .newYork: return "New York"
+        case .valkyrie: return "Valkyrie"
+        case .lyon: return "Lyon"
+        case .signifier: return "Signifier"
+        case .literata: return "Literata"
+        case .sfPro: return "San Francisco"
+        case .inter: return "Inter"
+        case .avenirNext: return "Avenir Next"
+        case .atkinson: return "Atkinson Hyperlegible"
+        case .openDyslexic: return "OpenDyslexic"
+        case .pingFang: return "PingFang"
+        case .mono: return "SF Mono"
+        }
+    }
+
+    public var design: Font.Design {
+        switch self {
+        case .newYork, .valkyrie, .lyon, .signifier, .literata: return .serif
+        case .sfPro, .inter, .avenirNext, .atkinson, .pingFang: return .default
+        case .openDyslexic: return .rounded
+        case .mono: return .monospaced
+        }
+    }
+
+    public func bodyFont(size: CGFloat) -> Font {
+        switch self {
+        case .newYork:
+            return .system(size: size, weight: .regular, design: .serif)
+        case .valkyrie:
+            return .custom("Palatino-Roman", size: size, relativeTo: .body)
+        case .lyon:
+            return .custom("Georgia", size: size, relativeTo: .body)
+        case .signifier:
+            return .custom("Baskerville", size: size, relativeTo: .body)
+        case .literata:
+            return .custom("IowanOldStyle-Roman", size: size, relativeTo: .body)
+        case .sfPro:
+            return .system(size: size, weight: .regular, design: .default)
+        case .inter:
+            return .custom("HelveticaNeue", size: size, relativeTo: .body)
+        case .avenirNext:
+            return .custom("AvenirNext-Regular", size: size, relativeTo: .body)
+        case .atkinson:
+            return .custom("Verdana", size: size, relativeTo: .body)
+        case .openDyslexic:
+            return .system(size: size, weight: .regular, design: .rounded)
+        case .pingFang:
+            return .custom("PingFangSC-Regular", size: size, relativeTo: .body)
+        case .mono:
+            return .system(size: size, weight: .regular, design: .monospaced)
+        }
+    }
+
+    public func headingFont(level: Int, baseSize: CGFloat) -> Font {
+        let multiplier: CGFloat
+        switch level {
+        case 1: multiplier = 1.45
+        case 2: multiplier = 1.24
+        default: multiplier = 1.12
+        }
+        return .system(size: baseSize * multiplier, weight: .bold, design: design)
+    }
+}
+
+public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
+    case compact
+    case standard
+    case wide
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .compact: return "Compact"
+        case .standard: return "Standard"
+        case .wide: return "Wide"
+        }
+    }
+
+    public var horizontalPadding: CGFloat {
+        switch self {
+        case .compact: return 14
+        case .standard: return 22
+        case .wide: return 34
+        }
+    }
+}
+
+public struct ReaderAppearanceSettings: Equatable, Sendable {
+    public var theme: ReaderTheme = .matchSystem
+    public var brightness: Double = 1.0
+    public var fontFamily: ReaderFontFamily = .newYork
+    public var fontSize: Double = 18
+    public var lineSpacing: Double = 7
+    public var marginWidth: ReaderMarginWidth = .standard
+}
+
+public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
+    case yellow
+    case blue
+    case green
+    case pink
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        rawValue.capitalized
+    }
+
+    public var tintColor: Color {
+        switch self {
+        case .yellow: return Color.yellow
+        case .blue: return Color.blue
+        case .green: return Color.green
+        case .pink: return Color.pink
+        }
+    }
+
+    public var fillColor: Color {
+        tintColor.opacity(0.22)
+    }
+}
+
+public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let itemID: String
+    public let articleID: String
+    public let articleTitle: String
+    public let sourceDomain: String
+    public let locatorID: String
+    public let quotedText: String
+    public var noteBody: String
+    public var color: HighlightColor
+    public let viewLanguage: String
+    public let createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        itemID: String,
+        articleID: String,
+        articleTitle: String,
+        sourceDomain: String,
+        locatorID: String,
+        quotedText: String,
+        noteBody: String = "",
+        color: HighlightColor = .yellow,
+        viewLanguage: String = "en",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.itemID = itemID
+        self.articleID = articleID
+        self.articleTitle = articleTitle
+        self.sourceDomain = sourceDomain
+        self.locatorID = locatorID
+        self.quotedText = quotedText
+        self.noteBody = noteBody
+        self.color = color
+        self.viewLanguage = viewLanguage
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+}
+
+// MARK: - 003 Faithful Block Translation Helper (Local Cache / Offline Fallback)
+
+public enum ArticleTranslationHelper {
+    /// Returns a deterministic translated string for a `ContentBlock` in `targetLanguage`.
+    /// Preserves code and formula blocks untouched (`is_passthrough`).
+    public static func translatedText(
+        for block: ContentBlock,
+        targetLanguage: SupportedLanguage
+    ) -> String {
+        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
+            return block.plainText
+        }
+        if targetLanguage == .en {
+            return block.plainText
+        }
+        if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {
+            return curated
+        }
+        // Return original text cleanly when no cached translation is available (never prepend fake prefixes).
+        return block.plainText
+    }
+
+    public static func translatedTitle(
+        _ originalTitle: String,
+        targetLanguage: SupportedLanguage
+    ) -> String {
+        if targetLanguage == .en { return originalTitle }
+        if targetLanguage == .zhHans, let curated = curatedZhHansTitles[originalTitle] {
+            return curated
+        }
+        return originalTitle
+    }
+
+    private static let curatedZhHansTitles: [String: String] = [
+        "Why Books Don't Work": "为什么书本并不奏效",
+        "The Making of the Modern Library": "现代图书馆的诞生",
+        "How AI Models Develop Internal World Representations": "AI 模型如何形成内部世界表征",
+        "The Architecture of Deep Attention": "深度注意力的架构",
+        "Treat your to-read pile like a river, not a bucket": "把待读清单当作河流，而非水桶",
+        "Things we learned about LLMs in 2024": "2024 年我们关于大语言模型的收获",
+        "Aggregation Theory": "聚合理论",
+        "As We May Think": "诚如所思",
+        "Local-First Software": "本地优先软件",
+        "Why Typography Matters": "为什么排版至关重要",
+        "How to Do Great Work": "如何做出伟大的工作",
+        "Aggregation, Distribution, and Calm Reading Software": "聚合、分发与克制的阅读软件",
+        "The Quiet Return of Long-Form Reading": "长文阅读的静谧回归",
+        "Designing Local-First Software for Calm Focus": "为专注而设计的本地优先软件",
+        "Why Typography Shapes How Deeply We Think": "为什么排版会影响我们思考的深度",
+        "The Architecture of Durable Personal Knowledge": "持久个人知识库的架构设计",
+        "Notes on Building Reliable Distributed Queues": "构建可靠分布式队列的工程笔记",
+        "On Reading Books Twice and Keeping Margin Notes": "关于重读经典与保留批注笔记",
+        "How Independent Newsletters Rebuilt Editorial Trust": "独立通讯如何重建编辑信任",
+        "The Craft of Writing Technical Essays That Age Well": "撰写经久不衰的技术长文之工艺",
+        "CS 61A Lecture 1: Functions & Higher-Order Abstraction": "CS 61A 第一讲：函数与高阶抽象"
+    ]
+
+    private static let curatedZhHansBlocks: [String: String] = [
+        "How to Do Great Work": "如何做出伟大的工作",
+        "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones.":
+            "四个步骤非常简单：选择一个领域，学习到足以触及前沿，留意其中的空白，然后探索最有前景的方向。",
+        "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to.":
+            "好奇心是最好的向导。你的好奇心从不说谎，它比你更清楚什么值得投入注意力。",
+        "Work doesn't just happen when you're trying to. There's a kind of undirected thinking you do when walking or taking a shower or lying in bed that can be very powerful.":
+            "工作并不仅仅发生在你刻意专注的时候。在散步、淋浴或躺在床上时那种漫无目的的思考，往往具有极其强大的力量。",
+        "Aggregation, Distribution, and Calm Reading Software": "聚合、分发与克制的阅读软件",
+        "Readers increasingly prefer quiet vertical queues over algorithmic feeds.":
+            "读者越来越偏爱安静的纵向阅读队列，而非喧嚣的算法信息流。",
+        "Only the public preview excerpt is available without publisher authorization.":
+            "在未获得出版方授权的情况下，仅可查看公开预览节选。",
+        "Local-first tools keep your library readable on flights, subways, and slow networks without sacrificing cross-device sync.":
+            "本地优先的工具让你的阅读库在航班、地铁和弱网环境下依然完整可读，同时不牺牲跨设备同步体验。",
+        "When every paragraph carries a deterministic locator ID, highlights, translations, and audio playback remain permanently aligned.":
+            "当每一个段落都拥有稳定的锚点时，高亮、译文与音频朗读就能始终保持精确对齐。",
+        "Good typography disappears so the author's argument can take center stage without visual fatigue.":
+            "优秀的排版会隐身于文字之后，让作者的论述成为焦点，而不带来视觉疲劳。",
+        "Separating discovery carousels from a quiet vertical reading queue prevents algorithmic fatigue while encouraging serendipity.":
+            "将杂志式的横向发现栏与安静的纵向阅读队列分开，既能激发偶遇好文的惊喜，又能避免算法疲劳。",
+        "A personal archive is only truly yours when open JSON and Markdown exports work reliably at any time.":
+            "只有当开放的 JSON 和 Markdown 导出随时可用时，个人知识档案才真正属于你。",
+        "Idempotency keys and monotonic cursors eliminate duplicate writes when mobile clients reconnect after hours offline.":
+            "幂等键与单调游标能够彻底消除移动客户端在离线数小时重连后产生的重复写入问题。"
+    ]
+}
+

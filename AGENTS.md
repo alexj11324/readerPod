@@ -1,0 +1,87 @@
+# AGENTS.md — ReaderPod Engineering & SDD Guide
+
+This file is the primary runtime instruction manual for coding agents working in `readerPod`. All work MUST comply with the [ReaderPod Constitution](.specify/memory/constitution.md) and [Architecture Governance](docs/architecture/governance.md).
+
+## 1. Product Positioning & Non-Negotiable Boundaries
+
+- **Matter-First**: ReaderPod is a Matter-first global content discovery, cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture), AI TTS, and AI Co-Reader product ([Issue #1](https://github.com/alexj11324/readerPod/issues/1)). EPUB is a P1 supplement and MUST NOT block the article-first MVP.
+- **Platform Scope (Decided)**: Native **iOS & iPadOS** in a single shared Swift project (`SwiftUI` default + selective `UIKit`/`WebKit`/`TextKit`, restrained Liquid Glass). **macOS** is post-MVP; **Android, Windows, Linux, and standalone Web reader clients** are non-goals. NEVER introduce Flutter, React Native, or KMP.
+- **Backend & Cloud (Decided)**: Python + Django REST API, PostgreSQL primary DB, **Cloudflare-first** infrastructure (CF Containers + Workers entrypoint, R2, Queues, Workflows, Cron Triggers, Cache/KV). **Zero AWS services** (no EC2, ECS, Lambda, S3, RDS, ElastiCache). Do NOT force Django ORM onto D1/SQLite (`django-cf`) or disable Django async safety/transactions.
+- **Unverified Candidates**: Local-only Realm Swift vs. SwiftData/GRDB, non-AWS managed PostgreSQL host, Readability vs. Defuddle, Google Agent Search/Ranking/Media Recommendations, and STT/TTS/translation/LLM providers are **candidates**, NOT final decisions. Never hardcode or assume credits cover them without an ADR + verification spike.
+- **Privacy & Copyright**: Never bypass paywalls, share credentials, or leak Zone B/C private content into Zone A public discovery.
+
+## 2. Spec Kit Version & Official SDD Workflow
+
+ReaderPod uses official **GitHub Spec Kit `v1.4.8`** (MIT License) as an engineering-only workflow tool (NOT a runtime dependency).
+
+- **Reproducible Init Command**:
+  ```bash
+  uvx --from git+https://github.com/github/spec-kit.git@v1.4.8 \
+    specify init --here --force --non-interactive --integration agy --script sh
+  ```
+- **Official Coding Agent Skill Syntax** (installed in `.agents/skills/speckit-*`):
+  > **IMPORTANT**: `/speckit-*` commands are **coding-agent skills / slash commands**, NEVER shell commands. Do not run `/speckit-specify` in bash/zsh.
+
+### Formal Feature Lifecycle (Required for All Features)
+1. `/speckit-constitution` — Project-level principles (`.specify/memory/constitution.md`; update only via formal amendment).
+2. `/speckit-specify` — Create `specs/###-feature-name/spec.md` (user stories, acceptance scenarios, non-goals, failure paths, measurable success criteria).
+3. `/speckit-clarify` — Resolve critical ambiguities and record answers in `spec.md` §Clarifications before design.
+4. `/speckit-plan` — Produce `plan.md`, `research.md`, `data-model.md`, and `contracts/` after passing the Constitution Check.
+5. `/speckit-checklist` — Generate/review `checklists/requirements.md` to validate requirements quality.
+6. `/speckit-tasks` — Generate phased, user-story-sliced `tasks.md`.
+7. `/speckit-analyze` — Run cross-artifact consistency & traceability verification (`analysis-report.md`).
+8. `/speckit-implement` — Implement code and tests strictly aligned with `spec.md`, `plan.md`, `contracts/`, and `tasks.md`.
+9. `/speckit-converge` — Re-verify implementation against spec and close any remaining gaps.
+
+### Spec-First Change Rule
+When product or technical requirements change, **update `spec.md` and acceptance criteria FIRST**, then update `plan.md`, `contracts/`, `tasks.md`, and finally code.
+
+## 3. Repository Layout
+
+```text
+.
+├── .agents/skills/speckit-*     # Official Spec Kit v1.4.8 agent skills (agy integration)
+├── .specify/
+│   ├── memory/constitution.md   # Binding project constitution (v1.0.0)
+│   ├── scripts/bash/            # Spec Kit helper scripts (resolve-template, create-new-feature, etc.)
+│   ├── templates/               # Official spec/plan/tasks/checklist/constitution templates
+│   └── integration.json         # Pinned integration state (agy, v1.4.8)
+├── docs/
+│   ├── architecture/governance.md  # Module ownership, contracts, migrations, privacy zones
+│   └── adr/                     # Architecture Decision Records (0000-template, 0001, 0002, ...)
+├── specs/
+│   ├── ROADMAP.md               # Issue #1 breakdown into 7 verifiable specs (001–007)
+│   └── 001-article-import-and-library/  # End-to-end P0 SDD walkthrough artifacts
+├── .github/
+│   ├── pull_request_template.md # PR governance & evidence checklist
+│   └── workflows/sdd-governance-check.yml  # Lightweight SDD & hygiene CI gate
+├── AGENTS.md                    # This file
+└── README.md                    # Project overview & reproducible Spec Kit setup
+```
+
+## 4. How to Start a New Feature
+
+1. Check `specs/ROADMAP.md` for feature priority, dependencies, and open ADRs.
+2. Create a clean git branch from `main` (e.g., `002-discover-and-cold-start`).
+3. Run the formal SDD flow via your coding agent starting with `/speckit-specify`, followed by `/speckit-clarify` -> `/speckit-plan` -> `/speckit-checklist` -> `/speckit-tasks` -> `/speckit-analyze`.
+4. Complete any required Phase 0 spikes and ADRs in `docs/adr/` before `/speckit-implement`.
+5. Execute `verification-plan.md` locally on real iOS/iPadOS simulators/devices and staging/local backend before opening a PR.
+
+## 5. Lightweight Track (Docs & Small Fixes)
+
+Pure documentation edits, typo fixes, dependency bumps without behavior changes, or isolated single-module bug fixes that do **not** change API contracts, database schemas, privacy boundaries, or user-facing workflows MAY skip full `spec.md`/`plan.md` authoring. They MUST still:
+- Declare the **Lightweight Track** in the PR template with a brief rationale.
+- Include targeted regression tests or real verification evidence.
+- Pass all repository hygiene and CI checks.
+
+## 6. Non-Skippable Quality Gates
+
+1. **Constitution & ADR Compliance**: Zero AWS, zero cross-platform UI frameworks, zero paywall bypassing, and clear separation of decided baseline vs. unverified candidates.
+2. **Traceability**: Every feature PR links to `specs/###-*/spec.md`, `plan.md`, `tasks.md`, and `verification-plan.md` (or declares Lightweight Track).
+3. **Local Real Acceptance Before CI**: For UI/E2E features, verify on real iPhone & iPad simulators/devices with real English long-form articles, failure paths, and screenshots/recordings. Compile-only or mock screenshots never substitute for real acceptance.
+4. **Repository Hygiene**: Never commit secrets, `.env` files, local caches, or hardcoded local machine paths (`/Users/...`, `/home/...`).
+5. **Non-Interactive Commands**: All shell commands executed by agents MUST be 100% non-interactive (no PTY prompts).
+6. **Simulator Inspection & Figma 1:1 Visual Audit Discipline (MANDATORY)**:
+   - **Zero Kill-and-Restart Loops**: NEVER run `xcrun simctl terminate` + `xcrun simctl launch` in a loop to capture multiple screens. Launch `app.readerpod.ios` **once**, then switch screens in-process on the live running app via `scripts/sim-capture.sh <udid> <out_dir> <screens...>` (Darwin notification `app.readerpod.debug.navigate` — zero alerts, zero restarts). Only terminate/relaunch after a fresh `xcodebuild` binary install.
+   - **Full Figma 1:1 Coverage (Never Subset-Audit)**: Visual parity audits MUST enumerate **all pages** in Figma (`JS5EViwJvH8J0uUVNWff23`, including Profile sub-screens `06A`/`06B`/`06C`/`06D`/`06E`, `04B`, `02A–02C`, `03A–03F`, `05`), fetch the actual Figma PNG via `figma_figma:get_screenshot`, and inspect side-by-side against live Simulator PNGs. Never report PASS from a partial screen subset or memory.
+   - **Real Content First**: Never leave hardcoded fake/placeholder articles as the primary user-visible demo when real extracted articles from the live backend/feed can be displayed.

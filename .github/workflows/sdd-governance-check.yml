@@ -1,0 +1,81 @@
+name: SDD & Governance Check
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  governance-check:
+    name: Verify Spec Kit integrity, hygiene & SDD traceability
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check core Spec Kit & governance files exist
+        run: |
+          set -euo pipefail
+          for f in \
+            ".specify/integration.json" \
+            ".specify/memory/constitution.md" \
+            "AGENTS.md" \
+            "README.md" \
+            "docs/architecture/governance.md" \
+            "docs/adr/0000-template.md" \
+            "specs/ROADMAP.md"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Required governance file missing: $f"
+              exit 1
+            fi
+          done
+          echo "All core governance files present."
+
+      - name: Check for hardcoded local machine paths in tracked files
+        run: |
+          set -euo pipefail
+          # Ignore this workflow file itself and AGENTS.md/PR template examples that warn against /Users/
+          matches=$(git grep -nE '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\)' -- \
+            ':!.github/workflows/sdd-governance-check.yml' \
+            ':!AGENTS.md' \
+            ':!.github/pull_request_template.md' \
+            ':!.specify/memory/constitution.md' || true)
+          if [ -n "$matches" ]; then
+            echo "ERROR: Hardcoded local machine paths detected:"
+            echo "$matches"
+            exit 1
+          fi
+          echo "No hardcoded local machine paths found."
+
+      - name: Validate feature spec directories under specs/
+        run: |
+          set -euo pipefail
+          for dir in specs/[0-9][0-9][0-9]-*; do
+            [ -d "$dir" ] || continue
+            echo "Checking feature spec directory: $dir"
+            for required in spec.md plan.md tasks.md; do
+              if [ ! -f "$dir/$required" ]; then
+                echo "ERROR: $dir is missing $required"
+                exit 1
+              fi
+            done
+            if grep -q '\[NEEDS CLARIFICATION' "$dir/spec.md"; then
+              echo "ERROR: $dir/spec.md still contains unresolved [NEEDS CLARIFICATION] markers"
+              exit 1
+            fi
+          done
+          echo "All feature spec directories validated."
+
+      - name: Check PR traceability (SDD Track or Lightweight Track)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          if echo "$PR_BODY" | grep -qiE '(specs/[0-9]{3}-|Lightweight Track)'; then
+            echo "PR declares either a feature spec link or the Lightweight Track."
+          else
+            echo "ERROR: PR description must either link a feature spec under specs/###-*/ or explicitly select the Lightweight Track."
+            exit 1
+          fi

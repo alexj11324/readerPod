@@ -1,0 +1,91 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "readerpod-edge-gateway",
+  "main": "workers/index.ts",
+  "compatibility_date": "2026-12-01",
+  "vars": {
+    "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
+    "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",
+    "CLOUDFLARE_R2_BUCKET": "readerpod-content",
+    "CF_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
+    "CF_AIG_GATEWAY_ID": "readerpod-ai-gateway",
+    "CF_AI_GATEWAY_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
+    "CF_AI_GATEWAY_ID": "readerpod-ai-gateway",
+    "AI_GATEWAY_MODEL": "google-ai-studio/gemini-2.5-flash"
+  },
+  "containers": [
+    {
+      "class_name": "DjangoBackendContainer",
+      "image": "./containers/Dockerfile",
+      "image_build_context": "..",
+      "max_instances": 3,
+      "rollout_step_percentage": 100,
+      "rollout_active_grace_period": 0
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DJANGO_BACKEND",
+        "class_name": "DjangoBackendContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DjangoBackendContainer"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "CONTENT_BUCKET",
+      "bucket_name": "readerpod-content"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "IMPORT_QUEUE",
+        "queue": "readerpod-import-jobs"
+      },
+      {
+        "binding": "RSS_QUEUE",
+        "queue": "readerpod-rss-poll"
+      },
+      {
+        "binding": "INGESTION_DLQ",
+        "queue": "readerpod-ingestion-dlq"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "readerpod-rss-poll",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "readerpod-ingestion-dlq"
+      },
+      {
+        "queue": "readerpod-import-jobs",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "readerpod-ingestion-dlq"
+      }
+    ]
+  },
+  "workflows": [
+    {
+      "name": "readerpod-rss-ingestion",
+      "binding": "RSS_INGESTION_WORKFLOW",
+      "class_name": "RssIngestionWorkflow"
+    }
+  ],
+  "triggers": {
+    "crons": ["*/15 * * * *"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}

@@ -1,0 +1,520 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Global Content Discovery & Cold-Start API
+  version: 0.1.0
+  description: >
+    Django Ninja OpenAPI 3.1 contract for feature 002-discover-and-cold-start.
+    Authenticated via Clerk Bearer JWTs (ADR 0003), with optional anonymous access
+    to the Zone A cold-start feed. Backed by PlanetScale for Postgres (pgvector)
+    and Cloudflare Containers/Workers/KV. Enforces Section-based Editorial Layout,
+    truthful recommendation reason labels, privacy-respecting trending aggregation,
+    "Not Interested" suppression, and personalization reset controls.
+servers:
+  - url: https://api.readerpod.example/v1
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (PlanetScale Postgres)
+security:
+  - clerkBearerAuth: []
+
+paths:
+  /discover/feed:
+    get:
+      operationId: getDiscoverFeed
+      summary: Fetch the Section-based Editorial Discover feed (personalized or honest cold-start)
+      description: >
+        Returns ordered Discover sections (top_picks, for_you, because_you_read,
+        trending, favorite_authors, timeless_classics) with horizontal carousel cards
+        and truthful reason labels. Supports anonymous cold-start requests when no
+        Bearer token is provided.
+      security:
+        - clerkBearerAuth: []
+        - {}
+      parameters:
+        - name: preferred_lang
+          in: query
+          required: false
+          description: Optional BCP-47 language tag for translated card titles/summaries when 003 is enabled
+          schema:
+            type: string
+            example: zh-Hans
+        - name: limit_per_section
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 4
+            maximum: 20
+            default: 10
+      responses:
+        '200':
+          description: Populated Discover sections with truthful recommendation reasons
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverFeedResponse'
+        '500':
+          description: Unexpected server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/sections/{section_key}:
+    get:
+      operationId: getDiscoverSectionDetail
+      summary: Paginated "See All" list for a single Discover section
+      security:
+        - clerkBearerAuth: []
+        - {}
+      parameters:
+        - name: section_key
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/DiscoverSectionKey'
+        - name: preferred_lang
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          description: Paginated cards for the requested section
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverSectionPageResponse'
+        '404':
+          description: Unknown or unavailable section key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/feedback:
+    post:
+      operationId: submitDiscoverFeedback
+      summary: Submit or undo "Not Interested" feedback on an article, author, source, or topic
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverFeedbackRequest'
+      responses:
+        '200':
+          description: Feedback recorded or undone idempotently; takes effect immediately on next refresh
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverFeedbackResponse'
+        '400':
+          description: Invalid target type or value
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/preferences:
+    get:
+      operationId: getDiscoverPreferences
+      summary: Get the authenticated user's Discover personalization preferences
+      responses:
+        '200':
+          description: Current personalization settings and dismissal summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverPreferencesResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    patch:
+      operationId: updateDiscoverPreferences
+      summary: Toggle personalization or update explicit topic interests
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiscoverPreferencesUpdateRequest'
+      responses:
+        '200':
+          description: Updated personalization settings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverPreferencesResponse'
+        '400':
+          description: Invalid topic slug or payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/preferences/reset:
+    post:
+      operationId: resetDiscoverPersonalization
+      summary: Clear personalization history, interest embedding, and/or "Not Interested" dismissals
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope]
+              properties:
+                scope:
+                  type: string
+                  enum: [history, dismissals, all]
+      responses:
+        '200':
+          description: Personalization state cleared immediately without affecting library items
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiscoverPreferencesResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /discover/events:
+    post:
+      operationId: recordDiscoverEngagementEvent
+      summary: Record a privacy-respecting valid engagement signal for Zone A trending aggregation
+      description: >
+        Deduplicated per (user_id, catalog_item_id, event_type) and filtered for bot/anomaly bursts.
+        Only accepted for Zone A public catalog items; private Zone B/C articles are ignored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [catalog_item_id, event_type]
+              properties:
+                catalog_item_id:
+                  type: string
+                  format: uuid
+                event_type:
+                  type: string
+                  enum: [valid_read, completion, favorite, highlight, share, valid_listen]
+                dwell_seconds:
+                  type: integer
+                  minimum: 0
+      responses:
+        '202':
+          description: Engagement signal accepted for deduplicated aggregation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted]
+                properties:
+                  accepted:
+                    type: boolean
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    clerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk-issued JWT verified via Clerk JWKS (ADR 0003)
+
+  schemas:
+    DiscoverSectionKey:
+      type: string
+      enum:
+        - top_picks
+        - for_you
+        - because_you_read
+        - trending
+        - favorite_authors
+        - timeless_classics
+
+    DiscoverFeedResponse:
+      type: object
+      required: [personalization_state, generated_at, sections]
+      properties:
+        personalization_state:
+          type: string
+          enum: [personalized, cold_start_anonymous, cold_start_new_user, personalization_disabled]
+        generated_at:
+          type: string
+          format: date-time
+        sections:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverSection'
+
+    DiscoverSection:
+      type: object
+      required: [section_key, title, layout, has_more, cards]
+      properties:
+        section_key:
+          $ref: '#/components/schemas/DiscoverSectionKey'
+        title:
+          type: string
+        subtitle:
+          type: string
+          nullable: true
+        layout:
+          type: string
+          enum: [carousel_hero, carousel_standard, carousel_compact]
+        has_more:
+          type: boolean
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+
+    DiscoverSectionPageResponse:
+      type: object
+      required: [section_key, title, cards, next_cursor]
+      properties:
+        section_key:
+          $ref: '#/components/schemas/DiscoverSectionKey'
+        title:
+          type: string
+        cards:
+          type: array
+          items:
+            $ref: '#/components/schemas/DiscoverCard'
+        next_cursor:
+          type: string
+          nullable: true
+
+    DiscoverCard:
+      type: object
+      required:
+        - catalog_item_id
+        - article_id
+        - canonical_url
+        - title
+        - summary
+        - authors
+        - source_name
+        - source_domain
+        - detected_language
+        - reading_time_minutes
+        - published_at
+        - reason
+        - is_saved
+      properties:
+        catalog_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        canonical_url:
+          type: string
+          format: uri
+        title:
+          type: string
+        summary:
+          type: string
+        translated_title:
+          type: string
+          nullable: true
+          description: Populated by 003-cross-language-reading when preferred_lang differs from detected_language
+        translated_summary:
+          type: string
+          nullable: true
+        translation_disclosure:
+          type: string
+          nullable: true
+          description: Machine translation provenance label when translated fields are present
+        authors:
+          type: array
+          items:
+            type: object
+            required: [name, slug]
+            properties:
+              name:
+                type: string
+              slug:
+                type: string
+        source_name:
+          type: string
+        source_domain:
+          type: string
+        cover_image_url:
+          type: string
+          format: uri
+          nullable: true
+        detected_language:
+          type: string
+          example: en
+        topics:
+          type: array
+          items:
+            type: string
+        reading_time_minutes:
+          type: integer
+          minimum: 1
+        published_at:
+          type: string
+          format: date-time
+        reason:
+          $ref: '#/components/schemas/RecommendationReason'
+        is_saved:
+          type: boolean
+
+    RecommendationReason:
+      type: object
+      required: [reason_type, label, is_external_signal]
+      properties:
+        reason_type:
+          type: string
+          enum:
+            - editorial_pick
+            - external_trending
+            - platform_trending
+            - because_you_read
+            - favorite_author
+            - topic_match
+            - timeless_classic
+        label:
+          type: string
+          example: "External Trending · Hacker News"
+        is_external_signal:
+          type: boolean
+        anchor_article_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Set when reason_type is because_you_read
+
+    DiscoverFeedbackRequest:
+      type: object
+      required: [action, target_type, target_value]
+      properties:
+        action:
+          type: string
+          enum: [not_interested, undo_not_interested]
+        target_type:
+          type: string
+          enum: [article, author, source, topic]
+        target_value:
+          type: string
+          minLength: 1
+          maxLength: 255
+
+    DiscoverFeedbackResponse:
+      type: object
+      required: [applied, target_type, target_value]
+      properties:
+        applied:
+          type: boolean
+        target_type:
+          type: string
+          enum: [article, author, source, topic]
+        target_value:
+          type: string
+
+    DiscoverPreferencesResponse:
+      type: object
+      required: [personalization_enabled, preferred_topics, dismissed_counts]
+      properties:
+        personalization_enabled:
+          type: boolean
+        preferred_topics:
+          type: array
+          items:
+            type: string
+        dismissed_counts:
+          type: object
+          required: [articles, authors, sources, topics]
+          properties:
+            articles:
+              type: integer
+              minimum: 0
+            authors:
+              type: integer
+              minimum: 0
+            sources:
+              type: integer
+              minimum: 0
+            topics:
+              type: integer
+              minimum: 0
+        last_reset_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    DiscoverPreferencesUpdateRequest:
+      type: object
+      properties:
+        personalization_enabled:
+          type: boolean
+        preferred_topics:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string

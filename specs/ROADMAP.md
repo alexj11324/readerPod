@@ -1,0 +1,146 @@
+# ReaderPod Specification Roadmap (Issue #1 Breakdown)
+
+This roadmap decomposes [Issue #1](https://github.com/alexj11324/readerPod/issues/1) (Matter-first global content discovery, cross-language reading, and AI audio reading) into **7 independently verifiable feature specifications**.
+
+All specs inherit the [ReaderPod Constitution](../.specify/memory/constitution.md) and [Architecture Governance](../docs/architecture/governance.md). Launch acceptance covers **native iOS & iPadOS** and the **Cloudflare-first Django/PostgreSQL backend**; macOS is deferred to a separate post-MVP spec.
+
+## Delivery Order & Dependency Graph
+
+```text
+Issue #2: Spec Kit Governance & ADR Baseline (Done)
+   │
+   ├──► 001-article-import-and-library (P0) ──┐
+   │                                          ├──► 003-cross-language-reading (P0)
+   ├──► 002-discover-and-cold-start (P0) ─────┤         │
+   │         (includes Matter competitive     │         ▼
+   │          research artifact)              └──► 004-native-reader-audio-and-locator (P0)
+   │                                                    │
+   │                                                    ├──► 005-ai-co-reader (P0)
+   │                                                    └──► 006-ios-ipados-sync-and-data-portability (P0)
+   │                                                               │
+   │                                                               ▼
+   └──────────────────────────────────────────────► 007-extended-sources-and-epub (P1)
+```
+
+---
+
+## Feature Specifications
+
+### `001-article-import-and-library` — Content Import, Aggregation & Reading Library
+- **Priority**: P0 (Walkthrough spec completed in this repo)
+- **Status**: Spec, Plan, Checklist, Tasks, Analysis, and Verification Plan ready (`specs/001-article-import-and-library/`)
+- **Dependencies**: ADR 0001 (Cloudflare/Django/PostgreSQL verification)
+- **Core User Stories**:
+  1. Save any accessible web article via iOS/iPadOS Share Extension or pasted URL with structured extraction (title, author, source, canonical URL, publish date, clean blocks, images) and fallback to original web page on parse failure.
+  2. Organize saved items across unified `Inbox` (new subscriptions), `Queue` (read later), `Archive`, Favorites, Tags, reading progress, and full-text search, with full offline availability for saved articles.
+  3. Subscribe to compliant RSS feeds and follow authors with incremental polling, deduplication, unsubscribe, and failure surfacing.
+- **Explicit Non-Goals**: Paywall bypassing, shared user credentials, newsletter email forwarding (deferred to `007`), PDF/EPUB import (deferred to `007`).
+- **Critical Failure Paths**: Paywalled/403/401 URLs (must not bypass or leak to public catalog), broken/timeout URLs, unparseable JS-heavy pages (fallback to source URL), duplicate URLs, malformed RSS feeds, offline save queuing.
+- **Measurable Success Criteria**:
+  - Real English long-form articles extract into deterministic `locator_id` blocks with preserved headings, links, quotes, and images.
+  - Saved articles remain readable with zero network connectivity.
+  - Duplicate URL imports are idempotent and preserve existing user state/annotations.
+  - Zero private/paywalled content leaks to public catalogs or other users.
+
+---
+
+### `002-discover-and-cold-start` — Global Content Discovery, Cold Start & Explainable Ranking
+- **Priority**: P0
+- **Status**: Planned
+- **Dependencies**: `001-article-import-and-library` (canonical article & extraction pipeline), Matter Competitive Research artifact
+- **Core User Stories**:
+  1. Complete evidence-backed competitive analysis of Matter (real client, official site, release notes) separating direct observation, official disclosure, and inference.
+  2. Browse Discover sections: Today's Picks, For You, Because You Read X, Recent Trending, New from Followed Authors, and Long-form Classics (horizontal carousels + vertical feed) on iPhone and iPad.
+  3. Zero-user cold start ingestion from compliant RSS, independent author/media public feeds, Hacker News API, public editorial picks, and permitted popularity signals — with source directory, incremental crawling, deduplication, language detection, categorization, quality filtering, dead-link checks, and manual curation.
+  4. Privacy-respecting platform trending aggregation (unique-user valid read, completion, favorite, highlight, share, valid listen) with time decay, dedup, and bot/anomaly filtering — explicitly displaying external trending or editorial picks when internal signal volume is insufficient (never fabricating ranks).
+  5. Explainable lightweight personalization (category/author/interest/semantic recall + rerank) with diversity, freshness, "Not Interested", clear/disable personalization, and anonymous cold-start fallback.
+- **Explicit Non-Goals**: Training bespoke deep-learning recommender models at P0; assuming Google Agent Search / Ranking API / Media Recommendations credits cover all SKUs without ADR verification.
+- **Critical Failure Paths**: External feed/HN API outage, dead links in catalog, spam/bot event bursts, zero-history anonymous user, external ranking service unavailable (must degrade to rule-based/editorial ranking).
+- **Measurable Success Criteria**:
+  - Cold-start Discover renders populated, fresh, deduplicated feeds with zero existing users.
+  - Every recommendation card carries a truthful reason label (e.g., "Editorial Pick", "External Trending", "Because you read...").
+  - "Not Interested" and personalization reset immediately take effect on subsequent feed refreshes.
+  - Baseline freshness, diversity, and p95 feed load latency are measured before setting hard SLAs.
+
+---
+
+### `003-cross-language-reading` — Cross-Language Discovery, Full Translation & Bilingual Reading
+- **Priority**: P0
+- **Status**: Planned
+- **Dependencies**: `001-article-import-and-library`, `002-discover-and-cold-start`
+- **Core User Stories**:
+  1. Auto-detect source language; let users configure preferred reading language and listening language (`en` -> `zh-Hans` first; architecture supports `ja`, `ko`, `es`, `fr`, etc. without hardcoding Chinese).
+  2. Display Discover titles and summaries in the user's preferred language with one-tap original reveal, machine-translation disclosure, and original source/language badge.
+  3. Toggle seamlessly inside the Reader between **Original**, **Full Translation**, and **Paragraph-by-Paragraph Bilingual** view, preserving headings, links, quotes, images, and terminology (never substituting summaries for full text).
+  4. On-demand segmented full-text translation with progressive streaming/display, progress indicator, retry, version tracking, terminology consistency, and permission-scoped caching/invalidation.
+  5. Maintain exact reading position across language/layout switches via shared canonical `locator_id`.
+- **Explicit Non-Goals**: Default pre-translating the entire web; publicly redistributing unauthorized full translations of copyrighted/paywalled works.
+- **Critical Failure Paths**: Translation provider timeout/rate-limit/quota exhaustion, partial segment failure (must allow retry of failed segments without losing completed segments), malformed/untranslated output, private article cache isolation breach.
+- **Measurable Success Criteria**:
+  - Switching Original <-> Full Translation <-> Bilingual restores the exact `locator_id` paragraph.
+  - First-segment translation latency and per-article translation cost are measured on real English long-form articles.
+  - Repeated reads of the same `(article_version, lang)` hit permission-scoped cache without redundant API billing.
+
+---
+
+### `004-native-reader-audio-and-locator` — Native Long-Form Reader, Original/Translated TTS & Audio Locator
+- **Priority**: P0
+- **Status**: Planned
+- **Dependencies**: `001-article-import-and-library`, `003-cross-language-reading`
+- **Core User Stories**:
+  1. Matter-style native SwiftUI long-form reader on iPhone and iPad: typography (font, size, line spacing), themes, Dark Mode, Dynamic Type, VoiceOver, Reduce Motion, reading progress, text selection, highlights, notes, bookmarks, and offline cache.
+  2. Independent **Original TTS** and **Translated TTS** toggle (e.g., listen to an English article directly in Mandarin Chinese) with language detection, voice selection, playback speed, playback queue, resume from last position, background playback, iOS/iPadOS system media controls (`MPNowPlayingInfoCenter`), and synchronized text-audio `locator_id` highlighting.
+  3. On-demand segmented audio synthesis, streaming/chunked playback, authorized R2 caching, user cancellation & retry, and per-article cost/quota telemetry (STT/TTS/translation evaluated independently; never assume Google GenAI App Builder credits apply).
+- **Explicit Non-Goals**: EPUB dynamic pagination or page-curl animation (deferred to `007`); AI dual-host podcast generation (deferred to `007`).
+- **Critical Failure Paths**: TTS synthesis mid-article failure, network drop during audio playback (offline reading remains uninterrupted), audio route interruption (calls/Bluetooth), quota exceeded, locator drift between text and audio.
+- **Measurable Success Criteria**:
+  - Real iOS and iPadOS runs demonstrate smooth continuous scroll, Dynamic Type/VoiceOver compliance, and accurate `locator_id` sync between reading and TTS playback.
+  - First-audio-segment latency, per-article TTS cost, and memory footprint are benchmarked on real English long-form articles.
+
+---
+
+### `005-ai-co-reader` — Grounded AI Co-Reader & Verifiable Citations
+- **Priority**: P0
+- **Status**: Planned
+- **Dependencies**: `001-article-import-and-library`, `003-cross-language-reading`, `004-native-reader-audio-and-locator`
+- **Core User Stories**:
+  1. Ask questions about selected text or the current article, request terminology explanations, or explore background context directly inside the reader.
+  2. Receive answers with verifiable inline citations bound to exact `locator_id` blocks; tapping a citation jumps to and highlights the exact passage in the reader.
+  3. Clearly distinguish in-article grounded claims from optional external retrieval; strictly prohibit fabricated citations or ungrounded attributions.
+- **Explicit Non-Goals**: Replacing full-text reading/translation with summaries; autonomous web-browsing agent workflows unrelated to reading comprehension.
+- **Critical Failure Paths**: LLM timeout/refusal, hallucinated/unmatched `locator_id` citation (must be stripped or flagged before rendering), offline state (gracefully disable AI Co-Reader while keeping reading/notes fully usable), quota exhaustion.
+- **Measurable Success Criteria**:
+  - 100% of rendered in-article citations resolve to valid `locator_id` blocks in the current article.
+  - Every external-knowledge claim is visually distinguished from in-article citations.
+
+---
+
+### `006-ios-ipados-sync-and-data-portability` — iPhone/iPad Sync, History, Search & Data Portability
+- **Priority**: P0
+- **Status**: Planned
+- **Dependencies**: `001-article-import-and-library`, `004-native-reader-audio-and-locator`
+- **Core User Stories**:
+  1. Synchronize library state (`Inbox`/`Queue`/`Archive`/favorites/tags), highlights, notes, reading progress (`locator_id`), listening progress, and history reliably between iPhone and iPad.
+  2. Search across titles, authors, full saved text, highlights, and notes with consistent results across devices.
+  3. Export personal data (library metadata, highlights, notes, history) in a documented open format (JSON/Markdown) and permanently delete user account and all Zone B/Zone C private artifacts.
+- **Explicit Non-Goals**: Multi-user collaborative editing; macOS sync validation (deferred to post-MVP macOS spec).
+- **Critical Failure Paths**: Concurrent offline edits on iPhone and iPad (deterministic conflict resolution preserving user notes/highlights), partial sync interruption, incomplete deletion leaving orphaned R2 objects.
+- **Measurable Success Criteria**:
+  - Real iPhone + iPad end-to-end sync converges reading/listening `locator_id`, highlights, and library state after offline edits without data loss.
+  - Data export produces complete, valid archives; account deletion purges PostgreSQL rows and private R2 prefixes verifiably.
+
+---
+
+### `007-extended-sources-and-epub` — Extended Ingestion Sources, Podcasts, Exports & EPUB
+- **Priority**: P1 (Post-MVP Expansion)
+- **Status**: Planned
+- **Dependencies**: P0 specs (`001`–`006`) accepted
+- **Core User Stories**:
+  1. Newsletter ingestion (dedicated forwarding address + optional Gmail OAuth sync), browser import extensions (Safari/Chrome/Firefox), PDF import, X long posts, and lawful YouTube/Podcast transcripts — each individually verified for permissions, API terms, and failure fallback.
+  2. Native podcast playback synchronized with available transcripts; evaluate optional AI dual-host podcast generation as a separate feature distinct from faithful full-text TTS.
+  3. Export highlights/notes to Notion, Obsidian, Readwise, quote sharing, and Send-to-Kindle prioritized by real user demand.
+  4. EPUB and advanced e-book reading (TOC, dynamic pagination, CFI/locator) referencing Foliate.js / Readium / Anx Reader / Readest strictly within compatible license boundaries.
+- **Explicit Non-Goals**: Blocking P0 article-first launch; copying license-incompatible code from reference e-book readers; page-curl animations on future macOS.
+- **Critical Failure Paths**: Gmail OAuth revocation, third-party API terms/rate-limit changes, encrypted/DRM EPUBs or malformed PDFs.
+- **Measurable Success Criteria**:
+  - Each extended source ships with its own license/ToS verification record and fallback path before enabling.

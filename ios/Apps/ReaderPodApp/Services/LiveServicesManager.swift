@@ -1,0 +1,205 @@
+import ClerkKit
+import Foundation
+import PostHog
+import ReaderPodCore
+import RevenueCat
+
+/// Configures live Clerk, RevenueCat, and PostHog SDKs from Info.plist keys (zero hardcoded secrets in Swift).
+@MainActor
+public enum LiveServicesManager {
+    private static var isConfigured = false
+    private static var isClerkConfigured = false
+    private static let accountEmailDefaultsKey = "readerpod.account.email"
+
+    public enum ProPurchaseError: LocalizedError {
+        case notConfigured
+        case noOfferingAvailable
+        case packageUnavailable
+
+        public var errorDescription: String? {
+            switch self {
+            case .notConfigured:
+                return "Subscriptions are not configured in this build yet."
+            case .noOfferingAvailable:
+                return "Subscription plans are currently unavailable. Please try again later."
+            case .packageUnavailable:
+                return "The selected subscription plan is not currently available."
+            }
+        }
+    }
+
+    public static var currentUserID: String? {
+        guard isClerkConfigured else { return nil }
+        return Clerk.shared.user?.id
+    }
+
+    public static var currentUserEmail: String? {
+        guard isClerkConfigured else { return nil }
+        return Clerk.shared.user?.primaryEmailAddress?.emailAddress
+    }
+
+    public static var apiBaseURL: URL {
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String,
+           !raw.isEmpty,
+           let url = URL(string: raw)
+        {
+            return url
+        }
+        return URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1")!
+    }
+
+    public static func configureIfNeeded() {
+        guard !isConfigured else { return }
+        isConfigured = true
+
+        if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
+           !clerkKey.isEmpty
+        {
+            Clerk.configure(publishableKey: clerkKey)
+            isClerkConfigured = true
+        }
+
+        if let rcKey = Bundle.main.object(forInfoDictionaryKey: "REVENUECAT_PUBLIC_API_KEY") as? String,
+           !rcKey.isEmpty
+        {
+            Purchases.configure(withAPIKey: rcKey)
+        }
+
+        if let phToken = Bundle.main.object(forInfoDictionaryKey: "POSTHOG_PROJECT_TOKEN") as? String,
+           !phToken.isEmpty
+        {
+            let phHost = (Bundle.main.object(forInfoDictionaryKey: "POSTHOG_HOST") as? String)
+                .flatMap { $0.isEmpty ? nil : $0 } ?? "https://us.i.posthog.com"
+            let config = PostHogConfig(apiKey: phToken, host: phHost)
+            PostHogSDK.shared.setup(config)
+        }
+    }
+
+    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
+    public static func syncAuthenticatedIdentity() {
+        if let email = currentUserEmail, !email.isEmpty {
+            UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
+        }
+        guard let userID = currentUserID, !userID.isEmpty else { return }
+        PostHogSDK.shared.identify(userID)
+        if Purchases.isConfigured {
+            Task {
+                _ = try? await Purchases.shared.logIn(userID)
+            }
+        }
+    }
+
+    /// Starts Clerk Email OTP sign-in (falling back to sign-up only when the account does not exist yet).
+    public static func sendEmailCode(to email: String) async throws -> ClerkEmailFlow {
+        do {
+            let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
+            return .signIn(signIn)
+        } catch {
+            guard isUserNotFoundError(error) else {
+                throw error
+            }
+            let signUp = try await Clerk.shared.auth.signUp(emailAddress: email)
+            let sent = try await signUp.sendEmailCode()
+            return .signUp(sent)
+        }
+    }
+
+    public static func verifyEmailCode(_ code: String, flow: ClerkEmailFlow) async throws {
+        switch flow {
+        case .signIn(let signIn):
+            _ = try await signIn.verifyCode(code)
+        case .signUp(let signUp):
+            _ = try await signUp.verifyEmailCode(code)
+        }
+        syncAuthenticatedIdentity()
+    }
+
+    public static func signInWithGoogle() async throws {
+        _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+        syncAuthenticatedIdentity()
+    }
+
+    public static func signInWithApple() async throws {
+        _ = try await Clerk.shared.auth.signInWithApple()
+        syncAuthenticatedIdentity()
+    }
+
+    public static func signOut() async {
+        try? await Clerk.shared.auth.signOut()
+        if Purchases.isConfigured {
+            _ = try? await Purchases.shared.logOut()
+        }
+        PostHogSDK.shared.reset()
+        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+    }
+
+    // MARK: - RevenueCat Pro Entitlements
+
+    public static func refreshProEntitlement() async -> Bool {
+        guard Purchases.isConfigured else { return false }
+        do {
+            let info = try await Purchases.shared.customerInfo()
+            return !info.entitlements.active.isEmpty
+        } catch {
+            return false
+        }
+    }
+
+    public static func purchasePro(isAnnual: Bool) async throws -> Bool {
+        guard Purchases.isConfigured else {
+            throw ProPurchaseError.notConfigured
+        }
+        let offerings = try await Purchases.shared.offerings()
+        guard let currentOffering = offerings.current else {
+            throw ProPurchaseError.noOfferingAvailable
+        }
+        let targetPackage: Package? = isAnnual
+            ? (currentOffering.annual ?? currentOffering.availablePackages.first(where: { $0.packageType == .annual }))
+            : (currentOffering.monthly ?? currentOffering.availablePackages.first(where: { $0.packageType == .monthly }))
+        guard let package = targetPackage else {
+            throw ProPurchaseError.packageUnavailable
+        }
+        let result = try await Purchases.shared.purchase(package: package)
+        if result.userCancelled {
+            return false
+        }
+        return !result.customerInfo.entitlements.active.isEmpty
+    }
+
+    public static func restoreProPurchases() async throws -> Bool {
+        guard Purchases.isConfigured else {
+            throw ProPurchaseError.notConfigured
+        }
+        let info = try await Purchases.shared.restorePurchases()
+        return !info.entitlements.active.isEmpty
+    }
+
+    private static func isUserNotFoundError(_ error: Error) -> Bool {
+        if error is URLError {
+            return false
+        }
+        let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
+        let notFoundIndicators = [
+            "form_identifier_not_found",
+            "identifier_not_found",
+            "couldn't find your account",
+            "account not found",
+            "user not found"
+        ]
+        return notFoundIndicators.contains { combined.contains($0) }
+    }
+}
+
+public enum ClerkEmailFlow: Sendable {
+    case signIn(SignIn)
+    case signUp(SignUp)
+}
+
+/// Bridges ClerkKit 1.8.0 active session JWTs to `ReaderPodAPIClient` Bearer Authorization.
+public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
+    public init() {}
+
+    public func bearerToken() async throws -> String? {
+        try await Clerk.shared.auth.getToken()
+    }
+}

@@ -1,0 +1,383 @@
+import ReaderPodCore
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Layout-stable paragraph & content block renderer for `ArticleReaderView`.
+///
+/// Architectural guarantees:
+/// - **Leaf-Only Observation**: Receives `audioTickState` ONLY when `isAudioPlayingBlock == true`,
+///   so 10Hz TTS word-boundary updates invalidate only the active paragraph and never the parent reader.
+/// - **Zero Text Reflow**: Highlight/preview backgrounds expand outward via negative padding on
+///   `.background`, and action popovers render in `.overlay` so text width and height never shift.
+/// - **Fixed Image Geometry**: Inline images render via `FixedAspectImage` with an explicit height.
+struct ReaderContentBlockView: View {
+    let block: ContentBlock
+    let languageMode: ReaderLanguageMode
+    let targetLanguage: SupportedLanguage
+    let appearance: ReaderAppearanceSettings
+    let annotation: ReaderAnnotation?
+    let isAudioPlayingBlock: Bool
+    let audioTickState: AudioPlaybackTickState?
+    let isCenteredAudioPreview: Bool
+    let searchQuery: String
+    let isCitationFlash: Bool
+    let isHighlightPopoverVisible: Bool
+    let onToggleHighlightPopover: () -> Void
+    let onQuickHighlight: (HighlightColor) -> Void
+    let onEditNote: () -> Void
+    let onCopyText: () -> Void
+    let onAskCoReader: () -> Void
+    let onRemoveHighlight: () -> Void
+    let onListenFromHere: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    private var theme: ReaderTheme { appearance.theme }
+    private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
+
+    private var translatedText: String {
+        ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+    }
+
+    private var blockBackgroundColor: Color {
+        if isCitationFlash {
+            return Color.accentColor.opacity(0.18)
+        }
+        if isAudioPlayingBlock {
+            return Color.accentColor.opacity(0.10)
+        }
+        if isCenteredAudioPreview {
+            return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
+        }
+        if let annotation {
+            return annotation.color.fillColor
+        }
+        return Color.clear
+    }
+
+    private var backgroundHorizontalOutset: CGFloat {
+        isCenteredAudioPreview ? -12 : -6
+    }
+
+    private var backgroundVerticalOutset: CGFloat {
+        isCenteredAudioPreview ? -10 : -4
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            primaryBlockBody
+
+            if languageMode == .bilingual
+                && targetLanguage != .en
+                && block.blockType != "code"
+                && block.blockType != "divider"
+                && block.blockType != "image"
+                && translatedText != block.plainText {
+                Text(highlightedAttributedString(translatedText))
+                    .font(appearance.fontFamily.bodyFont(size: max(14, fontSize - 1)))
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .lineSpacing(CGFloat(appearance.lineSpacing))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.accentColor.opacity(0.45))
+                            .frame(width: 2)
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if blockBackgroundColor != .clear {
+                RoundedRectangle(cornerRadius: isCenteredAudioPreview ? 12 : 6, style: .continuous)
+                    .fill(blockBackgroundColor)
+                    .padding(.horizontal, backgroundHorizontalOutset)
+                    .padding(.vertical, backgroundVerticalOutset)
+            }
+        }
+        .overlay {
+            if isCenteredAudioPreview {
+                Button {
+                    onListenFromHere()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                        Text("Play from here")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 44)
+                    .modifier(LiquidGlassCapsuleModifier())
+                }
+                .buttonStyle(.plain)
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .accessibilityLabel("Play from here")
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if annotation != nil {
+                onToggleHighlightPopover()
+            }
+        }
+        .overlay(alignment: .top) {
+            if isHighlightPopoverVisible {
+                highlightActionPopover
+                    .offset(y: -48)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+        }
+        .zIndex(isHighlightPopoverVisible ? 10 : 0)
+        .overlay(alignment: .leading) {
+            if isAudioPlayingBlock {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor)
+                    .frame(width: 3)
+                    .offset(x: -8)
+            }
+        }
+        .contextMenu {
+            Menu {
+                ForEach(HighlightColor.allCases) { color in
+                    Button {
+                        onQuickHighlight(color)
+                    } label: {
+                        Label("Highlight \(color.label)", systemImage: "highlighter")
+                    }
+                }
+            } label: {
+                Label("Highlight Passage", systemImage: "highlighter")
+            }
+
+            Button {
+                onEditNote()
+            } label: {
+                Label(annotation == nil ? "Add Note" : "Open Note", systemImage: "square.and.pencil")
+            }
+
+            Button {
+                onCopyText()
+            } label: {
+                Label("Copy", systemImage: "doc.on.doc")
+            }
+
+            Button {
+                onAskCoReader()
+            } label: {
+                Label("Co-Reader", systemImage: "sparkles")
+            }
+
+            Button {
+                onListenFromHere()
+            } label: {
+                Label("Play from here", systemImage: "play")
+            }
+
+            if annotation != nil {
+                Divider()
+                Button(role: .destructive) {
+                    onRemoveHighlight()
+                } label: {
+                    Label("Remove Highlight", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    private var highlightActionPopover: some View {
+        HStack(spacing: 0) {
+            popoverActionButton(title: "Note", systemImage: "square.and.pencil", action: onEditNote)
+            popoverDivider
+            popoverActionButton(title: "Copy", systemImage: "doc.on.doc", action: onCopyText)
+            popoverDivider
+            popoverActionButton(title: "Co-Reader", systemImage: "sparkles", action: onAskCoReader)
+            popoverDivider
+            popoverActionButton(title: "Remove", systemImage: "trash", isDestructive: true, action: onRemoveHighlight)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .modifier(LiquidGlassCapsuleModifier())
+        .padding(.bottom, 2)
+    }
+
+    private func popoverActionButton(
+        title: String,
+        systemImage: String,
+        isDestructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(isDestructive ? Color.red : theme.primaryTextColor(for: systemColorScheme))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var popoverDivider: some View {
+        Rectangle()
+            .fill(theme.secondaryTextColor(for: systemColorScheme).opacity(0.25))
+            .frame(width: 0.75, height: 16)
+    }
+
+    private func highlightedAttributedString(_ text: String) -> AttributedString {
+        var attr = AttributedString(text)
+        if isAudioPlayingBlock, let audioTickState {
+            let primary = theme.primaryTextColor(for: systemColorScheme)
+            SpokenTextHighlighter.apply(
+                to: &attr,
+                sourceText: text,
+                spokenRange: audioTickState.activeSpokenRange,
+                primaryColor: primary,
+                dimmedColor: primary.opacity(0.36)
+            )
+        }
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            var searchRange = attr.startIndex..<attr.endIndex
+            while let range = attr[searchRange].range(of: trimmed, options: [.caseInsensitive]) {
+                attr[range].backgroundColor = Color(red: 0.96, green: 0.82, blue: 0.24)
+                attr[range].foregroundColor = .black
+                searchRange = range.upperBound..<attr.endIndex
+            }
+        }
+        if let annotation, !annotation.noteBody.isEmpty {
+            attr.underlineStyle = .single
+            #if canImport(UIKit)
+            attr.underlineColor = UIColor(annotation.color.tintColor)
+            #endif
+        }
+        return attr
+    }
+
+    @ViewBuilder
+    private var primaryBlockBody: some View {
+        let displayText = (languageMode == .fullTranslation && targetLanguage != .en)
+            ? translatedText
+            : block.plainText
+
+        switch block.blockType {
+        case "heading":
+            Text(highlightedAttributedString(displayText))
+                .font(appearance.fontFamily.headingFont(level: block.level ?? 2, baseSize: fontSize))
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .padding(.top, 8)
+                .accessibilityAddTraits(.isHeader)
+
+        case "blockquote":
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor.opacity(0.65))
+                    .frame(width: 3)
+                #if canImport(UIKit)
+                TextKit2ParagraphView(
+                    text: displayText,
+                    font: appearance.fontFamily.bodyUIFont(size: fontSize, italic: true),
+                    lineSpacing: CGFloat(appearance.lineSpacing),
+                    primaryColor: UIColor(theme.secondaryTextColor(for: systemColorScheme)),
+                    dimmedColor: UIColor(theme.secondaryTextColor(for: systemColorScheme).opacity(0.36)),
+                    searchQuery: searchQuery,
+                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                    isAudioPlayingBlock: isAudioPlayingBlock,
+                    audioTickState: audioTickState
+                )
+                #else
+                Text(highlightedAttributedString(displayText))
+                    .font(appearance.fontFamily.bodyFont(size: fontSize).italic())
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .lineSpacing(CGFloat(appearance.lineSpacing))
+                    .fixedSize(horizontal: false, vertical: true)
+                #endif
+            }
+            .padding(.vertical, 4)
+
+        case "code":
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(highlightedAttributedString(block.plainText))
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .padding(12)
+            }
+            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+        case "list_item":
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("•")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .accessibilityHidden(true)
+                Text(highlightedAttributedString(displayText))
+                    .font(appearance.fontFamily.bodyFont(size: fontSize))
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .lineSpacing(CGFloat(appearance.lineSpacing))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case "divider":
+            Divider()
+                .padding(.vertical, 6)
+
+        case "image":
+            VStack(alignment: .leading, spacing: 6) {
+                if let mediaRef = block.mediaRef, let url = URL(string: mediaRef) {
+                    FixedAspectImage(
+                        url: url,
+                        height: 210,
+                        cornerRadius: 10,
+                        contentMode: .fill,
+                        placeholder: {
+                            ZStack {
+                                theme.secondarySurfaceColor(for: systemColorScheme)
+                                ProgressView()
+                            }
+                        },
+                        failure: {
+                            ZStack {
+                                theme.secondarySurfaceColor(for: systemColorScheme)
+                                Label("Image unavailable offline", systemImage: "photo")
+                                    .font(.footnote)
+                                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            }
+                        }
+                    )
+                }
+                if !displayText.isEmpty {
+                    Text(displayText)
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                }
+            }
+
+        default:
+            #if canImport(UIKit)
+            TextKit2ParagraphView(
+                text: displayText,
+                font: appearance.fontFamily.bodyUIFont(size: fontSize),
+                lineSpacing: CGFloat(appearance.lineSpacing),
+                primaryColor: UIColor(theme.primaryTextColor(for: systemColorScheme)),
+                dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
+                searchQuery: searchQuery,
+                noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                isAudioPlayingBlock: isAudioPlayingBlock,
+                audioTickState: audioTickState
+            )
+            #else
+            Text(highlightedAttributedString(displayText))
+                .font(appearance.fontFamily.bodyFont(size: fontSize))
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .lineSpacing(CGFloat(appearance.lineSpacing))
+                .fixedSize(horizontal: false, vertical: true)
+            #endif
+        }
+    }
+}

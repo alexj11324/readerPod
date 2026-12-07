@@ -1,0 +1,371 @@
+import calendar
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import feedparser
+import httpx
+from django.db import transaction
+from django.utils import timezone
+
+from apps.accounts.models import UserProfile
+from apps.extraction.security import UnsafeURLError, canonicalize_url, detect_source_type
+from apps.ingestion.models import FeedSource, FeedSubscription
+from apps.library.api import validate_safe_public_url
+from apps.library.models import CanonicalArticle, LibraryItem
+
+MAX_BACKOFF_MINUTES = 24 * 60
+ERROR_STATUS_FAILURE_THRESHOLD = 3
+DEFAULT_USER_AGENT = "ReaderPodBot/0.2 (+https://readerpod.example/bot)"
+
+
+class InvalidFeedError(ValueError):
+    """Raised when a URL does not return a valid RSS/Atom feed."""
+
+
+class FeedFetchError(RuntimeError):
+    """Raised when fetching an RSS/Atom feed fails over HTTP/network."""
+
+    def __init__(self, message: str, *, error_code: str = "fetch_failed") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+@dataclass(frozen=True)
+class FetchedFeedResponse:
+    status_code: int
+    body: str = ""
+    etag: str = ""
+    last_modified: str = ""
+
+
+FeedFetcher = Callable[[str, str, str], FetchedFeedResponse]
+
+
+@dataclass(frozen=True)
+class PollResult:
+    status: str  # "ok" | "not_modified" | "error"
+    entries_created: int = 0
+    entries_skipped: int = 0
+    error_code: str | None = None
+    consecutive_failures: int = 0
+    next_poll_at: datetime | None = None
+
+
+def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+    """Fetch an RSS/Atom feed with ETag / Last-Modified conditional headers."""
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"}
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
+
+    try:
+        with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+            resp = client.get(url, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise FeedFetchError(f"Feed request timed out: {url}", error_code="timeout") from exc
+    except httpx.HTTPError as exc:
+        raise FeedFetchError(f"Feed request failed: {exc}", error_code="network_error") from exc
+
+    return FetchedFeedResponse(
+        status_code=resp.status_code,
+        body=resp.text if resp.status_code == 200 else "",
+        etag=resp.headers.get("ETag", ""),
+        last_modified=resp.headers.get("Last-Modified", ""),
+    )
+
+
+def compute_backoff_minutes(poll_interval_minutes: int, consecutive_failures: int) -> int:
+    """Exponential backoff capped at MAX_BACKOFF_MINUTES (24h)."""
+    base = max(1, poll_interval_minutes)
+    exponent = max(1, consecutive_failures)
+    return min(base * (2**exponent), MAX_BACKOFF_MINUTES)
+
+
+def _parse_entry_published(entry: Any) -> datetime | None:
+    struct_time = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not struct_time:
+        return None
+    try:
+        ts = calendar.timegm(struct_time)
+        return datetime.fromtimestamp(ts, tz=UTC)
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def _extract_entry_authors(entry: Any) -> list[dict[str, str]]:
+    authors: list[dict[str, str]] = []
+    if entry.get("authors"):
+        for a in entry.get("authors", []):
+            name = (a.get("name") or "").strip() if isinstance(a, dict) else str(a).strip()
+            if name:
+                authors.append({"name": name})
+    elif entry.get("author"):
+        name = str(entry.get("author")).strip()
+        if name:
+            authors.append({"name": name})
+    return authors
+
+
+def _ingest_parsed_entries(
+    feed: FeedSource,
+    parsed: Any,
+    subscriptions: list[FeedSubscription],
+) -> tuple[int, int]:
+    entries_created = 0
+    entries_skipped = 0
+
+    for entry in getattr(parsed, "entries", []):
+        raw_link = (entry.get("link") or "").strip()
+        if not raw_link:
+            continue
+        try:
+            safe_link = validate_safe_public_url(raw_link, resolve_dns=False)
+            canonical_url, url_hash = canonicalize_url(safe_link)
+        except UnsafeURLError:
+            continue
+
+        title = (entry.get("title") or canonical_url).strip()
+        summary = (entry.get("summary") or "").strip()
+        word_count = len(summary.split()) if summary else 0
+        published_at = _parse_entry_published(entry)
+        authors = _extract_entry_authors(entry)
+        source_type = detect_source_type(canonical_url)
+
+        article, _ = CanonicalArticle.objects.get_or_create(
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            url_hash=url_hash,
+            defaults={
+                "source_type": source_type,
+                "canonical_url": canonical_url,
+                "owner_user": None,
+                "source_domain": urlsplit(canonical_url).hostname or "",
+                "title": title,
+                "authors": authors,
+                "published_at": published_at,
+                "detected_language": "en",
+                "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                "word_count": word_count,
+            },
+        )
+
+        for sub in subscriptions:
+            _, created = LibraryItem.objects.get_or_create(
+                user=sub.user,
+                article=article,
+                defaults={
+                    "state": LibraryItem.State.INBOX,
+                    "saved_via": LibraryItem.SavedVia.RSS,
+                    "import_status": LibraryItem.ImportStatus.READY,
+                },
+            )
+            if created:
+                entries_created += 1
+            else:
+                entries_skipped += 1
+
+    return entries_created, entries_skipped
+
+
+def _apply_poll_failure(feed: FeedSource, *, error_code: str, now: datetime) -> PollResult:
+    feed.consecutive_failures += 1
+    feed.last_error_code = error_code
+    feed.last_polled_at = now
+    backoff = compute_backoff_minutes(feed.poll_interval_minutes, feed.consecutive_failures)
+    feed.next_poll_at = now + timedelta(minutes=backoff)
+    feed.save(
+        update_fields=[
+            "consecutive_failures",
+            "last_error_code",
+            "last_polled_at",
+            "next_poll_at",
+        ]
+    )
+
+    if feed.consecutive_failures >= ERROR_STATUS_FAILURE_THRESHOLD:
+        FeedSubscription.objects.filter(
+            feed=feed, status=FeedSubscription.Status.ACTIVE
+        ).update(status=FeedSubscription.Status.ERROR)
+
+    return PollResult(
+        status="error",
+        error_code=error_code,
+        consecutive_failures=feed.consecutive_failures,
+        next_poll_at=feed.next_poll_at,
+    )
+
+
+def poll_feed_source(
+    feed: FeedSource,
+    *,
+    fetcher: FeedFetcher | None = None,
+    now: datetime | None = None,
+) -> PollResult:
+    """Poll a FeedSource with ETag/Last-Modified, deduplicate entries into Inbox, and backoff on failures."""
+    current_time = now or timezone.now()
+    fetch_fn = fetcher or default_feed_fetcher
+
+    try:
+        validate_safe_public_url(feed.canonical_feed_url, resolve_dns=False)
+    except UnsafeURLError:
+        return _apply_poll_failure(feed, error_code="unsafe_url", now=current_time)
+
+    try:
+        response = fetch_fn(feed.canonical_feed_url, feed.etag, feed.last_modified)
+    except FeedFetchError as exc:
+        return _apply_poll_failure(feed, error_code=exc.error_code, now=current_time)
+    except (OSError, RuntimeError, ValueError):
+        return _apply_poll_failure(feed, error_code="fetch_exception", now=current_time)
+
+    if response.status_code == 304:
+        with transaction.atomic():
+            feed.consecutive_failures = 0
+            feed.last_error_code = ""
+            feed.last_polled_at = current_time
+            feed.next_poll_at = current_time + timedelta(minutes=feed.poll_interval_minutes)
+            feed.save(
+                update_fields=[
+                    "consecutive_failures",
+                    "last_error_code",
+                    "last_polled_at",
+                    "next_poll_at",
+                ]
+            )
+            FeedSubscription.objects.filter(
+                feed=feed, status=FeedSubscription.Status.ERROR
+            ).update(status=FeedSubscription.Status.ACTIVE)
+        return PollResult(
+            status="not_modified",
+            entries_created=0,
+            entries_skipped=0,
+            consecutive_failures=0,
+            next_poll_at=feed.next_poll_at,
+        )
+
+    if response.status_code >= 400 or response.status_code < 200:
+        return _apply_poll_failure(
+            feed, error_code=f"http_{response.status_code}", now=current_time
+        )
+
+    parsed = feedparser.parse(response.body)
+    feed_meta = getattr(parsed, "feed", {}) or {}
+    feed_title = (feed_meta.get("title") or "").strip()
+    entries = getattr(parsed, "entries", [])
+    if getattr(parsed, "bozo", False) and not feed_title and not entries:
+        return _apply_poll_failure(feed, error_code="invalid_feed", now=current_time)
+
+    with transaction.atomic():
+        if feed_title:
+            feed.title = feed_title[:255]
+        site_url = (feed_meta.get("link") or "").strip()
+        if site_url:
+            feed.site_url = site_url
+        if response.etag:
+            feed.etag = response.etag[:255]
+        if response.last_modified:
+            feed.last_modified = response.last_modified[:255]
+
+        feed.consecutive_failures = 0
+        feed.last_error_code = ""
+        feed.last_polled_at = current_time
+        feed.next_poll_at = current_time + timedelta(minutes=feed.poll_interval_minutes)
+        feed.save(
+            update_fields=[
+                "title",
+                "site_url",
+                "etag",
+                "last_modified",
+                "consecutive_failures",
+                "last_error_code",
+                "last_polled_at",
+                "next_poll_at",
+            ]
+        )
+
+        FeedSubscription.objects.filter(
+            feed=feed, status=FeedSubscription.Status.ERROR
+        ).update(status=FeedSubscription.Status.ACTIVE)
+
+        active_subs = list(
+            FeedSubscription.objects.select_related("user").filter(
+                feed=feed, status=FeedSubscription.Status.ACTIVE
+            )
+        )
+        created_count, skipped_count = _ingest_parsed_entries(feed, parsed, active_subs)
+
+    return PollResult(
+        status="ok",
+        entries_created=created_count,
+        entries_skipped=skipped_count,
+        consecutive_failures=0,
+        next_poll_at=feed.next_poll_at,
+    )
+
+
+def subscribe_user_to_feed(
+    user: UserProfile,
+    feed_url: str,
+    *,
+    fetcher: FeedFetcher | None = None,
+    now: datetime | None = None,
+) -> FeedSubscription:
+    """Validate and subscribe a user to an RSS/Atom feed, ingesting initial entries into Inbox."""
+    safe_url = validate_safe_public_url(feed_url, resolve_dns=False)
+    canonical_feed_url, _ = canonicalize_url(safe_url)
+    current_time = now or timezone.now()
+
+    feed = FeedSource.objects.filter(canonical_feed_url=canonical_feed_url).first()
+    parsed: Any = None
+    response: FetchedFeedResponse | None = None
+
+    if feed is None:
+        fetch_fn = fetcher or default_feed_fetcher
+        response = fetch_fn(canonical_feed_url, "", "")
+        if response.status_code != 200:
+            raise FeedFetchError(
+                f"Feed returned HTTP {response.status_code}",
+                error_code=f"http_{response.status_code}",
+            )
+        parsed = feedparser.parse(response.body)
+        feed_meta = getattr(parsed, "feed", {}) or {}
+        feed_title = (feed_meta.get("title") or "").strip()
+        entries = getattr(parsed, "entries", [])
+        if getattr(parsed, "bozo", False) and not feed_title and not entries:
+            raise InvalidFeedError("URL did not return a valid RSS or Atom feed.")
+        if not feed_title and not entries:
+            raise InvalidFeedError("Feed is empty or not a recognized RSS/Atom document.")
+
+    with transaction.atomic():
+        if feed is None:
+            feed_meta = getattr(parsed, "feed", {}) or {}
+            feed = FeedSource.objects.create(
+                canonical_feed_url=canonical_feed_url,
+                title=(feed_meta.get("title") or canonical_feed_url).strip()[:255],
+                site_url=(feed_meta.get("link") or "").strip(),
+                etag=(response.etag if response else "")[:255],
+                last_modified=(response.last_modified if response else "")[:255],
+                last_polled_at=current_time,
+                next_poll_at=current_time + timedelta(minutes=60),
+            )
+
+        subscription, _ = FeedSubscription.objects.get_or_create(
+            user=user,
+            feed=feed,
+            defaults={"status": FeedSubscription.Status.ACTIVE},
+        )
+        subscription.feed = feed
+
+        if parsed is not None:
+            _ingest_parsed_entries(feed, parsed, [subscription])
+
+    return subscription
+
+
+def unsubscribe_user_from_feed(user: UserProfile, subscription_id: UUID) -> bool:
+    """Unsubscribe from a feed while preserving all existing Queue/Archive/Library items."""
+    deleted_count, _ = FeedSubscription.objects.filter(id=subscription_id, user=user).delete()
+    return deleted_count > 0

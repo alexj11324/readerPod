@@ -1,0 +1,749 @@
+import ReaderPodCore
+import SwiftUI
+import UIKit
+
+/// Calm, Matter-style vertical Inbox for newly fetched subscriptions, newsletters, and followed writers.
+/// Matches Figma 04A (`28:306`): bold 20pt section headers (`Today`, `Yesterday`, `This week`, `Earlier`),
+/// relative age metadata (`18h ago`, `3d ago`), dismissible Gmail sync complete banner,
+/// `+` popover (`Add Newsletters > Connect Gmail / Via Forwarding`, `Add Feeds`),
+/// dark `Sync your newsletters` mosaic screen, `Manage Gmail Sync` progress/connected/disconnect sheet,
+/// `Forward newsletters to your ReaderPod email` sheet, and minimal empty state.
+public struct InboxListView: View {
+    @Bindable var store: ReaderPodAppStore
+    public let usesSplitDetailSelection: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
+    @AppStorage("readerpod.inbox.gmailBannerDismissed") private var isGmailBannerDismissed: Bool = false
+
+    @State private var isBulkSelecting: Bool = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var isShowingFilterPopover: Bool = false
+    @State private var isShowingBulkTagPrompt: Bool = false
+    @State private var bulkTagInput: String = ""
+
+    @State private var isShowingSyncNewsletters: Bool = false
+    @State private var isShowingManageGmail: Bool = false
+    @State private var manageGmailStartsSyncing: Bool = false
+    @State private var shouldOpenManageGmailAfterSyncDismiss: Bool = false
+    @State private var isShowingForwardNewsletters: Bool = false
+    @State private var statusToastMessage: String?
+
+    public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
+        self.store = store
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+    }
+
+    private struct DateBucket: Identifiable {
+        let id: String
+        let title: String
+        let items: [LibraryItemViewModel]
+    }
+
+    private var visibleItems: [LibraryItemViewModel] {
+        store.filteredItems(for: .inbox, filter: store.inboxFilter, sort: .dateAdded)
+    }
+
+    private var groupedBuckets: [DateBucket] {
+        let calendar = Calendar.current
+        let now = Date()
+        let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: now) ?? now.addingTimeInterval(-7 * 86_400)
+
+        var today: [LibraryItemViewModel] = []
+        var yesterday: [LibraryItemViewModel] = []
+        var thisWeek: [LibraryItemViewModel] = []
+        var earlier: [LibraryItemViewModel] = []
+
+        for item in visibleItems {
+            let referenceDate = item.publishedAt ?? item.savedAt
+            if calendar.isDateInToday(referenceDate) {
+                today.append(item)
+            } else if calendar.isDateInYesterday(referenceDate) {
+                yesterday.append(item)
+            } else if referenceDate >= sevenDaysAgo {
+                thisWeek.append(item)
+            } else {
+                earlier.append(item)
+            }
+        }
+
+        var buckets: [DateBucket] = []
+        if !today.isEmpty {
+            buckets.append(DateBucket(id: "today", title: "Today", items: today))
+        }
+        if !yesterday.isEmpty {
+            buckets.append(DateBucket(id: "yesterday", title: "Yesterday", items: yesterday))
+        }
+        if !thisWeek.isEmpty {
+            buckets.append(DateBucket(id: "this-week", title: "This week", items: thisWeek))
+        }
+        if !earlier.isEmpty {
+            buckets.append(DateBucket(id: "earlier", title: "Earlier", items: earlier))
+        }
+        return buckets
+    }
+
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
+    }
+
+    private var primarySectionColor: Color {
+        colorScheme == .dark ? .white : .black
+    }
+
+    private var shouldShowGmailBanner: Bool {
+        isGmailConnected && !isGmailBannerDismissed
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottom) {
+            surfaceBackground.ignoresSafeArea()
+
+            Group {
+                if visibleItems.isEmpty && !shouldShowGmailBanner && !store.inboxFilter.isActive {
+                    ScrollView(.vertical) {
+                        minimalEmptyState
+                            .containerRelativeFrame(.vertical)
+                    }
+                    .refreshable {
+                        let added = await store.refreshAllRSSFeeds()
+                        if added > 0 {
+                            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
+                        }
+                    }
+                } else {
+                    List(selection: isBulkSelecting ? $selectedIDs : nil) {
+                        if store.inboxFilter.isActive && !isBulkSelecting {
+                            Section {
+                                activeFilterChipsRow
+                                    .listRowBackground(surfaceBackground)
+                                    .listRowSeparator(.hidden)
+                                    .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
+                            }
+                            .listSectionSeparator(.hidden)
+                        }
+
+                        if shouldShowGmailBanner {
+                            Section {
+                                GmailSyncCompleteBanner(
+                                    newsletterCount: 10,
+                                    onManage: {
+                                        manageGmailStartsSyncing = false
+                                        isShowingManageGmail = true
+                                    },
+                                    onDismiss: {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            isGmailBannerDismissed = true
+                                        }
+                                    }
+                                )
+                                .listRowBackground(surfaceBackground)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 12, trailing: 16))
+                            }
+                            .listSectionSeparator(.hidden)
+                        }
+
+                        if visibleItems.isEmpty {
+                            Section {
+                                minimalEmptyState
+                                    .frame(maxWidth: .infinity, minHeight: 320)
+                                    .listRowBackground(surfaceBackground)
+                                    .listRowSeparator(.hidden)
+                            }
+                            .listSectionSeparator(.hidden)
+                        } else {
+                            ForEach(groupedBuckets) { bucket in
+                                Section {
+                                    ForEach(bucket.items) { item in
+                                        rowContainer(for: item)
+                                            .listRowBackground(surfaceBackground)
+                                            .listRowSeparator(.hidden)
+                                            .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
+                                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                                Button {
+                                                    store.moveItem(item.id, to: .queue)
+                                                } label: {
+                                                    Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                                }
+                                                .tint(.blue)
+                                            }
+                                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                                Button {
+                                                    store.moveItem(item.id, to: .archive)
+                                                } label: {
+                                                    Label("Archive", systemImage: "archivebox")
+                                                }
+                                                .tint(.indigo)
+
+                                                Button(role: .destructive) {
+                                                    store.deleteItem(item.id)
+                                                } label: {
+                                                    Label("Delete", systemImage: "trash")
+                                                }
+                                            }
+                                    }
+                                } header: {
+                                    sectionHeader(for: bucket)
+                                }
+                                .listSectionSeparator(.hidden)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(surfaceBackground)
+                    .refreshable {
+                        let added = await store.refreshAllRSSFeeds()
+                        if added > 0 {
+                            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
+                        }
+                    }
+                    .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
+                }
+            }
+
+            VStack(spacing: 8) {
+                if let statusToastMessage {
+                    HStack(spacing: 8) {
+                        Text(statusToastMessage)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let undo = store.undoSnapshot {
+                    UndoToastBar(
+                        message: undo.actionLabel,
+                        onUndo: { store.performUndo() },
+                        onDismiss: { store.dismissUndo() }
+                    )
+                }
+
+                if isBulkSelecting {
+                    BulkActionToolbar(
+                        selectedCount: selectedIDs.count,
+                        showMoveToQueue: true,
+                        onMoveToQueue: {
+                            store.bulkMoveToQueue(selectedIDs)
+                            exitBulkSelect()
+                        },
+                        onTag: { isShowingBulkTagPrompt = true },
+                        onArchive: {
+                            store.bulkArchive(selectedIDs)
+                            exitBulkSelect()
+                        },
+                        onDelete: {
+                            store.bulkDelete(selectedIDs)
+                            exitBulkSelect()
+                        },
+                        onDone: exitBulkSelect
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Inbox")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Inbox")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+            }
+            if isBulkSelecting {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") {
+                        exitBulkSelect()
+                    }
+                    .fontWeight(.semibold)
+                }
+            } else {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Menu {
+                            Button {
+                                if isGmailConnected {
+                                    manageGmailStartsSyncing = false
+                                    isShowingManageGmail = true
+                                } else {
+                                    isShowingSyncNewsletters = true
+                                }
+                            } label: {
+                                Label(
+                                    isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail",
+                                    systemImage: "envelope"
+                                )
+                            }
+
+                            Button {
+                                isShowingForwardNewsletters = true
+                            } label: {
+                                Label("Via Forwarding", systemImage: "arrowshape.turn.up.right")
+                            }
+                        } label: {
+                            Label("Add Newsletters", systemImage: "list.bullet.rectangle")
+                        }
+
+                        Button {
+                            store.isPresentingSubscriptions = true
+                        } label: {
+                            Label("Add Feeds", systemImage: "dot.radiowaves.up.forward")
+                        }
+                    } label: {
+                        Label("Add Sources", systemImage: "plus")
+                    }
+                    .accessibilityLabel("Add newsletters or feeds")
+                }
+
+                if #available(iOS 26.0, *) {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.isPresentingSubscriptions = true
+                    } label: {
+                        Label("Following", systemImage: "square.grid.2x2")
+                    }
+                    .accessibilityLabel("Following and feeds")
+                }
+
+                if #available(iOS 26.0, *) {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person")
+                    }
+                    .accessibilityLabel("Profile and settings")
+                }
+            }
+        }
+        .sheet(isPresented: $isShowingFilterPopover) {
+            LibraryFilterPopover(
+                sort: .constant(.dateAdded),
+                previewStyle: $store.previewStyle,
+                filter: $store.inboxFilter,
+                availableTags: store.allTags,
+                showSortOptions: false
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .fullScreenCover(
+            isPresented: $isShowingSyncNewsletters,
+            onDismiss: {
+                if shouldOpenManageGmailAfterSyncDismiss {
+                    shouldOpenManageGmailAfterSyncDismiss = false
+                    isShowingManageGmail = true
+                }
+            }
+        ) {
+            SyncNewslettersView(
+                onConnectGmail: {
+                    isGmailConnected = true
+                    isGmailBannerDismissed = false
+                    manageGmailStartsSyncing = true
+                    shouldOpenManageGmailAfterSyncDismiss = true
+                    isShowingSyncNewsletters = false
+                }
+            )
+        }
+        .sheet(isPresented: $isShowingManageGmail) {
+            NavigationStack {
+                ManageGmailSyncView(
+                    store: store,
+                    startsSyncing: manageGmailStartsSyncing,
+                    onDisconnected: {
+                        isGmailConnected = false
+                        isGmailBannerDismissed = false
+                        showStatusToast("Gmail disconnected")
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $isShowingForwardNewsletters) {
+            ForwardNewslettersView()
+        }
+        .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
+            TextField("Tag name", text: $bulkTagInput)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Apply") {
+                store.bulkAddTag(bulkTagInput, to: selectedIDs)
+                bulkTagInput = ""
+                exitBulkSelect()
+            }
+            Button("Cancel", role: .cancel) {
+                bulkTagInput = ""
+            }
+        }
+    }
+
+    // MARK: - Active Filter Chips
+
+    private var activeFilterChipsRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if store.inboxFilter.readStatus != .all {
+                    removableFilterChip(store.inboxFilter.readStatus == .read ? "Read" : store.inboxFilter.readStatus.label) {
+                        store.inboxFilter.readStatus = .all
+                    }
+                }
+                if let maxMin = store.inboxFilter.maxMinutes {
+                    removableFilterChip(maxMin <= 5 ? "Quick read" : "Under \(maxMin) min") {
+                        store.inboxFilter.maxMinutes = nil
+                    }
+                }
+                if store.inboxFilter.oldieOnly {
+                    removableFilterChip("Oldie") {
+                        store.inboxFilter.oldieOnly = false
+                    }
+                }
+                if store.inboxFilter.noTagsOnly {
+                    removableFilterChip("No tags") {
+                        store.inboxFilter.noTagsOnly = false
+                    }
+                }
+                if let tag = store.inboxFilter.tag {
+                    removableFilterChip(tag) {
+                        store.inboxFilter.tag = nil
+                    }
+                }
+                if let sourceType = store.inboxFilter.sourceType {
+                    removableFilterChip(sourceType.rawValue.capitalized) {
+                        store.inboxFilter.sourceType = nil
+                    }
+                }
+                if store.inboxFilter.favoritesOnly {
+                    removableFilterChip("Favorites") {
+                        store.inboxFilter.favoritesOnly = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func removableFilterChip(_ title: String, onRemove: @escaping () -> Void) -> some View {
+        Button(action: onRemove) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.08), in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Remove \(title) filter")
+    }
+
+    // MARK: - Minimal Empty State (Figma 32:4120)
+
+    private var minimalEmptyState: some View {
+        VStack(spacing: 16) {
+            Text(store.inboxFilter.isActive ? "No matching items." : "Your inbox is empty.")
+                .font(.system(size: 18, weight: .regular))
+                .foregroundStyle(.secondary)
+
+            if store.inboxFilter.isActive {
+                Button {
+                    store.inboxFilter.reset()
+                } label: {
+                    Text("Clear filters")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    store.isPresentingSubscriptions = true
+                } label: {
+                    Text("Add sources")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 48)
+    }
+
+    // MARK: - Section Header (Figma 32:4166 / 32:4221 — bold black 20pt)
+
+    private func sectionHeader(for bucket: DateBucket) -> some View {
+        HStack {
+            Text(bucket.title)
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(primarySectionColor)
+                .textCase(nil)
+
+            Spacer()
+
+            Menu {
+                Button {
+                    let ids = Set(bucket.items.map(\.id))
+                    store.bulkMoveToQueue(ids)
+                } label: {
+                    Label("Move All to Queue", systemImage: "square.3.layers.3d.top.filled")
+                }
+
+                Button {
+                    let ids = Set(bucket.items.map(\.id))
+                    store.bulkArchive(ids)
+                } label: {
+                    Label("Archive All", systemImage: "archivebox")
+                }
+
+                Divider()
+
+                Button {
+                    isShowingFilterPopover = true
+                } label: {
+                    Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
+                }
+
+                Button {
+                    isBulkSelecting = true
+                } label: {
+                    Label("Select Items", systemImage: "checkmark.circle")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("\(bucket.title) options")
+        }
+        .padding(.vertical, 4)
+        .background(surfaceBackground)
+    }
+
+    // MARK: - Inbox Row with Relative Age (Figma 32:4166 / 32:4221)
+
+    @ViewBuilder
+    private func rowContainer(for item: LibraryItemViewModel) -> some View {
+        if usesSplitDetailSelection {
+            Button {
+                store.selectedArticleID = item.id
+            } label: {
+                InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+            }
+            .buttonStyle(.plain)
+        } else {
+            ZStack(alignment: .leading) {
+                NavigationLink {
+                    if item.isTranscriptItem {
+                        TranscriptReaderView(item: item, store: store)
+                    } else {
+                        ArticleReaderView(item: item, store: store)
+                    }
+                } label: {
+                    EmptyView()
+                }
+                .opacity(0)
+
+                InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+            }
+        }
+    }
+
+    private func exitBulkSelect() {
+        selectedIDs.removeAll()
+        isBulkSelecting = false
+    }
+
+    private func showStatusToast(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            statusToastMessage = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if statusToastMessage == message {
+                    statusToastMessage = nil
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Inbox Row View (with relative age e.g. "18h ago", "3d ago")
+
+private struct InboxArticleRowView: View {
+    let item: LibraryItemViewModel
+    let previewStyle: ListPreviewStyle
+
+    private var relativeAgeString: String {
+        let reference = item.publishedAt ?? item.savedAt
+        let seconds = max(0, Date().timeIntervalSince(reference))
+        if seconds < 3600 {
+            let mins = max(1, Int(seconds / 60))
+            return "\(mins)m ago"
+        } else if seconds < 86_400 {
+            let hours = Int(seconds / 3600)
+            return "\(hours)h ago"
+        } else {
+            let days = Int(seconds / 86_400)
+            if days <= 30 {
+                return "\(days)d ago"
+            }
+            return reference.formatted(.dateTime.month(.abbreviated).day(.twoDigits))
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            SourceFaviconView(
+                domain: item.sourceDomain,
+                fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+                size: 40,
+                cornerRadius: 10
+            )
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                HStack(spacing: 5) {
+                    Text(item.authorsDisplay)
+                        .lineLimit(1)
+                    Text("·")
+                        .accessibilityHidden(true)
+                    Text(relativeAgeString)
+                        .fixedSize()
+                    Text("·")
+                        .accessibilityHidden(true)
+                    Text("\(item.estimatedMinutes) min")
+                        .fixedSize()
+                }
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+
+                if previewStyle == .summary && !item.summary.isEmpty {
+                    Text(item.summary)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Gmail Sync Complete Banner (Figma 32:4221)
+
+struct GmailSyncCompleteBanner: View {
+    let newsletterCount: Int
+    let onManage: () -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Text("Gmail sync complete")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Gmail sync banner")
+            }
+
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color(red: 0.87, green: 0.27, blue: 0.34))
+                        .frame(width: 40, height: 40)
+
+                    Image(systemName: "list.bullet.rectangle")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                Text("\(newsletterCount) newsletters")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Button(action: onManage) {
+                    Text("Manage")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .background(
+            colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.05), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 10, y: 3)
+    }
+}
+

@@ -1,0 +1,420 @@
+import ReaderPodCore
+import SwiftUI
+
+/// Matter / Figma `03E · Asking Co-Reader` & `Co-Reader Answer`:
+/// - Zero extra header chrome (rely on native sheet drag indicator)
+/// - Clean neutral sheet background (prevents highlight bleed-through)
+/// - Horizontal entity chips strip
+/// - 5 contextual starter prompts grouped into 1 hairline-divided rounded container
+/// - Editorial Q&A document view for answers with Passage jump pills
+/// - Glowing gradient-bordered bottom pill with `"Ask Co-Reader..."` placeholder
+public struct CoReaderSheetView: View {
+    public let item: LibraryItemViewModel
+    @Bindable var store: ReaderPodAppStore
+    public let selectedBlock: ContentBlock?
+    public let initialPrompt: String?
+    public let onJumpToLocator: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var promptText: String = ""
+    @State private var didDispatchInitialPrompt: Bool = false
+    @State private var isConfirmingClearConversation: Bool = false
+
+    public init(
+        item: LibraryItemViewModel,
+        store: ReaderPodAppStore,
+        selectedBlock: ContentBlock? = nil,
+        initialPrompt: String? = nil,
+        onJumpToLocator: @escaping (String) -> Void
+    ) {
+        self.item = item
+        self.store = store
+        self.selectedBlock = selectedBlock
+        self.initialPrompt = initialPrompt
+        self.onJumpToLocator = onJumpToLocator
+    }
+
+    private var sheetBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            : Color(red: 0.95, green: 0.95, blue: 0.96)
+    }
+
+    private var groupedCardBackground: Color {
+        colorScheme == .dark
+            ? Color.white.opacity(0.07)
+            : Color.black.opacity(0.045)
+    }
+
+    private var messages: [CoReaderMessage] {
+        store.coReaderMessages(for: item.id)
+    }
+
+    private var suggestedQuestions: [String] {
+        if item.title.localizedCaseInsensitiveContains("Great Work") {
+            return [
+                "What are the four core steps to doing great work?",
+                "How does curiosity act as both engine and rudder?",
+                "Why does the author emphasize undirected thinking?",
+                "How do you cultivate taste in an unfamiliar field?",
+                "What distinguishes genuine earnestness from affectation?"
+            ]
+        }
+        return [
+            "What is the author's central argument in this piece?",
+            "How do the key ideas connect to everyday practice?",
+            "Which assumptions or counterpoints stand out most?",
+            "Explain the main concepts and terminology used here.",
+            "What historical or broader context frames this essay?"
+        ]
+    }
+
+    private var entityChips: [String] {
+        var chips: [String] = []
+        for author in item.authors where !author.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !chips.contains(author) {
+                chips.append(author)
+            }
+        }
+        let source = item.sourceDomain
+            .replacingOccurrences(of: "www.", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !source.isEmpty && !chips.contains(source) {
+            chips.append(source)
+        }
+        for tag in item.tags.prefix(3) {
+            let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !chips.contains(clean) {
+                chips.append(clean)
+            }
+        }
+        return Array(chips.prefix(5))
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            // Offline Banner
+            if store.isOfflineMode {
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.slash")
+                        .foregroundStyle(.orange)
+                    Text("Connect to the internet to ask new questions.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.10))
+            }
+
+            // Entity Chips Strip (directly under grabber, matching Figma 03E_coreader_suggested)
+            if !entityChips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(entityChips, id: \.self) { entity in
+                            Button {
+                                submit("Tell me more about \(entity) in the context of this article.")
+                            } label: {
+                                Text(entity)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(groupedCardBackground, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.isOfflineMode)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 20)
+                    .padding(.bottom, 10)
+                }
+            }
+
+            // Selected Passage Context Banner
+            if let selectedBlock {
+                HStack(alignment: .top, spacing: 10) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.accentColor)
+                        .frame(width: 3)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Selected passage")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(selectedBlock.plainText)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            // Main Content: Single Hairline-Divided Suggested Prompt Container OR Editorial Q&A
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if messages.isEmpty {
+                            suggestedQuestionsCard
+                        } else {
+                            editorialAnswerFeed
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 14)
+                }
+                .onChange(of: messages.count) { _, _ in
+                    if let lastID = messages.last?.id {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+
+            // Glowing Gradient-Bordered Bottom Input Pill ("Ask Co-Reader...")
+            composerPill
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 14)
+        }
+        .background(sheetBackground.ignoresSafeArea())
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
+        .onAppear {
+            if let initialPrompt, !initialPrompt.isEmpty, !didDispatchInitialPrompt {
+                didDispatchInitialPrompt = true
+                submit(initialPrompt)
+            }
+        }
+        .confirmationDialog(
+            "Clear conversation?",
+            isPresented: $isConfirmingClearConversation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Conversation", role: .destructive) {
+                store.clearCoReaderThread(for: item.id)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This clears all Co-Reader questions and answers for this article.")
+        }
+    }
+
+    // MARK: - Single Hairline-Divided Prompt Container (Figma 03E_coreader_suggested)
+
+    private var suggestedQuestionsCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(suggestedQuestions.enumerated()), id: \.offset) { index, question in
+                Button {
+                    submit(question)
+                } label: {
+                    Text(question)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isOfflineMode)
+
+                if index < suggestedQuestions.count - 1 {
+                    Divider()
+                        .padding(.horizontal, 16)
+                }
+            }
+        }
+        .background(
+            groupedCardBackground,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+
+    // MARK: - Editorial Q&A Document Feed (Figma 03E 32:3381)
+
+    private var editorialAnswerFeed: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(messages) { message in
+                Group {
+                    if message.isUser {
+                        Text(message.text)
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 4)
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(message.text)
+                                .font(.system(.body, design: .serif))
+                                .lineSpacing(5)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if !message.citations.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(message.citations) { citation in
+                                            Button {
+                                                dismiss()
+                                                onJumpToLocator(citation.locatorID)
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Image(systemName: "text.quote")
+                                                        .font(.caption2.weight(.semibold))
+                                                    Text("Passage \(citation.index)")
+                                                        .font(.caption.weight(.semibold))
+                                                }
+                                                .foregroundStyle(.primary)
+                                                .padding(.horizontal, 11)
+                                                .padding(.vertical, 6)
+                                                .background(groupedCardBackground, in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Jump to Passage \(citation.index)")
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !message.externalSources.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(message.externalSources) { source in
+                                        if let sourceURL = URL(string: source.url) {
+                                            Link(destination: sourceURL) {
+                                                externalSourceRow(source, isLink: true)
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            externalSourceRow(source, isLink: false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .id(message.id)
+            }
+
+            HStack {
+                Spacer()
+                Button("Clear conversation") {
+                    isConfirmingClearConversation = true
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func externalSourceRow(_ source: CoReaderExternalSource, isLink: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                Text(source.disclaimer)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 4)
+            if isLink {
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            groupedCardBackground,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    // MARK: - Glowing Gradient-Bordered Input Pill ("Ask Co-Reader...")
+
+    private var composerPill: some View {
+        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !store.isOfflineMode && !trimmed.isEmpty
+
+        return HStack(spacing: 10) {
+            TextField(
+                store.isOfflineMode ? "Offline" : "Ask Co-Reader...",
+                text: $promptText,
+                axis: .vertical
+            )
+            .font(.body)
+            .lineLimit(1...4)
+            .disabled(store.isOfflineMode)
+            .onSubmit {
+                submit(promptText)
+            }
+
+            Button {
+                submit(promptText)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color.primary.opacity(canSend ? 1.0 : 0.18))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "arrow.up")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color(.systemBackground))
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .accessibilityLabel("Send question")
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 10)
+        .padding(.vertical, 12)
+        .background(sheetBackground, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.24, green: 0.56, blue: 0.98),
+                            Color(red: 0.62, green: 0.34, blue: 0.96),
+                            Color(red: 0.92, green: 0.32, blue: 0.66)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    ),
+                    lineWidth: 1.75
+                )
+        )
+    }
+
+    private func submit(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !store.isOfflineMode else { return }
+        store.sendCoReaderPrompt(
+            clean,
+            for: item,
+            selectedBlock: selectedBlock,
+            allowExternalContext: true
+        )
+        promptText = ""
+    }
+}

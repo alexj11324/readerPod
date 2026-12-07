@@ -1,0 +1,701 @@
+"""Comprehensive unit & fixed-version regression fixture tests for multi-source extraction.
+
+Covers:
+- Standard web article semantic parsing (headings, paragraphs, quotes, lists, code, tables, images, locators)
+- HTTP 200 incomplete detection (cookie wall, JS placeholder, thin teaser, JSON-LD paywall)
+- Low-cost-first + FirecrawlProvider escalation (and Firecrawl httpx transport adapter)
+- Paywall HTTP 401/403 (never bypassed, never escalated) & lawful authorized capture
+- Unsupported P1 formats (PDF)
+- X Post / X Article (`x_save_mode="post"` vs `"linked_article"` + SSRF guard)
+- WeChat Official Account boilerplate/footer stripping & `data-src` image normalization
+- YouTube & Podcast Transcript-First, STT Fallback priority (cache -> captions/RSS -> STT)
+- Translated-caption non-mislabeling (`audio_language` vs `transcript_language` & `is_translated_track`)
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass, field
+
+import httpx
+import pytest
+
+from apps.extraction.locators import LOCATOR_BLOCK_RE, LOCATOR_TRANSCRIPT_RE
+from apps.extraction.security import UnsafeURLError
+from apps.extraction.service import (
+    ContentExtractionService,
+    DirectHTTPFetcher,
+    FetchedDocument,
+    FirecrawlProvider,
+    extract_podcast_media_id,
+    extract_youtube_video_id,
+)
+from apps.extraction.transcripts import (
+    InMemoryTranscriptCache,
+    TranscriptResolver,
+    TranscriptTrack,
+)
+
+# ---------------------------------------------------------------------------
+# Fixed-Version HTML / Provider Fixtures
+# ---------------------------------------------------------------------------
+
+WEB_LONGFORM_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <title>How to Read Deeply | Example Essays</title>
+  <meta property="og:title" content="How to Read Deeply" />
+  <meta name="author" content="Jane Essayist" />
+  <meta property="article:published_time" content="2026-10-01T12:00:00Z" />
+</head>
+<body>
+  <nav><a href="/">Home</a><a href="/about">About</a></nav>
+  <article>
+    <h1>How to Read Deeply</h1>
+    <p>Deep reading requires sustained attention, structured reflection, and calm tools that keep distractions out of the way. See <a href="https://example.org/reference">the reference study</a> for details.</p>
+    <h2>Why Structure Matters</h2>
+    <blockquote>A good reader treats every paragraph as a stable anchor for future thought, translation, and synthesis.</blockquote>
+    <ul>
+      <li>Preserve semantic hierarchy across headings and lists.</li>
+      <li>Keep deterministic locators stable across typography and layout changes.</li>
+    </ul>
+    <pre><code>def locator(pos: int, text: str) -> str:
+    return f"blk_v1_{pos:04d}"</code></pre>
+    <table>
+      <tr><th>Stage</th><th>Responsibility</th></tr>
+      <tr><td>Fetcher</td><td>Acquire raw HTML or transcript safely</td></tr>
+      <tr><td>Parser</td><td>Emit deterministic ContentBlocks</td></tr>
+    </table>
+    <figure>
+      <img src="/images/diagram.png" alt="Pipeline Diagram" />
+      <figcaption>Three-stage extraction pipeline</figcaption>
+    </figure>
+    <hr />
+    <p>When extraction separates fetching from parsing, regressions can be caught deterministically against fixed fixtures before shipping to readers.</p>
+  </article>
+  <footer>Copyright 2026 Example Essays</footer>
+</body>
+</html>
+"""
+
+HTTP200_COOKIE_WALL_HTML = """<!doctype html>
+<html lang="en">
+<head><title>Just a moment...</title></head>
+<body>
+  <main>
+    <h1>Checking your browser before accessing example.com</h1>
+    <p>Please enable JavaScript and cookies to continue.</p>
+  </main>
+</body>
+</html>
+"""
+
+HTTP200_PAYWALL_TEASER_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <title>Inside the Modern Chip Race</title>
+  <script type="application/ld+json">
+    {"@context": "https://schema.org", "@type": "NewsArticle", "isAccessibleForFree": false}
+  </script>
+</head>
+<body>
+  <article>
+    <h1>Inside the Modern Chip Race</h1>
+    <p>Semiconductor fabrication has become the defining industrial bottleneck of the decade.</p>
+    <p>Subscribe to continue reading this article. Already a subscriber? Sign in to continue reading.</p>
+  </article>
+</body>
+</html>
+"""
+
+X_POST_WITH_OUTBOUND_LINK_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta property="og:title" content="Alex on X: Great essay on reading tools" />
+  <meta name="author" content="@alex" />
+</head>
+<body>
+  <article>
+    <p>Really enjoyed this deep dive on calm reading tools and deterministic locators:
+      <a href="https://x.com/alex/status/12345">self</a>
+      <a href="https://essays.example.com/how-to-read-deeply">https://essays.example.com/how-to-read-deeply</a>
+    </p>
+  </article>
+</body>
+</html>
+"""
+
+WECHAT_ARTICLE_HTML = """<!doctype html>
+<html lang="zh-Hans">
+<head><title>深度阅读与信息架构</title></head>
+<body>
+  <h1 id="activity-name">深度阅读与信息架构</h1>
+  <a id="js_name">技术沉思录</a>
+  <div id="js_content">
+    <h2>一、为什么需要稳定的段落定位</h2>
+    <p>在跨语言阅读、语音朗读以及 AI 共读场景中，每一段正文都需要具备确定性的定位标识。这样无论字体大小或设备屏幕如何变化，划线、笔记与对照翻译都不会错位。</p>
+    <p>微信公众号文章往往包含大量尾部推荐、二维码引导以及点赞在看等噪声模块，需要在解析阶段精准清理，同时完整保留正文排版与插图。</p>
+    <img data-src="https://mmbiz.qpic.cn/mmbiz_png/example_chart.png" alt="架构示意图" />
+    <p>通过将获取器、解析器与渲染器严格解耦，我们可以在本地回归测试集上持续验证提取质量。</p>
+    <p>长按识别二维码关注公众号</p>
+    <p>点击上方蓝字设为星标，往期推荐</p>
+    <p>阅读原文 点赞 在看</p>
+  </div>
+  <div id="js_pc_qr_code"><p>扫描二维码关注</p></div>
+  <div class="rich_media_tool"><p>分享收藏在看</p></div>
+</body>
+</html>
+"""
+
+
+@dataclass
+class StubFetcher:
+    responses: dict[str, FetchedDocument]
+    provider_name: str = "defuddle"
+    calls: list[str] = field(default_factory=list)
+
+    def fetch(self, url: str, *, timeout_seconds: float = 15.0) -> FetchedDocument:
+        self.calls.append(url)
+        if url in self.responses:
+            return self.responses[url]
+        return FetchedDocument(
+            url=url,
+            canonical_url=url,
+            source_domain="example.com",
+            status_code=404,
+            provider_used=self.provider_name,
+            error_category="parse_failed",
+        )
+
+
+@dataclass
+class StubExistingTranscriptProvider:
+    tracks: list[TranscriptTrack]
+    provider_name: str = "youtube_captions"
+    call_count: int = 0
+
+    def fetch_tracks(
+        self,
+        url: str,
+        *,
+        external_media_id: str | None = None,
+        audio_language_hint: str | None = None,
+    ) -> list[TranscriptTrack]:
+        self.call_count += 1
+        return list(self.tracks)
+
+
+@dataclass
+class StubSTTProvider:
+    track: TranscriptTrack
+    provider_name: str = "stt_stub"
+    call_count: int = 0
+
+    def transcribe(self, audio_url: str, *, audio_language_hint: str | None = None) -> TranscriptTrack:
+        self.call_count += 1
+        return self.track
+
+
+# ---------------------------------------------------------------------------
+# 1. Standard Web Article Extraction & Deterministic Locators
+# ---------------------------------------------------------------------------
+
+
+def test_web_longform_article_extracts_semantic_blocks_without_firecrawl():
+    url = "https://essays.example.com/how-to-read-deeply"
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="essays.example.com",
+                status_code=200,
+                html=WEB_LONGFORM_HTML,
+                provider_used="defuddle",
+            )
+        }
+    )
+    firecrawl = StubFetcher(responses={}, provider_name="firecrawl")
+    service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+
+    result = service.extract(url)
+
+    assert result.source_type == "web"
+    assert result.access_state == "public_full"
+    assert result.fallback_reason is None
+    assert result.provider_used == "defuddle"
+    assert result.title == "How to Read Deeply"
+    assert result.authors == ["Jane Essayist"]
+    assert result.published_at == "2026-10-01T12:00:00Z"
+    assert result.detected_language == "en"
+    assert result.word_count >= 60
+    assert firecrawl.calls == []  # Low-cost primary succeeded; Firecrawl NOT called
+
+    block_types = {b.block_type for b in result.blocks}
+    assert {"heading", "paragraph", "blockquote", "list_item", "code", "table", "image", "divider"}.issubset(
+        block_types
+    )
+    assert all(LOCATOR_BLOCK_RE.match(b.locator_id) for b in result.blocks)
+
+    img_block = next(b for b in result.blocks if b.block_type == "image")
+    assert img_block.media_ref == "https://essays.example.com/images/diagram.png"
+    assert img_block.plain_text == "Pipeline Diagram"
+
+    payload = result.to_content_payload(article_id=str(uuid.uuid4()), content_version=1)
+    assert payload["schema_version"] == 1
+    assert payload["transcript"] is None
+    assert len(payload["blocks"]) == len(result.blocks)
+
+
+# ---------------------------------------------------------------------------
+# 2. HTTP 200 Incomplete Detection & Firecrawl Escalation
+# ---------------------------------------------------------------------------
+
+
+def test_http200_cookie_wall_is_never_classified_as_public_full():
+    url = "https://blocked.example.com/article"
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="blocked.example.com",
+                status_code=200,
+                html=HTTP200_COOKIE_WALL_HTML,
+                provider_used="defuddle",
+            )
+        }
+    )
+    service = ContentExtractionService(primary_fetcher=primary)
+
+    result = service.extract(url)
+
+    assert result.access_state == "partial_extraction"
+    assert result.fallback_reason == "http200_incomplete"
+
+
+def test_http200_paywall_teaser_is_classified_as_paywall_preview():
+    url = "https://news.example.com/chip-race"
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="news.example.com",
+                status_code=200,
+                html=HTTP200_PAYWALL_TEASER_HTML,
+                provider_used="defuddle",
+            )
+        }
+    )
+    service = ContentExtractionService(primary_fetcher=primary)
+
+    result = service.extract(url)
+
+    assert result.access_state == "paywall_preview"
+    assert result.fallback_reason == "http200_incomplete"
+
+
+def test_web_partial_extraction_escalates_to_firecrawl_when_configured():
+    url = "https://spa.example.com/essay"
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="spa.example.com",
+                status_code=200,
+                html="<html><body><div id='root'>Please enable JavaScript</div></body></html>",
+                provider_used="defuddle",
+            )
+        }
+    )
+    firecrawl = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="spa.example.com",
+                status_code=200,
+                html=WEB_LONGFORM_HTML,
+                provider_used="firecrawl",
+                cost_units=1.0,
+            )
+        },
+        provider_name="firecrawl",
+    )
+    service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+
+    result = service.extract(url)
+
+    assert primary.calls == [url]
+    assert firecrawl.calls == [url]
+    assert result.access_state == "public_full"
+    assert result.provider_used == "firecrawl"
+    assert result.cost_units == 1.0
+
+
+def test_firecrawl_provider_adapter_parses_markdown_and_sends_bearer_token():
+    captured_headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.update(dict(request.headers))
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["url"] == "https://example.com/md-post"
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "data": {
+                    "markdown": "# Markdown Title\n\nFirst paragraph with enough words to represent a full public article for extraction testing across multiple sentences and ideas.\n\nSecond paragraph confirming deterministic markdown fallback parsing when raw HTML is absent from the response payload returned by the scraping provider.",
+                    "metadata": {
+                        "title": "Markdown Title",
+                        "sourceURL": "https://example.com/md-post",
+                        "statusCode": 200,
+                        "language": "en",
+                    },
+                },
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = FirecrawlProvider(api_key="fc-test-key", client=client)
+    service = ContentExtractionService(
+        primary_fetcher=StubFetcher(responses={}),
+        firecrawl_provider=provider,
+    )
+
+    result = service.extract("https://example.com/md-post")
+
+    assert captured_headers.get("authorization") == "Bearer fc-test-key"
+    assert result.provider_used == "firecrawl"
+    assert result.access_state == "public_full"
+    assert result.blocks[0].block_type == "heading"
+    assert result.blocks[0].plain_text == "Markdown Title"
+    client.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Paywall 401/403, Authorized Capture, and Unsupported Formats
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_paywall_401_403_classifies_accurately_and_never_escalates(status_code):
+    url = "https://paywalled.example.com/story"
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="paywalled.example.com",
+                status_code=status_code,
+                html="<html><body>Unauthorized</body></html>",
+                provider_used="defuddle",
+            )
+        }
+    )
+    firecrawl = StubFetcher(responses={}, provider_name="firecrawl")
+    service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+
+    result = service.extract(url)
+
+    assert result.access_state == "paywall_preview"
+    assert result.fallback_reason == "paywall_401_403"
+    assert firecrawl.calls == []  # Must NOT attempt bypass via Firecrawl
+
+
+def test_authorized_web_capture_classifies_as_authorized_full():
+    url = "https://paywalled.example.com/member-story"
+    service = ContentExtractionService(primary_fetcher=StubFetcher(responses={}))
+
+    result = service.extract(url, authorized_html=WEB_LONGFORM_HTML)
+
+    assert result.access_state == "authorized_full"
+    assert result.fallback_reason is None
+    assert result.provider_used == "authorized_web"
+
+
+def test_pdf_url_classifies_as_unsupported_format():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.7")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    fetcher = DirectHTTPFetcher(client=client)
+    service = ContentExtractionService(primary_fetcher=fetcher)
+
+    result = service.extract("https://example.com/paper.pdf")
+    assert result.access_state == "unsupported_format"
+    assert result.fallback_reason == "unsupported_mime"
+    client.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. X Post / Thread & Outbound Linked Article Choice
+# ---------------------------------------------------------------------------
+
+
+def test_x_post_supports_post_vs_linked_article_save_mode():
+    x_url = "https://x.com/alex/status/12345"
+    linked_url = "https://essays.example.com/how-to-read-deeply"
+    fetcher = StubFetcher(
+        responses={
+            x_url: FetchedDocument(
+                url=x_url,
+                canonical_url=x_url,
+                source_domain="x.com",
+                status_code=200,
+                html=X_POST_WITH_OUTBOUND_LINK_HTML,
+                provider_used="defuddle",
+            ),
+            linked_url: FetchedDocument(
+                url=linked_url,
+                canonical_url=linked_url,
+                source_domain="essays.example.com",
+                status_code=200,
+                html=WEB_LONGFORM_HTML,
+                provider_used="defuddle",
+            ),
+        }
+    )
+    service = ContentExtractionService(primary_fetcher=fetcher)
+
+    # Mode 1: save the X post itself
+    post_res = service.extract(x_url, x_save_mode="post")
+    assert post_res.source_type == "x_post"
+    assert post_res.access_state == "public_full"
+    assert linked_url in post_res.outbound_links
+    assert post_res.resolved_target_url is None
+
+    # Mode 2: follow and save the linked external article
+    linked_res = service.extract(x_url, x_save_mode="linked_article")
+    assert linked_res.source_type == "web"
+    assert linked_res.canonical_url == linked_url
+    assert linked_res.resolved_target_url == linked_url
+    assert linked_res.title == "How to Read Deeply"
+    assert linked_res.access_state == "public_full"
+
+
+def test_x_linked_article_blocks_ssrf_outbound_url():
+    x_url = "https://x.com/attacker/status/999"
+    fetcher = StubFetcher(
+        responses={
+            x_url: FetchedDocument(
+                url=x_url,
+                canonical_url=x_url,
+                source_domain="x.com",
+                status_code=200,
+                html='<html><body><article><p>Click <a href="http://127.0.0.1:8080/secret">here</a></p></article></body></html>',
+                provider_used="defuddle",
+            )
+        }
+    )
+    service = ContentExtractionService(primary_fetcher=fetcher)
+
+    with pytest.raises(UnsafeURLError):
+        service.extract(x_url, x_save_mode="linked_article")
+
+
+# ---------------------------------------------------------------------------
+# 5. WeChat Official Account Boilerplate Stripping
+# ---------------------------------------------------------------------------
+
+
+def test_wechat_strips_boilerplate_and_normalizes_lazy_images():
+    url = "https://mp.weixin.qq.com/s/urnBmheAWXNCDM5A8tAFYg"
+    fetcher = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="mp.weixin.qq.com",
+                status_code=200,
+                html=WECHAT_ARTICLE_HTML,
+                provider_used="firecrawl",
+            )
+        },
+        provider_name="firecrawl",
+    )
+    service = ContentExtractionService(primary_fetcher=fetcher, firecrawl_provider=fetcher)
+
+    result = service.extract(url)
+
+    assert result.source_type == "wechat"
+    assert result.access_state == "public_full"
+    assert result.detected_language == "zh-Hans"
+    assert result.title == "深度阅读与信息架构"
+    assert result.authors == ["技术沉思录"]
+
+    joined = "\n".join(b.plain_text for b in result.blocks)
+    assert "确定性的定位标识" in joined
+    assert "长按识别二维码" not in joined
+    assert "阅读原文" not in joined
+    assert "往期推荐" not in joined
+    assert "扫描二维码" not in joined
+
+    img_blocks = [b for b in result.blocks if b.block_type == "image"]
+    assert len(img_blocks) == 1
+    assert img_blocks[0].media_ref == "https://mmbiz.qpic.cn/mmbiz_png/example_chart.png"
+
+
+# ---------------------------------------------------------------------------
+# 6. YouTube & Podcast Transcript-First, STT Fallback & Non-Mislabeling
+# ---------------------------------------------------------------------------
+
+
+def test_youtube_transcript_first_prefers_manual_original_and_skips_stt():
+    yt_url = "https://www.youtube.com/watch?v=4leZ1Ca4f0g"
+    assert extract_youtube_video_id(yt_url) == "4leZ1Ca4f0g"
+    assert extract_youtube_video_id("https://youtu.be/4leZ1Ca4f0g") == "4leZ1Ca4f0g"
+
+    cache = InMemoryTranscriptCache()
+    existing_provider = StubExistingTranscriptProvider(
+        tracks=[
+            TranscriptTrack(
+                audio_language="en",
+                transcript_language="zh-Hans",
+                source_kind="auto_caption",
+                is_translated_track=True,
+                segments=[
+                    {"start_ms": 0, "end_ms": 3000, "text": "欢迎来到 CS 61A 第一讲，今天我们讨论函数抽象。"}
+                ],
+                provider_name="youtube_captions",
+            ),
+            TranscriptTrack(
+                audio_language="en",
+                transcript_language="en",
+                source_kind="manual_caption",
+                is_translated_track=False,
+                segments=[
+                    {"start_ms": 0, "end_ms": 3000, "speaker": "John DeNero", "text": "Welcome to CS 61A lecture one."},
+                    {"start_ms": 3000, "end_ms": 6500, "speaker": "John DeNero", "text": "Today we explore functional abstraction."},
+                ],
+                provider_name="youtube_captions",
+            ),
+        ]
+    )
+    stt_provider = StubSTTProvider(
+        track=TranscriptTrack(
+            audio_language="en",
+            transcript_language="en",
+            source_kind="stt",
+            segments=[{"start_ms": 0, "end_ms": 3000, "text": "Should never be called."}],
+        )
+    )
+    resolver = TranscriptResolver(
+        cache=cache,
+        existing_providers=[existing_provider],
+        stt_provider=stt_provider,
+    )
+    fetcher = StubFetcher(
+        responses={
+            yt_url: FetchedDocument(
+                url=yt_url,
+                canonical_url=yt_url,
+                source_domain="www.youtube.com",
+                status_code=200,
+                html="<html><head><title>CS 61A Lecture 1</title></head><body><h1>CS 61A Lecture 1</h1></body></html>",
+                provider_used="defuddle",
+            )
+        }
+    )
+    service = ContentExtractionService(primary_fetcher=fetcher, transcript_resolver=resolver)
+
+    first = service.extract(yt_url, audio_url="https://cdn.example.com/audio.mp3", audio_lawfully_accessible=True)
+    assert first.source_type == "youtube"
+    assert first.external_media_id == "4leZ1Ca4f0g"
+    assert first.access_state == "public_full"
+    assert first.transcript is not None
+    assert first.transcript.source_kind == "manual_caption"
+    assert first.transcript.audio_language == "en"
+    assert first.transcript.transcript_language == "en"
+    assert first.transcript.is_translated_track is False
+    assert first.transcript.from_cache is False
+    assert len(first.transcript.segments) == 2
+    assert all(LOCATOR_TRANSCRIPT_RE.match(s.locator_id) for s in first.transcript.segments)
+    assert stt_provider.call_count == 0
+    assert existing_provider.call_count == 1
+
+    # Second call hits authorized cache without calling existing_provider or STT
+    second = service.extract(yt_url)
+    assert second.transcript is not None
+    assert second.transcript.from_cache is True
+    assert existing_provider.call_count == 1
+    assert stt_provider.call_count == 0
+
+
+def test_translated_captions_are_never_mislabeled_as_original_language():
+    """Even if upstream misflags is_translated_track=False, language mismatch forces True."""
+    resolver = TranscriptResolver(
+        existing_providers=[
+            StubExistingTranscriptProvider(
+                tracks=[
+                    TranscriptTrack(
+                        audio_language="en",
+                        transcript_language="zh-Hans",
+                        source_kind="auto_caption",
+                        is_translated_track=False,  # Deliberately mislabeled upstream
+                        segments=[
+                            {"start_ms": 0, "end_ms": 4200, "text": "  欢迎收看今天的讲座，我们讨论分布式系统。  "}
+                        ],
+                    )
+                ]
+            )
+        ]
+    )
+
+    resolved = resolver.resolve(
+        canonical_url="https://www.youtube.com/watch?v=translated99",
+        external_media_id="translated99",
+        audio_language_hint="en",
+    )
+
+    assert resolved is not None
+    assert resolved.audio_language == "en"
+    assert resolved.transcript_language == "zh-Hans"
+    assert resolved.is_translated_track is True
+    assert resolved.source_kind == "auto_caption"
+    assert resolved.segments[0].text == "欢迎收看今天的讲座，我们讨论分布式系统。"
+
+
+def test_podcast_stt_fallback_only_runs_when_missing_and_lawfully_accessible():
+    apple_url = "https://podcasts.apple.com/us/podcast/acquired/id1050462261?i=1000650000001"
+    spotify_url = "https://open.spotify.com/episode/5abcDEF12345"
+    assert extract_podcast_media_id(apple_url) == "apple:id1050462261:1000650000001"
+    assert extract_podcast_media_id(spotify_url) == "spotify:episode:5abcDEF12345"
+
+    stt_provider = StubSTTProvider(
+        track=TranscriptTrack(
+            audio_language="en",
+            transcript_language="en",
+            source_kind="stt",
+            segments=[
+                {"start_ms": 0, "end_ms": 5000, "speaker": "Host", "text": "Welcome back to the podcast episode."}
+            ],
+            provider_name="whisper_v3_turbo",
+        )
+    )
+    resolver = TranscriptResolver(existing_providers=[], stt_provider=stt_provider)
+
+    # Not lawfully accessible -> STT MUST NOT run
+    blocked = resolver.resolve(
+        canonical_url=apple_url,
+        external_media_id=extract_podcast_media_id(apple_url),
+        audio_url="https://audio.example.com/ep1.mp3",
+        audio_lawfully_accessible=False,
+    )
+    assert blocked is None
+    assert stt_provider.call_count == 0
+
+    # Lawfully accessible -> STT fallback runs cleanly
+    allowed = resolver.resolve(
+        canonical_url=apple_url,
+        external_media_id=extract_podcast_media_id(apple_url),
+        audio_url="https://audio.example.com/ep1.mp3",
+        audio_lawfully_accessible=True,
+    )
+    assert allowed is not None
+    assert allowed.source_kind == "stt"
+    assert allowed.is_translated_track is False
+    assert stt_provider.call_count == 1

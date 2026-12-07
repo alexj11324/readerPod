@@ -1,0 +1,258 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+from django.conf import settings
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_AI_GATEWAY_MODEL = "google-ai-studio/gemini-2.5-flash"
+_ORIGINAL_URLOPEN = urllib.request.urlopen
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def _read_config(env_key: str, setting_key: str | None = None, default: str = "") -> str:
+    """Read config from os.environ first (supports monkeypatch.setenv), then Django settings."""
+    env_val = os.environ.get(env_key)
+    if env_val is not None:
+        return env_val.strip()
+    attr_name = setting_key or env_key
+    setting_val = getattr(settings, attr_name, "")
+    if isinstance(setting_val, str) and setting_val.strip():
+        return setting_val.strip()
+    return default
+
+
+def _is_urlopen_mocked() -> bool:
+    return urllib.request.urlopen is not _ORIGINAL_URLOPEN
+
+
+def _strip_json_fences(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = _JSON_FENCE_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ChatCompletionResult:
+    content: str
+    model: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+class CloudflareAIGatewayClient:
+    """Unified OpenAI-compatible client routing through Cloudflare AI Gateway /compat.
+
+    Supports all 3 official Cloudflare AI Gateway credential modes:
+    1. BYOK Stored Keys: `cf-aig-authorization: Bearer <CF_AIG_TOKEN>` + optional
+       `cf-aig-byok-alias: <CF_AIG_BYOK_ALIAS>` (no vendor key needed in app code).
+    2. Cloudflare Unified Billing (CF Credits): `cf-aig-authorization: Bearer <CF_AIG_TOKEN>`
+       with provider/model slug (e.g. `google-ai-studio/gemini-2.5-flash`, `openai/gpt-4o-mini`).
+    3. Direct request-level vendor key: optional `AI_PROVIDER_API_KEY` sent as
+       `Authorization: Bearer <AI_PROVIDER_API_KEY>`.
+    """
+
+    def __init__(
+        self,
+        *,
+        account_id: str | None = None,
+        gateway_id: str | None = None,
+        cf_aig_token: str | None = None,
+        byok_alias: str | None = None,
+        model: str | None = None,
+        provider_api_key: str | None = None,
+        compat_url: str | None = None,
+        timeout_seconds: float = 30.0,
+        allow_in_tests: bool = False,
+    ) -> None:
+        self.account_id = (
+            account_id.strip()
+            if account_id is not None
+            else _read_config("CF_AI_GATEWAY_ACCOUNT_ID")
+        )
+        self.gateway_id = (
+            gateway_id.strip()
+            if gateway_id is not None
+            else _read_config("CF_AI_GATEWAY_ID")
+        )
+        self.cf_aig_token = (
+            cf_aig_token.strip()
+            if cf_aig_token is not None
+            else (
+                _read_config("CF_AIG_TOKEN")
+                or _read_config("CLOUDFLARE_AI_GATEWAY_TOKEN")
+            )
+        )
+        self.byok_alias = (
+            byok_alias.strip()
+            if byok_alias is not None
+            else _read_config("CF_AIG_BYOK_ALIAS")
+        )
+        self.model = (
+            model.strip()
+            if model is not None
+            else (
+                _read_config("AI_GATEWAY_MODEL")
+                or _read_config("CLOUDFLARE_AI_GATEWAY_MODEL")
+                or DEFAULT_AI_GATEWAY_MODEL
+            )
+        )
+        self.provider_api_key = (
+            provider_api_key.strip()
+            if provider_api_key is not None
+            else _read_config("AI_PROVIDER_API_KEY")
+        )
+        self.compat_url = (
+            compat_url.strip()
+            if compat_url is not None
+            else _read_config("CLOUDFLARE_AI_GATEWAY_COMPAT_URL")
+        )
+        self.timeout_seconds = timeout_seconds
+        self.allow_in_tests = allow_in_tests
+
+    @property
+    def endpoint_url(self) -> str:
+        if self.account_id and self.gateway_id:
+            return (
+                f"https://gateway.ai.cloudflare.com/v1/"
+                f"{self.account_id}/{self.gateway_id}/compat/chat/completions"
+            )
+        if self.compat_url:
+            base = self.compat_url.rstrip("/")
+            if base.endswith("/chat/completions"):
+                return base
+            return f"{base}/chat/completions"
+        return ""
+
+    def has_credentials(self) -> bool:
+        return bool(self.cf_aig_token or self.provider_api_key)
+
+    def is_configured(self) -> bool:
+        """Return True only when endpoint & credentials exist and not blocked by unmocked pytest."""
+        if not self.endpoint_url or not self.has_credentials():
+            return False
+        return not (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            and not self.allow_in_tests
+            and not _is_urlopen_mocked()
+        )
+
+    def build_headers(self, *, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.cf_aig_token:
+            headers["cf-aig-authorization"] = f"Bearer {self.cf_aig_token}"
+        if self.byok_alias:
+            headers["cf-aig-byok-alias"] = self.byok_alias
+        if self.provider_api_key:
+            headers["Authorization"] = f"Bearer {self.provider_api_key}"
+        if extra_headers:
+            headers.update(extra_headers)
+        return headers
+
+    def chat_completions(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> ChatCompletionResult | None:
+        """Execute an OpenAI-compatible chat completions call via Cloudflare AI Gateway.
+
+        Returns None gracefully when unconfigured, blocked in unmocked tests, or on network/HTTP error.
+        """
+        if not self.is_configured():
+            return None
+
+        target_model = (model or self.model).strip() or DEFAULT_AI_GATEWAY_MODEL
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = self.build_headers(extra_headers=extra_headers)
+        req = urllib.request.Request(
+            self.endpoint_url,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
+                raw_bytes = resp.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            logger.warning("Cloudflare AI Gateway request failed: %s", exc)
+            return None
+
+        try:
+            data = json.loads(raw_bytes.decode("utf-8"))
+            choices = data.get("choices") or []
+            if not choices:
+                return None
+            message = choices[0].get("message") or {}
+            content = message.get("content")
+            if not isinstance(content, str):
+                return None
+            usage = data.get("usage") or {}
+            return ChatCompletionResult(
+                content=content,
+                model=str(data.get("model") or target_model),
+                prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                completion_tokens=int(usage.get("completion_tokens") or 0),
+                raw_response=data,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, IndexError, TypeError, ValueError) as exc:
+            logger.warning("Cloudflare AI Gateway response parse failed: %s", exc)
+            return None
+
+    def chat_json(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
+        """Request JSON-mode chat completion and return (parsed_json_dict, result) or None."""
+        result = self.chat_completions(
+            messages=messages,
+            model=model,
+            response_format={"type": "json_object"},
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+        if result is None:
+            return None
+        try:
+            parsed = json.loads(_strip_json_fences(result.content))
+            if not isinstance(parsed, dict):
+                return None
+            return parsed, result
+        except (json.JSONDecodeError, ValueError) as exc:
+            logger.warning("Cloudflare AI Gateway JSON decode failed: %s", exc)
+            return None

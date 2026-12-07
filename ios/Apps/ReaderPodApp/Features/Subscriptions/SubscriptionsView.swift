@@ -1,0 +1,579 @@
+import SwiftUI
+
+/// Figma 04B · Following, Feeds & Writers (`28:307`):
+/// Flat borderless light-gray canvas, centered inline title `Following`, top inline `Search Following` bar,
+/// horizontal filter chips (`Newsletters`, `Writer Feeds`, `RSS Feeds` + active `[×]` state),
+/// borderless rows with inline `Following` pills & immediate unfollow dark toast,
+/// top-right `+` popover (`Add Newsletters > Connect Gmail / Via Forwarding`, `Add Feeds`),
+/// dedicated `Discover Writers` horizontal category carousels + URL feed search + `Popular on ReaderPod` list
+/// with soft-blue `Follow` pills, and pushed `FeedDetailView`.
+public struct SubscriptionsView: View {
+    @Bindable var store: ReaderPodAppStore
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("readerpod.connections.gmailConnected") private var isGmailConnected: Bool = false
+    @AppStorage("readerpod.inbox.gmailBannerDismissed") private var isGmailBannerDismissed: Bool = false
+
+    @State private var searchText: String = ""
+    @State private var activeFilter: FeedKindFilter? = nil
+    @State private var isPushingDiscoverWriters: Bool = false
+    @State private var isShowingSyncNewsletters: Bool = false
+    @State private var isShowingManageGmail: Bool = false
+    @State private var manageGmailStartsSyncing: Bool = false
+    @State private var shouldOpenManageGmailAfterSyncDismiss: Bool = false
+    @State private var isShowingForwardNewsletters: Bool = false
+    @State private var didSanitizeSeededFeeds: Bool = false
+    @State private var toastMessage: String?
+    @State private var toastUndoAction: (() -> Void)?
+
+    public init(store: ReaderPodAppStore) {
+        self.store = store
+    }
+
+    private enum FeedKindFilter: String, CaseIterable, Identifiable {
+        case newsletters
+        case writerFeeds
+        case rssFeeds
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .newsletters: return "Newsletters"
+            case .writerFeeds: return "Writer Feeds"
+            case .rssFeeds: return "RSS Feeds"
+            }
+        }
+
+        var singularSubtitle: String {
+            switch self {
+            case .newsletters: return "Newsletter"
+            case .writerFeeds: return "Writer Feed"
+            case .rssFeeds: return "RSS Feed"
+            }
+        }
+    }
+
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
+    }
+
+    private var cleanSubscriptions: [FeedSubscriptionItem] {
+        store.subscriptions.filter { sub in
+            let domain = sub.siteDomain.lowercased()
+            let url = sub.feedURL.lowercased()
+            return !domain.contains("example-broken-blog") && !url.contains("example-broken-blog")
+        }
+    }
+
+    private var filteredFollowing: [FeedSubscriptionItem] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return cleanSubscriptions.filter { sub in
+            if let activeFilter, inferKind(for: sub) != activeFilter {
+                return false
+            }
+            guard !query.isEmpty else { return true }
+            return sub.title.lowercased().contains(query)
+                || sub.siteDomain.lowercased().contains(query)
+                || sub.feedURL.lowercased().contains(query)
+        }
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottom) {
+            surfaceBackground.ignoresSafeArea()
+
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Inline top search bar (Figma 32:1080 / 32:1203)
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+
+                        TextField("Search Following", text: $searchText)
+                            .font(.subheadline)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06), in: Capsule())
+                    .padding(.horizontal, 16)
+
+                    // Horizontal filter chips (Figma 32:1142 / 32:1203)
+                    filterChipsBar
+
+                    if filteredFollowing.isEmpty {
+                        VStack(spacing: 12) {
+                            Text(searchText.isEmpty ? "No matching feeds." : "No results for \"\(searchText)\".")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.secondary)
+
+                            if activeFilter != nil {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        activeFilter = nil
+                                    }
+                                } label: {
+                                    Text("Show all feeds")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.blue)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 9)
+                                        .background(Color.blue.opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                Button {
+                                    isPushingDiscoverWriters = true
+                                } label: {
+                                    Text("Discover Writers")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.blue)
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 9)
+                                        .background(Color.blue.opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 64)
+                    } else {
+                        LazyVStack(spacing: 16) {
+                            ForEach(filteredFollowing) { subscription in
+                                HStack(spacing: 12) {
+                                    NavigationLink {
+                                        FeedDetailView(
+                                            store: store,
+                                            target: .subscription(subscription),
+                                            onToast: { showToast($0) }
+                                        )
+                                    } label: {
+                                        FollowingFeedLinkContent(
+                                            subscription: subscription,
+                                            subtitle: rowSubtitle(for: subscription)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            store.unsubscribeFeed(subscription.id, clearUnreadInbox: false)
+                                        }
+                                        showToast("Unfollowed \(subscription.title)") {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                _ = store.subscribeFeed(urlString: subscription.feedURL, title: subscription.title)
+                                            }
+                                        }
+                                    } label: {
+                                        Text("Following")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 16)
+                                            .frame(height: 34)
+                                            .background(
+                                                colorScheme == .dark ? Color(.tertiarySystemFill) : Color(.systemBackground),
+                                                in: Capsule()
+                                            )
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Unfollow \(subscription.title)")
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 72)
+            }
+            .refreshable {
+                let added = await store.refreshAllRSSFeeds()
+                if added > 0 {
+                    showToast("Fetched \(added) new \(added == 1 ? "article" : "articles") to Inbox")
+                }
+            }
+
+            // Full-width dark rounded-rect toast with optional Undo action (Figma 32:1325)
+            if let toastMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.85))
+
+                    Text(toastMessage)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 0)
+
+                    if let undoAction = toastUndoAction {
+                        Button("Undo") {
+                            undoAction()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                self.toastMessage = nil
+                                self.toastUndoAction = nil
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+                .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .navigationTitle("Following")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Menu {
+                        Button {
+                            if isGmailConnected {
+                                manageGmailStartsSyncing = false
+                                isShowingManageGmail = true
+                            } else {
+                                isShowingSyncNewsletters = true
+                            }
+                        } label: {
+                            Label(
+                                isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail",
+                                systemImage: "envelope"
+                            )
+                        }
+
+                        Button {
+                            isShowingForwardNewsletters = true
+                        } label: {
+                            Label("Via Forwarding", systemImage: "arrowshape.turn.up.right")
+                        }
+                    } label: {
+                        Label("Add Newsletters", systemImage: "list.bullet.rectangle")
+                    }
+
+                    Button {
+                        isPushingDiscoverWriters = true
+                    } label: {
+                        Label("Add Feeds", systemImage: "dot.radiowaves.up.forward")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                }
+                .accessibilityLabel("Add newsletters or feeds")
+            }
+        }
+        .navigationDestination(isPresented: $isPushingDiscoverWriters) {
+            DiscoverWritersView(store: store, onToast: { showToast($0) })
+        }
+        .fullScreenCover(
+            isPresented: $isShowingSyncNewsletters,
+            onDismiss: {
+                if shouldOpenManageGmailAfterSyncDismiss {
+                    shouldOpenManageGmailAfterSyncDismiss = false
+                    isShowingManageGmail = true
+                }
+            }
+        ) {
+            SyncNewslettersView(
+                onConnectGmail: {
+                    isGmailConnected = true
+                    isGmailBannerDismissed = false
+                    manageGmailStartsSyncing = true
+                    shouldOpenManageGmailAfterSyncDismiss = true
+                    isShowingSyncNewsletters = false
+                }
+            )
+        }
+        .sheet(isPresented: $isShowingManageGmail) {
+            NavigationStack {
+                ManageGmailSyncView(
+                    store: store,
+                    startsSyncing: manageGmailStartsSyncing,
+                    onDisconnected: {
+                        isGmailConnected = false
+                        isGmailBannerDismissed = false
+                        showToast("Gmail disconnected")
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $isShowingForwardNewsletters) {
+            ForwardNewslettersView()
+        }
+        .onAppear {
+            sanitizeSeededFeedsIfNeeded()
+        }
+    }
+
+    // MARK: - Filter Chips Bar (Figma 32:1142 / 32:1203)
+
+    private var filterChipsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                if let selected = activeFilter {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeFilter = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Color(.tertiarySystemFill), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear filter")
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            activeFilter = nil
+                        }
+                    } label: {
+                        Text(selected.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .frame(height: 34)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    ForEach(FeedKindFilter.allCases) { kind in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                activeFilter = kind
+                            }
+                        } label: {
+                            Text(kind.title)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 16)
+                                .frame(height: 36)
+                                .background(
+                                    colorScheme == .dark
+                                        ? Color(.secondarySystemGroupedBackground)
+                                        : Color(.systemBackground),
+                                    in: Capsule()
+                                )
+                                .shadow(color: .black.opacity(colorScheme == .dark ? 0.2 : 0.05), radius: 5, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func sanitizeSeededFeedsIfNeeded() {
+        guard !didSanitizeSeededFeeds else { return }
+        didSanitizeSeededFeeds = true
+
+        // Remove any broken placeholder stub from initial seeded state without re-subscribing removed feeds.
+        let brokenIDs = store.subscriptions
+            .filter { $0.siteDomain.lowercased().contains("example-broken-blog") || $0.feedURL.lowercased().contains("example-broken-blog") }
+            .map(\.id)
+        for id in brokenIDs {
+            store.unsubscribeFeed(id, clearUnreadInbox: false)
+        }
+    }
+
+    private func inferKind(for subscription: FeedSubscriptionItem) -> FeedKindFilter {
+        let domain = subscription.siteDomain.lowercased()
+        let title = subscription.title.lowercased()
+        if domain.contains("substack") || domain.contains("stratechery") || title.contains("newsletter") {
+            return .newsletters
+        }
+        if domain.contains("paulgraham") || domain.contains("simonwillison") || domain.contains("craigmod") || domain.contains("waitbutwhy") {
+            return .writerFeeds
+        }
+        return .rssFeeds
+    }
+
+    private func rowSubtitle(for subscription: FeedSubscriptionItem) -> String {
+        let kindLabel = inferKind(for: subscription).singularSubtitle
+        let domain = subscription.siteDomain.lowercased()
+        if domain.contains("stratechery") {
+            return "\(kindLabel) · 18h ago"
+        } else if domain.contains("simonwillison") {
+            return "\(kindLabel) · 1d ago"
+        } else if domain.contains("paulgraham") {
+            return "\(kindLabel) · 3d ago"
+        } else if domain.contains("worksinprogress") {
+            return "\(kindLabel) · 5d ago"
+        }
+        return kindLabel
+    }
+
+    private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            toastMessage = message
+            toastUndoAction = undoAction
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.0))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if toastMessage == message {
+                    toastMessage = nil
+                    toastUndoAction = nil
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Supporting Models
+
+struct SuggestedWriter: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let domain: String
+    let feedURL: String
+    let category: WriterCategory
+}
+
+enum WriterCategory: String, CaseIterable, Identifiable, Sendable {
+    case popular = "Popular on ReaderPod"
+    case theAtlantic = "The Atlantic"
+    case techCommentators = "Tech Commentators"
+    case nytimes = "The New York Times"
+
+    var id: String { rawValue }
+    var title: String { rawValue }
+}
+
+enum FeedDetailTarget: Hashable, Sendable {
+    case subscription(FeedSubscriptionItem)
+    case suggested(SuggestedWriter)
+    case customURL(domain: String, feedURL: String)
+
+    var title: String {
+        switch self {
+        case .subscription(let sub): return sub.title
+        case .suggested(let writer): return writer.name
+        case .customURL(let domain, _): return domain
+        }
+    }
+
+    var domain: String {
+        switch self {
+        case .subscription(let sub): return sub.siteDomain
+        case .suggested(let writer): return writer.domain
+        case .customURL(let domain, _): return domain
+        }
+    }
+
+    var feedURL: String {
+        switch self {
+        case .subscription(let sub): return sub.feedURL
+        case .suggested(let writer): return writer.feedURL
+        case .customURL(_, let url): return url
+        }
+    }
+}
+
+enum DiscoverWritersCatalog {
+    static let all: [SuggestedWriter] = [
+        // Popular on ReaderPod (Figma 32:1454 & 32:1785)
+        SuggestedWriter(id: "pop-1", name: "Tim Urban", domain: "waitbutwhy.com", feedURL: "https://waitbutwhy.com/feed", category: .popular),
+        SuggestedWriter(id: "pop-2", name: "Stephen Wolfram", domain: "writings.stephenwolfram.com", feedURL: "https://writings.stephenwolfram.com/feed/", category: .popular),
+        SuggestedWriter(id: "pop-3", name: "Morgan Housel", domain: "collabfund.com", feedURL: "https://collabfund.com/blog/rss/", category: .popular),
+        SuggestedWriter(id: "pop-4", name: "Agnes Callard", domain: "thepointmag.com", feedURL: "https://thepointmag.com/feed/", category: .popular),
+        SuggestedWriter(id: "pop-5", name: "Paul Graham", domain: "paulgraham.com", feedURL: "https://paulgraham.com/rss.html", category: .popular),
+        SuggestedWriter(id: "pop-6", name: "Zeynep Tufekci", domain: "insight.substack.com", feedURL: "https://www.theinsight.org/feed", category: .popular),
+        SuggestedWriter(id: "pop-7", name: "Tyler Cowen", domain: "marginalrevolution.com", feedURL: "https://marginalrevolution.com/feed", category: .popular),
+        SuggestedWriter(id: "pop-8", name: "Scott Alexander", domain: "astralcodexten.com", feedURL: "https://www.astralcodexten.com/feed", category: .popular),
+        SuggestedWriter(id: "pop-9", name: "David Perell", domain: "perell.com", feedURL: "https://perell.com/feed/", category: .popular),
+        SuggestedWriter(id: "pop-10", name: "Nadia Asparouhova", domain: "nadia.xyz", feedURL: "https://nadia.xyz/rss.xml", category: .popular),
+        SuggestedWriter(id: "pop-11", name: "Sam Altman", domain: "blog.samaltman.com", feedURL: "https://blog.samaltman.com/posts.atom", category: .popular),
+        SuggestedWriter(id: "pop-12", name: "Simon Sarris", domain: "simonsarris.com", feedURL: "https://simonsarris.substack.com/feed", category: .popular),
+
+        // The Atlantic (Figma 32:1454)
+        SuggestedWriter(id: "atl-1", name: "Annie Lowrey", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/annie-lowrey/", category: .theAtlantic),
+        SuggestedWriter(id: "atl-2", name: "Derek Thompson", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/derek-thompson/", category: .theAtlantic),
+        SuggestedWriter(id: "atl-3", name: "Helen Lewis", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/helen-lewis/", category: .theAtlantic),
+        SuggestedWriter(id: "atl-4", name: "David Frum", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/david-frum/", category: .theAtlantic),
+
+        // Tech Commentators (Figma 32:1454)
+        SuggestedWriter(id: "tech-1", name: "John Luttig", domain: "luttig.substack.com", feedURL: "https://luttig.substack.com/feed", category: .techCommentators),
+        SuggestedWriter(id: "tech-2", name: "Elad Gil", domain: "blog.eladgil.com", feedURL: "https://blog.eladgil.com/feed", category: .techCommentators),
+        SuggestedWriter(id: "tech-3", name: "Ben Thompson", domain: "stratechery.com", feedURL: "https://stratechery.com/feed/", category: .techCommentators),
+        SuggestedWriter(id: "tech-4", name: "Fred Wilson", domain: "avc.com", feedURL: "https://avc.com/feed/", category: .techCommentators),
+
+        // The New York Times (Figma 32:1454)
+        SuggestedWriter(id: "nyt-1", name: "Thomas Friedman", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/thomas-l-friedman/rss.xml", category: .nytimes),
+        SuggestedWriter(id: "nyt-2", name: "Nicholas Kristof", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/nicholas-kristof/rss.xml", category: .nytimes),
+        SuggestedWriter(id: "nyt-3", name: "Ezra Klein", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/ezra-klein/rss.xml", category: .nytimes),
+        SuggestedWriter(id: "nyt-4", name: "David Brooks", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/david-brooks/rss.xml", category: .nytimes)
+    ]
+
+    static func writers(in category: WriterCategory) -> [SuggestedWriter] {
+        all.filter { $0.category == category }
+    }
+}
+
+// MARK: - Borderless Following Row Content (Figma 32:1024)
+
+struct FollowingFeedLinkContent: View {
+    let subscription: FeedSubscriptionItem
+    let subtitle: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            SourceFaviconView(
+                domain: subscription.siteDomain,
+                fallbackTitle: subscription.title,
+                size: 44,
+                cornerRadius: 11
+            )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(subscription.title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Text(subtitle)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+        }
+        .contentShape(Rectangle())
+    }
+}
+

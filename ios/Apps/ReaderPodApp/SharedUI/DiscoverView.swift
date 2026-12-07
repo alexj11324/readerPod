@@ -1,0 +1,869 @@
+import ReaderPodCore
+import SwiftUI
+
+/// Matter-style Editorial Discover feed (Figma `03A`):
+/// - Clean top-right Profile button
+/// - Top Picks horizontal portrait cards (~225×325) with real editorial cover art + category kickers
+/// - Staff Pick 2-part split card (top full-bleed editorial art + clean white bottom card) with 3-item feedback menu & dark toast
+/// - "Because you read ..." horizontal recommendation row
+/// - Daily Cap footer ("Everything in moderation!")
+public struct DiscoverView: View {
+    @Bindable var store: ReaderPodAppStore
+    public let usesSplitDetailSelection: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var revealedOriginalCardIDs: Set<String> = []
+    @State private var pushedArticle: LibraryItemViewModel? = nil
+    @State private var similarArticlesSeed: DiscoverCardItem? = nil
+    @State private var feedbackToastMessage: String? = nil
+
+    public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
+        self.store = store
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+    }
+
+    private var surfaceBackground: Color {
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
+    }
+
+    private var shouldShowTranslatedCards: Bool {
+        store.languagePreferences.translateDiscoverCards
+            && store.languagePreferences.preferredReadLanguage != .en
+    }
+
+    private var cloudAllCards: [DiscoverCardItem] {
+        var seen: Set<String> = []
+        return store.discoverCatalog
+            .flatMap(\.items)
+            .filter { seen.insert($0.id).inserted }
+    }
+
+    private var visibleTopPicks: [DiscoverCardItem] {
+        let topSection = store.discoverCatalog.first(where: { $0.key == .topPicks })?.items ?? cloudAllCards
+        return topSection.filter { !store.isCardDismissed($0) }
+    }
+
+    private var visibleStaffPick: DiscoverCardItem? {
+        visibleTopPicks.first(where: { $0.coverImageURL != nil }) ?? visibleTopPicks.first
+    }
+
+    private var visibleBecauseYouRead: [DiscoverCardItem] {
+        let classics = store.discoverCatalog.first(where: { $0.key == .timelessClassics })?.items ?? []
+        let source = classics.isEmpty ? Array(visibleTopPicks.dropFirst()) : classics
+        return source.filter { !store.isCardDismissed($0) }
+    }
+
+    private var allVisibleCards: [DiscoverCardItem] {
+        cloudAllCards.filter { !store.isCardDismissed($0) }
+    }
+
+    private var recentlyReadTitle: String {
+        store.items.first(where: { !$0.isTranscriptItem })?.title ?? "your reading"
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottom) {
+            surfaceBackground.ignoresSafeArea()
+
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 28) {
+                    if allVisibleCards.isEmpty {
+                        ContentUnavailableView {
+                            Label("No Discover Items", systemImage: "safari")
+                        } description: {
+                            Text("You have hidden all current recommendations. Reset your feed to see fresh picks.")
+                        } actions: {
+                            Button("Reset Feed") {
+                                store.resetPersonalization()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 48)
+                    } else {
+                        // 1. Top Picks Carousel
+                        if !visibleTopPicks.isEmpty {
+                            carouselSectionView(
+                                title: "Top Picks",
+                                cards: visibleTopPicks,
+                                kickerForCard: { card in
+                                    card.reasonLabel
+                                }
+                            )
+                        }
+
+                        // 2. Staff Pick (Figma 2-part Split Card)
+                        if let staffPick = visibleStaffPick {
+                            staffPickSectionView(staffPick)
+                        }
+
+                        // 3. "Because you read ..." Horizontal Recommendation Row
+                        if !visibleBecauseYouRead.isEmpty {
+                            carouselSectionView(
+                                title: "Because you read \(recentlyReadTitle)",
+                                cards: visibleBecauseYouRead,
+                                kickerForCard: { card in
+                                    card.reasonLabel
+                                }
+                            )
+                        }
+
+                        // 4. Daily Cap Footer (Figma 03A)
+                        dailyCapFooterView
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.bottom, 112)
+            }
+
+            let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
+            if let message = feedbackToastMessage {
+                DiscoverDarkToastBar(message: message)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, toastBottomClearance)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let dismissed = store.lastDismissedTarget {
+                UndoToastBar(
+                    message: "Hidden: \(dismissed.label)",
+                    onUndo: { store.undoLastNotInterested() },
+                    onDismiss: { store.dismissNotInterestedToast() }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, toastBottomClearance)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $pushedArticle) { article in
+            ArticleReaderView(item: article, store: store)
+        }
+        .sheet(item: $similarArticlesSeed) { seed in
+            SimilarArticlesSheet(
+                seedTitle: seed.title,
+                candidates: similarCards(for: seed),
+                store: store,
+                onOpen: { card in
+                    similarArticlesSeed = nil
+                    openCard(card)
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .toolbar {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Discover")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text("Discover")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                }
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    store.isPresentingProfileSheet = true
+                } label: {
+                    Label("Profile", systemImage: "person")
+                }
+                .accessibilityLabel("Profile and settings")
+            }
+        }
+    }
+
+    // MARK: - Section Carousel (~225×325 Portrait Cards)
+
+    private func carouselSectionView(
+        title: String,
+        cards: [DiscoverCardItem],
+        kickerForCard: @escaping (DiscoverCardItem) -> String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 20)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(cards) { card in
+                        DiscoverEditorialCardView(
+                            card: card,
+                            eyebrow: kickerForCard(card),
+                            isSaved: store.isDiscoverCardSaved(card),
+                            showTranslation: shouldShowTranslatedCards && !revealedOriginalCardIDs.contains(card.id),
+                            targetLanguage: store.languagePreferences.preferredReadLanguage,
+                            cardHeight: 325,
+                            onOpen: { openCard(card) },
+                            onSave: { _ = store.saveDiscoverCard(card) },
+                            onToggleOriginal: { toggleOriginalReveal(for: card.id) },
+                            onShowSimilar: { similarArticlesSeed = card },
+                            onNotInterested: { target in
+                                withAnimation(.snappy) {
+                                    store.markNotInterested(target)
+                                }
+                            }
+                        )
+                        .frame(width: horizontalSizeClass == .regular ? 245 : 225)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 20, for: .scrollContent)
+            .scrollTargetBehavior(.viewAligned)
+        }
+    }
+
+    // MARK: - Staff Pick (Figma 03A Two-Part Split Card)
+
+    private func staffPickSectionView(_ card: DiscoverCardItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center) {
+                Text("Staff Pick")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(.isHeader)
+
+                Spacer()
+
+                Menu {
+                    Button(role: .destructive) {
+                        feedbackToastMessage = nil
+                        withAnimation(.snappy) {
+                            store.markNotInterested(.article(card.id))
+                        }
+                    } label: {
+                        Label("Not for me", systemImage: "hand.thumbsdown")
+                    }
+
+                    Button {
+                        showFeedbackToast("Your feedback has been received")
+                    } label: {
+                        Label("Like it", systemImage: "hand.thumbsup")
+                    }
+
+                    Button {
+                        showFeedbackToast("Your feedback has been received")
+                    } label: {
+                        Label("Love it!", systemImage: "heart")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Staff Pick feedback")
+            }
+            .padding(.horizontal, 20)
+
+            // 2-Part Split Card: Top Full-Bleed Artwork + Clean White Bottom Body
+            VStack(alignment: .leading, spacing: 0) {
+                EditorialCardArtworkView(
+                    coverImageURL: card.coverImageURL,
+                    tone: card.editorialTone,
+                    seed: card.id
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: 196)
+                .clipped()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        SourceFaviconView(
+                            domain: card.sourceDomain,
+                            fallbackTitle: card.primaryAuthor,
+                            size: 20,
+                            cornerRadius: 5
+                        )
+
+                        Text(card.primaryAuthor)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        Text("\(card.readingTimeMinutes) min read")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Text(card.title)
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(card.summary)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color.white)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(0.08), radius: 14, x: 0, y: 6)
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .onTapGesture {
+                openCard(card)
+            }
+            .padding(.horizontal, 20)
+        }
+    }
+
+    // MARK: - Daily Cap Footer (Figma 03A)
+
+    private var dailyCapFooterView: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "checkmark.seal")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
+
+            Text("Everything in moderation!")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+
+            Text("A new selection will be ready tomorrow.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+        .padding(.horizontal, 20)
+        .background(
+            Color(.secondarySystemGroupedBackground).opacity(0.65),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .padding(.horizontal, 20)
+    }
+
+    // MARK: - Helpers & Actions
+
+    private func showFeedbackToast(_ message: String) {
+        withAnimation(.snappy) {
+            feedbackToastMessage = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if feedbackToastMessage == message {
+                withAnimation(.snappy) {
+                    feedbackToastMessage = nil
+                }
+            }
+        }
+    }
+
+    private func similarCards(for seed: DiscoverCardItem) -> [DiscoverCardItem] {
+        let seedTopics = Set(seed.topics.map { $0.lowercased() })
+        return cloudAllCards
+            .filter { $0.id != seed.id }
+            .sorted { lhs, rhs in
+                let lhsOverlap = Set(lhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
+                let rhsOverlap = Set(rhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
+                return lhsOverlap > rhsOverlap
+            }
+    }
+
+    private func toggleOriginalReveal(for cardID: String) {
+        if revealedOriginalCardIDs.contains(cardID) {
+            revealedOriginalCardIDs.remove(cardID)
+        } else {
+            revealedOriginalCardIDs.insert(cardID)
+        }
+    }
+
+    private func openCard(_ card: DiscoverCardItem) {
+        let item = store.saveDiscoverCard(card)
+        if usesSplitDetailSelection {
+            store.selectedArticleID = item.id
+        } else {
+            pushedArticle = item
+        }
+    }
+}
+
+// MARK: - Full-Bleed Editorial Artwork Card
+
+public struct DiscoverEditorialCardView: View {
+    public let card: DiscoverCardItem
+    public let eyebrow: String?
+    public let isSaved: Bool
+    public let showTranslation: Bool
+    public let targetLanguage: SupportedLanguage
+    public let cardHeight: CGFloat
+    public let onOpen: () -> Void
+    public let onSave: () -> Void
+    public let onToggleOriginal: () -> Void
+    public let onShowSimilar: () -> Void
+    public let onNotInterested: (NotInterestedTarget) -> Void
+
+    public init(
+        card: DiscoverCardItem,
+        eyebrow: String? = nil,
+        isSaved: Bool,
+        showTranslation: Bool,
+        targetLanguage: SupportedLanguage,
+        cardHeight: CGFloat = 325,
+        onOpen: @escaping () -> Void,
+        onSave: @escaping () -> Void,
+        onToggleOriginal: @escaping () -> Void,
+        onShowSimilar: @escaping () -> Void = {},
+        onNotInterested: @escaping (NotInterestedTarget) -> Void
+    ) {
+        self.card = card
+        self.eyebrow = eyebrow
+        self.isSaved = isSaved
+        self.showTranslation = showTranslation
+        self.targetLanguage = targetLanguage
+        self.cardHeight = cardHeight
+        self.onOpen = onOpen
+        self.onSave = onSave
+        self.onToggleOriginal = onToggleOriginal
+        self.onShowSimilar = onShowSimilar
+        self.onNotInterested = onNotInterested
+    }
+
+    private var hasTranslationAvailable: Bool {
+        card.detectedLanguage != targetLanguage.rawValue
+            && (card.translatedTitle != nil || targetLanguage != .en)
+    }
+
+    private var displayedTitle: String {
+        if showTranslation && hasTranslationAvailable {
+            if targetLanguage == .zhHans, let zh = card.translatedTitle {
+                return zh
+            }
+            return ArticleTranslationHelper.translatedTitle(card.title, targetLanguage: targetLanguage)
+        }
+        return card.title
+    }
+
+    private var displayedSummary: String {
+        if showTranslation && hasTranslationAvailable, targetLanguage == .zhHans, let zh = card.translatedSummary {
+            return zh
+        }
+        return card.summary
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let eyebrow, !eyebrow.isEmpty {
+                Text(eyebrow)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            ZStack(alignment: .bottomLeading) {
+                Color.clear
+                    .frame(height: cardHeight)
+                    .overlay {
+                        EditorialCardArtworkView(
+                            coverImageURL: card.coverImageURL,
+                            tone: card.editorialTone,
+                            seed: card.id
+                        )
+                    }
+                    .clipped()
+
+                // Crisp bottom legibility scrim
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: Color.black.opacity(0.18), location: 0.38),
+                        .init(color: Color.black.opacity(0.68), location: 0.72),
+                        .init(color: Color.black.opacity(0.88), location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(card.primaryAuthor)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(Color.white.opacity(0.86))
+                        .lineLimit(1)
+
+                    Text(displayedTitle)
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(displayedSummary)
+                        .font(.footnote)
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 1)
+                }
+                .padding(16)
+            }
+            .frame(height: cardHeight)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 6)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onOpen()
+        }
+        .contextMenu {
+            Button {
+                onSave()
+            } label: {
+                Label(
+                    isSaved ? "In Queue" : "Save to Queue",
+                    systemImage: isSaved ? "checkmark.circle" : "bookmark"
+                )
+            }
+
+            Button {
+                onShowSimilar()
+            } label: {
+                Label("More like this", systemImage: "square.stack")
+            }
+
+            if hasTranslationAvailable {
+                Button {
+                    onToggleOriginal()
+                } label: {
+                    Label(
+                        showTranslation ? "Show Original Title" : "Show Translated Title",
+                        systemImage: "globe"
+                    )
+                }
+            }
+
+            Divider()
+
+            Menu {
+                Button(role: .destructive) {
+                    onNotInterested(.article(card.id))
+                } label: {
+                    Label("This Article", systemImage: "hand.thumbsdown")
+                }
+
+                Button(role: .destructive) {
+                    onNotInterested(.author(card.primaryAuthor))
+                } label: {
+                    Label("Author: \(card.primaryAuthor)", systemImage: "person.slash")
+                }
+
+                Button(role: .destructive) {
+                    onNotInterested(.source(card.sourceDomain))
+                } label: {
+                    Label("Source: \(card.sourceDomain)", systemImage: "globe.badge.chevron.backward")
+                }
+            } label: {
+                Label("Not Interested", systemImage: "hand.thumbsdown")
+            }
+        }
+    }
+}
+
+// MARK: - Editorial Photography + Geometric Art Fallback (Zero Blank Gradients)
+
+public struct EditorialCardArtworkView: View {
+    public let coverImageURL: String?
+    public let tone: EditorialCoverTone
+    public let seed: String
+
+    public init(coverImageURL: String?, tone: EditorialCoverTone, seed: String) {
+        self.coverImageURL = coverImageURL
+        self.tone = tone
+        self.seed = seed
+    }
+
+    public var body: some View {
+        FixedAspectImage(
+            url: coverImageURL.flatMap(URL.init(string:)),
+            fillsParentFrame: true,
+            cornerRadius: 0,
+            contentMode: .fill,
+            placeholder: {
+                EditorialGeometricFallbackArt(tone: tone, seed: seed)
+            },
+            failure: {
+                EditorialGeometricFallbackArt(tone: tone, seed: seed)
+            }
+        )
+    }
+}
+
+/// Rich mid-century editorial geometric illustration fallback matching Figma `03A`
+/// so cards display crafted editorial artwork immediately before remote photography arrives.
+private struct EditorialGeometricFallbackArt: View {
+    let tone: EditorialCoverTone
+    let seed: String
+
+    private var palette: (bg: Color, primary: Color, secondary: Color, accent: Color) {
+        switch tone {
+        case .terracotta:
+            return (
+                Color(red: 0.54, green: 0.37, blue: 0.24),
+                Color(red: 0.72, green: 0.57, blue: 0.42),
+                Color(red: 0.62, green: 0.22, blue: 0.16),
+                Color(red: 0.85, green: 0.75, blue: 0.64)
+            )
+        case .sage:
+            return (
+                Color(red: 0.68, green: 0.70, blue: 0.63),
+                Color(red: 0.29, green: 0.42, blue: 0.38),
+                Color(red: 0.82, green: 0.80, blue: 0.72),
+                Color(red: 0.96, green: 0.95, blue: 0.88)
+            )
+        case .navy:
+            return (
+                Color(red: 0.16, green: 0.26, blue: 0.38),
+                Color(red: 0.34, green: 0.50, blue: 0.64),
+                Color(red: 0.76, green: 0.83, blue: 0.88),
+                Color(red: 0.90, green: 0.64, blue: 0.42)
+            )
+        case .warmPaper:
+            return (
+                Color(red: 0.88, green: 0.85, blue: 0.79),
+                Color(red: 0.64, green: 0.59, blue: 0.49),
+                Color(red: 0.36, green: 0.42, blue: 0.39),
+                Color(red: 0.95, green: 0.93, blue: 0.88)
+            )
+        case .slate:
+            return (
+                Color(red: 0.22, green: 0.31, blue: 0.38),
+                Color(red: 0.48, green: 0.62, blue: 0.70),
+                Color(red: 0.78, green: 0.84, blue: 0.88),
+                Color(red: 0.86, green: 0.52, blue: 0.38)
+            )
+        case .deepInk:
+            return (
+                Color(red: 0.19, green: 0.34, blue: 0.28),
+                Color(red: 0.46, green: 0.60, blue: 0.76),
+                Color(red: 0.74, green: 0.82, blue: 0.78),
+                Color(red: 0.94, green: 0.86, blue: 0.68)
+            )
+        }
+    }
+
+    var body: some View {
+        let colors = palette
+        let hash = abs(seed.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
+
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                colors.bg
+
+                // Large soft editorial circle top-right
+                Circle()
+                    .fill(colors.primary.opacity(0.75))
+                    .frame(width: w * 0.78, height: w * 0.78)
+                    .offset(x: hash % 2 == 0 ? w * 0.26 : -w * 0.24, y: -h * 0.22)
+
+                // Mid editorial stem / arch
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(colors.secondary.opacity(0.68))
+                    .frame(width: w * 0.42, height: h * 0.34)
+                    .offset(x: hash % 2 == 0 ? -w * 0.16 : w * 0.18, y: -h * 0.04)
+
+                // Crisp foreground geometric accent
+                Circle()
+                    .fill(colors.accent.opacity(0.85))
+                    .frame(width: w * 0.34, height: w * 0.34)
+                    .offset(x: hash % 2 == 0 ? -w * 0.22 : w * 0.20, y: h * 0.12)
+            }
+            .frame(width: w, height: h)
+        }
+    }
+}
+
+// MARK: - Similar Articles Sheet (Figma `03A` Horizontal Match Carousel)
+
+public struct SimilarArticlesSheet: View {
+    public let seedTitle: String
+    public let candidates: [DiscoverCardItem]
+    @Bindable var store: ReaderPodAppStore
+    public let onOpen: (DiscoverCardItem) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        seedTitle: String,
+        candidates: [DiscoverCardItem],
+        store: ReaderPodAppStore,
+        onOpen: @escaping (DiscoverCardItem) -> Void
+    ) {
+        self.seedTitle = seedTitle
+        self.candidates = candidates
+        self.store = store
+        self.onOpen = onOpen
+    }
+
+    private func matchPercent(for index: Int) -> Int {
+        let scores = [88, 84, 81, 79, 76]
+        return scores[index % scores.count]
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("More like this")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(seedTitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 18)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: 14) {
+                    ForEach(Array(candidates.enumerated()), id: \.element.id) { index, card in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("\(matchPercent(for: index))% match")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.secondary)
+
+                            ZStack(alignment: .bottomLeading) {
+                                EditorialCardArtworkView(
+                                    coverImageURL: card.coverImageURL,
+                                    tone: card.editorialTone,
+                                    seed: card.id
+                                )
+
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .clear, location: 0.0),
+                                        .init(color: Color.black.opacity(0.22), location: 0.38),
+                                        .init(color: Color.black.opacity(0.76), location: 0.74),
+                                        .init(color: Color.black.opacity(0.92), location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(card.primaryAuthor)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(Color.white.opacity(0.84))
+                                        .lineLimit(1)
+
+                                    Text(card.title)
+                                        .font(.headline.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(2)
+
+                                    Text("\(card.readingTimeMinutes) min · \(card.summary)")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.white.opacity(0.82))
+                                        .lineLimit(3)
+
+                                    Text(card.reasonLabel)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color(red: 0.34, green: 0.82, blue: 0.46))
+                                        .padding(.top, 2)
+                                }
+                                .padding(16)
+                            }
+                            .frame(width: 248, height: 300)
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .shadow(color: Color.black.opacity(0.12), radius: 10, y: 5)
+                            .onTapGesture {
+                                onOpen(card)
+                            }
+                        }
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .contentMargins(.horizontal, 18, for: .scrollContent)
+            .scrollTargetBehavior(.viewAligned)
+        }
+        .padding(.top, 22)
+        .padding(.bottom, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.15) : Color(red: 0.96, green: 0.96, blue: 0.97))
+    }
+}
+
+// MARK: - Shared Dark Bottom Toast (Figma 03B / 03C)
+
+public struct DiscoverDarkToastBar: View {
+    public let systemImage: String?
+    public let message: String
+    public let undoTitle: String?
+    public let onUndo: (() -> Void)?
+
+    public init(
+        systemImage: String? = "checkmark.circle.fill",
+        message: String,
+        undoTitle: String? = nil,
+        onUndo: (() -> Void)? = nil
+    ) {
+        self.systemImage = systemImage
+        self.message = message
+        self.undoTitle = undoTitle
+        self.onUndo = onUndo
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+            }
+
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if let undoTitle, let onUndo {
+                Button(undoTitle) {
+                    onUndo()
+                }
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .background(Color(red: 0.15, green: 0.15, blue: 0.16), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: Color.black.opacity(0.24), radius: 12, y: 6)
+    }
+}
+
+#Preview {
+    NavigationStack {
+        DiscoverView(store: ReaderPodAppStore.previewStore())
+    }
+}

@@ -1,0 +1,48 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/settings.local.json
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Python / Django
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.sqlite3
+
+# Xcode / Swift
+.build/
+.swiftpm/
+DerivedData/
+.derivedData/
+*.xcuserdata
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+
+# Node / Cloudflare Wrangler
+node_modules/
+.wrangler/
+.dev.vars
+
+# Agent local runtime/credential artifacts (keep tracked .agents/skills/ intact)
+.agents/credentials*
+.agents/auth*
+.agents/cache/
+.agents/tmp/

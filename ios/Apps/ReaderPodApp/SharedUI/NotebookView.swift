@@ -1,0 +1,478 @@
+import ReaderPodCore
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Matter / Figma `03D · Notebook` screen:
+/// Preserves `NotebookView(store:usesSplitDetailSelection:onJumpCompleted:)` while rendering
+/// Figma's exact Notebook visual layout:
+/// - Centered `Notebook` title + article title subtitle + top-right circular `...` button
+/// - Top article-level note field (`| Take a note...`)
+/// - Highlight blocks with reading `%` + `...` 6-item context menu (`Go to highlight`, `Copy highlight`,
+///   `Delete highlight`, `Copy note`, `Edit note`, `Delete note`)
+/// - Vertical yellow bar quote + inline `| Notes` editor directly below
+public struct NotebookView: View {
+    @Bindable var store: ReaderPodAppStore
+    public let usesSplitDetailSelection: Bool
+    public let onJumpCompleted: (() -> Void)?
+
+    @State private var pushedArticle: LibraryItemViewModel? = nil
+
+    public init(
+        store: ReaderPodAppStore,
+        usesSplitDetailSelection: Bool = false,
+        onJumpCompleted: (() -> Void)? = nil
+    ) {
+        self.store = store
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.onJumpCompleted = onJumpCompleted
+    }
+
+    private var activeArticle: LibraryItemViewModel? {
+        if let selectedID = store.selectedArticleID,
+           let item = store.items.first(where: { $0.id == selectedID }) {
+            return item
+        }
+        if let firstAnn = store.annotations.first,
+           let item = store.items.first(where: { $0.id == firstAnn.itemID || $0.articleID == firstAnn.articleID }) {
+            return item
+        }
+        return store.items.first(where: { !$0.isTranscriptItem }) ?? store.items.first
+    }
+
+    public var body: some View {
+        ArticleNotebookContentView(
+            item: activeArticle,
+            store: store,
+            isPresentedAsSheet: false,
+            onJumpToHighlight: { ann in
+                guard let targetItem = store.items.first(where: { $0.id == ann.itemID || $0.articleID == ann.articleID }) else {
+                    return
+                }
+                store.pendingJumpLocatorID = ann.locatorID
+                if usesSplitDetailSelection {
+                    store.selectedArticleID = targetItem.id
+                    onJumpCompleted?()
+                } else {
+                    pushedArticle = targetItem
+                }
+            }
+        )
+        .navigationDestination(item: $pushedArticle) { article in
+            ArticleReaderView(item: article, store: store)
+        }
+    }
+}
+
+/// In-article Notebook modal sheet opened from `Open notebook` or highlight `Note` (Figma `03D`).
+public struct ArticleNotebookSheetView: View {
+    public let item: LibraryItemViewModel
+    @Bindable var store: ReaderPodAppStore
+    public let onJumpToLocator: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    public init(
+        item: LibraryItemViewModel,
+        store: ReaderPodAppStore,
+        onJumpToLocator: @escaping (String) -> Void
+    ) {
+        self.item = item
+        self.store = store
+        self.onJumpToLocator = onJumpToLocator
+    }
+
+    public var body: some View {
+        ArticleNotebookContentView(
+            item: item,
+            store: store,
+            isPresentedAsSheet: true,
+            onJumpToHighlight: { ann in
+                dismiss()
+                onJumpToLocator(ann.locatorID)
+            }
+        )
+        .presentationDetents([.large])
+        .presentationDragIndicator(.hidden)
+    }
+}
+
+// MARK: - Shared Figma 03D Notebook Body
+
+private struct ArticleNotebookContentView: View {
+    let item: LibraryItemViewModel?
+    @Bindable var store: ReaderPodAppStore
+    let isPresentedAsSheet: Bool
+    let onJumpToHighlight: (ReaderAnnotation) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dismiss) private var dismiss
+    @State private var articleNoteDraft: String = ""
+    @State private var editingAnnotation: ReaderAnnotation? = nil
+    @State private var isConfirmingClearHighlights: Bool = false
+    @State private var copiedToastMessage: String? = nil
+
+    private var liveItem: LibraryItemViewModel? {
+        guard let item else { return nil }
+        return store.items.first(where: { $0.id == item.id }) ?? item
+    }
+
+    private var surfaceBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.11, green: 0.11, blue: 0.12)
+            : Color(red: 0.96, green: 0.96, blue: 0.965)
+    }
+
+    private var scopedAnnotations: [ReaderAnnotation] {
+        guard let target = liveItem else {
+            return isPresentedAsSheet ? [] : store.annotations
+        }
+        return store.annotations.filter { $0.itemID == target.id || $0.articleID == target.articleID }
+    }
+
+    private func readingPercent(for ann: ReaderAnnotation, index: Int) -> Int {
+        if let item {
+            let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+            if let pos = blocks.firstIndex(where: { $0.locatorID == ann.locatorID }) {
+                let pct = Int(round((Double(pos + 1) / Double(max(blocks.count, 1))) * 100.0))
+                return max(1, min(99, pct))
+            }
+        }
+        let parts = ann.locatorID.split(separator: "_")
+        if parts.count >= 3, let idx = Int(parts[2]) {
+            return max(1, min(99, (idx + 1) * 12))
+        }
+        return max(1, (index + 1) * 8)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                // Centered Header: Notebook + Article Title Subtitle + Top-Right Circular `...`
+                ZStack {
+                    VStack(spacing: 3) {
+                        Text("Notebook")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.primary)
+
+                        if let current = liveItem {
+                            Text(current.title)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 54)
+
+                    HStack {
+                        if isPresentedAsSheet {
+                            Button {
+                                dismiss()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Close Notebook")
+                        }
+
+                        Spacer()
+
+                        Menu {
+                            Button {
+                                copyAllHighlights()
+                            } label: {
+                                Label("Copy all highlights", systemImage: "doc.on.doc")
+                            }
+                            .disabled(scopedAnnotations.isEmpty)
+
+                            if !scopedAnnotations.isEmpty {
+                                Button(role: .destructive) {
+                                    isConfirmingClearHighlights = true
+                                } label: {
+                                    Label("Clear all highlights", systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .frame(width: 28, height: 28)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1.4)
+                                )
+                        }
+                        .accessibilityLabel("Notebook options")
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 18)
+                .padding(.bottom, 16)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        // Top Article-Level Note Field (`| Take a note...`)
+                        HStack(alignment: .center, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(Color.secondary.opacity(0.65))
+                                .frame(width: 2.5, height: 20)
+
+                            TextField("Take a note...", text: $articleNoteDraft, axis: .vertical)
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .lineLimit(1...4)
+                        }
+
+                        if scopedAnnotations.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("No highlights yet")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("Highlight any passage in the article to capture quotes and margin notes here.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.top, 12)
+                        } else {
+                            ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
+                                highlightEntryRow(ann, percent: readingPercent(for: ann, index: index))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+                    .padding(.bottom, 32)
+                }
+            }
+
+            if let toast = copiedToastMessage {
+                DiscoverDarkToastBar(systemImage: "doc.on.doc", message: toast)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .background(surfaceBackground.ignoresSafeArea())
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            articleNoteDraft = liveItem?.note ?? ""
+        }
+        .onChange(of: item?.id) { _, _ in
+            articleNoteDraft = liveItem?.note ?? ""
+        }
+        .onChange(of: articleNoteDraft) { _, newValue in
+            if let itemID = liveItem?.id, newValue != liveItem?.note {
+                store.updateNote(newValue, for: itemID)
+            }
+        }
+        .confirmationDialog(
+            "Clear all highlights?",
+            isPresented: $isConfirmingClearHighlights,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All Highlights", role: .destructive) {
+                for ann in scopedAnnotations {
+                    store.deleteAnnotation(id: ann.id)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes all \(scopedAnnotations.count) highlights and notes for this article.")
+        }
+        .sheet(item: $editingAnnotation) { ann in
+            NotebookNoteEditSheet(
+                annotation: ann,
+                onSave: { updatedNote in
+                    store.updateAnnotationNote(id: ann.id, noteBody: updatedNote)
+                }
+            )
+        }
+    }
+
+    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Percentage + 6-item Context Menu (`...`)
+            HStack {
+                Text("\(percent)%")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Menu {
+                    Button {
+                        onJumpToHighlight(ann)
+                    } label: {
+                        Label("Go to highlight", systemImage: "arrow.turn.up.right")
+                    }
+
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = ann.quotedText
+                        #endif
+                        showCopiedToast("Copied highlight")
+                    } label: {
+                        Label("Copy highlight", systemImage: "doc.on.doc")
+                    }
+
+                    Button(role: .destructive) {
+                        store.deleteAnnotation(id: ann.id)
+                    } label: {
+                        Label("Delete highlight", systemImage: "trash")
+                    }
+
+                    Divider()
+
+                    Button {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = ann.noteBody
+                        #endif
+                        showCopiedToast("Copied note")
+                    } label: {
+                        Label("Copy note", systemImage: "doc.on.doc")
+                    }
+                    .disabled(ann.noteBody.isEmpty)
+
+                    Button {
+                        editingAnnotation = ann
+                    } label: {
+                        Label("Edit note", systemImage: "pencil")
+                    }
+
+                    Button(role: .destructive) {
+                        store.updateAnnotationNote(id: ann.id, noteBody: "")
+                    } label: {
+                        Label("Delete note", systemImage: "trash")
+                    }
+                    .disabled(ann.noteBody.isEmpty)
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Highlight actions")
+            }
+
+            // Vertical Highlight-Colored Bar Quote
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(ann.color.tintColor)
+                    .frame(width: 3)
+
+                Text(ann.quotedText)
+                    .font(.body)
+                    .lineSpacing(3)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onJumpToHighlight(ann)
+                    }
+            }
+
+            // Inline `| Notes` Row Directly Below
+            Button {
+                editingAnnotation = ann
+            } label: {
+                HStack(alignment: .center, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.secondary.opacity(0.65))
+                        .frame(width: 2.5, height: 18)
+
+                    Text(ann.noteBody.isEmpty ? "Notes" : ann.noteBody)
+                        .font(.body)
+                        .foregroundStyle(ann.noteBody.isEmpty ? .secondary : .primary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func copyAllHighlights() {
+        let joined = scopedAnnotations.map { ann in
+            ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
+        }.joined(separator: "\n\n")
+        #if canImport(UIKit)
+        UIPasteboard.general.string = joined
+        #endif
+        showCopiedToast("Copied")
+    }
+
+    private func showCopiedToast(_ message: String = "Copied") {
+        withAnimation(.snappy) {
+            copiedToastMessage = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if copiedToastMessage == message {
+                withAnimation(.snappy) {
+                    copiedToastMessage = nil
+                }
+            }
+        }
+    }
+}
+
+private struct NotebookNoteEditSheet: View {
+    let annotation: ReaderAnnotation
+    let onSave: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var noteText: String
+
+    init(annotation: ReaderAnnotation, onSave: @escaping (String) -> Void) {
+        self.annotation = annotation
+        self.onSave = onSave
+        self._noteText = State(initialValue: annotation.noteBody)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Highlight") {
+                    Text(annotation.quotedText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(5)
+                }
+                Section("Note") {
+                    TextEditor(text: $noteText)
+                        .frame(minHeight: 120)
+                }
+            }
+            .navigationTitle("Edit Note")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+#Preview {
+    NavigationStack {
+        NotebookView(store: ReaderPodAppStore.previewStore())
+    }
+}
