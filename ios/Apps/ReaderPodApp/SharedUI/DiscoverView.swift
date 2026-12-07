@@ -74,10 +74,18 @@ public struct DiscoverView: View {
                         } description: {
                             Text("You have hidden all current recommendations. Reset your feed to see fresh picks.")
                         } actions: {
-                            Button("Reset Feed") {
+                            Button {
                                 store.resetPersonalization()
+                            } label: {
+                                Text("Reset Feed")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .padding(.horizontal, 22)
+                                    .frame(minHeight: 44)
+                                    .background(Color.primary, in: Capsule())
+                                    .contentShape(Capsule())
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.plain)
                         }
                         .padding(.top, 48)
                     } else {

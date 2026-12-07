@@ -208,10 +208,10 @@ public struct ArticleReaderView: View {
                             } description: {
                                 Text("Structured text blocks could not be extracted for this page.")
                             } actions: {
-                                Button("Open in Safari") {
-                                    presentWebView()
-                                }
-                                .buttonStyle(.borderedProminent)
+                                Button { presentWebView() } label: {
+                                    Text("Open in Safari").font(.subheadline.weight(.semibold)).foregroundStyle(Color(uiColor: .systemBackground))
+                                        .padding(.horizontal, 22).frame(minHeight: 44).background(Color.primary, in: Capsule()).contentShape(Capsule())
+                                }.buttonStyle(.plain)
                             }
                             .padding(.vertical, 24)
                         } else {
@@ -412,6 +412,7 @@ public struct ArticleReaderView: View {
                 }
             }
             .onAppear {
+                store.activeReaderDepth += 1
                 if !didApplyDefaultReaderMode {
                     didApplyDefaultReaderMode = true
                     if languageMode == .original {
@@ -442,6 +443,7 @@ public struct ArticleReaderView: View {
                 }
             }
             .onDisappear {
+                store.activeReaderDepth = max(0, store.activeReaderDepth - 1)
                 isPresentingAppearance = false; isPresentingCoReader = false
                 isPresentingSummary = false; isPresentingAddTags = false
                 isPresentingNotebook = false; isPresentingSimilar = false

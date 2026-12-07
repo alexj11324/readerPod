@@ -649,9 +649,13 @@ struct PersonalDataExportSheet: View {
 
                     ShareLink(item: exportText) {
                         Label("Share \(formatLabel)", systemImage: "square.and.arrow.up")
-                            .frame(maxWidth: .infinity)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(Color.primary, in: Capsule())
+                            .contentShape(Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)

@@ -37,6 +37,7 @@ public final class ReaderPodAppStore {
     public var shuffleSeed: UInt64 = 1
 
     public var selectedPrimaryTab: PrimaryDestination = .queue
+    public var activeReaderDepth: Int = 0
     public var selectedSidebarDestination: SidebarDestination? = .primary(.queue)
     public var selectedArticleID: String? = nil
 

@@ -304,10 +304,18 @@ public struct QueueListView: View {
                         }
                         .buttonStyle(.bordered)
                     } else {
-                        Button("Save a link to your Queue") {
+                        Button {
                             store.isPresentingSaveLinkSheet = true
+                        } label: {
+                            Text("Save a link to your Queue")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .padding(.horizontal, 22)
+                                .frame(minHeight: 44)
+                                .background(Color.primary, in: Capsule())
+                                .contentShape(Capsule())
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.plain)
                     }
                 }
                 .frame(maxWidth: .infinity)

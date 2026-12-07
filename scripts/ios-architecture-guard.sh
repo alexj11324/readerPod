@@ -35,7 +35,7 @@ while IFS= read -r file; do
   while IFS=: read -r line_num content; do
     [[ -z "$line_num" ]] && continue
     window="$(sed -n "${line_num},$((line_num + 4))p" "$file")"
-    if ! echo "$window" | grep -qE "\.clipped\(|\.clipShape\("; then
+    if ! grep -qE "\.clipped\(|\.clipShape\(" <<< "$window"; then
       report_violation "UNCLIPPED_FILL_IMAGE" "$file" "$line_num" ".aspectRatio(.fill) must be followed by .clipped() or .clipShape(...)"
     fi
   done < <(grep -nE "\.aspectRatio\(.*contentMode:\s*\.fill\)|\.scaledToFill\(\)" "$file" || true)
@@ -48,7 +48,7 @@ while IFS= read -r file; do
   while IFS=: read -r line_num content; do
     [[ -z "$line_num" ]] && continue
     window="$(sed -n "${line_num},$((line_num + 8))p" "$file")"
-    if ! echo "$window" | grep -qE "\.frame\(|\.aspectRatio\(|\.scaledToFit\(|\.scaledToFill\("; then
+    if ! grep -qE "\.frame\(|\.aspectRatio\(|\.scaledToFit\(|\.scaledToFill\(" <<< "$window"; then
       report_violation "UNBOUNDED_RESIZABLE_IMAGE" "$file" "$line_num" ".resizable() image must declare explicit .frame(...) or .aspectRatio(...)"
     fi
   done < <(grep -n "\.resizable()" "$file" || true)
@@ -321,11 +321,17 @@ profile_path = os.path.join(app_dir, "Features", "Profile", "ProfileSheetView.sw
 if os.path.exists(profile_path):
     if "deleteCurrentAccount" not in open(profile_path, encoding="utf-8").read():
         emit("REQUIRE_ACCOUNT_DELETION", profile_path, 1, "ProfileSheetView must retain in-app Account Deletion (Guideline 5.1.1(v))")
+
+# R31: Dark Mode Contrast Guard — forbid .buttonStyle(.borderedProminent) under .tint(.primary) (causes white-on-white invisible text in Dark Mode)
+for path in swift_files:
+    for i, line in enumerate(open(path, encoding="utf-8").readlines()):
+        if not line.strip().startswith("//") and ".buttonStyle(.borderedProminent)" in line:
+            emit("NO_DARK_MODE_WHITE_ON_WHITE_BUTTON", path, i + 1, "Avoid .buttonStyle(.borderedProminent) under .tint(.primary) — causes white text on white pill in Dark Mode; use explicit Color(uiColor: .systemBackground) on Color.primary capsule")
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (30 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (31 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1
