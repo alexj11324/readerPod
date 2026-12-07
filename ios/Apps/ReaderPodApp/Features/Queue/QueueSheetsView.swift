@@ -29,6 +29,13 @@ public struct SaveLinkSheet: View {
         return lower.contains("x.com/") || lower.contains("twitter.com/")
     }
 
+    private var isShowingValidationAlert: Binding<Bool> {
+        Binding(
+            get: { validationError != nil },
+            set: { if !$0 { validationError = nil } }
+        )
+    }
+
     public var body: some View {
         VStack(spacing: 16) {
             Text("Save a link to your Queue")
@@ -82,60 +89,65 @@ public struct SaveLinkSheet: View {
                 .pickerStyle(.segmented)
             }
 
-            if let validationError {
-                Text(validationError)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-            }
-
-            // Side-by-side [Cancel] & [Save Link] capsule buttons
-            HStack(spacing: 12) {
-                Button {
-                    dismiss()
-                } label: {
-                    Text("Cancel")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 46)
-                        .background(
-                            Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09),
-                            in: Capsule()
-                        )
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    attemptSave()
-                } label: {
-                    Text("Save Link")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(
-                            trimmedURL.isEmpty
-                                ? Color.primary.opacity(0.55)
-                                : (colorScheme == .dark ? Color.black : Color.white)
-                        )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 46)
-                        .background(
-                            trimmedURL.isEmpty
-                                ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09)
-                                : Color.primary,
-                            in: Capsule()
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(trimmedURL.isEmpty)
-            }
+            // Side-by-side [Cancel] & [Save Link] Liquid Glass capsule buttons
+            actionButtonsContainer
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 22)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .presentationDetents([.height(260)])
+        .presentationDetents([.height(isXURL ? 310 : 250)])
         .presentationDragIndicator(.visible)
+        .alert("Invalid Link", isPresented: isShowingValidationAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(validationError ?? "Please enter a valid web address.")
+        }
         .onAppear {
             isURLFieldFocused = true
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtonsContainer: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                actionButtonsRow
+            }
+        } else {
+            actionButtonsRow
+        }
+    }
+
+    private var actionButtonsRow: some View {
+        HStack(spacing: 12) {
+            Button {
+                dismiss()
+            } label: {
+                Text("Cancel")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .readerPodGlassCapsule(prominent: false)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                attemptSave()
+            } label: {
+                Text("Save Link")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(
+                        trimmedURL.isEmpty
+                            ? Color.primary.opacity(0.45)
+                            : Color(red: 0.08, green: 0.08, blue: 0.09)
+                    )
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .readerPodGlassCapsule(prominent: !trimmedURL.isEmpty)
+            }
+            .buttonStyle(.plain)
+            .disabled(trimmedURL.isEmpty)
         }
     }
 
@@ -164,52 +176,79 @@ struct QueueTagsSheet: View {
     @Binding var selectedTag: String?
     @Binding var noTagsOnly: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Tags")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(.primary)
+        ZStack {
+            ReaderPodPalette.surfaceBackground(for: colorScheme)
+                .ignoresSafeArea()
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    tagChip(title: "No tags", isSelected: noTagsOnly) {
-                        noTagsOnly.toggle()
-                        if noTagsOnly {
-                            selectedTag = nil
-                        }
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Tags")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(.primary)
+
+                    Spacer()
+
+                    Button {
+                        dismiss()
+                    } label: {
+                        Text("Done")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .readerPodGlassCapsule(prominent: false)
                     }
+                    .buttonStyle(.plain)
+                }
 
-                    ForEach(availableTags, id: \.self) { tag in
-                        tagChip(title: tag, isSelected: selectedTag == tag) {
-                            if selectedTag == tag {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        tagChip(title: "No tags", isSelected: noTagsOnly) {
+                            noTagsOnly.toggle()
+                            if noTagsOnly {
                                 selectedTag = nil
-                            } else {
-                                selectedTag = tag
-                                noTagsOnly = false
+                            }
+                        }
+
+                        ForEach(availableTags, id: \.self) { tag in
+                            tagChip(title: tag, isSelected: selectedTag == tag) {
+                                if selectedTag == tag {
+                                    selectedTag = nil
+                                } else {
+                                    selectedTag = tag
+                                    noTagsOnly = false
+                                }
                             }
                         }
                     }
+                    .padding(.vertical, 2)
                 }
-            }
 
-            Spacer()
+                if availableTags.isEmpty {
+                    Text("No custom tags yet. Add tags to articles to filter your Queue.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer()
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func tagChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
+                .foregroundStyle(isSelected ? Color(red: 0.08, green: 0.08, blue: 0.09) : .primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .background(
-                    isSelected ? Color.primary : Color.primary.opacity(0.08),
-                    in: Capsule()
-                )
+                .readerPodGlassCapsule(prominent: isSelected)
         }
         .buttonStyle(.plain)
     }
@@ -292,14 +331,7 @@ struct SetUpLinkSavingSheet: View {
                         .foregroundStyle(.secondary)
                     ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
                         HStack(spacing: 10) {
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(app == "ReaderPod" ? Color.primary : Color.blue.opacity(0.18))
-                                .frame(width: 24, height: 24)
-                                .overlay(
-                                    Image(systemName: app == "ReaderPod" ? "square.3.layers.3d.top.filled" : "app.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(app == "ReaderPod" ? Color(uiColor: .systemBackground) : .blue)
-                                )
+                            sharePreviewIcon(for: app)
                             Text(app)
                                 .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
                                 .foregroundStyle(.primary)
@@ -335,28 +367,70 @@ struct SetUpLinkSavingSheet: View {
                     stepItem(3, "Tap edit, find \"ReaderPod\", tap the + icon")
                 }
 
-                HStack(spacing: 12) {
-                    ShareLink(item: URL(string: "https://paulgraham.com/read.html")!) {
-                        Label("Open Share Menu", systemImage: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .background(Color.primary, in: Capsule())
-                    }
-
-                    Button("Done") {
-                        onCompleted()
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 92)
-                    .frame(height: 52)
-                    .background(Color.primary.opacity(0.10), in: Capsule())
-                }
-                .padding(.top, 10)
+                setupBottomActions
+                    .padding(.top, 10)
             }
             .padding(24)
+        }
+    }
+
+    @ViewBuilder
+    private var setupBottomActions: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 12) {
+                setupBottomActionsRow
+            }
+        } else {
+            setupBottomActionsRow
+        }
+    }
+
+    private var setupBottomActionsRow: some View {
+        HStack(spacing: 12) {
+            ShareLink(item: URL(string: "https://paulgraham.com/read.html")!) {
+                Label("Open Share Menu", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .readerPodGlassCapsule(prominent: true)
+            }
+
+            Button("Done") {
+                onCompleted()
+            }
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 92)
+            .frame(height: 52)
+            .readerPodGlassCapsule(prominent: false)
+        }
+    }
+
+    @ViewBuilder
+    private func sharePreviewIcon(for app: String) -> some View {
+        switch app {
+        case "ReaderPod":
+            Image("BrandAppIcon")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 24, height: 24)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        case "Messages":
+            Image("BrandMessages")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 24, height: 24)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        default:
+            ZStack {
+                Circle()
+                    .fill(Color(red: 0.0, green: 0.48, blue: 1.0))
+                    .frame(width: 24, height: 24)
+                Image(systemName: "dot.radiowaves.left.and.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
         }
     }
 
@@ -493,9 +567,27 @@ struct KindleSetupSheet: View {
     let onSaved: () -> Void
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @State private var draftEmail: String = ""
-    @State private var isSaving: Bool = false
     @State private var showCopiedToast: Bool = false
+    @State private var invalidEmailMessage: String?
+
+    private var accentBlue: Color {
+        colorScheme == .dark
+            ? Color(red: 0.42, green: 0.70, blue: 1.0)
+            : Color(red: 0.10, green: 0.40, blue: 0.85)
+    }
+
+    private var trimmedDraftEmail: String {
+        draftEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isShowingInvalidEmailAlert: Binding<Bool> {
+        Binding(
+            get: { invalidEmailMessage != nil },
+            set: { if !$0 { invalidEmailMessage = nil } }
+        )
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -547,13 +639,16 @@ struct KindleSetupSheet: View {
                         } label: {
                             Text(approvedSender)
                                 .font(.footnote.weight(.medium))
-                                .foregroundStyle(Color(red: 0.12, green: 0.45, blue: 0.92))
+                                .foregroundStyle(accentBlue)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 10)
                                 .frame(maxWidth: .infinity)
-                                .background(Color(red: 0.12, green: 0.45, blue: 0.92).opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(
+                                    accentBlue.opacity(colorScheme == .dark ? 0.18 : 0.10),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
                         }
                         .buttonStyle(.plain)
                     }
@@ -569,8 +664,13 @@ struct KindleSetupSheet: View {
 
                         TextField("Kindle email", text: $draftEmail)
                             .keyboardType(.emailAddress)
+                            .textContentType(.emailAddress)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .submitLabel(.done)
+                            .onSubmit {
+                                attemptSaveEmail()
+                            }
                             .padding(.horizontal, 14)
                             .frame(height: 46)
                             .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -580,42 +680,36 @@ struct KindleSetupSheet: View {
                             )
 
                         Button {
-                            let clean = draftEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard clean.contains("@") else { return }
-                            isSaving = true
-                            Task {
-                                try? await Task.sleep(for: .milliseconds(400))
-                                kindleEmail = clean
-                                isSaving = false
-                                onSaved()
-                            }
+                            attemptSaveEmail()
                         } label: {
-                            Group {
-                                if isSaving {
-                                    ProgressView()
-                                        .tint(Color(uiColor: .systemBackground))
-                                } else {
-                                    Text("Save")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 46)
-                            .background(
-                                draftEmail.contains("@") ? Color.primary : Color.primary.opacity(0.35),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            )
+                            Text("Save")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
+                                .background(
+                                    trimmedDraftEmail.isEmpty ? Color.primary.opacity(0.35) : Color.primary,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
                         }
                         .buttonStyle(.plain)
-                        .disabled(isSaving || !draftEmail.contains("@"))
+                        .disabled(trimmedDraftEmail.isEmpty)
                     }
 
-                    Text("Need help? Visit ReaderPod Help Center for step-by-step Kindle instructions.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 4)
+                    VStack(spacing: 4) {
+                        Text("Need help with step-by-step Kindle instructions?")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+
+                        Link(
+                            "Visit ReaderPod Help Center",
+                            destination: URL(string: "https://readerpod.app/help/kindle")!
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentBlue)
+                    }
+                    .padding(.top, 4)
                 }
                 .padding(24)
             }
@@ -627,9 +721,42 @@ struct KindleSetupSheet: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .alert("Invalid Kindle Email", isPresented: isShowingInvalidEmailAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(invalidEmailMessage ?? "Please enter a valid Kindle email address.")
+        }
         .onAppear {
             draftEmail = kindleEmail
         }
+    }
+
+    private func attemptSaveEmail() {
+        let clean = trimmedDraftEmail
+        guard isValidEmail(clean) else {
+            invalidEmailMessage = "Please enter a valid Kindle email address (for example, name@kindle.com)."
+            return
+        }
+        kindleEmail = clean
+        onSaved()
+    }
+
+    private func isValidEmail(_ email: String) -> Bool {
+        guard !email.isEmpty, !email.contains(" ") else { return false }
+        let parts = email.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let local = parts[0]
+        let domain = parts[1]
+        guard !local.isEmpty, !domain.isEmpty else { return false }
+        let domainParts = domain.split(separator: ".", omittingEmptySubsequences: false)
+        guard domainParts.count >= 2,
+              domainParts.allSatisfy({ !$0.isEmpty }),
+              let tld = domainParts.last,
+              tld.count >= 2
+        else {
+            return false
+        }
+        return true
     }
 }
 

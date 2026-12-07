@@ -118,11 +118,19 @@ public enum LiveServicesManager {
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithGoogle() async throws -> Bool {
         configureIfNeeded()
+        if Clerk.shared.user != nil {
+            syncAuthenticatedIdentity()
+            return true
+        }
         do {
             _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
             syncAuthenticatedIdentity()
             return true
         } catch {
+            if isAlreadySignedInError(error) {
+                syncAuthenticatedIdentity()
+                return true
+            }
             if isUserCancelledAuthError(error) {
                 return false
             }
@@ -133,16 +141,29 @@ public enum LiveServicesManager {
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithApple() async throws -> Bool {
         configureIfNeeded()
+        if Clerk.shared.user != nil {
+            syncAuthenticatedIdentity()
+            return true
+        }
         do {
             _ = try await Clerk.shared.auth.signInWithApple()
             syncAuthenticatedIdentity()
             return true
         } catch {
+            if isAlreadySignedInError(error) {
+                syncAuthenticatedIdentity()
+                return true
+            }
             if isUserCancelledAuthError(error) {
                 return false
             }
             throw error
         }
+    }
+
+    private static func isAlreadySignedInError(_ error: Error) -> Bool {
+        let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
+        return combined.contains("already signed in") || combined.contains("session_exists")
     }
 
     public static func isUserCancelledAuthError(_ error: Error) -> Bool {

@@ -23,14 +23,12 @@ public struct AuthorDetailView: View {
         self.store = store
     }
 
-    private var initials: String {
-        let parts = authorName.split(separator: " ")
-        let chars = parts.prefix(2).compactMap { $0.first.map(String.init) }.joined()
-        return chars.isEmpty ? "A" : chars.uppercased()
-    }
-
     private var authorEssays: [DiscoverCardItem] {
         ArticleEditorialMetadata.authorEssays(for: authorName)
+    }
+
+    private var primaryDomain: String {
+        authorEssays.first?.sourceDomain ?? ""
     }
 
     public var body: some View {
@@ -39,15 +37,13 @@ public struct AuthorDetailView: View {
 
             ScrollView {
                 VStack(spacing: 14) {
-                    // Centered Rounded-Square Author Avatar
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .fill(Color(red: 0.36, green: 0.49, blue: 0.62).opacity(0.22))
-                            .frame(width: 82, height: 82)
-                        Text(initials)
-                            .font(.system(size: 30, weight: .bold))
-                            .foregroundStyle(Color(red: 0.24, green: 0.38, blue: 0.54))
-                    }
+                    // Centered Rounded-Square Author / Publication Avatar
+                    SourceFaviconView(
+                        domain: primaryDomain,
+                        fallbackTitle: authorName,
+                        size: 82,
+                        cornerRadius: 22
+                    )
                     .padding(.top, 12)
 
                     Text(authorName)
@@ -67,13 +63,10 @@ public struct AuthorDetailView: View {
                     } label: {
                         Text(isFollowing ? "Following" : "Follow")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isFollowing ? Color(.systemBackground) : Color.primary)
+                            .foregroundStyle(isFollowing ? Color.black : Color.primary)
                             .padding(.horizontal, 22)
-                            .padding(.vertical, 9)
-                            .background(
-                                isFollowing ? Color.primary : Color(.secondarySystemFill),
-                                in: Capsule()
-                            )
+                            .padding(.vertical, 10)
+                            .readerPodGlassCapsule(prominent: isFollowing)
                     }
                     .buttonStyle(.plain)
                     .padding(.bottom, 12)
@@ -85,14 +78,12 @@ public struct AuthorDetailView: View {
                                 pushedArticle = store.saveDiscoverCard(essay)
                             } label: {
                                 HStack(alignment: .top, spacing: 14) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color(.secondarySystemGroupedBackground))
-                                            .frame(width: 44, height: 44)
-                                        Text(String(essay.sourceName.prefix(1)).uppercased())
-                                            .font(.system(.title3, design: .serif).weight(.bold))
-                                            .foregroundStyle(Color(red: 0.78, green: 0.14, blue: 0.16))
-                                    }
+                                    SourceFaviconView(
+                                        domain: essay.sourceDomain,
+                                        fallbackTitle: essay.sourceName,
+                                        size: 44,
+                                        cornerRadius: 10
+                                    )
 
                                     VStack(alignment: .leading, spacing: 5) {
                                         Text(essay.title)

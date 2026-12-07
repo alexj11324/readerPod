@@ -2,6 +2,7 @@ import ClerkKit
 import ReaderPodCore
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -132,12 +133,14 @@ struct CustomizeSettingsView: View {
 struct NotificationsOverviewView: View {
     @Bindable var store: ReaderPodAppStore
     @AppStorage("readerpod.customize.pushEnabled") private var pushNotificationsEnabled: Bool = true
+    @Environment(\.openURL) private var openURL
+    @State private var notificationAlertMessage: String? = nil
 
     var body: some View {
         List {
             Section {
                 Button {
-                    pushNotificationsEnabled.toggle()
+                    togglePushNotifications()
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
@@ -173,6 +176,48 @@ struct NotificationsOverviewView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Notifications Disabled in Settings", isPresented: Binding(
+            get: { notificationAlertMessage != nil },
+            set: { if !$0 { notificationAlertMessage = nil } }
+        )) {
+            Button("Open Settings") {
+                if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                    openURL(settingsURL)
+                }
+            }
+            Button("Cancel", role: .cancel) { notificationAlertMessage = nil }
+        } message: {
+            Text(notificationAlertMessage ?? "")
+        }
+    }
+
+    private func togglePushNotifications() {
+        if pushNotificationsEnabled {
+            pushNotificationsEnabled = false
+            return
+        }
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            switch settings.authorizationStatus {
+            case .denied:
+                pushNotificationsEnabled = false
+                notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive alerts when writers publish."
+            case .notDetermined:
+                do {
+                    let granted = try await center.requestAuthorization(options: [.alert, .badge, .sound])
+                    pushNotificationsEnabled = granted
+                    if !granted {
+                        notificationAlertMessage = "Notifications were not granted. You can enable them anytime in iOS Settings."
+                    }
+                } catch {
+                    pushNotificationsEnabled = false
+                    notificationAlertMessage = error.localizedDescription
+                }
+            default:
+                pushNotificationsEnabled = true
+            }
+        }
     }
 }
 
@@ -193,9 +238,8 @@ struct WriterNotificationsListView: View {
         let id: String
         let name: String
         let subtitle: String
+        let siteDomain: String
         let category: FeedCategory
-        let avatarColor: Color
-        let initials: String
         var isEnabled: Bool
     }
 
@@ -224,9 +268,8 @@ struct WriterNotificationsListView: View {
                 id: sub.id,
                 name: sub.title,
                 subtitle: subtitle,
+                siteDomain: sub.siteDomain,
                 category: category,
-                avatarColor: Self.avatarColor(for: sub.id),
-                initials: Self.initials(for: sub.title),
                 isEnabled: isEnabled
             )
         }
@@ -244,24 +287,19 @@ struct WriterNotificationsListView: View {
         return .writerFeeds
     }
 
-    private static func avatarColor(for id: String) -> Color {
-        let palette: [Color] = [
-            Color(red: 0.16, green: 0.16, blue: 0.18),
-            Color(red: 0.85, green: 0.65, blue: 0.16),
-            Color(red: 0.28, green: 0.52, blue: 0.82),
-            Color(red: 0.42, green: 0.58, blue: 0.46),
-            Color(red: 0.62, green: 0.36, blue: 0.66)
-        ]
-        let hash = id.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return palette[abs(hash) % palette.count]
-    }
-
-    private static func initials(for title: String) -> String {
-        let words = title
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .prefix(2)
-        let joined = words.compactMap { $0.first.map(String.init) }.joined().uppercased()
-        return joined.isEmpty ? "RP" : joined
+    private static func bundledBrandAsset(for domain: String) -> String? {
+        let lower = domain.lowercased()
+        if lower.contains("substack") { return "BrandSubstack" }
+        if lower.contains("wsj.com") { return "BrandWSJ" }
+        if lower.contains("economist.com") { return "BrandEconomist" }
+        if lower.contains("nytimes.com") { return "BrandNYT" }
+        if lower.contains("newyorker.com") { return "BrandNewYorker" }
+        if lower.contains("theatlantic.com") { return "BrandAtlantic" }
+        if lower.contains("bloomberg.com") { return "BrandBloomberg" }
+        if lower.contains("youtube.com") || lower.contains("youtu.be") { return "BrandYouTube" }
+        if lower.contains("x.com") || lower.contains("twitter.com") { return "BrandX" }
+        if lower.contains("wordpress.com") { return "BrandWordPress" }
+        return nil
     }
 
     private var filteredWriters: [FollowedWriterNotification] {
@@ -303,18 +341,33 @@ struct WriterNotificationsListView: View {
                         .padding(.horizontal, 16)
                     }
 
-                    // Followed writer rows
+                    // Followed writer rows (real bundled Brand assets or SourceFaviconView — zero fake monogram squares)
                     VStack(spacing: 18) {
                         ForEach(filteredWriters) { writer in
                             HStack(spacing: 14) {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(writer.avatarColor)
+                                if let brandAsset = Self.bundledBrandAsset(for: writer.siteDomain) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(Color.white)
+                                        Image(brandAsset)
+                                            .resizable()
+                                            .scaledToFit()
+                                            .padding(6)
+                                    }
                                     .frame(width: 44, height: 44)
                                     .overlay(
-                                        Text(writer.initials)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.white.opacity(0.92))
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                                     )
+                                    .accessibilityHidden(true)
+                                } else {
+                                    SourceFaviconView(
+                                        domain: writer.siteDomain,
+                                        fallbackTitle: writer.name,
+                                        size: 44,
+                                        cornerRadius: 10
+                                    )
+                                }
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(writer.name)
@@ -350,7 +403,7 @@ struct WriterNotificationsListView: View {
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
 
-            // Bottom toast + floating Search Following pill
+            // Bottom toast + floating Liquid Glass Search Following pill
             VStack(spacing: 10) {
                 if let toastMessage {
                     HStack(spacing: 8) {
@@ -359,11 +412,11 @@ struct WriterNotificationsListView: View {
                         Text(toastMessage)
                             .font(.subheadline.weight(.medium))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.primary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color(red: 0.12, green: 0.12, blue: 0.14), in: Capsule())
-                    .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
+                    .readerPodGlassCapsule(interactive: false)
+                    .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -378,7 +431,7 @@ struct WriterNotificationsListView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 46)
-                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                .readerPodGlassCapsule(interactive: true)
                 .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
@@ -466,6 +519,7 @@ struct PersonalDataExportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedFormat: Int = 0
     @State private var copied: Bool = false
+    @State private var exportAlertMessage: String? = nil
 
     private var exportText: String {
         selectedFormat == 0
@@ -499,6 +553,10 @@ struct PersonalDataExportSheet: View {
 
                 HStack(spacing: 12) {
                     Button {
+                        guard !exportText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            exportAlertMessage = "There is no library data to copy yet."
+                            return
+                        }
                         UIPasteboard.general.string = exportText
                         copied = true
                         Task { @MainActor in
@@ -527,6 +585,14 @@ struct PersonalDataExportSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .alert("Export Notice", isPresented: Binding(
+                get: { exportAlertMessage != nil },
+                set: { if !$0 { exportAlertMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { exportAlertMessage = nil }
+            } message: {
+                Text(exportAlertMessage ?? "")
             }
         }
         .presentationDetents([.large])

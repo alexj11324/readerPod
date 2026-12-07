@@ -15,42 +15,75 @@ struct ReaderFindBarView: View {
     var body: some View {
         VStack(spacing: 0) {
             Divider()
-            HStack(spacing: 12) {
-                TextField("Search in article...", text: $query)
-                    .focused(isFocused)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.body)
-                    .onChange(of: query) { _, _ in
-                        onQueryChanged()
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    TextField("Search in article...", text: $query)
+                        .focused(isFocused)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.body)
+                        .onChange(of: query) { _, _ in
+                            onQueryChanged()
+                        }
+
+                    if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(matchCount == 0 ? "0/0" : "\(currentMatchIndex + 1)/\(matchCount)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .layoutPriority(1)
                     }
 
-                if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(matchCount == 0 ? "0/0" : "\(currentMatchIndex + 1)/\(matchCount)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            onQueryChanged()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .readerPodGlassCapsule(interactive: true)
 
                 Button(action: onPreviousMatch) {
                     Image(systemName: "chevron.up")
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(matchCount == 0 ? Color.secondary.opacity(0.4) : Color.accentColor)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(matchCount == 0)
+                .accessibilityLabel("Previous match")
 
                 Button(action: onNextMatch) {
                     Image(systemName: "chevron.down")
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(matchCount == 0 ? Color.secondary.opacity(0.4) : Color.accentColor)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .disabled(matchCount == 0)
+                .accessibilityLabel("Next match")
 
                 Button("Done", action: onDone)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
+                    .frame(minHeight: 44)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .background(backgroundColor)
         }
     }

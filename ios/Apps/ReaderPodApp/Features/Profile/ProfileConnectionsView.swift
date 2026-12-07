@@ -32,20 +32,33 @@ struct ConnectionsSettingsView: View {
         "\(addressPrefix)@subs.readerpod.app"
     }
 
-    private let highlightProviders: [String] = [
-        "Notion",
-        "Obsidian",
-        "Readwise",
-        "Roam Research",
-        "Logseq"
+    private struct HighlightProvider: Identifiable {
+        let id: String
+        let name: String
+        let brandAsset: String?
+        let fallbackSymbol: String
+    }
+
+    private let highlightProviders: [HighlightProvider] = [
+        HighlightProvider(id: "notion", name: "Notion", brandAsset: "BrandNotion", fallbackSymbol: "doc.text"),
+        HighlightProvider(id: "obsidian", name: "Obsidian", brandAsset: "BrandObsidian", fallbackSymbol: "diamond"),
+        HighlightProvider(id: "readwise", name: "Readwise", brandAsset: "BrandReadwise", fallbackSymbol: "book.closed"),
+        HighlightProvider(id: "roam", name: "Roam Research", brandAsset: nil, fallbackSymbol: "point.3.connected.trianglepath.dotted"),
+        HighlightProvider(id: "logseq", name: "Logseq", brandAsset: nil, fallbackSymbol: "square.stack.3d.up")
     ]
 
     var body: some View {
         List {
             // Section 1: Queue
             Section("Queue") {
-                NavigationLink("Import a library") {
-                    ImportLibraryView(store: store)
+                NavigationLink {
+                    ImportLibraryView(store: store, forwardingAddress: saveQueueAddress)
+                } label: {
+                    HStack(spacing: 12) {
+                        ConnectionBrandIcon(assetName: "BrandInstapaper", fallbackSymbol: "tray.and.arrow.down")
+                        Text("Import a library")
+                            .foregroundStyle(.primary)
+                    }
                 }
             }
 
@@ -68,9 +81,10 @@ struct ConnectionsSettingsView: View {
             // Section 2: Inbox
             Section {
                 NavigationLink {
-                    GmailConnectionDetailView(isConnected: $isGmailConnected)
+                    GmailConnectionDetailView(isConnected: $isGmailConnected, forwardingAddress: inboxSubsAddress)
                 } label: {
-                    HStack {
+                    HStack(spacing: 12) {
+                        ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
                         Text("Connect Gmail")
                             .foregroundStyle(.primary)
                         Spacer()
@@ -111,16 +125,31 @@ struct ConnectionsSettingsView: View {
 
             // Section 3: Send to Kindle
             Section("Send to Kindle") {
-                NavigationLink("Send to Kindle") {
+                NavigationLink {
                     SendToKindleDetailView(store: store)
+                } label: {
+                    HStack(spacing: 12) {
+                        ConnectionBrandIcon(assetName: "BrandKindle", fallbackSymbol: "book")
+                        Text("Send to Kindle")
+                            .foregroundStyle(.primary)
+                    }
                 }
             }
 
-            // Section 4: Sync Highlights Out (5 NavigationLink rows)
+            // Section 4: Sync Highlights Out (5 NavigationLink rows with real Brand assets)
             Section("Sync Highlights Out") {
-                ForEach(highlightProviders, id: \.self) { provider in
-                    NavigationLink(provider) {
-                        HighlightSyncProviderView(providerName: provider)
+                ForEach(highlightProviders) { provider in
+                    NavigationLink {
+                        HighlightSyncProviderView(providerName: provider.name, brandAsset: provider.brandAsset)
+                    } label: {
+                        HStack(spacing: 12) {
+                            ConnectionBrandIcon(
+                                assetName: provider.brandAsset,
+                                fallbackSymbol: provider.fallbackSymbol
+                            )
+                            Text(provider.name)
+                                .foregroundStyle(.primary)
+                        }
                     }
                 }
             }
@@ -164,29 +193,83 @@ struct CopyableAddressRow: View {
     }
 }
 
+struct ConnectionBrandIcon: View {
+    let assetName: String?
+    let fallbackSymbol: String
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Group {
+            if let assetName {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(colorScheme == .dark ? Color(white: 0.94) : Color.white)
+                    Image(assetName)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(4)
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                )
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(.tertiarySystemFill))
+                    Image(systemName: fallbackSymbol)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(width: 28, height: 28)
+        .accessibilityHidden(true)
+    }
+}
+
 struct GmailConnectionDetailView: View {
     @Binding var isConnected: Bool
+    let forwardingAddress: String
+    @State private var isPresentingOAuthNotice: Bool = false
 
     var body: some View {
         List {
             Section {
-                HStack {
-                    Text("Status")
+                HStack(spacing: 12) {
+                    ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
+                    Text("Gmail")
+                        .font(.body.weight(.medium))
                     Spacer()
                     Text(isConnected ? "Connected" : "Not Connected")
                         .foregroundStyle(isConnected ? .green : .secondary)
                 }
 
-                Button(isConnected ? "Disconnect Gmail" : "Connect Gmail", role: isConnected ? .destructive : nil) {
-                    isConnected.toggle()
+                if isConnected {
+                    Button("Disconnect Gmail", role: .destructive) {
+                        isConnected = false
+                    }
+                } else {
+                    Button("Connect Gmail") {
+                        isPresentingOAuthNotice = true
+                    }
                 }
             } footer: {
-                Text("ReaderPod scans only newsletter senders you approve and delivers new issues straight to your Inbox.")
+                Text("Direct Gmail OAuth sync is rolling out. You can forward newsletters immediately to \(forwardingAddress) to receive them in your Inbox.")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Connect Gmail")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("Gmail Sync Setup", isPresented: $isPresentingOAuthNotice) {
+            Button("Copy Forwarding Address") {
+                UIPasteboard.general.string = forwardingAddress
+            }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Direct Gmail OAuth is not yet enabled on this build. Copy \(forwardingAddress) and add an auto-forwarding rule in Gmail to sync newsletters right now.")
+        }
     }
 }
 
@@ -197,6 +280,7 @@ struct SendToKindleDetailView: View {
     @State private var savedConfirmation: Bool = false
     @State private var copiedSender: Bool = false
     @State private var mailUnavailableAlert: Bool = false
+    @State private var invalidEmailAlert: Bool = false
 
     private var trimmedDraft: String {
         draftKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -260,13 +344,11 @@ struct SendToKindleDetailView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
-                if !trimmedDraft.isEmpty && !isDraftValid {
-                    Text("Enter a valid Kindle email address (for example, yourname@kindle.com).")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-
                 Button(savedConfirmation ? "Saved" : "Save Kindle Email") {
+                    guard isDraftValid else {
+                        invalidEmailAlert = true
+                        return
+                    }
                     store.userKindleEmail = trimmedDraft
                     savedConfirmation = true
                     Task { @MainActor in
@@ -274,7 +356,7 @@ struct SendToKindleDetailView: View {
                         savedConfirmation = false
                     }
                 }
-                .disabled(!isDraftValid)
+                .disabled(trimmedDraft.isEmpty)
             } header: {
                 Text("Kindle Email Address")
             } footer: {
@@ -355,37 +437,46 @@ struct SendToKindleDetailView: View {
         } message: {
             Text("Apple Mail is not configured on this device. Use \"Share to Kindle App or Mail\" to hand off the article directly.")
         }
+        .alert("Invalid Kindle Email", isPresented: $invalidEmailAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Please enter a valid Kindle email address, such as yourname@kindle.com.")
+        }
     }
 }
 
 struct HighlightSyncProviderView: View {
     let providerName: String
-    @State private var isEnabled: Bool
-
-    private static func storageKey(for providerName: String) -> String {
-        let slug = providerName.lowercased().replacingOccurrences(of: " ", with: "_")
-        return "readerpod.connections.highlightSync.\(slug)"
-    }
-
-    init(providerName: String) {
-        self.providerName = providerName
-        let saved = UserDefaults.standard.bool(forKey: Self.storageKey(for: providerName))
-        _isEnabled = State(initialValue: saved)
-    }
+    let brandAsset: String?
+    @State private var isPresentingInfoAlert: Bool = false
 
     var body: some View {
         List {
             Section {
-                Toggle("Sync highlights to \(providerName)", isOn: $isEnabled)
+                HStack(spacing: 12) {
+                    ConnectionBrandIcon(assetName: brandAsset, fallbackSymbol: "arrow.triangle.2.circlepath")
+                    Text(providerName)
+                        .font(.body.weight(.medium))
+                    Spacer()
+                    Text("Manual Export")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button("Connect \(providerName)") {
+                    isPresentingInfoAlert = true
+                }
             } footer: {
-                Text("Automatically export new highlights, notes, and article metadata to \(providerName).")
+                Text("Automatic cloud sync to \(providerName) is not yet enabled on this build. Use Account → Export data to export your highlights as Markdown or JSON.")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle(providerName)
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: isEnabled) { _, newValue in
-            UserDefaults.standard.set(newValue, forKey: Self.storageKey(for: providerName))
+        .alert("\(providerName) Sync", isPresented: $isPresentingInfoAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Automatic \(providerName) integration is coming soon. Meanwhile, you can export all highlights and notes as Markdown or JSON from Profile → Account → Export data.")
         }
     }
 }
@@ -394,25 +485,41 @@ struct HighlightSyncProviderView: View {
 
 struct ImportLibraryView: View {
     @Bindable var store: ReaderPodAppStore
-    @State private var emailRequested: Bool = false
+    let forwardingAddress: String
+    @State private var copiedAddress: Bool = false
     @State private var isPresentingFileImporter: Bool = false
     @State private var importAlertTitle: String = ""
     @State private var importAlertMessage: String = ""
     @State private var isPresentingImportAlert: Bool = false
 
+    private let supportedBrands: [(name: String, asset: String)] = [
+        ("Instapaper", "BrandInstapaper"),
+        ("Readwise", "BrandReadwise"),
+        ("Kindle", "BrandKindle"),
+        ("PDF", "BrandPDF")
+    ]
+
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                // Intro card
-                Text("Import a library from Pocket, Instapaper, Readwise, Kindle My Clippings.txt, or local files. Choose a file directly on this device or follow the email guide below.")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(18)
-                    .background(
-                        Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    )
+                // Supported sources strip with real bundled Brand icons
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        ForEach(supportedBrands, id: \.name) { brand in
+                            ConnectionBrandIcon(assetName: brand.asset, fallbackSymbol: "doc")
+                        }
+                    }
+
+                    Text("Import a library from Instapaper, Readwise, Kindle My Clippings.txt, CSV, HTML, PDF, or EPUB. Choose a file directly on this device or forward it to your ReaderPod address.")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(18)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
 
                 // Direct native file picker CTA
                 Button {
@@ -434,23 +541,26 @@ struct ImportLibraryView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 15)
                     .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .readerPodGlassRoundedRect(cornerRadius: 16, interactive: true)
                 }
                 .buttonStyle(.plain)
 
                 // Step 1 card
                 VStack(alignment: .leading, spacing: 0) {
-                    ImportStepCardHeader(number: "1", title: "We'll email you instructions")
+                    ImportStepCardHeader(number: "1", title: "Copy your ReaderPod import address")
                     Divider()
                         .padding(.vertical, 12)
-                    Button {
-                        emailRequested = true
-                    } label: {
-                        Text(emailRequested ? "Instructions emailed ✓" : "Request email")
-                            .font(.body)
-                            .foregroundStyle(emailRequested ? .green : Color.accentColor)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    CopyableAddressRow(
+                        address: forwardingAddress,
+                        isCopied: copiedAddress
+                    ) {
+                        UIPasteboard.general.string = forwardingAddress
+                        copiedAddress = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2))
+                            copiedAddress = false
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(18)
                 .background(
@@ -460,10 +570,10 @@ struct ImportLibraryView: View {
 
                 // Step 2 card
                 VStack(alignment: .leading, spacing: 0) {
-                    ImportStepCardHeader(number: "2", title: "Reply to the email with your CSV")
+                    ImportStepCardHeader(number: "2", title: "Email your CSV or export file")
                     Divider()
                         .padding(.vertical, 12)
-                    Text("Reply to the email and attach the CSV containing the library you want to import.")
+                    Text("Send an email to your ReaderPod address with your exported CSV or HTML bookmarks file attached, or use Choose File above for instant on-device import.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
@@ -475,11 +585,11 @@ struct ImportLibraryView: View {
 
                 // Step 3 card
                 VStack(alignment: .leading, spacing: 0) {
-                    ImportStepCardHeader(number: "3", title: "Wait for import to complete")
+                    ImportStepCardHeader(number: "3", title: "Review imported items")
                     Divider()
                         .padding(.vertical, 12)
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("We'll send you a push notification when your import starts and ends. Libraries typically import within an hour.")
+                        Text("Files imported on-device appear in your Queue immediately.")
                         Text("Note: Only the first 500 items will be imported to your Queue. The remainder will be imported to your Archive.")
                     }
                     .font(.body)
@@ -552,73 +662,23 @@ struct ImportStepCardHeader: View {
 // MARK: - 06C · API and CLI (`33:956`, `33:1016`, `33:1090`, `33:1163`)
 
 struct APIAndCLISettingsView: View {
-    @AppStorage("readerpod.api.token") private var storedToken: String = ""
-    @State private var isTokenVisible: Bool = true
-    @State private var copiedToken: Bool = false
     @State private var copiedCLI: Bool = false
-    @State private var isConfirmingRegenerate: Bool = false
+    @State private var isPresentingTokenNotice: Bool = false
 
     private let cliInstallCommand = "curl -fsSL https://cli.readerpod.app/install.sh | sh"
-
-    private var maskedToken: String {
-        "rp_••••••••••••••••••••••••••••"
-    }
 
     var body: some View {
         List {
             // Section 1: API Token
-            if storedToken.isEmpty {
-                Section {
-                    Button("Generate Token") {
-                        storedToken = Self.makeToken()
-                        isTokenVisible = true
-                    }
-                    .foregroundStyle(Color.accentColor)
-                } header: {
-                    Text("API Token")
-                } footer: {
-                    Text("Personal token for the ReaderPod Public API")
+            Section {
+                Button("Generate Token") {
+                    isPresentingTokenNotice = true
                 }
-            } else {
-                Section {
-                    Button {
-                        UIPasteboard.general.string = storedToken
-                        copiedToken = true
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(2))
-                            copiedToken = false
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            Text(isTokenVisible ? storedToken : maskedToken)
-                                .font(.callout.monospaced())
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 8)
-                            Image(systemName: copiedToken ? "checkmark" : "doc.on.doc")
-                                .font(.subheadline)
-                                .foregroundStyle(copiedToken ? .green : .secondary)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                } header: {
-                    Text("API Token")
-                } footer: {
-                    Text("Personal token for the ReaderPod Public API")
-                }
-
-                Section {
-                    Button(isTokenVisible ? "Hide Token" : "Show Token") {
-                        isTokenVisible.toggle()
-                    }
-                    .foregroundStyle(Color.accentColor)
-
-                    Button("Regenerate Token") {
-                        isConfirmingRegenerate = true
-                    }
-                    .foregroundStyle(Color.accentColor)
-                }
+                .foregroundStyle(Color.accentColor)
+            } header: {
+                Text("API Token")
+            } footer: {
+                Text("Personal tokens for the ReaderPod Public API require a verified server session.")
             }
 
             Section {
@@ -682,25 +742,11 @@ struct APIAndCLISettingsView: View {
         .listSectionSpacing(12)
         .navigationTitle("API and CLI")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
-            "Regenerate API Token?",
-            isPresented: $isConfirmingRegenerate,
-            titleVisibility: .visible
-        ) {
-            Button("Regenerate Token", role: .destructive) {
-                storedToken = Self.makeToken()
-                isTokenVisible = true
-                copiedToken = false
-            }
-            Button("Cancel", role: .cancel) {}
+        .alert("API Tokens Unavailable", isPresented: $isPresentingTokenNotice) {
+            Button("OK", role: .cancel) {}
         } message: {
-            Text("Your previous token will stop working immediately for all API and CLI clients.")
+            Text("Server-issued Personal API tokens are not yet enabled in this preview build. Sign in on the web dashboard when Public API access opens.")
         }
-    }
-
-    private static func makeToken() -> String {
-        let hex = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(28)
-        return "rp_\(hex)"
     }
 }
 

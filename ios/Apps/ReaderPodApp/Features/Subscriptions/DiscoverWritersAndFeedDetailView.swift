@@ -12,6 +12,7 @@ struct DiscoverWritersView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText: String = ""
+    @State private var feedErrorAlertMessage: String?
 
     private var surfaceBackground: Color {
         ReaderPodPalette.surfaceBackground(for: colorScheme)
@@ -74,11 +75,7 @@ struct DiscoverWritersView: View {
                     }
                     .padding(.horizontal, 14)
                     .frame(height: 42)
-                    .background(
-                        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                        in: Capsule()
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.2 : 0.05), radius: 6, y: 2)
+                    .readerPodGlassCapsule(prominent: false)
 
                     if !searchText.isEmpty {
                         Button {
@@ -87,12 +84,8 @@ struct DiscoverWritersView: View {
                             Image(systemName: "xmark")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
-                                .frame(width: 42, height: 42)
-                                .background(
-                                    colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                                    in: Circle()
-                                )
-                                .shadow(color: .black.opacity(colorScheme == .dark ? 0.2 : 0.05), radius: 6, y: 2)
+                                .frame(width: 44, height: 44)
+                                .readerPodGlassCircle()
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Cancel search")
@@ -135,6 +128,19 @@ struct DiscoverWritersView: View {
         .navigationTitle("Discover Writers")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .alert(
+            "Unable to Follow Feed",
+            isPresented: Binding(
+                get: { feedErrorAlertMessage != nil },
+                set: { if !$0 { feedErrorAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                feedErrorAlertMessage = nil
+            }
+        } message: {
+            Text(feedErrorAlertMessage ?? "")
+        }
     }
 
     private func categoryCarousel(for category: WriterCategory) -> some View {
@@ -162,7 +168,7 @@ struct DiscoverWritersView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: 14) {
-                    ForEach(writers) { writer in
+                    ForEach(writers, id: \.id) { writer in
                         let followed = isFollowed(writer)
                         VStack(spacing: 8) {
                             NavigationLink {
@@ -183,8 +189,9 @@ struct DiscoverWritersView: View {
                                     Text(writer.name)
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .frame(width: 96)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .frame(width: 96, height: 34, alignment: .top)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -194,9 +201,9 @@ struct DiscoverWritersView: View {
                             } label: {
                                 Text(followed ? "Following" : "Follow")
                                     .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 96, height: 32)
-                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .foregroundStyle(followed ? Color.primary : Color.blue)
+                                    .frame(width: 96, height: 34)
+                                    .readerPodGlassCapsule(prominent: !followed)
                             }
                             .buttonStyle(.plain)
                         }
@@ -208,9 +215,12 @@ struct DiscoverWritersView: View {
     }
 
     private func urlResultRow(domain: String, feedURL: String) -> some View {
+        let normalizedFeed = FeedURLMatcher.normalize(feedURL)
         let existing = store.subscriptions.first {
-            $0.siteDomain.caseInsensitiveCompare(domain) == .orderedSame
-                || $0.feedURL.caseInsensitiveCompare(feedURL) == .orderedSame
+            FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
+        } ?? store.subscriptions.first {
+            !FeedURLMatcher.isMultiAuthorFeedURL($0.feedURL)
+                && $0.siteDomain.caseInsensitiveCompare(domain) == .orderedSame
         }
         return HStack(spacing: 12) {
             NavigationLink {
@@ -244,6 +254,8 @@ struct DiscoverWritersView: View {
                     onToast("Unfollowed \(domain)")
                 } else if store.subscribeFeed(urlString: feedURL, title: domain) {
                     onToast("Following \(domain)")
+                } else {
+                    feedErrorAlertMessage = "Couldn't subscribe to \"\(domain)\". Please verify the feed URL and try again."
                 }
             } label: {
                 SoftBlueFollowPill(isFollowing: existing != nil)
@@ -284,22 +296,28 @@ struct DiscoverWritersView: View {
         }
     }
 
-    private func isFollowed(_ writer: SuggestedWriter) -> Bool {
-        store.subscriptions.contains {
+    private func matchingSubscription(for writer: SuggestedWriter) -> FeedSubscriptionItem? {
+        let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
+        if let byFeedURL = store.subscriptions.first(where: { FeedURLMatcher.normalize($0.feedURL) == normalizedFeed }) {
+            return byFeedURL
+        }
+        return store.subscriptions.first {
             $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
-                || $0.feedURL.caseInsensitiveCompare(writer.feedURL) == .orderedSame
         }
     }
 
+    private func isFollowed(_ writer: SuggestedWriter) -> Bool {
+        matchingSubscription(for: writer) != nil
+    }
+
     private func toggleFollow(_ writer: SuggestedWriter) {
-        if let existing = store.subscriptions.first(where: {
-            $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
-                || $0.feedURL.caseInsensitiveCompare(writer.feedURL) == .orderedSame
-        }) {
+        if let existing = matchingSubscription(for: writer) {
             store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
             onToast("Unfollowed \(writer.name)")
         } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
             onToast("Following \(writer.name)")
+        } else {
+            feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
         }
     }
 }
@@ -313,14 +331,17 @@ struct WriterCategoryListView: View {
     let onToast: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var feedErrorAlertMessage: String?
 
     var body: some View {
         ScrollView(.vertical) {
             LazyVStack(spacing: 16) {
                 ForEach(writers) { writer in
+                    let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
                     let existing = store.subscriptions.first {
+                        FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
+                    } ?? store.subscriptions.first {
                         $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
-                            || $0.feedURL.caseInsensitiveCompare(writer.feedURL) == .orderedSame
                     }
 
                     HStack(spacing: 12) {
@@ -354,6 +375,8 @@ struct WriterCategoryListView: View {
                                 onToast("Unfollowed \(writer.name)")
                             } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
                                 onToast("Following \(writer.name)")
+                            } else {
+                                feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
                             }
                         } label: {
                             SoftBlueFollowPill(isFollowing: existing != nil)
@@ -370,32 +393,83 @@ struct WriterCategoryListView: View {
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .alert(
+            "Unable to Follow Feed",
+            isPresented: Binding(
+                get: { feedErrorAlertMessage != nil },
+                set: { if !$0 { feedErrorAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                feedErrorAlertMessage = nil
+            }
+        } message: {
+            Text(feedErrorAlertMessage ?? "")
+        }
     }
 }
 
 struct SoftBlueFollowPill: View {
     let isFollowing: Bool
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Text(isFollowing ? "Following" : "Follow")
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(isFollowing ? Color.primary : Color.blue)
             .padding(.horizontal, 16)
-            .frame(height: 34)
-            .background(
-                isFollowing
-                    ? (colorScheme == .dark ? Color(.tertiarySystemFill) : Color(.systemBackground))
-                    : Color.blue.opacity(0.14),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        isFollowing ? Color.primary.opacity(0.12) : Color.clear,
-                        lineWidth: 0.75
-                    )
-            )
+            .frame(height: 36)
+            .readerPodGlassCapsule(prominent: !isFollowing)
+    }
+}
+
+// MARK: - Feed URL Matching Helper
+
+private enum FeedURLMatcher {
+    static let multiAuthorDomains: Set<String> = [
+        "theatlantic.com",
+        "nytimes.com",
+        "medium.com",
+        "substack.com"
+    ]
+
+    static func normalize(_ urlString: String) -> String {
+        var normalized = urlString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    static func normalizeDomain(_ domain: String) -> String {
+        domain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "www.", with: "")
+    }
+
+    static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
+        let lower = feedURL.lowercased()
+        return lower.contains("/author/") || lower.contains("/column/")
+    }
+
+    static func isMultiAuthorSource(domain: String, feedURL: String) -> Bool {
+        isMultiAuthorFeedURL(feedURL) || multiAuthorDomains.contains(normalizeDomain(domain))
+    }
+
+    static func authorSlug(from feedURL: String) -> String? {
+        guard let url = URL(string: feedURL) else { return nil }
+        let components = url.pathComponents
+            .map { $0.lowercased() }
+            .filter { $0 != "/" && !$0.isEmpty }
+        if let idx = components.firstIndex(of: "author"), idx + 1 < components.count {
+            return components[idx + 1]
+        }
+        if let idx = components.firstIndex(of: "column"), idx + 1 < components.count {
+            return components[idx + 1]
+        }
+        return nil
     }
 }
 
@@ -407,12 +481,34 @@ struct FeedDetailView: View {
     let onToast: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var feedErrorAlertMessage: String?
 
     private var activeSubscription: FeedSubscriptionItem? {
-        store.subscriptions.first {
-            $0.feedURL.caseInsensitiveCompare(target.feedURL) == .orderedSame
-                || $0.title.caseInsensitiveCompare(target.title) == .orderedSame
-                || $0.siteDomain.caseInsensitiveCompare(target.domain) == .orderedSame
+        let normalizedTargetURL = FeedURLMatcher.normalize(target.feedURL)
+
+        // 1. Always match strictly by normalized feedURL first so multi-author feeds never collide.
+        if !normalizedTargetURL.isEmpty,
+           let byFeedURL = store.subscriptions.first(where: { FeedURLMatcher.normalize($0.feedURL) == normalizedTargetURL }) {
+            return byFeedURL
+        }
+
+        // 2. Fallback rules scoped by target kind (never colliding across shared multi-author domains).
+        switch target {
+        case .subscription(let sub):
+            return store.subscriptions.first { $0.id == sub.id }
+        case .suggested(let writer):
+            return store.subscriptions.first {
+                $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
+            }
+        case .customURL(let domain, _):
+            let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
+            guard !cleanDomain.isEmpty, !FeedURLMatcher.multiAuthorDomains.contains(cleanDomain) else {
+                return nil
+            }
+            return store.subscriptions.first {
+                !FeedURLMatcher.isMultiAuthorFeedURL($0.feedURL)
+                    && FeedURLMatcher.normalizeDomain($0.siteDomain) == cleanDomain
+            }
         }
     }
 
@@ -421,19 +517,26 @@ struct FeedDetailView: View {
     }
 
     private var matchingItems: [LibraryItemViewModel] {
-        let targetDomain = target.domain
-            .lowercased()
-            .replacingOccurrences(of: "www.", with: "")
-        let targetTitle = target.title.lowercased()
+        let targetDomain = FeedURLMatcher.normalizeDomain(target.domain)
+        let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(domain: target.domain, feedURL: target.feedURL)
+        let slug = FeedURLMatcher.authorSlug(from: target.feedURL)
+
         return store.items.filter { item in
-            let itemDomain = item.sourceDomain
-                .lowercased()
-                .replacingOccurrences(of: "www.", with: "")
-            if !targetDomain.isEmpty && !itemDomain.isEmpty &&
-                (itemDomain == targetDomain || itemDomain.hasSuffix(".\(targetDomain)") || targetDomain.hasSuffix(".\(itemDomain)")) {
-                return true
+            let itemDomain = FeedURLMatcher.normalizeDomain(item.sourceDomain)
+            let itemCanonical = item.canonicalURL.lowercased()
+            let domainMatches = !targetDomain.isEmpty && !itemDomain.isEmpty && (
+                itemDomain == targetDomain
+                    || itemDomain.hasSuffix(".\(targetDomain)")
+                    || targetDomain.hasSuffix(".\(itemDomain)")
+            )
+            let slugMatches = slug.map { !itemCanonical.isEmpty && itemCanonical.contains($0) } ?? false
+            let authorMatches = !targetTitle.isEmpty && item.authorsDisplay.lowercased().contains(targetTitle)
+
+            if isMultiAuthor {
+                return slugMatches || authorMatches
             }
-            return item.authorsDisplay.lowercased().contains(targetTitle)
+            return slugMatches || domainMatches || authorMatches
         }
         .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
     }
@@ -460,14 +563,16 @@ struct FeedDetailView: View {
                         onToast("Unfollowed \(target.title)")
                     } else if store.subscribeFeed(urlString: target.feedURL, title: target.title) {
                         onToast("Following \(target.title)")
+                    } else {
+                        feedErrorAlertMessage = "Couldn't subscribe to \"\(target.title)\". Please verify the feed URL and try again."
                     }
                 } label: {
                     Text(isFollowing ? "Following" : "Follow")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(isFollowing ? Color.primary : Color.blue)
                         .padding(.horizontal, 26)
                         .frame(height: 40)
-                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .readerPodGlassCapsule(prominent: !isFollowing)
                 }
                 .buttonStyle(.plain)
 
@@ -521,6 +626,19 @@ struct FeedDetailView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .alert(
+            "Unable to Follow Feed",
+            isPresented: Binding(
+                get: { feedErrorAlertMessage != nil },
+                set: { if !$0 { feedErrorAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                feedErrorAlertMessage = nil
+            }
+        } message: {
+            Text(feedErrorAlertMessage ?? "")
+        }
     }
 }
 

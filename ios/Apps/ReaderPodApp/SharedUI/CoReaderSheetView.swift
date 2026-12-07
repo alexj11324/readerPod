@@ -122,10 +122,11 @@ public struct CoReaderSheetView: View {
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .background(groupedCardBackground, in: Capsule())
+                                    .readerPodGlassCapsule(interactive: !store.isOfflineMode)
                             }
                             .buttonStyle(.plain)
                             .disabled(store.isOfflineMode)
+                            .opacity(store.isOfflineMode ? 0.45 : 1.0)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -232,6 +233,7 @@ public struct CoReaderSheetView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(store.isOfflineMode)
+                .opacity(store.isOfflineMode ? 0.45 : 1.0)
 
                 if index < suggestedQuestions.count - 1 {
                     Divider()
@@ -282,7 +284,7 @@ public struct CoReaderSheetView: View {
                                                 .foregroundStyle(.primary)
                                                 .padding(.horizontal, 11)
                                                 .padding(.vertical, 6)
-                                                .background(groupedCardBackground, in: Capsule())
+                                                .readerPodGlassCapsule()
                                             }
                                             .buttonStyle(.plain)
                                             .accessibilityLabel("Jump to Passage \(citation.index)")
@@ -356,7 +358,7 @@ public struct CoReaderSheetView: View {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         let canSend = !store.isOfflineMode && !trimmed.isEmpty
 
-        return HStack(spacing: 10) {
+        return HStack(alignment: .bottom, spacing: 8) {
             TextField(
                 store.isOfflineMode ? "Offline" : "Ask Co-Reader...",
                 text: $promptText,
@@ -364,6 +366,7 @@ public struct CoReaderSheetView: View {
             )
             .font(.body)
             .lineLimit(1...4)
+            .padding(.vertical, 10)
             .disabled(store.isOfflineMode)
             .onSubmit {
                 submit(promptText)
@@ -374,23 +377,25 @@ public struct CoReaderSheetView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .fill(Color.primary.opacity(canSend ? 1.0 : 0.18))
-                        .frame(width: 28, height: 28)
+                        .fill(canSend ? Color.primary : Color(.tertiarySystemFill))
+                        .frame(width: 32, height: 32)
                     Image(systemName: "arrow.up")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(Color(.systemBackground))
+                        .foregroundStyle(canSend ? Color(.systemBackground) : Color.secondary)
                 }
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
             .accessibilityLabel("Send question")
         }
         .padding(.leading, 18)
-        .padding(.trailing, 10)
-        .padding(.vertical, 12)
-        .background(sheetBackground, in: Capsule())
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .readerPodGlassRoundedRect(cornerRadius: 24, interactive: !store.isOfflineMode)
         .overlay(
-            Capsule()
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
                         colors: [
@@ -400,7 +405,8 @@ public struct CoReaderSheetView: View {
                         ],
                         startPoint: .leading,
                         endPoint: .trailing
-                    ),
+                    )
+                    .opacity(store.isOfflineMode ? 0.35 : 1.0),
                     lineWidth: 1.75
                 )
         )

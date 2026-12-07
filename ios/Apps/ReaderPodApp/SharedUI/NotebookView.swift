@@ -172,8 +172,11 @@ private struct ArticleNotebookContentView: View {
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 30, height: 30)
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 34, height: 34)
+                                    .readerPodGlassCircle()
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("Close Notebook")
@@ -200,11 +203,10 @@ private struct ArticleNotebookContentView: View {
                             Image(systemName: "ellipsis")
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(.primary)
-                                .frame(width: 28, height: 28)
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(Color.primary.opacity(0.65), lineWidth: 1.4)
-                                )
+                                .frame(width: 34, height: 34)
+                                .readerPodGlassCircle()
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("Notebook options")
                     }
@@ -228,15 +230,12 @@ private struct ArticleNotebookContentView: View {
                         }
 
                         if scopedAnnotations.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("No highlights yet")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Text("Highlight any passage in the article to capture quotes and margin notes here.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 12)
+                            ContentUnavailableView(
+                                "No Highlights Yet",
+                                systemImage: "highlighter",
+                                description: Text("Highlight any passage in the article to capture quotes and margin notes here.")
+                            )
+                            .padding(.top, 24)
                         } else {
                             ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
                                 highlightEntryRow(ann, percent: readingPercent(for: ann, index: index))
@@ -354,7 +353,7 @@ private struct ArticleNotebookContentView: View {
                     Image(systemName: "ellipsis")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 24)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Highlight actions")
@@ -431,6 +430,7 @@ private struct NotebookNoteEditSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var noteText: String
+    @FocusState private var isNoteFocused: Bool
 
     init(annotation: ReaderAnnotation, onSave: @escaping (String) -> Void) {
         self.annotation = annotation
@@ -440,18 +440,53 @@ private struct NotebookNoteEditSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Highlight") {
+            VStack(alignment: .leading, spacing: 16) {
+                // Quoted highlight preview with matching highlight bar
+                HStack(alignment: .top, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(annotation.color.tintColor)
+                        .frame(width: 3)
+
                     Text(annotation.quotedText)
-                        .font(.footnote)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .lineLimit(5)
+                        .lineLimit(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Section("Note") {
+                .padding(14)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+
+                // Editorial note editor
+                ZStack(alignment: .topLeading) {
+                    if noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("Write a note about this passage…")
+                            .font(.body)
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 14)
+                            .allowsHitTesting(false)
+                    }
+
                     TextEditor(text: $noteText)
-                        .frame(minHeight: 120)
+                        .font(.body)
+                        .scrollContentBackground(.hidden)
+                        .focused($isNoteFocused)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                 }
+                .frame(minHeight: 150)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+
+                Spacer(minLength: 0)
             }
+            .padding(16)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("Edit Note")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -466,8 +501,12 @@ private struct NotebookNoteEditSheet: View {
                     .fontWeight(.semibold)
                 }
             }
+            .onAppear {
+                isNoteFocused = true
+            }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 

@@ -170,18 +170,18 @@ struct SummarySheetView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Top-left circular X button
+                    // Top-left circular Liquid Glass X button
                     Button {
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .frame(width: 36, height: 36)
-                            .background(Color(.systemBackground), in: Circle())
-                            .shadow(color: Color.black.opacity(0.08), radius: 6, y: 2)
+                            .frame(width: 40, height: 40)
+                            .readerPodGlassCircle()
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
                     .padding(.top, 14)
 
                     // Summary Heading + Serif Prose + Show more
@@ -223,7 +223,7 @@ struct SummarySheetView: View {
                                             .foregroundStyle(.primary)
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 8)
-                                            .background(groupedCardBackground, in: Capsule())
+                                            .readerPodGlassCapsule()
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -263,39 +263,33 @@ struct SummarySheetView: View {
 
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
-                                    ForEach(Array(similarCandidates.prefix(3).enumerated()), id: \.element.id) { idx, card in
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            Text("\(86 - idx * 3)% match")
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(.secondary)
-
-                                            ZStack(alignment: .bottomLeading) {
-                                                EditorialCardArtworkView(
-                                                    coverImageURL: card.coverImageURL,
-                                                    tone: card.editorialTone,
-                                                    seed: card.id
-                                                )
-                                                LinearGradient(
-                                                    colors: [.clear, Color.black.opacity(0.84)],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                                VStack(alignment: .leading, spacing: 4) {
-                                                    Text(card.primaryAuthor)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.white.opacity(0.82))
-                                                    Text(card.title)
-                                                        .font(.subheadline.weight(.bold))
-                                                        .foregroundStyle(.white)
-                                                        .lineLimit(2)
-                                                }
-                                                .padding(12)
+                                    ForEach(Array(similarCandidates.prefix(3))) { card in
+                                        ZStack(alignment: .bottomLeading) {
+                                            EditorialCardArtworkView(
+                                                coverImageURL: card.coverImageURL,
+                                                tone: card.editorialTone,
+                                                seed: card.id
+                                            )
+                                            LinearGradient(
+                                                colors: [.clear, Color.black.opacity(0.84)],
+                                                startPoint: .top,
+                                                endPoint: .bottom
+                                            )
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(card.primaryAuthor)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.white.opacity(0.82))
+                                                Text(card.title)
+                                                    .font(.subheadline.weight(.bold))
+                                                    .foregroundStyle(.white)
+                                                    .lineLimit(2)
                                             }
-                                            .frame(width: 200, height: 170)
-                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                            .onTapGesture {
-                                                onOpenSimilar(card)
-                                            }
+                                            .padding(12)
+                                        }
+                                        .frame(width: 200, height: 170)
+                                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                        .onTapGesture {
+                                            onOpenSimilar(card)
                                         }
                                     }
                                 }
@@ -307,7 +301,7 @@ struct SummarySheetView: View {
                 .padding(.bottom, 20)
             }
 
-            // Bottom Glowing "Ask Co-Reader..." Pill
+            // Bottom Liquid Glass "Ask Co-Reader..." Pill
             HStack(spacing: 10) {
                 TextField("Ask Co-Reader...", text: $quickPrompt)
                     .font(.body)
@@ -319,7 +313,7 @@ struct SummarySheetView: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
-            .background(sheetBackground, in: Capsule())
+            .readerPodGlassCapsule(interactive: true)
             .overlay(
                 Capsule()
                     .strokeBorder(
@@ -381,36 +375,58 @@ struct BlockAnnotationEditorSheet: View {
         NavigationStack {
             Form {
                 Section("Highlighted Passage") {
-                    Text(block.plainText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(4)
+                    HStack(alignment: .top, spacing: 10) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(selectedColor.tintColor)
+                            .frame(width: 3.5)
+                        Text(block.plainText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                    }
+                    .padding(.vertical, 2)
                 }
 
                 Section("Highlight Color") {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 8) {
                         ForEach(HighlightColor.allCases) { color in
                             Button {
                                 selectedColor = color
                             } label: {
-                                Circle()
-                                    .fill(color.tintColor)
-                                    .frame(width: 28, height: 28)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(Color.primary, lineWidth: selectedColor == color ? 2.5 : 0)
-                                    )
+                                ZStack {
+                                    Circle()
+                                        .fill(color.tintColor)
+                                        .frame(width: 30, height: 30)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(Color.primary, lineWidth: selectedColor == color ? 2.5 : 0)
+                                        )
+                                }
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(color.label)
+                            .accessibilityAddTraits(selectedColor == color ? .isSelected : [])
                         }
                     }
-                    .padding(.vertical, 4)
                 }
 
                 Section("Note") {
-                    TextEditor(text: $noteText)
-                        .frame(minHeight: 110)
+                    ZStack(alignment: .topLeading) {
+                        if noteText.isEmpty {
+                            Text("Add a note...")
+                                .font(.body)
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: $noteText)
+                            .font(.body)
+                            .frame(minHeight: 110)
+                            .scrollContentBackground(.hidden)
+                    }
                 }
 
                 if existing != nil {

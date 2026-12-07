@@ -23,7 +23,7 @@ public final class ReaderPodAppStore {
         }
     }
     public var isProEntitled: Bool = false
-    public var trialDaysRemaining: Int = 7
+    public var trialDaysRemaining: Int = 0
     public var isGetStartedDismissed: Bool = false
     public var hasEnabledSaveFromPhone: Bool = false
     public var hasEnabledSaveFromComputer: Bool = false

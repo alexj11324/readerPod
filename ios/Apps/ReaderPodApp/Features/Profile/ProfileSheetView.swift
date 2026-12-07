@@ -1,4 +1,5 @@
 import ReaderPodCore
+import RevenueCat
 import StoreKit
 import SwiftUI
 import UIKit
@@ -202,8 +203,8 @@ public struct ProfileSheetView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 30, height: 30)
-                            .background(Color(.tertiarySystemFill), in: Circle())
+                            .frame(width: 32, height: 32)
+                            .readerPodGlassCircle()
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -281,7 +282,7 @@ public struct ProfileSheetView: View {
                     .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
-                    .background(Color.white, in: Capsule())
+                    .readerPodGlassCapsule(prominent: true)
             }
             .buttonStyle(.plain)
             .padding(.top, 4)
@@ -297,18 +298,140 @@ public struct ProfileSheetView: View {
 
 struct SubscriptionStatusView: View {
     @Bindable var store: ReaderPodAppStore
+    @Environment(\.openURL) private var openURL
+
+    @State private var planLabel: String = ""
+    @State private var renewalDetail: String? = nil
+    @State private var isLoadingStatus: Bool = true
+    @State private var isRestoring: Bool = false
+    @State private var alertTitle: String = ""
+    @State private var alertMessage: String = ""
+    @State private var isPresentingAlert: Bool = false
+
+    private var effectivePlanLabel: String {
+        if !planLabel.isEmpty { return planLabel }
+        return store.isProEntitled ? "ReaderPod Pro" : "Free Plan"
+    }
 
     var body: some View {
         List {
             Section("Subscription Status") {
-                Text(store.isProEntitled ? "Current Plan: Premium" : "Current Plan: Free")
-                    .font(.body)
-                    .foregroundStyle(.primary)
+                HStack {
+                    Text("Current Plan")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if isLoadingStatus {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text(effectivePlanLabel)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let renewalDetail {
+                    HStack {
+                        Text("Status")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(renewalDetail)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section {
+                if store.isProEntitled {
+                    Button("Manage Subscription in App Store") {
+                        if let url = URL(string: "https://apps.apple.com/account/subscriptions") {
+                            openURL(url)
+                        }
+                    }
+                } else {
+                    Button("View ReaderPod Pro Plans") {
+                        store.isPresentingProPaywall = true
+                    }
+                }
+
+                Button(isRestoring ? "Restoring…" : "Restore Purchases") {
+                    restorePurchases()
+                }
+                .disabled(isRestoring)
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Subscription")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await refreshEntitlementDetails()
+        }
+        .alert(alertTitle, isPresented: $isPresentingAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(alertMessage)
+        }
+    }
+
+    @MainActor
+    private func refreshEntitlementDetails() async {
+        defer { isLoadingStatus = false }
+        LiveServicesManager.configureIfNeeded()
+        guard Purchases.isConfigured else {
+            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free Plan"
+            renewalDetail = nil
+            return
+        }
+
+        do {
+            let info = try await Purchases.shared.customerInfo()
+            if let activeEntitlement = info.entitlements.active.values.first {
+                store.isProEntitled = true
+                if activeEntitlement.periodType == .trial {
+                    planLabel = "ReaderPod Pro (Trial)"
+                } else {
+                    planLabel = "ReaderPod Pro"
+                }
+
+                if let expDate = activeEntitlement.expirationDate {
+                    let formatted = expDate.formatted(date: .abbreviated, time: .omitted)
+                    renewalDetail = activeEntitlement.willRenew ? "Renews \(formatted)" : "Ends \(formatted)"
+                } else {
+                    renewalDetail = "Active"
+                }
+            } else {
+                store.isProEntitled = false
+                planLabel = "Free Plan"
+                renewalDetail = nil
+            }
+        } catch {
+            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free Plan"
+            renewalDetail = nil
+        }
+    }
+
+    private func restorePurchases() {
+        guard !isRestoring else { return }
+        isRestoring = true
+        Task { @MainActor in
+            defer { isRestoring = false }
+            do {
+                let restored = try await LiveServicesManager.restoreProPurchases()
+                if restored {
+                    store.isProEntitled = true
+                    await refreshEntitlementDetails()
+                    alertTitle = "Purchases Restored"
+                    alertMessage = "Your ReaderPod Pro subscription is now active."
+                } else {
+                    alertTitle = "No Active Subscription"
+                    alertMessage = "We didn't find an active ReaderPod Pro subscription for this App Store account."
+                }
+                isPresentingAlert = true
+            } catch {
+                alertTitle = "Restore Failed"
+                alertMessage = error.localizedDescription
+                isPresentingAlert = true
+            }
+        }
     }
 }
 

@@ -75,7 +75,7 @@ public struct OnboardingView: View {
                 type: .bayer8x8,
                 pixelSize: 1.9,
                 scale: 1.83,
-                speed: 0.40
+                speed: reduceMotion ? 0.0 : 0.40
             )
             .opacity(0.77)
             .blendMode(.screen)
@@ -91,11 +91,11 @@ public struct OnboardingView: View {
                         .font(.system(size: 28, weight: .bold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
-                        .padding(.top, 16)
+                        .padding(.top, 28)
 
                     Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
                         .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.75))
+                        .foregroundStyle(Color.white.opacity(0.82))
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
                         .padding(.top, 10)
@@ -116,6 +116,21 @@ public struct OnboardingView: View {
                     .padding(.bottom, 22)
                     .frame(maxWidth: 460)
                 }
+                .frame(maxWidth: .infinity)
+                .background(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.0), location: 0.0),
+                            .init(color: Color.black.opacity(0.68), location: 0.24),
+                            .init(color: Color.black.opacity(0.88), location: 0.65),
+                            .init(color: Color.black.opacity(0.96), location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+                )
             }
         }
     }
@@ -205,6 +220,7 @@ private struct EnrichmentOrbitHeroView: View {
                 Image(centerAsset)
                     .resizable()
                     .scaledToFill()
+                    .scaleEffect(1.08)
                     .frame(width: 88, height: 88)
                     .clipShape(Circle())
                     .overlay(
@@ -222,6 +238,7 @@ private struct EnrichmentOrbitHeroView: View {
                     Image(assetName)
                         .resizable()
                         .scaledToFill()
+                        .scaleEffect(1.08)
                         .frame(width: 56, height: 56)
                         .clipShape(Circle())
                         .overlay(
@@ -255,50 +272,6 @@ enum OnboardingFlowStep: Hashable, Equatable, Sendable {
     case proIntro
     case proReminder
     case proWelcomeGift
-}
-
-// MARK: - iOS 26+ Liquid Glass Helpers (with iOS 18+ fallback)
-
-extension View {
-    @ViewBuilder
-    func readerPodGlassCapsule(prominent: Bool = false) -> some View {
-        if #available(iOS 26, *) {
-            if prominent {
-                self
-                    .background(Color.white, in: Capsule())
-                    .glassEffect(.regular.interactive(), in: .capsule)
-            } else {
-                self
-                    .glassEffect(.regular.interactive(), in: .capsule)
-            }
-        } else {
-            if prominent {
-                self.background(Color.white, in: Capsule())
-            } else {
-                self
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
-                    )
-            }
-        }
-    }
-
-    @ViewBuilder
-    func readerPodGlassCircle() -> some View {
-        if #available(iOS 26, *) {
-            self
-                .glassEffect(.regular.interactive(), in: .circle)
-        } else {
-            self
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-                )
-        }
-    }
 }
 
 // MARK: - Direct 3-Button Liquid Glass Auth Stack (Apple, Google, Email + HIG Native Alert)
@@ -375,6 +348,7 @@ struct OnboardingDirectAuthButtons: View {
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
+            .opacity(isLoading && loadingProvider != .apple ? 0.5 : 1.0)
 
             // 2. Continue with Google (real 4-color Google G icon + Liquid Glass)
             Button {
@@ -413,6 +387,7 @@ struct OnboardingDirectAuthButtons: View {
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
+            .opacity(isLoading && loadingProvider != .google ? 0.5 : 1.0)
 
             // 3. Continue with Email (Apple SF Symbol envelope.fill + Liquid Glass)
             Button {
@@ -431,6 +406,7 @@ struct OnboardingDirectAuthButtons: View {
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
+            .opacity(isLoading ? 0.5 : 1.0)
         }
     }
 }

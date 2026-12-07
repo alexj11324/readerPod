@@ -95,6 +95,34 @@ public struct InboxListView: View {
         isGmailConnected && !isGmailBannerDismissed
     }
 
+    private var syncedNewsletterCount: Int {
+        let gmailSenderMatches = ManageGmailSyncView.defaultSenders.filter { sender in
+            store.subscriptions.contains {
+                $0.feedURL.caseInsensitiveCompare(sender.feedURL) == .orderedSame
+                    || $0.title.caseInsensitiveCompare(sender.name) == .orderedSame
+            }
+        }.count
+        if gmailSenderMatches > 0 {
+            return gmailSenderMatches
+        }
+        let newsletterSubs = store.subscriptions.filter { sub in
+            let domain = sub.siteDomain.lowercased()
+            let title = sub.title.lowercased()
+            return domain.contains("substack") || domain.contains("stratechery") || title.contains("newsletter")
+        }.count
+        if newsletterSubs > 0 {
+            return newsletterSubs
+        }
+        let newsletterItems = store.items.filter { item in
+            item.sourceDomain.localizedCaseInsensitiveContains("substack")
+                || item.tags.contains { $0.localizedCaseInsensitiveContains("newsletter") }
+        }.count
+        if newsletterItems > 0 {
+            return newsletterItems
+        }
+        return store.subscriptions.count
+    }
+
     public var body: some View {
         ZStack(alignment: .bottom) {
             surfaceBackground.ignoresSafeArea()
@@ -126,7 +154,7 @@ public struct InboxListView: View {
                         if shouldShowGmailBanner {
                             Section {
                                 GmailSyncCompleteBanner(
-                                    newsletterCount: 10,
+                                    newsletterCount: syncedNewsletterCount,
                                     onManage: {
                                         manageGmailStartsSyncing = false
                                         isShowingManageGmail = true
@@ -208,13 +236,13 @@ public struct InboxListView: View {
                     HStack(spacing: 8) {
                         Text(statusToastMessage)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.primary)
                         Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 13)
-                    .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .readerPodGlassCapsule(prominent: false, interactive: false)
+                    .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -288,10 +316,11 @@ public struct InboxListView: View {
                                     isShowingSyncNewsletters = true
                                 }
                             } label: {
-                                Label(
-                                    isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail",
-                                    systemImage: "envelope"
-                                )
+                                Label {
+                                    Text(isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail")
+                                } icon: {
+                                    Image("BrandGmail")
+                                }
                             }
 
                             Button {
@@ -384,7 +413,7 @@ public struct InboxListView: View {
             }
         }
         .sheet(isPresented: $isShowingForwardNewsletters) {
-            ForwardNewslettersView()
+            ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
@@ -454,9 +483,9 @@ public struct InboxListView: View {
                     .font(.system(size: 10, weight: .bold))
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.08), in: Capsule())
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .readerPodGlassCapsule(prominent: false)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -480,8 +509,8 @@ public struct InboxListView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.blue)
                         .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(Color.blue.opacity(0.14), in: Capsule())
+                        .frame(height: 44)
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
             } else {
@@ -492,8 +521,8 @@ public struct InboxListView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.blue)
                         .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .background(Color.blue.opacity(0.14), in: Capsule())
+                        .frame(height: 44)
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
             }
@@ -545,7 +574,7 @@ public struct InboxListView: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("\(bucket.title) options")
@@ -699,7 +728,7 @@ struct GmailSyncCompleteBanner: View {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -717,7 +746,7 @@ struct GmailSyncCompleteBanner: View {
                         .foregroundStyle(.white)
                 }
 
-                Text("\(newsletterCount) newsletters")
+                Text("\(newsletterCount) \(newsletterCount == 1 ? "newsletter" : "newsletters")")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
 
@@ -728,8 +757,8 @@ struct GmailSyncCompleteBanner: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.blue)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(Color.blue.opacity(0.14), in: Capsule())
+                        .frame(height: 36)
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
             }

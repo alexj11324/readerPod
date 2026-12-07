@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Reusable website favicon view that loads the real site icon via Google's high-resolution
-/// favicon service (`sz=128`) inside a crisp rounded-rect container with a subtle 0.5pt border,
-/// falling back to a clean editorial monogram only while loading or if the image fails.
+/// Reusable website favicon view that resolves known publications instantly from bundled
+/// brand assets and loads other sites via Google's high-resolution favicon service (`sz=128`),
+/// using a subtle neutral skeleton while loading and a muted globe icon on failure.
 public struct SourceFaviconView: View {
     public let domain: String
     public let fallbackTitle: String
@@ -10,6 +10,22 @@ public struct SourceFaviconView: View {
     public let cornerRadius: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+
+    private static let bundledBrandMap: [(suffix: String, asset: String)] = [
+        ("theatlantic.com", "BrandAtlantic"),
+        ("substack.com", "BrandSubstack"),
+        ("x.com", "BrandX"),
+        ("twitter.com", "BrandX"),
+        ("youtube.com", "BrandYouTube"),
+        ("youtu.be", "BrandYouTube"),
+        ("nytimes.com", "BrandNYT"),
+        ("podcasts.apple.com", "BrandPodcasts"),
+        ("wordpress.com", "BrandWordPress"),
+        ("wsj.com", "BrandWSJ"),
+        ("economist.com", "BrandEconomist"),
+        ("newyorker.com", "BrandNewYorker"),
+        ("bloomberg.com", "BrandBloomberg")
+    ]
 
     public init(
         domain: String,
@@ -35,47 +51,34 @@ public struct SourceFaviconView: View {
             .components(separatedBy: "/").first ?? trimmed
     }
 
+    private var bundledBrandAssetName: String? {
+        guard !cleanDomain.isEmpty else { return nil }
+        for entry in Self.bundledBrandMap {
+            if cleanDomain == entry.suffix || cleanDomain.hasSuffix(".\(entry.suffix)") {
+                return entry.asset
+            }
+        }
+        return nil
+    }
+
     private var faviconURL: URL? {
         guard !cleanDomain.isEmpty, cleanDomain.contains(".") else { return nil }
         let encoded = cleanDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanDomain
         return URL(string: "https://www.google.com/s2/favicons?domain=\(encoded)&sz=128")
     }
 
-    private var initials: String {
-        let source = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? cleanDomain
-            : fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleaned = source.replacingOccurrences(of: "www.", with: "")
-        let words = cleaned.split(whereSeparator: { $0.isWhitespace || $0 == "." || $0 == "-" })
-        if words.count >= 2, let first = words[0].first, let second = words[1].first {
-            return "\(first)\(second)".uppercased()
-        }
-        let prefix = String(cleaned.prefix(2)).uppercased()
-        return prefix.isEmpty ? "R" : prefix
-    }
-
-    private var fallbackBackground: Color {
-        let palette: [Color] = [
-            Color(red: 0.18, green: 0.34, blue: 0.56),
-            Color(red: 0.16, green: 0.38, blue: 0.32),
-            Color(red: 0.58, green: 0.28, blue: 0.22),
-            Color(red: 0.32, green: 0.27, blue: 0.48),
-            Color(red: 0.22, green: 0.24, blue: 0.28),
-            Color(red: 0.52, green: 0.40, blue: 0.18)
-        ]
-        let seed = (cleanDomain.isEmpty ? fallbackTitle : cleanDomain)
-            .unicodeScalars
-            .reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return palette[abs(seed) % palette.count]
-    }
-
     private var containerBackground: Color {
-        colorScheme == .dark ? Color(white: 0.94) : Color.white
+        Color(.secondarySystemGroupedBackground)
     }
 
     public var body: some View {
         ZStack {
-            if let faviconURL {
+            if let assetName = bundledBrandAssetName {
+                Image(assetName)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+            } else if let faviconURL {
                 AsyncImage(url: faviconURL) { phase in
                     switch phase {
                     case .success(let image):
@@ -89,14 +92,16 @@ public struct SourceFaviconView: View {
                                 .scaledToFit()
                                 .padding(max(3, size * 0.14))
                         }
-                    case .empty, .failure:
-                        fallbackMonogram
+                    case .empty:
+                        loadingSkeleton
+                    case .failure:
+                        fallbackGlobe
                     @unknown default:
-                        fallbackMonogram
+                        fallbackGlobe
                     }
                 }
             } else {
-                fallbackMonogram
+                fallbackGlobe
             }
         }
         .frame(width: size, height: size)
@@ -108,16 +113,19 @@ public struct SourceFaviconView: View {
         .accessibilityHidden(true)
     }
 
-    private var fallbackMonogram: some View {
+    private var loadingSkeleton: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(Color(.secondarySystemFill))
+    }
+
+    private var fallbackGlobe: some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(fallbackBackground)
+                .fill(Color(.secondarySystemFill))
 
-            Text(initials)
-                .font(.system(size: max(9, size * (initials.count > 1 ? 0.36 : 0.44)), weight: .bold, design: .serif))
-                .foregroundStyle(.white.opacity(0.94))
-                .minimumScaleFactor(0.65)
-                .lineLimit(1)
+            Image(systemName: "globe")
+                .font(.system(size: max(12, size * 0.44), weight: .medium))
+                .foregroundStyle(.secondary)
         }
     }
 }

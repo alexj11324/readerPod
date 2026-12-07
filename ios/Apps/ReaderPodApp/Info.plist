@@ -25,6 +25,7 @@
 			<string>app.readerpod.ios</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>app.readerpod.ios</string>
 				<string>readerpod</string>
 			</array>
 		</dict>

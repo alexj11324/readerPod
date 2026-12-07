@@ -77,10 +77,52 @@ while IFS= read -r file; do
   fi
 done < <(find "$APP_DIR" -name "*.swift")
 
-echo "ReaderPod 2026 iOS Architecture Guard checked $(find "$APP_DIR" -name "*.swift" | wc -l | tr -d ' ') Swift files."
+# Rule 9: App Store Guideline 3.1.2 — forbid hardcoded Paywall prices & fake default trial days
+while IFS=: read -r file line content; do
+  [[ -z "$file" ]] && continue
+  trimmed="$(echo "$content" | sed 's/^[[:space:]]*//')"
+  [[ "$trimmed" == //* ]] && continue
+  report_violation "NO_HARDCODED_PAYWALL_PRICE" "$file" "$line" "Prices must come dynamically from StoreKit 2 / RevenueCat offerings, never hardcoded literals: $content"
+done < <(grep -rnE '"\$[0-9]+(\.[0-9]+)?|"¥[0-9]+' "$APP_DIR/SharedUI/ProPaywallView.swift" 2>/dev/null || true)
+
+while IFS=: read -r file line content; do
+  [[ -z "$file" ]] && continue
+  report_violation "NO_HARDCODED_TRIAL_DAYS" "$file" "$line" "trialDaysRemaining must default to 0 and come from real RevenueCat/backend entitlement state: $content"
+done < <(grep -rnE 'trialDaysRemaining\s*:\s*Int\s*=\s*[1-9]' "$APP_DIR" || true)
+
+# Rule 10: No inline .foregroundStyle(.red) error text in Auth / Paywall / ShareExtension flows (use native .alert)
+for target_file in \
+  "$APP_DIR/Features/Onboarding/OnboardingView.swift" \
+  "$APP_DIR/Features/Onboarding/OnboardingPostCarouselFlow.swift" \
+  "$APP_DIR/Features/Queue/QueueSheetsView.swift" \
+  "$APP_DIR/Features/Profile/ProfileConnectionsView.swift" \
+  "$APP_DIR/SharedUI/ProPaywallView.swift" \
+  "$ROOT_DIR/ios/Apps/ShareExtension/ShareViewController.swift"; do
+  [[ -f "$target_file" ]] || continue
+  while IFS=: read -r line content; do
+    [[ -z "$line" ]] && continue
+    report_violation "NO_INLINE_RED_ERROR" "$target_file" "$line" "Use native .alert(...) instead of inline .foregroundStyle(.red) error text: $content"
+  done < <(grep -nE '\.foregroundStyle\(\.red\)' "$target_file" || true)
+done
+
+# Rule 11: No fake brand icon / monogram placeholders (must use real bundled Assets.xcassets Brand* assets)
+while IFS=: read -r file line content; do
+  [[ -z "$file" ]] && continue
+  trimmed="$(echo "$content" | sed 's/^[[:space:]]*//')"
+  [[ "$trimmed" == //* ]] && continue
+  report_violation "NO_FAKE_BRAND_PLACEHOLDER" "$file" "$line" "Use real bundled Brand* assets from Assets.xcassets instead of fake monogram/glyph placeholders: $content"
+done < <(grep -rnE '\b(newsletterBadge|GmailMarkGlyph|fallbackMonogram|emblemMark)\b' "$APP_DIR" "$ROOT_DIR/ios/Apps/ShareExtension" || true)
+
+# Rule 12: No swallowed empty catch {} blocks in iOS app or ShareExtension
+while IFS=: read -r file line content; do
+  [[ -z "$file" ]] && continue
+  report_violation "NO_SWALLOWED_EMPTY_CATCH" "$file" "$line" "Do not swallow errors in empty catch {} blocks; surface failures via .alert(...) or structured logging: $content"
+done < <(grep -rnE 'catch\s*\{\s*\}' "$APP_DIR" "$ROOT_DIR/ios/Apps/ShareExtension" || true)
+
+echo "ReaderPod 2026 iOS Architecture Guard checked $(find "$APP_DIR" -name "*.swift" | wc -l | tr -d ' ') Swift files (12 rules)."
 if [[ "$violations" -gt 0 ]]; then
-  echo "FAILED: $violations layout-stability / architecture violation(s) found."
+  echo "FAILED: $violations layout-stability / architecture / App Store compliance violation(s) found."
   exit 1
 fi
 
-echo "PASS: 0 layout-stability / modern-stack / architecture violations."
+echo "PASS: 0 layout-stability / modern-stack / architecture / App Store compliance violations."

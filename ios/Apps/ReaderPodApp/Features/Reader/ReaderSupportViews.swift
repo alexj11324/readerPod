@@ -66,7 +66,7 @@ public struct AccessStateBannerView: View {
     private var tintColor: Color {
         switch accessState {
         case .paywallPreview: return .orange
-        case .partialExtraction: return .yellow
+        case .partialExtraction: return .orange
         case .fetchFailed: return .red
         case .unsupportedFormat: return .secondary
         case .publicFull, .authorizedFull: return .green

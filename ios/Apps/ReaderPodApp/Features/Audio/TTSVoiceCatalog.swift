@@ -273,6 +273,12 @@ public struct VoicePickerSheet: View {
     @Bindable var controller: AudioPlayerController
     @Environment(\.dismiss) private var dismiss
     @State private var selectedProviderFilter: TTSProviderKind? = nil
+    @State private var loadingPreviewVoiceID: String? = nil
+    @State private var lastPreviewedVoiceName: String? = nil
+    @State private var previewStartedAt: Date? = nil
+    @State private var didUserStopPreview: Bool = false
+    @State private var previewErrorMessage: String? = nil
+    @State private var previewLoadingTask: Task<Void, Never>? = nil
 
     private var filteredVoices: [TTSVoiceOption] {
         guard let filter = selectedProviderFilter else {
@@ -303,66 +309,80 @@ public struct VoicePickerSheet: View {
                 List {
                     ForEach(filteredVoices) { voice in
                         let isSelected = controller.selectedVoiceName == voice.displayName
-                        Button {
-                            controller.selectVoice(voice.displayName)
-                            dismiss()
-                        } label: {
-                            HStack(spacing: 14) {
-                                VoiceOrbView(
-                                    primaryColor: voice.primaryColor,
-                                    secondaryColor: voice.secondaryColor,
-                                    accentColor: voice.accentColor,
-                                    size: 40,
-                                    isAnimating: isSelected && controller.isPlaying
-                                )
+                        let isPreviewing = controller.previewingVoiceID == voice.id
+                        let isLoadingPreview = loadingPreviewVoiceID == voice.id && isPreviewing
 
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(voice.displayName)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text(voice.provider.badgeLabel)
-                                            .font(.caption2.weight(.semibold))
+                        HStack(spacing: 12) {
+                            Button {
+                                controller.selectVoice(voice.displayName)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 14) {
+                                    VoiceOrbView(
+                                        primaryColor: voice.primaryColor,
+                                        secondaryColor: voice.secondaryColor,
+                                        accentColor: voice.accentColor,
+                                        size: 40,
+                                        isAnimating: isSelected && controller.isPlaying
+                                    )
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        HStack(spacing: 6) {
+                                            Text(voice.displayName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text(voice.provider.badgeLabel)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.primary.opacity(0.06), in: Capsule())
+                                        }
+
+                                        Text(voice.languageTag)
+                                            .font(.caption)
                                             .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.primary.opacity(0.06), in: Capsule())
+
+                                        Text(voice.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
                                     }
 
-                                    Text(voice.languageTag)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-
-                                    Text(voice.subtitle)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
+                                    Spacer(minLength: 6)
                                 }
-
-                                Spacer(minLength: 6)
-
-                                Button {
-                                    controller.previewVoice(voice)
-                                } label: {
-                                    Image(systemName: controller.previewingVoiceID == voice.id ? "stop.circle.fill" : "play.circle")
-                                        .font(.title3)
-                                        .foregroundStyle(controller.previewingVoiceID == voice.id ? Color.accentColor : Color.secondary)
-                                        .frame(width: 36, height: 36)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Preview \(voice.displayName)")
-
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(Color.accentColor)
-                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                handlePreviewTap(for: voice)
+                            } label: {
+                                Group {
+                                    if isLoadingPreview {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle")
+                                            .font(.title3)
+                                            .foregroundStyle(isPreviewing ? Color.accentColor : Color.secondary)
+                                    }
+                                }
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isPreviewing ? "Stop preview of \(voice.displayName)" : "Preview \(voice.displayName)")
+
+                            if isSelected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.title3)
+                                    .foregroundStyle(Color.accentColor)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.vertical, 4)
                     }
                 }
                 .listStyle(.plain)
@@ -375,9 +395,61 @@ public struct VoicePickerSheet: View {
                         .fontWeight(.semibold)
                 }
             }
+            .onChange(of: controller.previewingVoiceID) { oldValue, newValue in
+                if newValue == nil {
+                    previewLoadingTask?.cancel()
+                    let wasLoading = loadingPreviewVoiceID != nil && loadingPreviewVoiceID == oldValue
+                    let elapsed = previewStartedAt.map { Date().timeIntervalSince($0) } ?? .infinity
+                    loadingPreviewVoiceID = nil
+                    previewStartedAt = nil
+                    if !didUserStopPreview && (wasLoading || elapsed < 1.2), let voiceName = lastPreviewedVoiceName {
+                        previewErrorMessage = "Unable to play preview for \(voiceName). Check your connection and try again."
+                    }
+                    didUserStopPreview = false
+                }
+            }
+            .onDisappear {
+                previewLoadingTask?.cancel()
+            }
+            .alert(
+                "Voice Preview Unavailable",
+                isPresented: Binding(
+                    get: { previewErrorMessage != nil },
+                    set: { if !$0 { previewErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(previewErrorMessage ?? "")
+            }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+    }
+
+    private func handlePreviewTap(for voice: TTSVoiceOption) {
+        previewLoadingTask?.cancel()
+        if controller.previewingVoiceID == voice.id {
+            didUserStopPreview = true
+            loadingPreviewVoiceID = nil
+            previewStartedAt = nil
+            controller.previewVoice(voice)
+            return
+        }
+
+        didUserStopPreview = false
+        loadingPreviewVoiceID = voice.id
+        lastPreviewedVoiceName = voice.displayName
+        previewStartedAt = Date()
+        controller.previewVoice(voice)
+
+        let targetID = voice.id
+        previewLoadingTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            if !Task.isCancelled && loadingPreviewVoiceID == targetID {
+                loadingPreviewVoiceID = nil
+            }
+        }
     }
 
     private func providerChip(title: String, provider: TTSProviderKind?) -> some View {
@@ -389,13 +461,10 @@ public struct VoicePickerSheet: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isSelected ? Color(.systemBackground) : Color.primary)
+                .foregroundStyle(isSelected ? Color.black : Color.primary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(
-                    Capsule()
-                        .fill(isSelected ? Color.primary : Color.primary.opacity(0.07))
-                )
+                .readerPodGlassCapsule(prominent: isSelected)
         }
         .buttonStyle(.plain)
     }

@@ -365,7 +365,7 @@ public struct QueueListView: View {
                     }
                 }
                 if let sourceType = store.queueFilter.sourceType {
-                    removableChip(sourceType.rawValue.capitalized) {
+                    removableChip(sourceTypeChipLabel(for: sourceType)) {
                         store.queueFilter.sourceType = nil
                     }
                 }
@@ -375,6 +375,17 @@ public struct QueueListView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
+        switch sourceType {
+        case .web: return "Web Articles"
+        case .xPost: return "X Posts"
+        case .xArticle: return "X Articles"
+        case .wechat: return "WeChat"
+        case .youtube: return "YouTube"
+        case .podcast: return "Podcasts"
         }
     }
 
@@ -389,7 +400,7 @@ public struct QueueListView: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.08), in: Capsule())
+            .readerPodGlassCapsule(prominent: false)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -410,18 +421,8 @@ public struct QueueListView: View {
                     .foregroundStyle(.primary.opacity(0.85))
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 7)
-            .background(
-                colorScheme == .dark
-                    ? Color(red: 0.16, green: 0.16, blue: 0.18)
-                    : Color.white,
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-            )
-            .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+            .padding(.vertical, 8)
+            .readerPodGlassCapsule(prominent: false)
         }
         .buttonStyle(.plain)
     }
@@ -573,10 +574,16 @@ struct GetStartedChecklistCard: View {
                 Button(action: action) {
                     Text("Enable")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.12, green: 0.45, blue: 0.92))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Color(red: 0.12, green: 0.45, blue: 0.92).opacity(0.10), in: Capsule())
+                        .foregroundStyle(
+                            colorScheme == .dark
+                                ? Color(red: 0.42, green: 0.70, blue: 1.0)
+                                : Color(red: 0.10, green: 0.40, blue: 0.85)
+                        )
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .readerPodGlassCapsule(prominent: false)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }

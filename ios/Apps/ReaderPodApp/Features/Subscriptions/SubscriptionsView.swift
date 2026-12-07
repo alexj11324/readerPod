@@ -25,6 +25,7 @@ public struct SubscriptionsView: View {
     @State private var didSanitizeSeededFeeds: Bool = false
     @State private var toastMessage: String?
     @State private var toastUndoAction: (() -> Void)?
+    @State private var feedErrorAlertMessage: String?
 
     public init(store: ReaderPodAppStore) {
         self.store = store
@@ -110,7 +111,7 @@ public struct SubscriptionsView: View {
                     }
                     .padding(.horizontal, 14)
                     .frame(height: 40)
-                    .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06), in: Capsule())
+                    .readerPodGlassCapsule(prominent: false)
                     .padding(.horizontal, 16)
 
                     // Horizontal filter chips (Figma 32:1142 / 32:1203)
@@ -132,8 +133,8 @@ public struct SubscriptionsView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.blue)
                                         .padding(.horizontal, 18)
-                                        .padding(.vertical, 9)
-                                        .background(Color.blue.opacity(0.14), in: Capsule())
+                                        .frame(height: 40)
+                                        .readerPodGlassCapsule(prominent: true)
                                 }
                                 .buttonStyle(.plain)
                             } else {
@@ -144,8 +145,8 @@ public struct SubscriptionsView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.blue)
                                         .padding(.horizontal, 18)
-                                        .padding(.vertical, 9)
-                                        .background(Color.blue.opacity(0.14), in: Capsule())
+                                        .frame(height: 40)
+                                        .readerPodGlassCapsule(prominent: true)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -176,7 +177,10 @@ public struct SubscriptionsView: View {
                                         }
                                         showToast("Unfollowed \(subscription.title)") {
                                             withAnimation(.easeInOut(duration: 0.2)) {
-                                                _ = store.subscribeFeed(urlString: subscription.feedURL, title: subscription.title)
+                                                let ok = store.subscribeFeed(urlString: subscription.feedURL, title: subscription.title)
+                                                if !ok {
+                                                    feedErrorAlertMessage = "Unable to re-follow \(subscription.title). Please verify the feed URL and try again."
+                                                }
                                             }
                                         }
                                     } label: {
@@ -184,15 +188,8 @@ public struct SubscriptionsView: View {
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .padding(.horizontal, 16)
-                                            .frame(height: 34)
-                                            .background(
-                                                colorScheme == .dark ? Color(.tertiarySystemFill) : Color(.systemBackground),
-                                                in: Capsule()
-                                            )
-                                            .overlay(
-                                                Capsule()
-                                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-                                            )
+                                            .frame(height: 36)
+                                            .readerPodGlassCapsule(prominent: false)
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("Unfollow \(subscription.title)")
@@ -207,22 +204,33 @@ public struct SubscriptionsView: View {
                 .padding(.bottom, 72)
             }
             .refreshable {
+                let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
                 let added = await store.refreshAllRSSFeeds()
+                let newlyFailed = store.subscriptions.filter { sub in
+                    sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+                }
                 if added > 0 {
                     showToast("Fetched \(added) new \(added == 1 ? "article" : "articles") to Inbox")
+                } else if let firstFailed = newlyFailed.first {
+                    let detail = firstFailed.lastErrorCode ?? "The feed could not be reached."
+                    if newlyFailed.count == 1 {
+                        feedErrorAlertMessage = "Couldn't refresh \(firstFailed.title): \(detail)"
+                    } else {
+                        feedErrorAlertMessage = "Couldn't refresh \(newlyFailed.count) feeds. Last error (\(firstFailed.title)): \(detail)"
+                    }
                 }
             }
 
-            // Full-width dark rounded-rect toast with optional Undo action (Figma 32:1325)
+            // Full-width glass toast with optional Undo action (Figma 32:1325)
             if let toastMessage {
                 HStack(spacing: 10) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(.secondary)
 
                     Text(toastMessage)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
 
                     Spacer(minLength: 0)
@@ -236,14 +244,14 @@ public struct SubscriptionsView: View {
                             }
                         }
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                        .foregroundStyle(.blue)
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
-                .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .readerPodGlassCapsule(prominent: false, interactive: false)
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 14)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -263,10 +271,11 @@ public struct SubscriptionsView: View {
                                 isShowingSyncNewsletters = true
                             }
                         } label: {
-                            Label(
-                                isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail",
-                                systemImage: "envelope"
-                            )
+                            Label {
+                                Text(isGmailConnected ? "Manage Gmail Sync" : "Connect Gmail")
+                            } icon: {
+                                Image("BrandGmail")
+                            }
                         }
 
                         Button {
@@ -326,7 +335,20 @@ public struct SubscriptionsView: View {
             }
         }
         .sheet(isPresented: $isShowingForwardNewsletters) {
-            ForwardNewslettersView()
+            ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
+        }
+        .alert(
+            "Feed Error",
+            isPresented: Binding(
+                get: { feedErrorAlertMessage != nil },
+                set: { if !$0 { feedErrorAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                feedErrorAlertMessage = nil
+            }
+        } message: {
+            Text(feedErrorAlertMessage ?? "")
         }
         .onAppear {
             sanitizeSeededFeedsIfNeeded()
@@ -347,8 +369,8 @@ public struct SubscriptionsView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
-                            .frame(width: 34, height: 34)
-                            .background(Color(.tertiarySystemFill), in: Circle())
+                            .frame(width: 36, height: 36)
+                            .readerPodGlassCircle()
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear filter")
@@ -360,10 +382,10 @@ public struct SubscriptionsView: View {
                     } label: {
                         Text(selected.title)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(.black)
                             .padding(.horizontal, 16)
-                            .frame(height: 34)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .frame(height: 36)
+                            .readerPodGlassCapsule(prominent: true)
                     }
                     .buttonStyle(.plain)
                 } else {
@@ -378,13 +400,7 @@ public struct SubscriptionsView: View {
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 16)
                                 .frame(height: 36)
-                                .background(
-                                    colorScheme == .dark
-                                        ? Color(.secondarySystemGroupedBackground)
-                                        : Color(.systemBackground),
-                                    in: Capsule()
-                                )
-                                .shadow(color: .black.opacity(colorScheme == .dark ? 0.2 : 0.05), radius: 5, y: 2)
+                                .readerPodGlassCapsule(prominent: false)
                         }
                         .buttonStyle(.plain)
                     }
@@ -424,17 +440,59 @@ public struct SubscriptionsView: View {
 
     private func rowSubtitle(for subscription: FeedSubscriptionItem) -> String {
         let kindLabel = inferKind(for: subscription).singularSubtitle
-        let domain = subscription.siteDomain.lowercased()
-        if domain.contains("stratechery") {
-            return "\(kindLabel) · 18h ago"
-        } else if domain.contains("simonwillison") {
-            return "\(kindLabel) · 1d ago"
-        } else if domain.contains("paulgraham") {
-            return "\(kindLabel) · 3d ago"
-        } else if domain.contains("worksinprogress") {
-            return "\(kindLabel) · 5d ago"
+        guard let latestDate = latestItemDate(for: subscription) else {
+            return kindLabel
         }
-        return kindLabel
+        return "\(kindLabel) · \(Self.relativeRecencyString(from: latestDate))"
+    }
+
+    private func latestItemDate(for subscription: FeedSubscriptionItem) -> Date? {
+        let subDomain = subscription.siteDomain
+            .lowercased()
+            .replacingOccurrences(of: "www.", with: "")
+        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let feedLower = subscription.feedURL.lowercased()
+        let isMultiAuthorFeed = feedLower.contains("/author/")
+            || feedLower.contains("/column/")
+            || subDomain == "theatlantic.com"
+            || subDomain == "nytimes.com"
+            || subDomain == "medium.com"
+
+        return store.items.compactMap { item -> Date? in
+            let itemDomain = item.sourceDomain
+                .lowercased()
+                .replacingOccurrences(of: "www.", with: "")
+            let domainMatches = !subDomain.isEmpty && !itemDomain.isEmpty && (
+                itemDomain == subDomain
+                    || itemDomain.hasSuffix(".\(subDomain)")
+                    || subDomain.hasSuffix(".\(itemDomain)")
+            )
+            let authorMatches = !subTitle.isEmpty && item.authorsDisplay.lowercased().contains(subTitle)
+
+            if isMultiAuthorFeed {
+                guard authorMatches else { return nil }
+                return item.publishedAt ?? item.savedAt
+            }
+            guard domainMatches || authorMatches else { return nil }
+            return item.publishedAt ?? item.savedAt
+        }.max()
+    }
+
+    private static func relativeRecencyString(from date: Date) -> String {
+        let seconds = max(0, Date().timeIntervalSince(date))
+        if seconds < 3600 {
+            let mins = max(1, Int(seconds / 60))
+            return "\(mins)m ago"
+        } else if seconds < 86_400 {
+            let hours = Int(seconds / 3600)
+            return "\(hours)h ago"
+        } else {
+            let days = Int(seconds / 86_400)
+            if days <= 30 {
+                return "\(days)d ago"
+            }
+            return date.formatted(.dateTime.month(.abbreviated).day(.twoDigits))
+        }
     }
 
     private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {

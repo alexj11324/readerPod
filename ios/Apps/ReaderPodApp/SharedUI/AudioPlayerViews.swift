@@ -109,7 +109,7 @@ public struct AudioMiniPlayerView: View {
                 .clipShape(Capsule())
                 .padding(.horizontal, 16)
             }
-            .modifier(LiquidGlassCapsuleModifier())
+            .readerPodGlassCapsule()
             .sheet(isPresented: $isPresentingVoicePicker) {
                 VoicePickerSheet(controller: controller)
             }
@@ -428,12 +428,9 @@ public struct FullAudioPlayerSheet: View {
                             } label: {
                                 Image(systemName: isShowingLiveTranscript ? "quote.bubble.fill" : "quote.bubble")
                                     .font(.title3.weight(.medium))
-                                    .foregroundStyle(isShowingLiveTranscript ? primaryInk : controlInk)
+                                    .foregroundStyle(isShowingLiveTranscript ? Color.accentColor : controlInk)
                                     .frame(width: 44, height: 44)
-                                    .background(
-                                        Circle()
-                                            .fill(isShowingLiveTranscript ? primaryInk.opacity(0.12) : Color.clear)
-                                    )
+                                    .readerPodGlassCircle()
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(isShowingLiveTranscript ? "Show artwork" : "Show live transcript")
@@ -459,7 +456,11 @@ public struct FullAudioPlayerSheet: View {
                             Spacer()
 
                             // 3. AirPlay
-                            AirPlayRouteButton()
+                            AirPlayRouteButton(
+                                inactiveTint: colorScheme == .dark
+                                    ? UIColor.white.withAlphaComponent(0.88)
+                                    : UIColor(red: 0.15, green: 0.15, blue: 0.18, alpha: 1.0)
+                            )
                                 .frame(width: 44, height: 44)
                                 .accessibilityLabel("AirPlay audio output")
 
@@ -579,8 +580,8 @@ public struct FullAudioPlayerSheet: View {
                 Image(systemName: "ellipsis")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(primaryInk)
-                    .frame(width: 34, height: 34)
-                    .background(primaryInk.opacity(0.08), in: Circle())
+                    .frame(width: 40, height: 40)
+                    .readerPodGlassCircle()
             }
             .accessibilityLabel("More audio options")
         }
@@ -617,6 +618,7 @@ public struct FullAudioPlayerSheet: View {
                             let isCurrent = controller.currentChapter?.id == chapter.id
                             Button {
                                 controller.seekToLocator(chapter.locatorID)
+                                onSelectLocator?(chapter.locatorID)
                                 withAnimation(.snappy(duration: 0.25)) {
                                     isChaptersExpanded = false
                                 }
@@ -658,6 +660,7 @@ public struct FullAudioPlayerSheet: View {
                         let spokenText = controller.textToSpeak(for: block)
                         Button {
                             controller.seekToLocator(block.locatorID)
+                            onSelectLocator?(block.locatorID)
                             if !controller.isPlaying {
                                 controller.togglePlayPause()
                             }
@@ -773,34 +776,27 @@ public struct FullAudioPlayerSheet: View {
 // MARK: - Native AirPlay Route Picker Wrapper
 
 private struct AirPlayRouteButton: UIViewRepresentable {
+    let inactiveTint: UIColor
+
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
-        view.tintColor = UIColor(red: 0.24, green: 0.58, blue: 0.98, alpha: 1.0)
+        view.tintColor = inactiveTint
         view.activeTintColor = UIColor(red: 0.24, green: 0.58, blue: 0.98, alpha: 1.0)
         view.prioritizesVideoDevices = false
         return view
     }
 
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
+        uiView.tintColor = inactiveTint
+    }
 }
 
-// MARK: - Liquid Glass Helper (iOS 26+ with clean iOS 18 Material Fallback)
+// MARK: - Legacy Alias (delegates to shared `readerPodGlassCapsule()`)
 
 public struct LiquidGlassCapsuleModifier: ViewModifier {
     public init() {}
 
     public func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content
-                .glassEffect(.regular.interactive(), in: Capsule())
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                )
-                .shadow(color: Color.black.opacity(0.08), radius: 10, y: 4)
-        }
+        content.readerPodGlassCapsule()
     }
 }

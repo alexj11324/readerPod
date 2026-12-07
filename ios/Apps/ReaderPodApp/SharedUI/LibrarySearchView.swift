@@ -419,8 +419,8 @@ public struct LibrarySearchView: View {
 
     private var searchResultsContent: some View {
         VStack(spacing: 0) {
-            // Queue Only | Full Library segmented pill control
-            HStack(spacing: 0) {
+            // Queue Only | Full Library segmented Liquid Glass pill control
+            HStack(spacing: 4) {
                 ForEach(SearchScope.allCases) { scope in
                     let isSelected = searchScope == scope
                     Button {
@@ -430,20 +430,16 @@ public struct LibrarySearchView: View {
                     } label: {
                         Text(scope.rawValue)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isSelected ? Color(red: 0.08, green: 0.08, blue: 0.09) : .primary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)
-                            .background(
-                                isSelected ? Color(.tertiarySystemFill) : Color.clear,
-                                in: Capsule()
-                            )
+                            .modifier(ScopeSegmentGlassModifier(isSelected: isSelected))
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(3)
-            .background(cardBackground, in: Capsule())
-            .shadow(color: cardShadowColor, radius: 6, y: 2)
+            .readerPodGlassCapsule(prominent: false, interactive: false)
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 12)
@@ -462,10 +458,10 @@ public struct LibrarySearchView: View {
                         } label: {
                             Text("Search Full Library")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.blue)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 9)
-                                .background(Color.blue.opacity(0.14), in: Capsule())
+                                .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 10)
+                                .readerPodGlassCapsule(prominent: true)
                         }
                         .buttonStyle(.plain)
                     }
@@ -510,11 +506,26 @@ public struct LibrarySearchView: View {
     }
 }
 
+private struct ScopeSegmentGlassModifier: ViewModifier {
+    let isSelected: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isSelected {
+            content.readerPodGlassCapsule(prominent: true)
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - Search Result Row with Yellow-Highlighted Serif Excerpt (Figma 33:2929)
 
 private struct SearchResultRowView: View {
     let item: LibraryItemViewModel
     let query: String
+
+    @Environment(\.colorScheme) private var colorScheme
 
     private var excerptSource: String {
         if let block = item.blocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
@@ -580,11 +591,16 @@ private struct SearchResultRowView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return attributed }
 
+        let highlightBackground: Color = colorScheme == .dark
+            ? Color(red: 0.96, green: 0.82, blue: 0.30).opacity(0.32)
+            : Color(red: 242.0 / 255.0, green: 230.0 / 255.0, blue: 158.0 / 255.0)
+        let highlightForeground: Color = colorScheme == .dark ? .white : .black
+
         var searchStart = attributed.startIndex
         while searchStart < attributed.endIndex,
               let range = attributed[searchStart..<attributed.endIndex].range(of: trimmed, options: .caseInsensitive) {
-            attributed[range].backgroundColor = Color.yellow.opacity(0.65)
-            attributed[range].foregroundColor = .black
+            attributed[range].backgroundColor = highlightBackground
+            attributed[range].foregroundColor = highlightForeground
             searchStart = range.upperBound
         }
         return attributed
@@ -597,11 +613,11 @@ private struct ColoredTagPill: View {
     let tag: String
 
     private static let tagPalette: [Color] = [
-        Color(red: 0.72, green: 0.45, blue: 0.45), // muted rose ("design")
-        Color(red: 0.49, green: 0.69, blue: 0.56), // sage green ("mental")
-        Color(red: 0.45, green: 0.57, blue: 0.75), // slate blue
-        Color(red: 0.76, green: 0.58, blue: 0.36), // warm ochre
-        Color(red: 0.58, green: 0.49, blue: 0.72)  // muted violet
+        Color(red: 0.62, green: 0.22, blue: 0.25), // muted rose ("design")
+        Color(red: 0.16, green: 0.44, blue: 0.26), // forest sage ("mental")
+        Color(red: 0.20, green: 0.35, blue: 0.60), // slate blue
+        Color(red: 0.56, green: 0.34, blue: 0.10), // warm ochre
+        Color(red: 0.38, green: 0.26, blue: 0.58)  // muted violet
     ]
 
     private var pillColor: Color {
@@ -624,7 +640,7 @@ private struct ColoredTagPill: View {
 
 // MARK: - Filtered Collection Drill-Down (Figma 33:3051 & 33:3074)
 
-private enum SearchCollectionKind {
+private enum SearchCollectionKind: Equatable {
     case recents
     case favorites
     case contentType(LibrarySearchView.ContentTypeBucket)
@@ -739,9 +755,11 @@ private struct SearchCollectionListView: View {
                         }
                     }
 
-                    Divider()
+                    if kind != .favorites {
+                        Divider()
 
-                    Toggle("Favorites Only", isOn: $favoritesOnly)
+                        Toggle("Favorites Only", isOn: $favoritesOnly)
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
@@ -775,7 +793,18 @@ private struct CollectionArticleRowView: View {
         item.state == .archive || item.progressRatio >= 0.92
     }
 
+    private var formattedReadingTime: String {
+        let minutes = item.estimatedMinutes
+        if minutes >= 60 {
+            let hours = minutes / 60
+            let remainder = minutes % 60
+            return remainder == 0 ? "\(hours)h" : "\(hours)h \(remainder)m"
+        }
+        return "\(minutes) min"
+    }
+
     var body: some View {
+        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         HStack(alignment: .top, spacing: 12) {
             PublicationMonogramView(item: item)
 
@@ -794,16 +823,20 @@ private struct CollectionArticleRowView: View {
                             .accessibilityHidden(true)
                     }
 
-                    Text(item.authorsDisplay)
-                        .lineLimit(1)
-                    Text("·")
-                        .accessibilityHidden(true)
+                    if !trimmedAuthors.isEmpty {
+                        Text(trimmedAuthors)
+                            .lineLimit(1)
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
                     Text(dateLabel)
                         .fixedSize()
+                        .layoutPriority(1)
                     Text("·")
                         .accessibilityHidden(true)
-                    Text("\(item.estimatedMinutes) min")
+                    Text(formattedReadingTime)
                         .fixedSize()
+                        .layoutPriority(1)
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)

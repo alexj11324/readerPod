@@ -5,6 +5,7 @@ import SwiftUI
 public struct iPadRootSplitView: View {
     @Bindable var store: ReaderPodAppStore
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var isPresentingRootAudioSheet: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
@@ -91,6 +92,30 @@ public struct iPadRootSplitView: View {
             detailColumn
         }
         .navigationSplitViewStyle(.balanced)
+        .overlay(alignment: .bottom) {
+            if store.audioPlayer.hasActiveSession {
+                AudioMiniPlayerView(controller: store.audioPlayer) {
+                    isPresentingRootAudioSheet = true
+                }
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy, value: store.audioPlayer.hasActiveSession)
+        .sheet(isPresented: $isPresentingRootAudioSheet) {
+            FullAudioPlayerSheet(
+                controller: store.audioPlayer,
+                onSelectLocator: { locatorID in
+                    isPresentingRootAudioSheet = false
+                    store.pendingJumpLocatorID = locatorID
+                    if let activeID = store.audioPlayer.activeItem?.id {
+                        store.selectedArticleID = activeID
+                    }
+                }
+            )
+        }
         .onChange(of: store.selectedSidebarDestination) { _, newValue in
             if case .primary(let destination) = newValue, store.selectedPrimaryTab != destination {
                 store.selectedPrimaryTab = destination

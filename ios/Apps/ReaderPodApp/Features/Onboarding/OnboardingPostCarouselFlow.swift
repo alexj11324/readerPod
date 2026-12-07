@@ -16,6 +16,7 @@ struct OnboardingPostCarouselFlow: View {
     let onExplorePro: () -> Void
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var email: String = ""
     @State private var otpCode: String = ""
     @State private var isLoading: Bool = false
@@ -132,6 +133,12 @@ struct OnboardingPostCarouselFlow: View {
                 .keyboardType(.emailAddress)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .submitLabel(.continue)
+                .onSubmit {
+                    if isEmailValid && !isLoading {
+                        submitEmail()
+                    }
+                }
                 .focused($isEmailFocused)
                 .foregroundStyle(.white)
                 .tint(.white)
@@ -176,6 +183,7 @@ struct OnboardingPostCarouselFlow: View {
             .padding(.bottom, 16)
         }
         .padding(.horizontal, 20)
+        .frame(maxWidth: 460)
         .task {
             // Let NavigationStack push finish smoothly before raising keyboard (Emil motion discipline)
             try? await Task.sleep(for: .milliseconds(350))
@@ -186,126 +194,138 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: 07/08 · Check Your Email OTP (Figma 29:728 & 29:791)
 
     private var otpScreen: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            circularBackButton {
-                step = .email
-            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                circularBackButton {
+                    step = .email
+                }
 
-            Text("Check your email")
-                .font(.system(size: 24, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.top, 24)
+                Text("Check your email")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.top, 24)
 
-            Text("We just sent an email to \(cleanEmail.isEmpty ? "your email" : cleanEmail). Enter the code below or click the link inside. Make sure to check your spam folder.")
-                .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.55))
-                .lineSpacing(3)
+                Text("We just sent an email to \(cleanEmail.isEmpty ? "your email" : cleanEmail). Enter the code below or click the link inside. Make sure to check your spam folder.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.white.opacity(0.55))
+                    .lineSpacing(3)
+                    .padding(.top, 10)
+
+                Button {
+                    if resendSeconds == 0 {
+                        submitEmail()
+                    }
+                } label: {
+                    Text("Didn't receive the email?")
+                        .font(.system(size: 13))
+                        .underline()
+                        .foregroundStyle(Color.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
                 .padding(.top, 10)
 
-            Button {
-                if resendSeconds == 0 {
-                    submitEmail()
-                }
-            } label: {
-                Text("Didn't receive the email?")
-                    .font(.system(size: 13))
-                    .underline()
-                    .foregroundStyle(Color.white.opacity(0.65))
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 10)
-
-            // 6-box OTP visual field matching Clerk's 6-digit codes
-            ZStack {
-                TextField("", text: $otpCode)
-                    .keyboardType(.numberPad)
-                    .textContentType(.oneTimeCode)
-                    .focused($isOTPFocused)
-                    .opacity(0.01)
-                    .frame(height: 60)
-                    .onChange(of: otpCode) { _, newValue in
-                        let filtered = String(newValue.filter(\.isNumber).prefix(6))
-                        if filtered != newValue {
-                            otpCode = filtered
-                        }
-                        if filtered.count == 6 {
-                            verifyOTP(code: filtered)
-                        }
-                    }
-
-                HStack(spacing: 10) {
-                    let digits = Array(sanitizedOTP)
-                    ForEach(0..<otpBoxCount, id: \.self) { index in
-                        let char = index < digits.count ? String(digits[index]) : ""
-                        let isActive = index == digits.count
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color.white.opacity(0.05))
-                                .frame(height: 62)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(
-                                            isActive ? Color.white.opacity(0.85) : Color.white.opacity(0.14),
-                                            lineWidth: isActive ? 1.5 : 1
-                                        )
-                                )
-
-                            if char.isEmpty {
-                                Circle()
-                                    .fill(Color.white.opacity(0.18))
-                                    .frame(width: 6, height: 6)
-                            } else {
-                                Text(char)
-                                    .font(.system(size: 22, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(.white)
+                // 6-box OTP visual field matching Clerk's 6-digit codes
+                ZStack {
+                    TextField("", text: $otpCode)
+                        .keyboardType(.numberPad)
+                        .textContentType(.oneTimeCode)
+                        .focused($isOTPFocused)
+                        .opacity(0.01)
+                        .frame(height: 60)
+                        .onChange(of: otpCode) { _, newValue in
+                            let filtered = String(newValue.filter(\.isNumber).prefix(6))
+                            if filtered != newValue {
+                                otpCode = filtered
+                            }
+                            if filtered.count == 6 {
+                                verifyOTP(code: filtered)
                             }
                         }
-                        .frame(maxWidth: .infinity)
+
+                    HStack(spacing: 10) {
+                        let digits = Array(sanitizedOTP)
+                        ForEach(0..<otpBoxCount, id: \.self) { index in
+                            let char = index < digits.count ? String(digits[index]) : ""
+                            let isActive = isOTPFocused && index == digits.count
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.white.opacity(0.05))
+                                    .frame(height: 62)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(
+                                                isActive ? Color.white.opacity(0.85) : Color.white.opacity(0.14),
+                                                lineWidth: isActive ? 1.5 : 1
+                                            )
+                                    )
+
+                                if char.isEmpty {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.18))
+                                        .frame(width: 6, height: 6)
+                                } else {
+                                    Text(char)
+                                        .font(.system(size: 22, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isOTPFocused = true
                     }
                 }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    isOTPFocused = true
-                }
-            }
-            .padding(.top, 24)
+                .padding(.top, 24)
 
-            VStack(spacing: 12) {
-                Button {
-                    if sanitizedOTP.count == 6 {
-                        verifyOTP(code: sanitizedOTP)
-                    } else if let mailURL = URL(string: "message://") {
-                        openURL(mailURL)
+                VStack(spacing: 12) {
+                    Button {
+                        if sanitizedOTP.count == 6 {
+                            verifyOTP(code: sanitizedOTP)
+                        } else if let mailURL = URL(string: "message://") {
+                            openURL(mailURL) { accepted in
+                                if !accepted {
+                                    alertTitle = "Mail App Unavailable"
+                                    alertMessage = "Couldn't open the Mail app. Please open your email client manually to find your verification code."
+                                    isShowingAlert = true
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(sanitizedOTP.count == 6 ? "Continue" : "Open email app")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
                     }
-                } label: {
-                    Text(sanitizedOTP.count == 6 ? "Continue" : "Open email app")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
-                }
-                .buttonStyle(.plain)
+                    .buttonStyle(.plain)
+                    .disabled(isLoading)
 
-                Button {
-                    guard resendSeconds == 0 else { return }
-                    submitEmail()
-                } label: {
-                    Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.55) : .white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .readerPodGlassCapsule()
+                    Button {
+                        guard resendSeconds == 0 else { return }
+                        submitEmail()
+                    } label: {
+                        Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.55) : .white)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 50)
+                            .readerPodGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(resendSeconds > 0 || isLoading)
                 }
-                .buttonStyle(.plain)
-                .disabled(resendSeconds > 0)
+                .padding(.top, 24)
+                .padding(.bottom, 24)
             }
-            .padding(.top, 24)
-
-            Spacer()
+            .padding(.horizontal, 20)
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity)
         }
-        .padding(.horizontal, 20)
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollDismissesKeyboard(.interactively)
         .onAppear {
             isOTPFocused = true
         }
@@ -388,14 +408,15 @@ struct OnboardingPostCarouselFlow: View {
             Spacer()
 
             Button {
+                UserDefaults.standard.set(Array(selectedUseCases), forKey: "readerpod.onboarding.useCases")
                 step = .importLibrary
             } label: {
                 Text("Continue")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                     .frame(maxWidth: .infinity)
-                    .frame(height: 54)
-                    .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                    .frame(height: 52)
+                    .readerPodGlassCapsule(prominent: true)
             }
             .buttonStyle(.plain)
             .padding(.bottom, 22)
@@ -408,22 +429,23 @@ struct OnboardingPostCarouselFlow: View {
 
     private var importLibraryScreen: some View {
         VStack(spacing: 0) {
-            // Tilted article preview hero
-            VStack(alignment: .leading, spacing: 12) {
+            // Tilted article preview hero with real bundled publication icons
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach([
-                    ("PG", Color.orange, "How to Do Great Work", "Paul Graham · 2023"),
-                    ("PG", Color.orange, "The Need to Read", "Paul Graham · 2022"),
-                    ("SW", Color.blue, "Things we learned about LLMs", "Simon Willison · 2024"),
-                    ("OB", Color.gray, "Treat your to-read pile like a river", "Oliver Burkeman · 2021")
-                ], id: \.2) { badge, color, title, meta in
+                    ("BrandAtlantic", "The Age of AI Reading", "The Atlantic · 14 min"),
+                    ("BrandNewYorker", "How We Read Now", "The New Yorker · 18 min"),
+                    ("BrandNYT", "The Future of Digital Essays", "The New York Times · 9 min"),
+                    ("BrandSubstack", "Notes on Building a Reading Habit", "Substack · 7 min")
+                ], id: \.1) { assetName, title, meta in
                     HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(color.opacity(0.85))
-                            .frame(width: 34, height: 34)
+                        Image(assetName)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 36, height: 36)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(
-                                Text(badge)
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(.white)
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
                             )
                         VStack(alignment: .leading, spacing: 2) {
                             Text(title)
@@ -432,16 +454,22 @@ struct OnboardingPostCarouselFlow: View {
                                 .lineLimit(1)
                             Text(meta)
                                 .font(.caption)
-                                .foregroundStyle(.white.opacity(0.45))
+                                .foregroundStyle(.white.opacity(0.55))
+                                .lineLimit(1)
                         }
                         Spacer()
                     }
                     .padding(12)
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                    )
                 }
             }
             .padding(20)
             .rotationEffect(.degrees(-5))
+            .clipped()
             .padding(.top, 20)
 
             Spacer()
@@ -456,16 +484,22 @@ struct OnboardingPostCarouselFlow: View {
                 .multilineTextAlignment(.center)
                 .padding(.top, 10)
 
-            HStack(spacing: 12) {
+            glassButtonRow {
                 Button {
                     hasSentImportInstructions = true
                 } label: {
-                    Text(hasSentImportInstructions ? "✓ Sent!" : "Email Instructions")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                    Group {
+                        if hasSentImportInstructions {
+                            Label("Sent", systemImage: "checkmark")
+                        } else {
+                            Text("Email Instructions")
+                        }
+                    }
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
 
@@ -476,8 +510,8 @@ struct OnboardingPostCarouselFlow: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 96)
-                        .frame(height: 54)
-                        .background(Color.white.opacity(0.09), in: Capsule())
+                        .frame(height: 52)
+                        .readerPodGlassCapsule()
                 }
                 .buttonStyle(.plain)
             }
@@ -494,41 +528,93 @@ struct OnboardingPostCarouselFlow: View {
         VStack(spacing: 0) {
             Spacer(minLength: 24)
 
-            // Share Sheet illustration card
-            VStack(alignment: .leading, spacing: 10) {
+            // Clean iOS-styled grouped Share Sheet illustration card
+            VStack(alignment: .leading, spacing: 0) {
                 HStack {
                     Text("Apps")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.black.opacity(0.7))
+                        .foregroundStyle(.black.opacity(0.60))
                     Spacer()
                     Text("Edit")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(Color(red: 0.0, green: 0.478, blue: 1.0))
                 }
-                ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
-                    HStack(spacing: 10) {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(app == "ReaderPod" ? Color.black : Color.blue.opacity(0.18))
-                            .frame(width: 24, height: 24)
-                            .overlay(
-                                Image(systemName: app == "ReaderPod" ? "square.3.layers.3d.top.filled" : "app.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(app == "ReaderPod" ? .white : .blue)
-                            )
-                        Text(app)
-                            .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
-                            .foregroundStyle(.black)
-                        Spacer()
-                        if app == "ReaderPod" {
-                            Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(.green)
-                        }
-                    }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+
+                Rectangle()
+                    .fill(Color.black.opacity(0.08))
+                    .frame(height: 0.5)
+
+                // AirDrop
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(Color(red: 0.0, green: 0.478, blue: 1.0))
+                        .frame(width: 28, height: 28)
+                        .overlay(
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                        )
+                    Text("AirDrop")
+                        .font(.subheadline)
+                        .foregroundStyle(.black)
+                    Spacer()
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                Rectangle()
+                    .fill(Color.black.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.leading, 56)
+
+                // Messages
+                HStack(spacing: 12) {
+                    Image("BrandMessages")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Text("Messages")
+                        .font(.subheadline)
+                        .foregroundStyle(.black)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+
+                Rectangle()
+                    .fill(Color.black.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.leading, 56)
+
+                // ReaderPod
+                HStack(spacing: 12) {
+                    Image("BrandAppIcon")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 28, height: 28)
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Text("ReaderPod")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.black)
+                    Spacer()
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(Color(red: 0.20, green: 0.78, blue: 0.35))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .padding(.bottom, 4)
             }
-            .padding(18)
-            .frame(width: 220)
+            .frame(width: 248)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+            )
             .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
 
             Spacer()
@@ -544,14 +630,14 @@ struct OnboardingPostCarouselFlow: View {
             }
             .padding(.top, 18)
 
-            HStack(spacing: 12) {
+            glassButtonRow {
                 ShareLink(item: URL(string: "https://paulgraham.com/read.html")!) {
                     Label("Open Share Menu", systemImage: "square.and.arrow.up")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                        .frame(height: 52)
+                        .readerPodGlassCapsule(prominent: true)
                 }
 
                 Button {
@@ -561,8 +647,8 @@ struct OnboardingPostCarouselFlow: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 96)
-                        .frame(height: 54)
-                        .background(Color.white.opacity(0.09), in: Capsule())
+                        .frame(height: 52)
+                        .readerPodGlassCapsule()
                 }
                 .buttonStyle(.plain)
             }
@@ -579,20 +665,20 @@ struct OnboardingPostCarouselFlow: View {
         VStack(spacing: 0) {
             Spacer()
 
-            VStack(spacing: 12) {
-                HStack(spacing: 12) {
-                    newsletterBadge("WSJ", bg: .white, fg: .black)
-                    newsletterBadge("S", bg: Color(red: 0.96, green: 0.24, blue: 0.30), fg: .white)
+            VStack(spacing: 14) {
+                HStack(spacing: 14) {
+                    brandNewsletterIcon("BrandWSJ")
+                    brandNewsletterIcon("BrandSubstack")
                 }
-                HStack(spacing: 12) {
-                    newsletterBadge("✉", bg: Color(red: 0.16, green: 0.48, blue: 0.96), fg: .white)
-                    newsletterBadge("M", bg: .white, fg: Color(red: 0.85, green: 0.22, blue: 0.18), size: 74)
-                    newsletterBadge("✎", bg: Color(red: 0.95, green: 0.62, blue: 0.14), fg: .white)
+                HStack(spacing: 14) {
+                    brandNewsletterIcon("BrandNYT")
+                    brandNewsletterIcon("BrandGmail", size: 72, cornerRadius: 18)
+                    brandNewsletterIcon("BrandAtlantic")
                 }
-                HStack(spacing: 12) {
-                    newsletterBadge("G", bg: Color(red: 0.96, green: 0.72, blue: 0.16), fg: .black)
-                    newsletterBadge("▤", bg: Color(red: 1.0, green: 0.36, blue: 0.05), fg: .white)
-                    newsletterBadge("D", bg: .white, fg: Color(red: 0.12, green: 0.45, blue: 0.34))
+                HStack(spacing: 14) {
+                    brandNewsletterIcon("BrandEconomist")
+                    brandNewsletterIcon("BrandNewYorker")
+                    brandNewsletterIcon("BrandBloomberg")
                 }
             }
 
@@ -608,7 +694,7 @@ struct OnboardingPostCarouselFlow: View {
                 .multilineTextAlignment(.center)
                 .padding(.top, 10)
 
-            HStack(spacing: 12) {
+            glassButtonRow {
                 Button {
                     step = .proIntro
                 } label: {
@@ -616,8 +702,8 @@ struct OnboardingPostCarouselFlow: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                        .frame(height: 52)
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
 
@@ -628,8 +714,8 @@ struct OnboardingPostCarouselFlow: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 96)
-                        .frame(height: 54)
-                        .background(Color.white.opacity(0.09), in: Capsule())
+                        .frame(height: 52)
+                        .readerPodGlassCapsule()
                 }
                 .buttonStyle(.plain)
             }
@@ -658,7 +744,7 @@ struct OnboardingPostCarouselFlow: View {
 
                 Text("Basic ReaderPod is free to use")
                     .font(.subheadline)
-                    .foregroundStyle(Color.white.opacity(0.65))
+                    .foregroundStyle(Color.white.opacity(0.75))
 
                 Text("But we'd love for you to\ntry ReaderPod Pro too")
                     .font(.system(size: 24, weight: .bold))
@@ -675,8 +761,8 @@ struct OnboardingPostCarouselFlow: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                             .frame(maxWidth: .infinity)
-                            .frame(height: 54)
-                            .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
                     }
                     .buttonStyle(.plain)
 
@@ -685,7 +771,7 @@ struct OnboardingPostCarouselFlow: View {
                     } label: {
                         Text("Continue Free")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .foregroundStyle(.white.opacity(0.72))
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -714,7 +800,7 @@ struct OnboardingPostCarouselFlow: View {
 
                 Text("Free to cancel anytime")
                     .font(.subheadline)
-                    .foregroundStyle(Color.white.opacity(0.65))
+                    .foregroundStyle(Color.white.opacity(0.75))
 
                 Text("We'll remind you 2\ndays before your trial\nends")
                     .font(.system(size: 24, weight: .bold))
@@ -731,24 +817,29 @@ struct OnboardingPostCarouselFlow: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                             .frame(maxWidth: .infinity)
-                            .frame(height: 54)
-                            .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
                     }
                     .buttonStyle(.plain)
 
-                    Button("See Pro Annual Plans") {
+                    Button {
                         onExplorePro()
+                    } label: {
+                        Text("See Pro Annual Plans")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.72))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.60))
-                    .frame(minHeight: 36)
+                    .buttonStyle(.plain)
 
                     Button {
                         onComplete()
                     } label: {
                         Text("Continue Free")
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .foregroundStyle(.white.opacity(0.72))
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -799,7 +890,7 @@ struct OnboardingPostCarouselFlow: View {
 
                 Text("Experience Pro with no credit card down.\nAfter 7 days, you can subscribe or\ncontinue with the Basic plan.")
                     .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.58))
+                    .foregroundStyle(Color.white.opacity(0.75))
                     .multilineTextAlignment(.center)
                     .lineSpacing(3)
 
@@ -812,8 +903,8 @@ struct OnboardingPostCarouselFlow: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(Color(red: 0.93, green: 0.93, blue: 0.94), in: Capsule())
+                        .frame(height: 52)
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
                 .padding(.bottom, 22)
@@ -825,6 +916,34 @@ struct OnboardingPostCarouselFlow: View {
 
     // MARK: - Helpers
 
+    @ViewBuilder
+    private func glassButtonRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 12) {
+                HStack(spacing: 12) {
+                    content()
+                }
+            }
+        } else {
+            HStack(spacing: 12) {
+                content()
+            }
+        }
+    }
+
+    private func brandNewsletterIcon(_ assetName: String, size: CGFloat = 56, cornerRadius: CGFloat = 14) -> some View {
+        Image(assetName)
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
+            )
+            .shadow(color: Color.black.opacity(0.45), radius: 10, x: 0, y: 4)
+    }
+
     private var proTopGlow: some View {
         ZStack {
             Color.black
@@ -835,10 +954,22 @@ struct OnboardingPostCarouselFlow: View {
                 type: .bayer8x8,
                 pixelSize: 1.9,
                 scale: 1.83,
-                speed: 0.40
+                speed: reduceMotion ? 0.0 : 0.40
             )
             .opacity(0.77)
             .blendMode(.screen)
+
+            // Dark readability scrim so foreground copy & badges maintain >= 4.5:1 contrast
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.40), location: 0.0),
+                    .init(color: Color.black.opacity(0.68), location: 0.38),
+                    .init(color: Color.black.opacity(0.84), location: 0.72),
+                    .init(color: Color.black.opacity(0.94), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         }
         .ignoresSafeArea()
         .accessibilityHidden(true)
@@ -870,18 +1001,8 @@ struct OnboardingPostCarouselFlow: View {
         }
     }
 
-    private func newsletterBadge(_ text: String, bg: Color, fg: Color, size: CGFloat = 56) -> some View {
-        RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(bg)
-            .frame(width: size, height: size)
-            .overlay(
-                Text(text)
-                    .font(.system(size: size > 60 ? 28 : 20, weight: .bold, design: .serif))
-                    .foregroundStyle(fg)
-            )
-    }
-
     private func submitEmail() {
+        guard !isLoading else { return }
         let targetEmail = cleanEmail
         Task {
             isLoading = true
@@ -900,6 +1021,7 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     private func verifyOTP(code: String) {
+        guard !isLoading else { return }
         guard let flow = emailFlow else {
             alertTitle = "Session Expired"
             alertMessage = "Verification session expired. Please request a new code."

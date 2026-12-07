@@ -109,6 +109,7 @@ struct AppAppearanceSettingsView: View {
     @AppStorage("readerpod.appearance.lightInterfaceColor") private var lightInterfaceColor: String = "white"
     @AppStorage("readerpod.appearance.darkInterfaceColor") private var darkInterfaceColor: String = "carbon"
     @AppStorage("readerpod.appearance.appIcon") private var selectedAppIcon: String = "classic"
+    @State private var appIconErrorMessage: String? = nil
     private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
 
     private struct InterfaceSwatch: Identifiable {
@@ -121,16 +122,8 @@ struct AppAppearanceSettingsView: View {
 
     private struct AppIconChoice: Identifiable {
         let id: String
+        let title: String
         let alternateIconName: String?
-        let style: IconVisualStyle
-    }
-
-    fileprivate enum IconVisualStyle {
-        case classicDark
-        case midnightStars
-        case lightMinimal
-        case auroraPastel
-        case cobaltIndigo
     }
 
     private let lightSwatches: [InterfaceSwatch] = [
@@ -141,18 +134,14 @@ struct AppAppearanceSettingsView: View {
     ]
 
     private let darkSwatches: [InterfaceSwatch] = [
-        InterfaceSwatch(id: "carbon", label: "Carbon", fill: Color(red: 0.15, green: 0.15, blue: 0.16), textColor: .white, readerTheme: .carbon),
+        InterfaceSwatch(id: "carbon", label: "Carbon", fill: Color(red: 0.19, green: 0.19, blue: 0.21), textColor: .white, readerTheme: .carbon),
         InterfaceSwatch(id: "black", label: "Black", fill: Color(red: 0.05, green: 0.05, blue: 0.06), textColor: .white, readerTheme: .pureBlack),
-        InterfaceSwatch(id: "winter", label: "Winter", fill: Color(red: 0.14, green: 0.16, blue: 0.22), textColor: .white, readerTheme: .winter),
-        InterfaceSwatch(id: "forest", label: "Forest", fill: Color(red: 0.13, green: 0.15, blue: 0.13), textColor: .white, readerTheme: .forest)
+        InterfaceSwatch(id: "winter", label: "Winter", fill: Color(red: 0.14, green: 0.17, blue: 0.25), textColor: .white, readerTheme: .winter),
+        InterfaceSwatch(id: "forest", label: "Forest", fill: Color(red: 0.13, green: 0.17, blue: 0.14), textColor: .white, readerTheme: .forest)
     ]
 
     private let appIcons: [AppIconChoice] = [
-        AppIconChoice(id: "classic", alternateIconName: nil, style: .classicDark),
-        AppIconChoice(id: "midnight", alternateIconName: "AppIconMidnight", style: .midnightStars),
-        AppIconChoice(id: "light", alternateIconName: "AppIconLight", style: .lightMinimal),
-        AppIconChoice(id: "aurora", alternateIconName: "AppIconAurora", style: .auroraPastel),
-        AppIconChoice(id: "cobalt", alternateIconName: "AppIconCobalt", style: .cobaltIndigo)
+        AppIconChoice(id: "classic", title: "Default", alternateIconName: nil)
     ]
 
     private var isEffectiveDark: Bool {
@@ -247,8 +236,10 @@ struct AppAppearanceSettingsView: View {
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .strokeBorder(
-                                                isSelected ? Color.blue : Color.primary.opacity(0.08),
-                                                lineWidth: isSelected ? 2 : 0.75
+                                                isSelected
+                                                    ? Color.blue
+                                                    : (isEffectiveDark ? Color.white.opacity(0.20) : Color.primary.opacity(0.12)),
+                                                lineWidth: isSelected ? 2 : 1
                                             )
                                     )
                             }
@@ -262,34 +253,46 @@ struct AppAppearanceSettingsView: View {
                     )
                 }
 
-                // Bottom: 3-column 5-icon visual App Icon grid
+                // Bottom: Bundled App Icon card (real BrandAppIcon asset — zero fake hand-drawn paths)
                 VStack(alignment: .leading, spacing: 10) {
                     Text("App Icon")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
 
-                    let columns = [
-                        GridItem(.flexible(), spacing: 18),
-                        GridItem(.flexible(), spacing: 18),
-                        GridItem(.flexible(), spacing: 18)
-                    ]
-
-                    LazyVGrid(columns: columns, spacing: 20) {
+                    HStack(spacing: 16) {
                         ForEach(appIcons) { icon in
                             let isSelected = selectedAppIcon == icon.id
                             Button {
-                                selectedAppIcon = icon.id
-                                applyAlternateAppIcon(icon.alternateIconName)
+                                applyAlternateAppIcon(icon)
                             } label: {
-                                AppIconTilePreview(style: icon.style, isSelected: isSelected)
+                                HStack(spacing: 14) {
+                                    AppIconTilePreview(isSelected: isSelected)
+
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(icon.title)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text("ReaderPod standard icon")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    Spacer()
+
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("\(icon.id.capitalized) App Icon")
+                            .accessibilityLabel("\(icon.title) App Icon")
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
                     }
-                    .padding(20)
+                    .padding(16)
                     .background(
                         Color(.secondarySystemGroupedBackground),
                         in: RoundedRectangle(cornerRadius: 22, style: .continuous)
@@ -303,6 +306,14 @@ struct AppAppearanceSettingsView: View {
         .navigationTitle("Appearance")
         .navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(forcedColorScheme)
+        .alert("Unable to Change App Icon", isPresented: Binding(
+            get: { appIconErrorMessage != nil },
+            set: { if !$0 { appIconErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { appIconErrorMessage = nil }
+        } message: {
+            Text(appIconErrorMessage ?? "")
+        }
     }
 
     private func setReaderTheme(_ theme: ReaderTheme) {
@@ -316,10 +327,24 @@ struct AppAppearanceSettingsView: View {
         }
     }
 
-    private func applyAlternateAppIcon(_ alternateName: String?) {
-        guard UIApplication.shared.supportsAlternateIcons else { return }
-        guard UIApplication.shared.alternateIconName != alternateName else { return }
-        UIApplication.shared.setAlternateIconName(alternateName) { _ in }
+    private func applyAlternateAppIcon(_ icon: AppIconChoice) {
+        guard UIApplication.shared.supportsAlternateIcons else {
+            selectedAppIcon = "classic"
+            return
+        }
+        guard UIApplication.shared.alternateIconName != icon.alternateIconName else {
+            selectedAppIcon = icon.id
+            return
+        }
+        UIApplication.shared.setAlternateIconName(icon.alternateIconName) { error in
+            Task { @MainActor in
+                if let error {
+                    appIconErrorMessage = error.localizedDescription
+                } else {
+                    selectedAppIcon = icon.id
+                }
+            }
+        }
     }
 }
 
@@ -417,99 +442,19 @@ struct DiagonalBottomRightTriangle: Shape {
 }
 
 private struct AppIconTilePreview: View {
-    let style: AppAppearanceSettingsView.IconVisualStyle
     let isSelected: Bool
 
     var body: some View {
-        ZStack {
-            iconBackground
-            emblemMark
-        }
-        .frame(width: 72, height: 72)
-        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-        .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 4)
-        .overlay(
-            RoundedRectangle(cornerRadius: 17, style: .continuous)
-                .strokeBorder(isSelected ? Color.blue : Color.primary.opacity(0.06), lineWidth: isSelected ? 2.5 : 0.75)
-        )
-    }
-
-    @ViewBuilder
-    private var iconBackground: some View {
-        switch style {
-        case .classicDark:
-            ZStack(alignment: .bottom) {
-                Color(red: 0.04, green: 0.04, blue: 0.05)
-                VStack(spacing: 3) {
-                    ForEach(0..<6, id: \.self) { _ in
-                        Rectangle()
-                            .fill(Color(red: 0.12, green: 0.42, blue: 0.72).opacity(0.32))
-                            .frame(height: 1.5)
-                    }
-                }
-                .padding(.bottom, 6)
-            }
-        case .midnightStars:
-            ZStack {
-                Color(red: 0.15, green: 0.16, blue: 0.28)
-                Circle().fill(Color.white.opacity(0.45)).frame(width: 2.5, height: 2.5).offset(x: -22, y: -18)
-                Circle().fill(Color.white.opacity(0.35)).frame(width: 2, height: 2).offset(x: 20, y: -22)
-                Circle().fill(Color.white.opacity(0.30)).frame(width: 2, height: 2).offset(x: 24, y: 8)
-                Circle().fill(Color.white.opacity(0.35)).frame(width: 2, height: 2).offset(x: -24, y: 14)
-            }
-        case .lightMinimal:
-            Color(red: 0.97, green: 0.97, blue: 0.98)
-        case .auroraPastel:
-            LinearGradient(
-                colors: [
-                    Color(red: 0.46, green: 0.74, blue: 0.94),
-                    Color(red: 0.62, green: 0.85, blue: 0.76),
-                    Color(red: 0.86, green: 0.88, blue: 0.62)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+        Image("BrandAppIcon")
+            .resizable()
+            .scaledToFit()
+            .frame(width: 64, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .shadow(color: Color.black.opacity(0.16), radius: 8, x: 0, y: 4)
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(isSelected ? Color.blue : Color.primary.opacity(0.08), lineWidth: isSelected ? 2.5 : 0.75)
             )
-        case .cobaltIndigo:
-            LinearGradient(
-                colors: [
-                    Color(red: 0.44, green: 0.45, blue: 0.90),
-                    Color(red: 0.28, green: 0.27, blue: 0.68)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-    }
-
-    private var emblemMark: some View {
-        let fg: Color = (style == .lightMinimal) ? Color(red: 0.08, green: 0.08, blue: 0.10) : .white
-        return ZStack {
-            Path { path in
-                path.move(to: CGPoint(x: 20, y: 48))
-                path.addLine(to: CGPoint(x: 26, y: 26))
-                path.addLine(to: CGPoint(x: 36, y: 38))
-                path.addLine(to: CGPoint(x: 46, y: 26))
-                path.addLine(to: CGPoint(x: 52, y: 48))
-            }
-            .stroke(fg, style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
-
-            ForEach(
-                [
-                    CGPoint(x: 20, y: 48),
-                    CGPoint(x: 26, y: 26),
-                    CGPoint(x: 36, y: 38),
-                    CGPoint(x: 46, y: 26),
-                    CGPoint(x: 52, y: 48)
-                ],
-                id: \.x
-            ) { pt in
-                Circle()
-                    .fill(fg)
-                    .frame(width: 6.5, height: 6.5)
-                    .position(pt)
-            }
-        }
-        .frame(width: 72, height: 72)
     }
 }
 

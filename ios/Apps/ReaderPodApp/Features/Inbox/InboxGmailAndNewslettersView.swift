@@ -21,92 +21,29 @@ struct SyncNewslettersView: View {
                 // Publisher Icon Mosaic matching Figma 32:4527
                 VStack(spacing: 14) {
                     HStack(spacing: 14) {
-                        mosaicTile(
-                            size: 80,
-                            cornerRadius: 20,
-                            background: Color(white: 0.93)
-                        ) {
-                            Text("WSJ")
-                                .font(.system(size: 26, weight: .bold, design: .serif))
-                                .foregroundStyle(.black)
-                        }
+                        brandMosaicTile(assetName: "BrandWSJ", size: 80, cornerRadius: 20)
 
-                        mosaicTile(
-                            size: 66,
-                            cornerRadius: 16,
-                            background: Color(red: 0.80, green: 0.22, blue: 0.32)
-                        ) {
-                            Text("I")
-                                .font(.system(size: 30, weight: .heavy, design: .serif))
-                                .foregroundStyle(.white)
-                                .underline(true, color: .white)
-                        }
-                        .offset(y: 6)
+                        brandMosaicTile(assetName: "BrandEconomist", size: 66, cornerRadius: 16)
+                            .offset(y: 6)
                     }
 
                     HStack(spacing: 14) {
-                        mosaicTile(
-                            size: 80,
-                            cornerRadius: 20,
-                            background: Color(red: 0.19, green: 0.47, blue: 0.92)
-                        ) {
-                            Image(systemName: "cup.and.saucer.fill")
-                                .font(.system(size: 30, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
+                        brandMosaicTile(assetName: "BrandNYT", size: 80, cornerRadius: 20)
 
                         // Central Gmail Hero Tile
-                        mosaicTile(
-                            size: 106,
-                            cornerRadius: 24,
-                            background: Color(white: 0.94)
-                        ) {
-                            GmailMarkGlyph(size: 56)
-                        }
+                        brandMosaicTile(assetName: "BrandGmail", size: 106, cornerRadius: 24)
 
-                        mosaicTile(
-                            size: 80,
-                            cornerRadius: 20,
-                            background: Color(red: 0.84, green: 0.57, blue: 0.22)
-                        ) {
-                            Image(systemName: "paperplane")
-                                .font(.system(size: 30, weight: .medium))
-                                .foregroundStyle(.white)
-                        }
+                        brandMosaicTile(assetName: "BrandSubstack", size: 80, cornerRadius: 20)
                     }
 
                     HStack(spacing: 14) {
-                        mosaicTile(
-                            size: 64,
-                            cornerRadius: 16,
-                            background: Color(red: 0.87, green: 0.74, blue: 0.33)
-                        ) {
-                            Image(systemName: "eyeglasses")
-                                .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.42, green: 0.27, blue: 0.08))
-                        }
-                        .offset(y: -8)
+                        brandMosaicTile(assetName: "BrandNewYorker", size: 64, cornerRadius: 16)
+                            .offset(y: -8)
 
-                        mosaicTile(
-                            size: 80,
-                            cornerRadius: 20,
-                            background: Color(red: 0.87, green: 0.42, blue: 0.20)
-                        ) {
-                            Image(systemName: "bookmark.fill")
-                                .font(.system(size: 30, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
+                        brandMosaicTile(assetName: "BrandAtlantic", size: 80, cornerRadius: 20)
 
-                        mosaicTile(
-                            size: 64,
-                            cornerRadius: 16,
-                            background: Color(red: 0.91, green: 0.94, blue: 0.95)
-                        ) {
-                            Text("D")
-                                .font(.system(size: 30, weight: .bold, design: .serif))
-                                .foregroundStyle(Color(red: 0.12, green: 0.52, blue: 0.47))
-                        }
-                        .offset(y: -6)
+                        brandMosaicTile(assetName: "BrandBloomberg", size: 64, cornerRadius: 16)
+                            .offset(y: -6)
                     }
                 }
                 .padding(.horizontal, 24)
@@ -132,7 +69,7 @@ struct SyncNewslettersView: View {
                         .foregroundStyle(.black)
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .background(Color(white: 0.92), in: Capsule())
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
                 .padding(.horizontal, 24)
@@ -145,8 +82,8 @@ struct SyncNewslettersView: View {
                 Image(systemName: "chevron.left")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    .background(Color.white.opacity(0.14), in: Circle())
+                    .frame(width: 44, height: 44)
+                    .readerPodGlassCircle()
             }
             .buttonStyle(.plain)
             .padding(.leading, 16)
@@ -156,41 +93,33 @@ struct SyncNewslettersView: View {
         .preferredColorScheme(.dark)
     }
 
-    private func mosaicTile<Content: View>(
+    private func brandMosaicTile(
+        assetName: String,
         size: CGFloat,
-        cornerRadius: CGFloat,
-        background: Color,
-        @ViewBuilder content: () -> Content
+        cornerRadius: CGFloat
     ) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(background)
-                .frame(width: size, height: size)
-            content()
-        }
+        Image(assetName)
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
     }
 }
 
-struct GmailMarkGlyph: View {
+struct GmailBrandIcon: View {
     let size: CGFloat
 
     var body: some View {
-        ZStack {
-            Image(systemName: "envelope.fill")
-                .font(.system(size: size * 0.72, weight: .semibold))
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.26, green: 0.52, blue: 0.96),
-                            Color(red: 0.92, green: 0.26, blue: 0.21),
-                            Color(red: 0.98, green: 0.74, blue: 0.02),
-                            Color(red: 0.20, green: 0.66, blue: 0.33)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-        }
+        Image("BrandGmail")
+            .resizable()
+            .scaledToFill()
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
     }
 }
 
@@ -208,34 +137,34 @@ struct ManageGmailSyncView: View {
     @State private var identifiedCount: Int
     @State private var isShowingDisconnectAlert: Bool = false
 
-    private struct GmailSender: Identifiable {
+    struct GmailSender: Identifiable {
         let id: String
         let name: String
         let email: String
         let feedURL: String
-        let monogram: String
-        let tint: Color
     }
 
-    private let senders: [GmailSender] = [
-        GmailSender(id: "gm-1", name: "Stratechery", email: "email@stratechery.com", feedURL: "https://stratechery.com/feed/", monogram: "ST", tint: Color(red: 0.16, green: 0.24, blue: 0.38)),
-        GmailSender(id: "gm-2", name: "SemiAnalysis", email: "semianalysis@substack.com", feedURL: "https://semianalysis.com/feed", monogram: "SA", tint: Color(red: 0.24, green: 0.56, blue: 0.80)),
-        GmailSender(id: "gm-3", name: "Works in Progress", email: "editors@worksinprogress.co", feedURL: "https://worksinprogress.co/feed/", monogram: "WP", tint: Color(red: 0.18, green: 0.44, blue: 0.36)),
-        GmailSender(id: "gm-4", name: "Simon Willison's Newsletter", email: "simon@simonwillison.net", feedURL: "https://simonwillison.net/atom/everything/", monogram: "SW", tint: Color(red: 0.42, green: 0.28, blue: 0.68)),
-        GmailSender(id: "gm-5", name: "Ben Evans", email: "list@ben-evans.com", feedURL: "https://www.ben-evans.com/benedictevans?format=rss", monogram: "BE", tint: Color(red: 0.14, green: 0.14, blue: 0.16)),
-        GmailSender(id: "gm-6", name: "Import AI", email: "jack@importai.net", feedURL: "https://importai.substack.com/feed", monogram: "IA", tint: Color(red: 0.85, green: 0.44, blue: 0.18)),
-        GmailSender(id: "gm-7", name: "Substack Reads", email: "no-reply@substack.com", feedURL: "https://read.substack.com/feed", monogram: "SR", tint: Color(red: 0.87, green: 0.42, blue: 0.20)),
-        GmailSender(id: "gm-8", name: "The Diff", email: "byrne@thediff.co", feedURL: "https://www.thediff.co/feed", monogram: "TD", tint: Color(.systemGray4)),
-        GmailSender(id: "gm-9", name: "Pragmatic Engineer", email: "gergely@pragmaticengineer.com", feedURL: "https://newsletter.pragmaticengineer.com/feed", monogram: "PE", tint: Color(.systemGray4)),
-        GmailSender(id: "gm-10", name: "Asimov Press", email: "press@asimov.com", feedURL: "https://press.asimov.com/feed", monogram: "AP", tint: Color(.systemGray4))
+    static let defaultSenders: [GmailSender] = [
+        GmailSender(id: "gm-1", name: "Stratechery", email: "email@stratechery.com", feedURL: "https://stratechery.com/feed/"),
+        GmailSender(id: "gm-2", name: "SemiAnalysis", email: "semianalysis@substack.com", feedURL: "https://semianalysis.com/feed"),
+        GmailSender(id: "gm-3", name: "Works in Progress", email: "editors@worksinprogress.co", feedURL: "https://worksinprogress.co/feed/"),
+        GmailSender(id: "gm-4", name: "Simon Willison's Newsletter", email: "simon@simonwillison.net", feedURL: "https://simonwillison.net/atom/everything/"),
+        GmailSender(id: "gm-5", name: "Ben Evans", email: "list@ben-evans.com", feedURL: "https://www.ben-evans.com/benedictevans?format=rss"),
+        GmailSender(id: "gm-6", name: "Import AI", email: "jack@importai.net", feedURL: "https://importai.substack.com/feed"),
+        GmailSender(id: "gm-7", name: "Substack Reads", email: "no-reply@substack.com", feedURL: "https://read.substack.com/feed"),
+        GmailSender(id: "gm-8", name: "The Diff", email: "byrne@thediff.co", feedURL: "https://www.thediff.co/feed"),
+        GmailSender(id: "gm-9", name: "Pragmatic Engineer", email: "gergely@pragmaticengineer.com", feedURL: "https://newsletter.pragmaticengineer.com/feed"),
+        GmailSender(id: "gm-10", name: "Asimov Press", email: "press@asimov.com", feedURL: "https://press.asimov.com/feed")
     ]
+
+    private var senders: [GmailSender] { Self.defaultSenders }
 
     init(store: ReaderPodAppStore, startsSyncing: Bool = false, onDisconnected: @escaping () -> Void) {
         self.store = store
         self.startsSyncing = startsSyncing
         self.onDisconnected = onDisconnected
         _syncProgress = State(initialValue: startsSyncing ? 0.0 : 1.0)
-        _identifiedCount = State(initialValue: startsSyncing ? 0 : 10)
+        _identifiedCount = State(initialValue: startsSyncing ? 0 : Self.defaultSenders.count)
     }
 
     private func matchingSubscription(for sender: GmailSender) -> FeedSubscriptionItem? {
@@ -263,14 +192,12 @@ struct ManageGmailSyncView: View {
                     ForEach(visibleSenders) { sender in
                         let isFollowed = matchingSubscription(for: sender) != nil
                         HStack(spacing: 12) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(sender.tint)
-                                    .frame(width: 44, height: 44)
-                                Text(sender.monogram)
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(sender.tint == Color(.systemGray4) ? Color.secondary : Color.white)
-                            }
+                            SourceFaviconView(
+                                domain: sender.feedURL,
+                                fallbackTitle: sender.name,
+                                size: 44,
+                                cornerRadius: 10
+                            )
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(sender.name)
@@ -292,20 +219,8 @@ struct ManageGmailSyncView: View {
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(isFollowed ? Color.primary : Color.blue)
                                     .padding(.horizontal, 16)
-                                    .frame(height: 34)
-                                    .background(
-                                        isFollowed
-                                            ? (colorScheme == .dark ? Color(.tertiarySystemFill) : Color(.systemBackground))
-                                            : Color.blue.opacity(0.14),
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(
-                                                isFollowed ? Color.primary.opacity(0.12) : Color.clear,
-                                                lineWidth: 0.75
-                                            )
-                                    )
+                                    .frame(height: 36)
+                                    .readerPodGlassCapsule(prominent: !isFollowed)
                             }
                             .buttonStyle(.plain)
                         }
@@ -373,7 +288,7 @@ struct ManageGmailSyncView: View {
         VStack(alignment: .leading, spacing: 14) {
             if syncProgress < 1.0 {
                 HStack(spacing: 10) {
-                    GmailMarkGlyph(size: 22)
+                    GmailBrandIcon(size: 22)
                     Text("Gmail is syncing...")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -441,12 +356,12 @@ struct ManageGmailSyncView: View {
 // MARK: - Forward Newsletters Sheet (Figma 32:5343)
 
 struct ForwardNewslettersView: View {
+    let forwardingAddress: String
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var copiedAddress: Bool = false
     @State private var isShowingInstructions: Bool = false
-
-    private let forwardingAddress = "alex.reads@subs.readerpod.app"
 
     var body: some View {
         VStack(spacing: 0) {
@@ -460,12 +375,8 @@ struct ForwardNewslettersView: View {
                     Image(systemName: "chevron.left")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-                        .frame(width: 40, height: 40)
-                        .background(
-                            colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                            in: Circle()
-                        )
-                        .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                        .frame(width: 44, height: 44)
+                        .readerPodGlassCircle()
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 16)
@@ -550,10 +461,10 @@ struct ForwardNewslettersView: View {
                 } label: {
                     Text("View instructions")
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.blue)
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .background(Color.blue, in: Capsule())
+                        .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)

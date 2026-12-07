@@ -237,11 +237,11 @@ public struct LibraryRowView: View {
 
     private func tagColor(for tag: String) -> Color {
         let palette: [Color] = [
-            Color(red: 0.67, green: 0.45, blue: 0.46),
-            Color(red: 0.42, green: 0.64, blue: 0.48),
-            Color(red: 0.42, green: 0.53, blue: 0.72),
-            Color(red: 0.72, green: 0.56, blue: 0.36),
-            Color(red: 0.56, green: 0.46, blue: 0.70)
+            Color(red: 0.62, green: 0.22, blue: 0.25),
+            Color(red: 0.16, green: 0.44, blue: 0.26),
+            Color(red: 0.20, green: 0.35, blue: 0.60),
+            Color(red: 0.56, green: 0.34, blue: 0.10),
+            Color(red: 0.38, green: 0.26, blue: 0.58)
         ]
         let hash = tag.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
         return palette[abs(hash) % palette.count]
@@ -275,6 +275,7 @@ public struct LibraryRowView: View {
                 }
 
                 // Metadata line: optional read checkmark / YouTube icon / pin · author · date · reading time
+                let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
                 HStack(spacing: 4) {
                     if item.progressRatio >= 0.95 {
                         Image(systemName: "checkmark")
@@ -285,9 +286,11 @@ public struct LibraryRowView: View {
                     }
 
                     if item.sourceType == .youtube {
-                        Image(systemName: "play.rectangle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color(red: 0.88, green: 0.16, blue: 0.16))
+                        Image("BrandYouTube")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 16, height: 16)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                     }
 
                     if item.isPinned {
@@ -297,21 +300,29 @@ public struct LibraryRowView: View {
                             .accessibilityLabel("Pinned")
                     }
 
-                    Text(item.authorsDisplay)
-                        .lineLimit(1)
-
-                    if let dateLabel = formattedDateLabel {
-                        Text("·")
-                            .accessibilityHidden(true)
-                        Text(dateLabel)
+                    if !trimmedAuthors.isEmpty {
+                        Text(trimmedAuthors)
                             .lineLimit(1)
                     }
 
-                    Text("·")
-                        .accessibilityHidden(true)
+                    if let dateLabel = formattedDateLabel {
+                        if !trimmedAuthors.isEmpty {
+                            Text("·")
+                                .accessibilityHidden(true)
+                        }
+                        Text(dateLabel)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
+
+                    if !trimmedAuthors.isEmpty || formattedDateLabel != nil {
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
 
                     Text("\(item.estimatedMinutes) min")
                         .lineLimit(1)
+                        .layoutPriority(1)
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
@@ -377,7 +388,12 @@ public struct LibraryRowView: View {
     }
 
     private var rowAccessibilityLabel: String {
-        var parts = [item.title, item.authorsDisplay, "\(item.estimatedMinutes) minutes"]
+        var parts = [item.title]
+        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAuthors.isEmpty {
+            parts.append(trimmedAuthors)
+        }
+        parts.append("\(item.estimatedMinutes) minutes")
         if item.isPinned { parts.insert("Pinned", at: 0) }
         if item.isFavorite { parts.append("Favorited") }
         if item.progressRatio >= 0.95 { parts.append("Read") }

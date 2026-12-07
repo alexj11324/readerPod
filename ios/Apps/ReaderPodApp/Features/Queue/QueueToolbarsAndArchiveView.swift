@@ -126,6 +126,23 @@ public struct BulkActionToolbar: View {
     }
 
     public var body: some View {
+        toolbarContainer
+            .padding(.vertical, 6)
+            .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private var toolbarContainer: some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 18) {
+                toolbarButtonsRow
+            }
+        } else {
+            toolbarButtonsRow
+        }
+    }
+
+    private var toolbarButtonsRow: some View {
         HStack(spacing: 18) {
             if showMoveToQueue {
                 circularActionButton(
@@ -166,8 +183,6 @@ public struct BulkActionToolbar: View {
                 action: onDelete
             )
         }
-        .padding(.vertical, 6)
-        .accessibilityElement(children: .contain)
     }
 
     private func circularActionButton(
@@ -181,17 +196,7 @@ public struct BulkActionToolbar: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(selectedCount == 0 ? tint.opacity(0.35) : tint)
                 .frame(width: 48, height: 48)
-                .background(
-                    colorScheme == .dark
-                        ? Color(red: 0.16, green: 0.16, blue: 0.18)
-                        : Color.white,
-                    in: Circle()
-                )
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 3)
+                .readerPodGlassCircle()
         }
         .buttonStyle(.plain)
         .disabled(selectedCount == 0)
@@ -231,8 +236,7 @@ public struct UndoToastBar: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .shadow(color: .black.opacity(0.08), radius: 6, y: 3)
+        .readerPodGlassRoundedRect(cornerRadius: 14, interactive: true)
     }
 }
 

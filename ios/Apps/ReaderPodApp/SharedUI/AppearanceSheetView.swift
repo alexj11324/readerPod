@@ -65,16 +65,12 @@ public struct AppearanceSheetView: View {
 
     private var sheetBackground: Color {
         isShowingDarkSwatches
-            ? Color(red: 0.14, green: 0.14, blue: 0.15)
+            ? Color(red: 0.10, green: 0.10, blue: 0.11)
             : Color(red: 0.96, green: 0.96, blue: 0.97)
     }
 
     private var controlStroke: Color {
-        isShowingDarkSwatches ? Color.white.opacity(0.14) : Color.black.opacity(0.11)
-    }
-
-    private var controlFill: Color {
-        isShowingDarkSwatches ? Color.white.opacity(0.06) : Color.black.opacity(0.03)
+        isShowingDarkSwatches ? Color.white.opacity(0.22) : Color.black.opacity(0.11)
     }
 
     public var body: some View {
@@ -125,16 +121,17 @@ public struct AppearanceSheetView: View {
                             }
                         }
                     } label: {
-                        Text(currentModeOption.rawValue)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 38)
-                            .background(controlFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(controlStroke, lineWidth: 1)
-                            )
+                        HStack(spacing: 6) {
+                            Text(currentModeOption.rawValue)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .readerPodGlassCapsule(interactive: true)
                     }
                     .accessibilityLabel("Theme mode: \(currentModeOption.rawValue)")
                 }
@@ -147,16 +144,28 @@ public struct AppearanceSheetView: View {
                 }
             }
 
-            // 2. Brightness Row (Explicit Label + Primary-Tinted Slider)
+            // 2. Brightness Row (Explicit Label + Flanking Sun Icons + Primary-Tinted Slider)
             HStack(spacing: 12) {
                 Text("Brightness")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .frame(width: 96, alignment: .leading)
 
-                Slider(value: $settings.brightness, in: 0.1...1.0)
-                    .tint(.primary)
-                    .accessibilityLabel("Brightness")
+                HStack(spacing: 8) {
+                    Image(systemName: "sun.min")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    Slider(value: $settings.brightness, in: 0.1...1.0)
+                        .tint(.primary)
+                        .accessibilityLabel("Brightness")
+
+                    Image(systemName: "sun.max")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
             }
 
             Divider()
@@ -182,11 +191,7 @@ public struct AppearanceSheetView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 38)
-                    .background(controlFill, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(controlStroke, lineWidth: 1)
-                    )
+                    .readerPodGlassCapsule(interactive: true)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Font family: \(settings.fontFamily.label)")
@@ -247,8 +252,11 @@ public struct AppearanceSheetView: View {
                         settings.lineSpacing = max(2, settings.lineSpacing - 1)
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.system(size: 14, weight: .medium))
+                            VStack(spacing: 2) {
+                                Capsule().frame(width: 14, height: 1.5)
+                                Capsule().frame(width: 14, height: 1.5)
+                                Capsule().frame(width: 14, height: 1.5)
+                            }
                             Image(systemName: "arrowtriangle.down.fill")
                                 .font(.system(size: 7))
                                 .foregroundStyle(.secondary)
@@ -262,8 +270,11 @@ public struct AppearanceSheetView: View {
                         settings.lineSpacing = min(14, settings.lineSpacing + 1)
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.system(size: 16, weight: .regular))
+                            VStack(spacing: 4.5) {
+                                Capsule().frame(width: 14, height: 1.5)
+                                Capsule().frame(width: 14, height: 1.5)
+                                Capsule().frame(width: 14, height: 1.5)
+                            }
                             Image(systemName: "arrowtriangle.up.fill")
                                 .font(.system(size: 7))
                                 .foregroundStyle(.secondary)
@@ -291,7 +302,7 @@ public struct AppearanceSheetView: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "text.alignleft")
+                            Image(systemName: "arrow.right.and.line.vertical.and.arrow.left")
                                 .font(.system(size: 14, weight: .medium))
                             Image(systemName: "arrowtriangle.down.fill")
                                 .font(.system(size: 7))
@@ -310,8 +321,8 @@ public struct AppearanceSheetView: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: "text.justify")
-                                .font(.system(size: 15, weight: .medium))
+                            Image(systemName: "arrow.left.and.line.vertical.and.arrow.right")
+                                .font(.system(size: 14, weight: .medium))
                             Image(systemName: "arrowtriangle.up.fill")
                                 .font(.system(size: 7))
                                 .foregroundStyle(.secondary)
@@ -341,6 +352,9 @@ public struct AppearanceSheetView: View {
 
     private func swatchTile(_ theme: ReaderTheme) -> some View {
         let isSelected = resolvedSelectedSwatch == theme
+        let tileBackground: Color = theme == .carbon
+            ? Color(red: 0.21, green: 0.21, blue: 0.23)
+            : theme.backgroundColor(for: systemColorScheme)
         return Button {
             settings.theme = theme
         } label: {
@@ -352,7 +366,7 @@ public struct AppearanceSheetView: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 40)
                 .background(
-                    theme.backgroundColor(for: systemColorScheme),
+                    tileBackground,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                 )
                 .overlay(
@@ -379,11 +393,8 @@ public struct AppearanceSheetView: View {
                 .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.4))
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
-                .background(controlFill, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(controlStroke, lineWidth: 1)
-                )
+                .readerPodGlassCapsule(interactive: enabled)
+                .opacity(enabled ? 1.0 : 0.5)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)

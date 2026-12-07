@@ -6,17 +6,53 @@ import SwiftUI
 /// Automatically hides on pushed detail views (such as ArticleReaderView) via `.toolbar(.hidden, for: .tabBar)`.
 public struct MainTabView: View {
     @Bindable var store: ReaderPodAppStore
+    @State private var isPresentingRootAudioSheet: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
     }
 
     public var body: some View {
-        if #available(iOS 26.0, *) {
-            tabViewContent
-                .tabBarMinimizeBehavior(.onScrollDown)
-        } else {
-            tabViewContent
+        Group {
+            if #available(iOS 26.0, *) {
+                if store.audioPlayer.hasActiveSession {
+                    tabViewContent
+                        .tabBarMinimizeBehavior(.onScrollDown)
+                        .tabViewBottomAccessory {
+                            AudioMiniPlayerView(controller: store.audioPlayer) {
+                                isPresentingRootAudioSheet = true
+                            }
+                        }
+                } else {
+                    tabViewContent
+                        .tabBarMinimizeBehavior(.onScrollDown)
+                }
+            } else {
+                ZStack(alignment: .bottom) {
+                    tabViewContent
+
+                    if store.audioPlayer.hasActiveSession {
+                        AudioMiniPlayerView(controller: store.audioPlayer) {
+                            isPresentingRootAudioSheet = true
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 58)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $isPresentingRootAudioSheet) {
+            FullAudioPlayerSheet(
+                controller: store.audioPlayer,
+                onSelectLocator: { locatorID in
+                    isPresentingRootAudioSheet = false
+                    store.pendingJumpLocatorID = locatorID
+                    if let activeID = store.audioPlayer.activeItem?.id {
+                        store.selectedArticleID = activeID
+                    }
+                }
+            )
         }
     }
 
