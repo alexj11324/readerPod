@@ -47,6 +47,9 @@ public struct ArticleReaderView: View {
 
     @State private var suppressAutoExpandAudio: Bool = false
     @State private var toastState: ReaderToastState? = nil
+    @State private var viewportHeight: CGFloat = 0
+    @State private var blockMidYs: [String: CGFloat] = [:]
+    @State private var centeredBlockLocatorID: String? = nil
 
     public init(
         item: LibraryItemViewModel,
@@ -60,6 +63,53 @@ public struct ArticleReaderView: View {
         self._languageMode = State(initialValue: initialLanguageMode)
         self._isPresentingAppearance = State(initialValue: initialShowAppearance)
         self._isPresentingCoReader = State(initialValue: initialShowCoReader)
+    }
+
+    private var isAudioActiveOnThisArticle: Bool {
+        store.audioPlayer.hasActiveSession && store.audioPlayer.activeItem?.id == liveItem.id
+    }
+
+    private var activeAudioLocatorID: String? {
+        isAudioActiveOnThisArticle ? store.audioPlayer.activeLocatorID : nil
+    }
+
+    private var isScrolledAwayFromAudio: Bool {
+        guard isAudioActiveOnThisArticle,
+              let activeID = activeAudioLocatorID,
+              let centeredID = centeredBlockLocatorID else {
+            return false
+        }
+        return centeredID != activeID
+    }
+
+    private var isActiveAudioAboveViewportCenter: Bool {
+        guard let activeID = activeAudioLocatorID,
+              let centeredID = centeredBlockLocatorID,
+              let activeIdx = displayBlocks.firstIndex(where: { $0.locatorID == activeID }),
+              let centeredIdx = displayBlocks.firstIndex(where: { $0.locatorID == centeredID }) else {
+            return true
+        }
+        return activeIdx < centeredIdx
+    }
+
+    private func updateCenteredBlock(locatorID: String, midY: CGFloat) {
+        blockMidYs[locatorID] = midY
+        guard viewportHeight > 0 else { return }
+        let targetY = viewportHeight * 0.45
+        var bestID: String?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for (id, y) in blockMidYs where y > 0 && y < viewportHeight {
+            let dist = abs(y - targetY)
+            if dist < bestDistance {
+                bestDistance = dist
+                bestID = id
+            }
+        }
+        if let bestID, bestID != centeredBlockLocatorID {
+            withAnimation(.snappy(duration: 0.2)) {
+                centeredBlockLocatorID = bestID
+            }
+        }
     }
 
     private struct SafariSheetTarget: Identifiable {
@@ -168,6 +218,9 @@ public struct ArticleReaderView: View {
                                 let isAudioActive = store.audioPlayer.activeItem?.id == liveItem.id
                                     && store.audioPlayer.activeLocatorID == block.locatorID
                                     && store.audioPlayer.isPlaying
+                                let isCenteredAudioPreview = isScrolledAwayFromAudio
+                                    && centeredBlockLocatorID == block.locatorID
+                                    && !isAudioActive
                                 let isCitationFlash = citationFlashLocatorID == block.locatorID
                                 let isHighlightPopoverVisible = activeHighlightPopoverLocatorID == block.locatorID && annotation != nil
 
@@ -178,6 +231,7 @@ public struct ArticleReaderView: View {
                                     appearance: store.appearance,
                                     annotation: annotation,
                                     isAudioPlayingBlock: isAudioActive,
+                                    isCenteredAudioPreview: isCenteredAudioPreview,
                                     searchQuery: isShowingSearchBar ? inArticleSearchQuery : "",
                                     isCitationFlash: isCitationFlash,
                                     isHighlightPopoverVisible: isHighlightPopoverVisible,
@@ -247,6 +301,11 @@ public struct ArticleReaderView: View {
                                     }
                                 )
                                 .id(block.locatorID)
+                                .onGeometryChange(for: CGFloat.self) { geo in
+                                    geo.frame(in: .named("readerScroll")).midY
+                                } action: { midY in
+                                    updateCenteredBlock(locatorID: block.locatorID, midY: midY)
+                                }
                                 .onAppear {
                                     updateProgress(for: block)
                                 }
@@ -258,6 +317,37 @@ public struct ArticleReaderView: View {
                     .padding(.bottom, store.audioPlayer.hasActiveSession ? 120 : 96)
                     .frame(maxWidth: 740, alignment: .leading)
                     .frame(maxWidth: .infinity)
+                }
+                .coordinateSpace(name: "readerScroll")
+                .onGeometryChange(for: CGFloat.self) { geo in
+                    geo.size.height
+                } action: { newHeight in
+                    viewportHeight = newHeight
+                }
+                .overlay(alignment: .top) {
+                    if isScrolledAwayFromAudio, let activeID = activeAudioLocatorID {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                proxy.scrollTo(activeID, anchor: .center)
+                                centeredBlockLocatorID = activeID
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: isActiveAudioAboveViewportCenter ? "arrow.up" : "arrow.down")
+                                    .font(.caption.weight(.bold))
+                                Text("Back to current")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .modifier(LiquidGlassCapsuleModifier())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .accessibilityLabel("Back to current playing paragraph")
+                    }
                 }
                 .onTapGesture {
                     if activeHighlightPopoverLocatorID != nil {
@@ -1066,6 +1156,7 @@ private struct ReaderContentBlockView: View {
     let appearance: ReaderAppearanceSettings
     let annotation: ReaderAnnotation?
     let isAudioPlayingBlock: Bool
+    let isCenteredAudioPreview: Bool
     let searchQuery: String
     let isCitationFlash: Bool
     let isHighlightPopoverVisible: Bool
@@ -1092,6 +1183,9 @@ private struct ReaderContentBlockView: View {
         }
         if isAudioPlayingBlock {
             return Color.accentColor.opacity(0.10)
+        }
+        if isCenteredAudioPreview {
+            return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
         }
         if let annotation {
             return annotation.color.fillColor
@@ -1127,9 +1221,33 @@ private struct ReaderContentBlockView: View {
                     }
             }
         }
-        .padding(.vertical, blockBackgroundColor == .clear ? 0 : 4)
-        .padding(.horizontal, blockBackgroundColor == .clear ? 0 : 6)
-        .background(blockBackgroundColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(.vertical, isCenteredAudioPreview ? 12 : (blockBackgroundColor == .clear ? 0 : 4))
+        .padding(.horizontal, isCenteredAudioPreview ? 12 : (blockBackgroundColor == .clear ? 0 : 6))
+        .background(
+            blockBackgroundColor,
+            in: RoundedRectangle(cornerRadius: isCenteredAudioPreview ? 12 : 6, style: .continuous)
+        )
+        .overlay {
+            if isCenteredAudioPreview {
+                Button {
+                    onListenFromHere()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                        Text("Play from here")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 18)
+                    .frame(minHeight: 44)
+                    .modifier(LiquidGlassCapsuleModifier())
+                }
+                .buttonStyle(.plain)
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+                .accessibilityLabel("Play from here")
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture {
             if annotation != nil {
