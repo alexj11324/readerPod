@@ -1,0 +1,294 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from django.test import Client
+
+from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.models import UserProfile
+from apps.ingestion import service as ingestion_service
+from apps.ingestion.models import FeedSource, FeedSubscription
+from apps.ingestion.service import (
+    MAX_BACKOFF_MINUTES,
+    FeedFetchError,
+    FetchedFeedResponse,
+    compute_backoff_minutes,
+    poll_feed_source,
+)
+from apps.library.models import LibraryItem
+
+SAMPLE_RSS_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Paul Graham Essays</title>
+    <link>https://paulgraham.com</link>
+    <description>Essays</description>
+    <item>
+      <title>How to Do Great Work</title>
+      <link>https://paulgraham.com/greatwork.html?utm_source=rss</link>
+      <author>Paul Graham</author>
+      <pubDate>Mon, 07 Dec 2026 10:00:00 GMT</pubDate>
+      <description>A long essay about finding and doing great work.</description>
+    </item>
+    <item>
+      <title>Read This Too</title>
+      <link>https://paulgraham.com/read.html</link>
+      <description>Why reading matters.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+SAMPLE_RSS_XML_WITH_NEW_ENTRY = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Paul Graham Essays</title>
+    <link>https://paulgraham.com</link>
+    <item>
+      <title>How to Do Great Work</title>
+      <link>https://paulgraham.com/greatwork.html</link>
+      <description>Duplicate entry.</description>
+    </item>
+    <item>
+      <title>Brand New Essay</title>
+      <link>https://paulgraham.com/brandnew.html</link>
+      <description>Fresh entry for inbox.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+
+@pytest.fixture
+def users(db):
+    alice = UserProfile.objects.create(clerk_user_id="rss_alice", email="alice@example.com")
+    bob = UserProfile.objects.create(clerk_user_id="rss_bob", email="bob@example.com")
+    return {"alice": alice, "bob": bob}
+
+
+@pytest.fixture
+def auth_client(monkeypatch, users):
+    token_map = {"tok-alice": users["alice"], "tok-bob": users["bob"]}
+    monkeypatch.setattr(ClerkBearerAuth, "authenticate", lambda self, req, tok: token_map.get(tok))
+    return Client()
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+
+
+@pytest.mark.django_db
+def test_subscribe_list_and_unsubscribe_preserves_queue_and_archive(auth_client, monkeypatch, users):
+    def fake_fetch(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+        return FetchedFeedResponse(
+            status_code=200,
+            body=SAMPLE_RSS_XML,
+            etag='"etag-v1"',
+            last_modified="Mon, 07 Dec 2026 10:00:00 GMT",
+        )
+
+    monkeypatch.setattr(ingestion_service, "default_feed_fetcher", fake_fetch)
+
+    # Subscribe -> 201 and ingests 2 entries into Alice's Inbox
+    resp = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://paulgraham.com/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert resp.status_code == 201
+    sub = resp.json()
+    assert sub["title"] == "Paul Graham Essays"
+    assert sub["status"] == "active"
+    assert sub["last_error_code"] is None
+
+    alice_items = list(LibraryItem.objects.filter(user=users["alice"]).order_by("article__canonical_url"))
+    assert len(alice_items) == 2
+    assert all(i.state == LibraryItem.State.INBOX for i in alice_items)
+    assert all(i.saved_via == LibraryItem.SavedVia.RSS for i in alice_items)
+
+    # Move one item to Queue and one to Archive
+    alice_items[0].state = LibraryItem.State.QUEUE
+    alice_items[0].tags = ["must-read"]
+    alice_items[0].save(update_fields=["state", "tags"])
+    alice_items[1].state = LibraryItem.State.ARCHIVE
+    alice_items[1].save(update_fields=["state"])
+
+    # List subscriptions -> Alice sees 1, Bob sees 0
+    list_alice = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert list_alice.status_code == 200
+    assert len(list_alice.json()["subscriptions"]) == 1
+
+    list_bob = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-bob"))
+    assert list_bob.json()["subscriptions"] == []
+
+    # Bob cannot unsubscribe Alice's feed
+    bob_del = auth_client.delete(
+        f"/v1/feeds/subscriptions/{sub['id']}", **_headers("tok-bob")
+    )
+    assert bob_del.status_code == 404
+
+    # Alice unsubscribes -> 204, Queue & Archive items are strictly preserved!
+    alice_del = auth_client.delete(
+        f"/v1/feeds/subscriptions/{sub['id']}", **_headers("tok-alice")
+    )
+    assert alice_del.status_code == 204
+    assert FeedSubscription.objects.filter(user=users["alice"]).count() == 0
+
+    remaining = list(LibraryItem.objects.filter(user=users["alice"]).order_by("article__canonical_url"))
+    assert len(remaining) == 2
+    assert remaining[0].state == LibraryItem.State.QUEUE
+    assert remaining[0].tags == ["must-read"]
+    assert remaining[1].state == LibraryItem.State.ARCHIVE
+
+
+@pytest.mark.django_db
+def test_subscribe_rejects_ssrf_and_invalid_feed(auth_client, monkeypatch):
+    # SSRF private URL -> 422
+    r_ssrf = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "http://127.0.0.1/feed.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert r_ssrf.status_code == 422
+
+    # Invalid HTML / non-feed body -> 422
+    monkeypatch.setattr(
+        ingestion_service,
+        "default_feed_fetcher",
+        lambda url, etag="", lm="": FetchedFeedResponse(status_code=200, body="<html>not a feed</html>"),
+    )
+    r_invalid = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://example.com/not-a-feed"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert r_invalid.status_code == 422
+
+
+@pytest.mark.django_db
+def test_etag_last_modified_incremental_poll_and_dedup(users):
+    alice = users["alice"]
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://paulgraham.com/rss.xml",
+        title="Paul Graham Essays",
+        etag='"etag-v1"',
+        last_modified="Mon, 07 Dec 2026 10:00:00 GMT",
+        poll_interval_minutes=60,
+    )
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    seen_headers: list[tuple[str, str]] = []
+    t0 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+
+    # First poll: 304 Not Modified -> sends ETag & Last-Modified, creates 0 items
+    def fetch_304(url: str, etag: str, last_modified: str) -> FetchedFeedResponse:
+        seen_headers.append((etag, last_modified))
+        return FetchedFeedResponse(status_code=304)
+
+    res_304 = poll_feed_source(feed, fetcher=fetch_304, now=t0)
+    assert res_304.status == "not_modified"
+    assert res_304.entries_created == 0
+    assert seen_headers == [('"etag-v1"', "Mon, 07 Dec 2026 10:00:00 GMT")]
+    feed.refresh_from_db()
+    assert feed.next_poll_at == t0 + timedelta(minutes=60)
+
+    # Second poll: 200 OK with 2 entries -> creates 2 Inbox items and updates ETag
+    t1 = t0 + timedelta(hours=1)
+    res_200 = poll_feed_source(
+        feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(
+            status_code=200,
+            body=SAMPLE_RSS_XML,
+            etag='"etag-v2"',
+            last_modified="Mon, 07 Dec 2026 13:00:00 GMT",
+        ),
+        now=t1,
+    )
+    assert res_200.status == "ok"
+    assert res_200.entries_created == 2
+    assert res_200.entries_skipped == 0
+    feed.refresh_from_db()
+    assert feed.etag == '"etag-v2"'
+
+    # Promote first entry to Queue so we verify dedup preserves Queue state
+    greatwork = LibraryItem.objects.get(
+        user=alice, article__canonical_url="https://paulgraham.com/greatwork.html"
+    )
+    greatwork.state = LibraryItem.State.QUEUE
+    greatwork.note = "Keep this note"
+    greatwork.save(update_fields=["state", "note"])
+
+    # Third poll: 1 duplicate entry + 1 new entry -> creates 1, skips 1, preserves Queue item
+    t2 = t1 + timedelta(hours=1)
+    res_dedup = poll_feed_source(
+        feed,
+        fetcher=lambda u, e, lm: FetchedFeedResponse(
+            status_code=200,
+            body=SAMPLE_RSS_XML_WITH_NEW_ENTRY,
+            etag='"etag-v3"',
+        ),
+        now=t2,
+    )
+    assert res_dedup.status == "ok"
+    assert res_dedup.entries_created == 1
+    assert res_dedup.entries_skipped == 1
+
+    greatwork.refresh_from_db()
+    assert greatwork.state == LibraryItem.State.QUEUE
+    assert greatwork.note == "Keep this note"
+    assert LibraryItem.objects.filter(user=alice).count() == 3
+
+
+@pytest.mark.django_db
+def test_exponential_backoff_and_error_recovery(users):
+    alice = users["alice"]
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://flaky.example.com/feed.xml",
+        title="Flaky Feed",
+        poll_interval_minutes=60,
+    )
+    sub = FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    t0 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+
+    # Failure 1 (HTTP 503): backoff = 60 * 2^1 = 120m
+    r1 = poll_feed_source(feed, fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=503), now=t0)
+    assert r1.status == "error"
+    assert r1.error_code == "http_503"
+    assert r1.consecutive_failures == 1
+    assert r1.next_poll_at == t0 + timedelta(minutes=120)
+    sub.refresh_from_db()
+    assert sub.status == FeedSubscription.Status.ACTIVE
+
+    # Failure 2 (timeout): backoff = 60 * 2^2 = 240m
+    def raise_timeout(u, e, lm):
+        raise FeedFetchError("timeout", error_code="timeout")
+
+    r2 = poll_feed_source(feed, fetcher=raise_timeout, now=t0)
+    assert r2.status == "error"
+    assert r2.error_code == "timeout"
+    assert r2.consecutive_failures == 2
+    assert r2.next_poll_at == t0 + timedelta(minutes=240)
+
+    # Failure 3 (HTTP 500): backoff = 60 * 2^3 = 480m, subscription marked ERROR
+    r3 = poll_feed_source(feed, fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=500), now=t0)
+    assert r3.consecutive_failures == 3
+    assert r3.next_poll_at == t0 + timedelta(minutes=480)
+    sub.refresh_from_db()
+    assert sub.status == FeedSubscription.Status.ERROR
+
+    # Cap check: high failure count caps at MAX_BACKOFF_MINUTES (1440m / 24h)
+    assert compute_backoff_minutes(60, 10) == MAX_BACKOFF_MINUTES
+
+    # Recovery on 304 Not Modified: resets failures, clears last_error_code, restores ACTIVE
+    r_ok = poll_feed_source(feed, fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=304), now=t0)
+    assert r_ok.status == "not_modified"
+    assert r_ok.consecutive_failures == 0
+    feed.refresh_from_db()
+    assert feed.consecutive_failures == 0
+    assert feed.last_error_code == ""
+    sub.refresh_from_db()
+    assert sub.status == FeedSubscription.Status.ACTIVE
