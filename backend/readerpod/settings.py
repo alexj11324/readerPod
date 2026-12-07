@@ -41,7 +41,7 @@ MIDDLEWARE = [
 POSTHOG_PROJECT_TOKEN = os.environ.get("POSTHOG_PROJECT_TOKEN", "")
 POSTHOG_HOST = os.environ.get("POSTHOG_HOST", "https://us.i.posthog.com")
 if POSTHOG_PROJECT_TOKEN:
-    MIDDLEWARE.append("posthog.contrib.django.middleware.PostHogMiddleware")
+    MIDDLEWARE.append("posthog.integrations.django.PosthogContextMiddleware")
 
 ROOT_URLCONF = "readerpod.urls"
 
