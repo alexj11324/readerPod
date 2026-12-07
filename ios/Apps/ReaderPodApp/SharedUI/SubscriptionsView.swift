@@ -731,6 +731,7 @@ private struct DiscoverWritersView: View {
         .background(surfaceBackground.ignoresSafeArea())
         .navigationTitle("Discover Writers")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
     }
 
     private func categoryCarousel(for category: WriterCategory) -> some View {
@@ -952,6 +953,7 @@ private struct WriterCategoryListView: View {
         .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
     }
 }
 
@@ -1051,6 +1053,7 @@ private struct FeedDetailView: View {
         .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
     }
 }
 

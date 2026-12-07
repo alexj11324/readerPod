@@ -1290,6 +1290,7 @@ private struct ReaderContentBlockView: View {
                             image
                                 .resizable()
                                 .scaledToFit()
+                                .frame(maxWidth: .infinity)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         case .failure:
                             Label("Image unavailable offline", systemImage: "photo")

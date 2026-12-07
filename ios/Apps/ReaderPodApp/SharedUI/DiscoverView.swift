@@ -586,20 +586,23 @@ public struct EditorialCardArtworkView: View {
     }
 
     public var body: some View {
-        ZStack {
-            EditorialGeometricFallbackArt(tone: tone, seed: seed)
+        Color.clear
+            .overlay {
+                ZStack {
+                    EditorialGeometricFallbackArt(tone: tone, seed: seed)
 
-            if let coverImageURL, let url = URL(string: coverImageURL) {
-                AsyncImage(url: url) { phase in
-                    if case .success(let image) = phase {
-                        image
-                            .resizable()
-                            .scaledToFill()
+                    if let coverImageURL, let url = URL(string: coverImageURL) {
+                        AsyncImage(url: url) { phase in
+                            if case .success(let image) = phase {
+                                image
+                                    .resizable()
+                                    .scaledToFill()
+                            }
+                        }
                     }
                 }
             }
-        }
-        .clipped()
+            .clipped()
     }
 }
 

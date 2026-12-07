@@ -76,6 +76,7 @@ public struct TranscriptReaderView: View {
         .background(Color(.systemBackground))
         .navigationTitle(item.sourceType == .podcast ? "Podcast Transcript" : "Video Transcript")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
