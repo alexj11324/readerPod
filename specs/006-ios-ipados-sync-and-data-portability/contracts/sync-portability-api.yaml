@@ -1,0 +1,716 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Sync, Search, Entitlements & Data Portability API
+  version: 0.1.0
+  description: >
+    Django Ninja OpenAPI 3.1 contract for feature 006-ios-ipados-sync-and-data-portability.
+    Authenticated via Clerk Bearer JWTs (ADR 0003), except RevenueCat webhooks which use
+    a dedicated signed Bearer webhook authorization secret. Provides deterministic delta sync
+    between GRDB.swift and PlanetScale Postgres, tenant-scoped full-text search, RevenueCat
+    StoreKit 2 entitlement verification, open JSON/Markdown/OPML personal data export, and
+    verifiable permanent account + Zone B/C PG & R2 erasure.
+servers:
+  - url: https://api.readerpod.example/v1
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (PlanetScale Postgres)
+security:
+  - clerkBearerAuth: []
+
+paths:
+  /sync/push:
+    post:
+      operationId: pushSyncMutations
+      summary: Push a batch of offline client mutations idempotently with conflict resolution
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPushRequest'
+      responses:
+        '200':
+          description: Per-mutation apply/conflict-merge results and new server cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPushResponse'
+        '400':
+          description: Invalid mutation payload or batch limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized or account erased
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /sync/pull:
+    get:
+      operationId: pullSyncDeltas
+      summary: Pull incremental server changes strictly after a monotonic sync cursor
+      parameters:
+        - name: cursor
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: device_id
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        '200':
+          description: Paginated delta change set or resync_required directive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPullResponse'
+        '401':
+          description: Unauthorized or account erased
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /sync/snapshot:
+    get:
+      operationId: getSyncSnapshot
+      summary: Paginated authoritative snapshot for initial device hydration or stale-cursor resync
+      parameters:
+        - name: entity_type
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [library_item, highlight, note, listening_progress, history_event]
+        - name: page_token
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        '200':
+          description: Snapshot page pinned to a consistent server cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncSnapshotResponse'
+
+  /search:
+    get:
+      operationId: searchUserLibrary
+      summary: Server-side full-text search scoped strictly to user's Zone B and authorized Zone C content
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 256
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, articles, highlights, notes]
+            default: all
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [inbox, queue, archive]
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Ranked search hits with locator_id anchors and snippets
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+
+  /entitlements/me:
+    get:
+      operationId: getMyEntitlement
+      summary: Fetch authoritative server-verified Pro entitlement state
+      responses:
+        '200':
+          description: Current user entitlement state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEntitlement'
+
+  /entitlements/sync:
+    post:
+      operationId: reconcileRevenueCatEntitlement
+      summary: Trigger immediate server-side RevenueCat subscriber lookup after a StoreKit 2 purchase or restore
+      responses:
+        '200':
+          description: Reconciled authoritative entitlement state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEntitlement'
+
+  /billing/webhooks/revenuecat:
+    post:
+      operationId: ingestRevenueCatWebhook
+      summary: Receive signed RevenueCat StoreKit 2 subscription lifecycle webhooks
+      security:
+        - revenueCatWebhookAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevenueCatWebhookPayload'
+      responses:
+        '200':
+          description: Webhook processed or deduplicated idempotently
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, event_id]
+                properties:
+                  status:
+                    type: string
+                    enum: [applied, ignored_duplicate, ignored_stale]
+                  event_id:
+                    type: string
+        '401':
+          description: Invalid RevenueCat webhook authorization secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /portability/exports:
+    post:
+      operationId: createPersonalDataExport
+      summary: Request an async ZIP archive export (JSON, Markdown, OPML) of user personal data
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                include_markdown:
+                  type: boolean
+                  default: true
+                notify_by_email:
+                  type: boolean
+                  default: true
+      responses:
+        '202':
+          description: Export job queued in Cloudflare Workflows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportJob'
+        '200':
+          description: Existing idempotent export job returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportJob'
+
+  /portability/exports/{job_id}:
+    get:
+      operationId: getPersonalDataExport
+      summary: Check export job status and retrieve a short-lived signed R2 download URL when ready
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current ExportJob status and optional signed download URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportJob'
+        '404':
+          description: Export job not found for user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /account/erasure-requests:
+    post:
+      operationId: requestPermanentAccountErasure
+      summary: Initiate two-step verified permanent account and Zone B/C PG + R2 erasure
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirmation_phrase, recent_auth_token]
+              properties:
+                confirmation_phrase:
+                  type: string
+                  const: DELETE MY ACCOUNT
+                recent_auth_token:
+                  type: string
+                  description: Freshly minted Clerk step-up session token (< 5 minutes old)
+      responses:
+        '202':
+          description: Account locked and durable Cloudflare Workflow erasure initiated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureRequestStatus'
+        '400':
+          description: Invalid confirmation phrase or stale step-up authentication
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /account/erasure-requests/{job_id}:
+    get:
+      operationId: getAccountErasureStatus
+      summary: Retrieve erasure progress or final non-PII verifiable ErasureAuditReceipt
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: receipt_token
+          in: query
+          required: true
+          schema:
+            type: string
+            description: One-time bearer token returned at erasure initiation (usable after Clerk deletion)
+      security: []
+      responses:
+        '200':
+          description: Erasure workflow status and verifiable receipt when completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErasureRequestStatus'
+        '404':
+          description: Erasure request not found or invalid receipt token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    clerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk-issued JWT verified against JWKS
+    revenueCatWebhookAuth:
+      type: http
+      scheme: bearer
+      description: Dedicated RevenueCat webhook Authorization header secret
+
+  schemas:
+    SyncMutation:
+      type: object
+      required: [mutation_id, entity_type, entity_id, operation, client_ts, payload]
+      properties:
+        mutation_id:
+          type: string
+          format: uuid
+        entity_type:
+          type: string
+          enum: [library_item, highlight, note, reading_progress, listening_progress, history_event]
+        entity_id:
+          type: string
+          format: uuid
+        operation:
+          type: string
+          enum: [upsert, delete]
+        base_version:
+          type: integer
+          nullable: true
+          description: Last known server version for optimistic conflict detection
+        client_ts:
+          type: string
+          format: date-time
+        payload:
+          type: object
+          additionalProperties: true
+
+    SyncPushRequest:
+      type: object
+      required: [device_id, platform, app_version, mutations]
+      properties:
+        device_id:
+          type: string
+          minLength: 8
+          maxLength: 128
+        platform:
+          type: string
+          enum: [ios, ipados]
+        device_name:
+          type: string
+          maxLength: 128
+        app_version:
+          type: string
+          maxLength: 32
+        mutations:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/SyncMutation'
+
+    SyncMutationResult:
+      type: object
+      required: [mutation_id, status]
+      properties:
+        mutation_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [applied, conflict_merged, duplicate_ignored, rejected]
+        server_seq:
+          type: integer
+          format: int64
+          nullable: true
+        entity_version:
+          type: integer
+          nullable: true
+        merged_payload:
+          type: object
+          nullable: true
+          additionalProperties: true
+        error_code:
+          type: string
+          nullable: true
+
+    SyncPushResponse:
+      type: object
+      required: [server_cursor, results]
+      properties:
+        server_cursor:
+          type: integer
+          format: int64
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncMutationResult'
+
+    SyncChangeEntry:
+      type: object
+      required: [seq, entity_type, entity_id, operation, entity_version, payload, origin_device_id, created_at]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        entity_type:
+          type: string
+          enum: [library_item, highlight, note, reading_progress, listening_progress, history_event]
+        entity_id:
+          type: string
+          format: uuid
+        operation:
+          type: string
+          enum: [upsert, delete]
+        entity_version:
+          type: integer
+        payload:
+          type: object
+          additionalProperties: true
+        origin_device_id:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    SyncPullResponse:
+      type: object
+      required: [resync_required, next_cursor, has_more, changes]
+      properties:
+        resync_required:
+          type: boolean
+          description: True if client cursor is older than min_valid_cursor tombstone watermark
+        min_valid_cursor:
+          type: integer
+          format: int64
+        next_cursor:
+          type: integer
+          format: int64
+        has_more:
+          type: boolean
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncChangeEntry'
+
+    SyncSnapshotResponse:
+      type: object
+      required: [snapshot_cursor, entity_type, items]
+      properties:
+        snapshot_cursor:
+          type: integer
+          format: int64
+        entity_type:
+          type: string
+          enum: [library_item, highlight, note, listening_progress, history_event]
+        next_page_token:
+          type: string
+          nullable: true
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+
+    SearchHit:
+      type: object
+      required: [hit_type, library_item_id, article_id, title, snippet, score]
+      properties:
+        hit_type:
+          type: string
+          enum: [article, transcript, highlight, note]
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        locator_id:
+          type: string
+          nullable: true
+        title:
+          type: string
+        authors:
+          type: array
+          items:
+            type: string
+        state:
+          type: string
+          enum: [inbox, queue, archive]
+        snippet:
+          type: string
+        score:
+          type: number
+
+    SearchResponse:
+      type: object
+      required: [query, total, hits]
+      properties:
+        query:
+          type: string
+        total:
+          type: integer
+        hits:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchHit'
+
+    UserEntitlement:
+      type: object
+      required: [tier, status, pro_entitlement_active, verified_at]
+      properties:
+        tier:
+          type: string
+          enum: [free, pro]
+        status:
+          type: string
+          enum: [active, grace_period, billing_retry, expired, revoked]
+        pro_entitlement_active:
+          type: boolean
+        product_id:
+          type: string
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        grace_period_expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        verified_at:
+          type: string
+          format: date-time
+
+    RevenueCatWebhookPayload:
+      type: object
+      required: [api_version, event]
+      properties:
+        api_version:
+          type: string
+        event:
+          type: object
+          required: [id, type, app_user_id, event_timestamp_ms]
+          properties:
+            id:
+              type: string
+            type:
+              type: string
+            app_user_id:
+              type: string
+            product_id:
+              type: string
+              nullable: true
+            entitlement_ids:
+              type: array
+              items:
+                type: string
+            expiration_at_ms:
+              type: integer
+              format: int64
+              nullable: true
+            event_timestamp_ms:
+              type: integer
+              format: int64
+            store:
+              type: string
+
+    ExportJob:
+      type: object
+      required: [id, status, format, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [queued, running, ready, expired, failed]
+        format:
+          type: string
+          enum: [zip_json_markdown]
+        download_url:
+          type: string
+          format: uri
+          nullable: true
+          description: Short-lived (15m) signed Cloudflare R2 URL when status is ready
+        file_size_bytes:
+          type: integer
+          format: int64
+          nullable: true
+        sha256_checksum:
+          type: string
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    ErasureAuditReceipt:
+      type: object
+      required: [receipt_id, user_id_sha256, pg_rows_deleted, r2_objects_deleted, r2_verified_empty, clerk_deleted, completed_at]
+      properties:
+        receipt_id:
+          type: string
+          format: uuid
+        user_id_sha256:
+          type: string
+        pg_rows_deleted:
+          type: object
+          additionalProperties:
+            type: integer
+        r2_objects_deleted:
+          type: integer
+        r2_verified_empty:
+          type: boolean
+        clerk_deleted:
+          type: boolean
+        completed_at:
+          type: string
+          format: date-time
+
+    ErasureRequestStatus:
+      type: object
+      required: [job_id, status, requested_at]
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending, purging_pg, purging_r2, verifying_r2, deleting_clerk, completed, failed]
+        receipt_token:
+          type: string
+          nullable: true
+          description: Returned once on POST initiation so client can poll status after auth revocation
+        requested_at:
+          type: string
+          format: date-time
+        receipt:
+          $ref: '#/components/schemas/ErasureAuditReceipt'
+          nullable: true
+
+    ErrorResponse:
+      type: object
+      required: [error_code, message]
+      properties:
+        error_code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+          nullable: true

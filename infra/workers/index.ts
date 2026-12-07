@@ -1,9 +1,12 @@
-export interface Env {
-  CONTENT_BUCKET: R2Bucket;
-  IMPORT_QUEUE: Queue;
-  RSS_QUEUE: Queue;
-  BACKEND_ORIGIN?: string;
-}
+import {
+  handleIngestionQueue,
+  RssIngestionWorkflow,
+  type IngestionEnv,
+  type IngestionQueueMessage,
+} from "../workflows/rss-ingestion";
+
+export type Env = IngestionEnv;
+export { RssIngestionWorkflow };
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -21,7 +24,21 @@ export default {
     return fetch(new Request(target.toString(), request));
   },
 
-  async scheduled(_controller: ScheduledController, env: Env): Promise<void> {
-    await env.RSS_QUEUE.send({ kind: "poll_due_feeds", triggeredAt: new Date().toISOString() });
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const scheduledIso = new Date(controller.scheduledTime || Date.now()).toISOString();
+    const bucket = scheduledIso.slice(0, 16);
+    await env.RSS_QUEUE.send({
+      kind: "poll_due_feeds",
+      triggeredAt: scheduledIso,
+      idempotencyKey: `cron-rss-due-${bucket}`,
+    });
+  },
+
+  async queue(
+    batch: MessageBatch<IngestionQueueMessage>,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    await handleIngestionQueue(batch, env, ctx);
   },
 };

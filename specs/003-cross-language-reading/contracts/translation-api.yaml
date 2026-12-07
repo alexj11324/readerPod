@@ -1,0 +1,520 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Cross-Language Discovery & Translation API
+  version: 0.1.0
+  description: >
+    Django Ninja OpenAPI 3.1 contract for feature 003-cross-language-reading.
+    Authenticated via Clerk Bearer JWTs (ADR 0003). All LLM translation calls
+    route through Cloudflare AI Gateway (/compat/chat/completions) via the
+    official openai Python SDK (ADR 0004). Enforces language-agnostic BCP-47
+    preferences, bounded on-demand Discover card translation with MT disclosure,
+    segmented progressive full-text translation aligned 1:1 to canonical
+    locator_id blocks/transcripts, partial-failure retry, and strict Zone A vs.
+    Zone C permission-scoped R2 caching.
+servers:
+  - url: https://api.readerpod.example/v1
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (CF AI Gateway /compat + R2)
+security:
+  - clerkBearerAuth: []
+
+paths:
+  /users/me/language-preferences:
+    get:
+      operationId: getLanguagePreferences
+      summary: Get the authenticated user's language-agnostic reading & audio preferences
+      responses:
+        '200':
+          description: Current BCP-47 language preferences and default reader display mode
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LanguagePreferences'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    patch:
+      operationId: updateLanguagePreferences
+      summary: Update preferred reading language, audio language, default reader mode, or Discover card translation toggle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LanguagePreferencesUpdate'
+      responses:
+        '200':
+          description: Updated language preferences
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LanguagePreferences'
+        '400':
+          description: Invalid BCP-47 language tag or display mode
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /translations/discover-cards:
+    post:
+      operationId: translateDiscoverCards
+      summary: On-demand bounded translation of Zone A Discover card titles & summaries
+      description: >
+        Translates up to 20 visible Zone A Discover cards into target_lang using
+        bounded Zone A caching. Never pre-translates unrequested catalog items.
+        Skips cards whose detected_language already matches target_lang.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [catalog_item_ids, target_lang]
+              properties:
+                catalog_item_ids:
+                  type: array
+                  minItems: 1
+                  maxItems: 20
+                  items:
+                    type: string
+                    format: uuid
+                target_lang:
+                  type: string
+                  description: Standard BCP-47 language tag (e.g., zh-Hans, ja, ko, es, fr)
+                  example: zh-Hans
+      responses:
+        '200':
+          description: Translated card metadata with MT disclosure and cache-hit telemetry
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [target_lang, items]
+                properties:
+                  target_lang:
+                    type: string
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DiscoverCardTranslationItem'
+        '429':
+          description: Per-user translation quota or provider rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /translations/articles/{article_id}:
+    post:
+      operationId: requestArticleTranslation
+      summary: Start, resume, or retry on-demand segmented full-text translation for an article or transcript
+      description: >
+        Checks permission-scoped R2 cache first (Zone A for public_full articles;
+        Zone C private/<user_id>/translations/... for private/paywalled articles).
+        Returns 200 immediately on full cache hit (0 provider calls), or 202 with
+        a TranslationJob and any already-completed segments for progressive rendering.
+      parameters:
+        - name: article_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+            minLength: 8
+            maxLength: 128
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ArticleTranslationRequest'
+      responses:
+        '200':
+          description: Permission-scoped full cache hit; all translated blocks returned immediately
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArticleTranslationResponse'
+        '202':
+          description: Segmented translation job started or resumed; poll GET endpoint for progressive segments
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArticleTranslationResponse'
+        '403':
+          description: User is not authorized to access or translate this Zone C private article
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Article not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Translation quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+    get:
+      operationId: getArticleTranslation
+      summary: Fetch current translated blocks and segment progress for an article or transcript
+      parameters:
+        - name: article_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: target_lang
+          in: query
+          required: true
+          schema:
+            type: string
+            example: zh-Hans
+        - name: content_version
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: after_segment_index
+          in: query
+          required: false
+          description: Optional incremental cursor to fetch only newly completed segments
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '200':
+          description: Current translated blocks aligned 1:1 to canonical locator_id values
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArticleTranslationResponse'
+        '403':
+          description: User is not authorized to access this Zone C translation cache
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No translation exists yet for this (article_id, target_lang)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /translations/jobs/{job_id}:
+    get:
+      operationId: getTranslationJobStatus
+      summary: Inspect progressive status, latency, and per-segment failures for a TranslationJob
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current TranslationJob status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TranslationJob'
+        '404':
+          description: Job not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /translations/jobs/{job_id}/cancel:
+    post:
+      operationId: cancelTranslationJob
+      summary: Cancel remaining untranslated segments of an in-progress TranslationJob
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Job cancelled; already completed segments remain preserved in cache
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TranslationJob'
+        '404':
+          description: Job not found for this user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    clerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk-issued JWT verified via Clerk JWKS (ADR 0003)
+
+  schemas:
+    ReaderDisplayMode:
+      type: string
+      enum: [original, full_translation, bilingual]
+
+    LanguagePreferences:
+      type: object
+      required:
+        - preferred_read_lang
+        - preferred_audio_lang
+        - default_reader_mode
+        - translate_discover_cards
+      properties:
+        preferred_read_lang:
+          type: string
+          example: zh-Hans
+        preferred_audio_lang:
+          type: string
+          example: zh-Hans
+        default_reader_mode:
+          $ref: '#/components/schemas/ReaderDisplayMode'
+        translate_discover_cards:
+          type: boolean
+
+    LanguagePreferencesUpdate:
+      type: object
+      properties:
+        preferred_read_lang:
+          type: string
+          pattern: '^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$'
+        preferred_audio_lang:
+          type: string
+          pattern: '^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$'
+        default_reader_mode:
+          $ref: '#/components/schemas/ReaderDisplayMode'
+        translate_discover_cards:
+          type: boolean
+
+    DiscoverCardTranslationItem:
+      type: object
+      required:
+        - catalog_item_id
+        - source_lang
+        - target_lang
+        - is_translated
+        - cache_hit
+      properties:
+        catalog_item_id:
+          type: string
+          format: uuid
+        source_lang:
+          type: string
+        target_lang:
+          type: string
+        is_translated:
+          type: boolean
+          description: False when source_lang matches target_lang or provider degraded gracefully
+        translated_title:
+          type: string
+          nullable: true
+        translated_summary:
+          type: string
+          nullable: true
+        disclosure_label:
+          type: string
+          nullable: true
+          example: "Machine translated from en"
+        cache_hit:
+          type: boolean
+
+    ArticleTranslationRequest:
+      type: object
+      required: [target_lang]
+      properties:
+        target_lang:
+          type: string
+          pattern: '^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$'
+          example: zh-Hans
+        priority_locator_id:
+          type: string
+          nullable: true
+          description: Optional blk_v1_* or trn_v1_* locator around which to prioritize first-segment translation
+          pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        retry_failed_only:
+          type: boolean
+          default: false
+          description: When true, re-translates only failed segments while preserving completed segments
+
+    ArticleTranslationResponse:
+      type: object
+      required:
+        - article_id
+        - content_version
+        - source_lang
+        - target_lang
+        - visibility_zone
+        - cache_hit
+        - status
+        - completed_segments
+        - total_segments
+        - failed_segment_indices
+        - disclosure_label
+        - blocks
+      properties:
+        article_id:
+          type: string
+          format: uuid
+        content_version:
+          type: integer
+          minimum: 1
+        source_lang:
+          type: string
+        target_lang:
+          type: string
+        visibility_zone:
+          type: string
+          enum: [public, private]
+        cache_hit:
+          type: boolean
+        status:
+          type: string
+          enum: [queued, in_progress, partial_failed, completed, cancelled, failed]
+        completed_segments:
+          type: integer
+          minimum: 0
+        total_segments:
+          type: integer
+          minimum: 0
+        failed_segment_indices:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+        disclosure_label:
+          type: string
+          example: "Machine translated from en"
+        job:
+          $ref: '#/components/schemas/TranslationJob'
+          nullable: true
+        blocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/TranslatedBlock'
+
+    TranslationJob:
+      type: object
+      required:
+        - id
+        - article_id
+        - target_lang
+        - status
+        - completed_segments
+        - total_segments
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        target_lang:
+          type: string
+        status:
+          type: string
+          enum: [queued, in_progress, partial_failed, completed, cancelled, failed]
+        completed_segments:
+          type: integer
+          minimum: 0
+        total_segments:
+          type: integer
+          minimum: 0
+        first_segment_latency_ms:
+          type: integer
+          nullable: true
+        error_category:
+          type: string
+          nullable: true
+          enum: [provider_timeout, rate_limited, quota_exceeded, validation_failed, cancelled]
+        created_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    TranslatedBlock:
+      type: object
+      required:
+        - locator_id
+        - segment_index
+        - status
+        - is_passthrough
+      properties:
+        locator_id:
+          type: string
+          pattern: '^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$'
+        segment_index:
+          type: integer
+          minimum: 0
+        status:
+          type: string
+          enum: [pending, completed, failed, skipped_passthrough]
+        is_passthrough:
+          type: boolean
+          description: True for code blocks, formulas, or dividers preserved verbatim
+        translated_text:
+          type: string
+          nullable: true
+        translated_rich_spans:
+          type: array
+          items:
+            type: object
+            properties:
+              start:
+                type: integer
+              end:
+                type: integer
+              kind:
+                type: string
+                enum: [link, bold, italic, inline_code]
+              href:
+                type: string
+                format: uri
+                nullable: true
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
