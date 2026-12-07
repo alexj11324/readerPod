@@ -47,9 +47,9 @@ public struct ArticleReaderView: View {
 
     @State private var suppressAutoExpandAudio: Bool = false
     @State private var toastState: ReaderToastState? = nil
-    @State private var viewportHeight: CGFloat = 0
-    @State private var blockMidYs: [String: CGFloat] = [:]
+    @State private var scrollMetrics = ReaderScrollMetrics()
     @State private var centeredBlockLocatorID: String? = nil
+    @State private var lastPersistedProgressRatio: Double = -1
 
     public init(
         item: LibraryItemViewModel,
@@ -93,12 +93,13 @@ public struct ArticleReaderView: View {
     }
 
     private func updateCenteredBlock(locatorID: String, midY: CGFloat) {
-        blockMidYs[locatorID] = midY
+        scrollMetrics.blockMidYs[locatorID] = midY
+        let viewportHeight = scrollMetrics.viewportHeight
         guard viewportHeight > 0 else { return }
         let targetY = viewportHeight * 0.45
         var bestID: String?
         var bestDistance = CGFloat.greatestFiniteMagnitude
-        for (id, y) in blockMidYs where y > 0 && y < viewportHeight {
+        for (id, y) in scrollMetrics.blockMidYs where y > 0 && y < viewportHeight {
             let dist = abs(y - targetY)
             if dist < bestDistance {
                 bestDistance = dist
@@ -323,7 +324,7 @@ public struct ArticleReaderView: View {
                 .onGeometryChange(for: CGFloat.self) { geo in
                     geo.size.height
                 } action: { newHeight in
-                    viewportHeight = newHeight
+                    scrollMetrics.viewportHeight = newHeight
                 }
                 .overlay(alignment: .top) {
                     if isScrolledAwayFromAudio, let activeID = activeAudioLocatorID {
@@ -1133,11 +1134,19 @@ public struct ArticleReaderView: View {
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
         let total = max(displayBlocks.count, 1)
-        let ratio = Double(block.position + 1) / Double(total)
-        if ratio > liveItem.progressRatio {
+        let ratio = min(1.0, Double(block.position + 1) / Double(total))
+        if ratio > liveItem.progressRatio && (ratio - lastPersistedProgressRatio >= 0.08 || ratio >= 0.99) {
+            lastPersistedProgressRatio = ratio
             store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
         }
     }
+}
+
+/// Plain non-observed reference holder for 120Hz scroll geometry so scrolling never triggers
+/// full-view SwiftUI invalidation storms (only `centeredBlockLocatorID` changes invalidate).
+private final class ReaderScrollMetrics {
+    var viewportHeight: CGFloat = 0
+    var blockMidYs: [String: CGFloat] = [:]
 }
 
 // MARK: - Structured ContentBlock Renderer
@@ -1189,11 +1198,6 @@ private struct ReaderContentBlockView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if isHighlightPopoverVisible {
-                highlightActionPopover
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
-            }
-
             primaryBlockBody
 
             if languageMode == .bilingual
@@ -1208,7 +1212,15 @@ private struct ReaderContentBlockView: View {
                     .lineSpacing(CGFloat(appearance.lineSpacing))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
-                    .overlay(alignment: .leading) {
+                    .overlay(alignment: .top) {
+            if isHighlightPopoverVisible {
+                highlightActionPopover
+                    .offset(y: -48)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+        }
+        .zIndex(isHighlightPopoverVisible ? 10 : 0)
+        .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 1.5)
                             .fill(Color.accentColor.opacity(0.45))
                             .frame(width: 2)
@@ -1251,6 +1263,14 @@ private struct ReaderContentBlockView: View {
                 onToggleHighlightPopover()
             }
         }
+        .overlay(alignment: .top) {
+            if isHighlightPopoverVisible {
+                highlightActionPopover
+                    .offset(y: -48)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+        }
+        .zIndex(isHighlightPopoverVisible ? 10 : 0)
         .overlay(alignment: .leading) {
             if isAudioPlayingBlock {
                 RoundedRectangle(cornerRadius: 2)
@@ -1448,7 +1468,11 @@ private struct ReaderContentBlockView: View {
                                 .font(.footnote)
                                 .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         case .empty:
-                            ProgressView()
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 200)
+                                .overlay { ProgressView() }
                         @unknown default:
                             EmptyView()
                         }

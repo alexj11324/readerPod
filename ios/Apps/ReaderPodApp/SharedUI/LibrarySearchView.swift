@@ -429,7 +429,7 @@ public struct LibrarySearchView: View {
                         }
                     } label: {
                         Text(scope.rawValue)
-                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)

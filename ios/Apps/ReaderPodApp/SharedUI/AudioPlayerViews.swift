@@ -443,11 +443,11 @@ public struct FullAudioPlayerSheet: View {
                                         .foregroundStyle(primaryInk.opacity(index < controller.currentBlockIndex ? 0.34 : 0.42))
                                 }
                             }
-                            .font(.system(.title3, design: .serif).weight(isCurrent ? .medium : .regular))
+                            .font(.system(.title3, design: .serif).weight(.medium))
                             .lineSpacing(5)
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .animation(.easeInOut(duration: 0.22), value: isCurrent)
+                            .animation(.easeInOut(duration: 0.2), value: isCurrent)
                         }
                         .buttonStyle(.plain)
                         .id(block.locatorID)
