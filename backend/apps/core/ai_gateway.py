@@ -14,6 +14,9 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_AI_GATEWAY_MODEL = "google-ai-studio/gemini-2.5-flash"
+DEFAULT_VERTEX_PROJECT_ID = "crucial-robot-487704-q4"
+DEFAULT_VERTEX_LOCATION = "global"
+DEFAULT_VERTEX_GEMINI_MODEL = "gemini-3.8-flash"
 _ORIGINAL_URLOPEN = urllib.request.urlopen
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
@@ -72,18 +75,27 @@ class CloudflareAIGatewayClient:
         model: str | None = None,
         provider_api_key: str | None = None,
         compat_url: str | None = None,
+        vertex_project_id: str | None = None,
+        vertex_location: str | None = None,
+        vertex_model: str | None = None,
         timeout_seconds: float = 30.0,
         allow_in_tests: bool = False,
     ) -> None:
         self.account_id = (
             account_id.strip()
             if account_id is not None
-            else _read_config("CF_AI_GATEWAY_ACCOUNT_ID")
+            else (
+                _read_config("CF_AI_GATEWAY_ACCOUNT_ID")
+                or _read_config("CF_ACCOUNT_ID")
+            )
         )
         self.gateway_id = (
             gateway_id.strip()
             if gateway_id is not None
-            else _read_config("CF_AI_GATEWAY_ID")
+            else (
+                _read_config("CF_AI_GATEWAY_ID")
+                or _read_config("CF_AIG_GATEWAY_ID")
+            )
         )
         self.cf_aig_token = (
             cf_aig_token.strip()
@@ -115,7 +127,34 @@ class CloudflareAIGatewayClient:
         self.compat_url = (
             compat_url.strip()
             if compat_url is not None
-            else _read_config("CLOUDFLARE_AI_GATEWAY_COMPAT_URL")
+            else (
+                _read_config("AI_GATEWAY_COMPAT_URL")
+                or _read_config("CLOUDFLARE_AI_GATEWAY_COMPAT_URL")
+            )
+        )
+        self.vertex_project_id = (
+            vertex_project_id.strip()
+            if vertex_project_id is not None
+            else (
+                _read_config("VERTEX_PROJECT_ID", default=DEFAULT_VERTEX_PROJECT_ID)
+                or DEFAULT_VERTEX_PROJECT_ID
+            )
+        )
+        self.vertex_location = (
+            vertex_location.strip()
+            if vertex_location is not None
+            else (
+                _read_config("VERTEX_LOCATION", default=DEFAULT_VERTEX_LOCATION)
+                or DEFAULT_VERTEX_LOCATION
+            )
+        )
+        self.vertex_model = (
+            vertex_model.strip()
+            if vertex_model is not None
+            else (
+                _read_config("VERTEX_GEMINI_MODEL", default=DEFAULT_VERTEX_GEMINI_MODEL)
+                or DEFAULT_VERTEX_GEMINI_MODEL
+            )
         )
         self.timeout_seconds = timeout_seconds
         self.allow_in_tests = allow_in_tests
@@ -255,4 +294,136 @@ class CloudflareAIGatewayClient:
             return parsed, result
         except (json.JSONDecodeError, ValueError) as exc:
             logger.warning("Cloudflare AI Gateway JSON decode failed: %s", exc)
+            return None
+
+    def vertex_endpoint_url(self, *, model: str | None = None) -> str:
+        """Build Cloudflare AI Gateway native Google Vertex AI generateContent URL."""
+        if not self.account_id or not self.gateway_id:
+            return ""
+        target_model = (model or self.vertex_model).strip() or DEFAULT_VERTEX_GEMINI_MODEL
+        return (
+            f"https://gateway.ai.cloudflare.com/v1/"
+            f"{self.account_id}/{self.gateway_id}/google-vertex-ai/v1/"
+            f"projects/{self.vertex_project_id}/locations/{self.vertex_location}/"
+            f"publishers/google/models/{target_model}:generateContent"
+        )
+
+    def is_vertex_configured(self) -> bool:
+        """Return True when native Vertex AI via Cloudflare AI Gateway BYOK is configured."""
+        if not self.vertex_endpoint_url() or not self.cf_aig_token:
+            return False
+        return not (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            and not self.allow_in_tests
+            and not _is_urlopen_mocked()
+        )
+
+    def build_vertex_headers(
+        self, *, extra_headers: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "cf-aig-byok-alias": self.byok_alias or "default",
+        }
+        if self.cf_aig_token:
+            headers["cf-aig-authorization"] = f"Bearer {self.cf_aig_token}"
+        if extra_headers:
+            headers.update(extra_headers)
+        return headers
+
+    def vertex_generate_json(
+        self,
+        *,
+        prompt: str,
+        system_instruction: str | None = None,
+        model: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        extra_headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
+        """Call Vertex AI native generateContent via Cloudflare AI Gateway BYOK and parse JSON."""
+        if not self.is_vertex_configured():
+            return None
+
+        target_model = (model or self.vertex_model).strip() or DEFAULT_VERTEX_GEMINI_MODEL
+        url = self.vertex_endpoint_url(model=target_model)
+        generation_config: dict[str, Any] = {
+            "responseMimeType": "application/json",
+        }
+        if temperature is not None:
+            generation_config["temperature"] = temperature
+        if max_tokens is not None:
+            generation_config["maxOutputTokens"] = max_tokens
+
+        payload: dict[str, Any] = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": prompt}],
+                }
+            ],
+            "generationConfig": generation_config,
+        }
+        if system_instruction:
+            payload["systemInstruction"] = {
+                "parts": [{"text": system_instruction}],
+            }
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = self.build_vertex_headers(extra_headers=extra_headers)
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
+                raw_bytes = resp.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            logger.warning("Cloudflare AI Gateway Vertex AI request failed: %s", exc)
+            return None
+
+        try:
+            data = json.loads(raw_bytes.decode("utf-8"))
+            candidates = data.get("candidates") or []
+            if not candidates:
+                return None
+            content_obj = candidates[0].get("content") or {}
+            parts = content_obj.get("parts") or []
+            text_chunks = [
+                part["text"]
+                for part in parts
+                if isinstance(part, dict)
+                and not part.get("thought")
+                and isinstance(part.get("text"), str)
+            ]
+            content = "".join(text_chunks).strip()
+            if not content:
+                return None
+
+            parsed = json.loads(_strip_json_fences(content))
+            if not isinstance(parsed, dict):
+                return None
+
+            usage = data.get("usageMetadata") or {}
+            result = ChatCompletionResult(
+                content=content,
+                model=str(data.get("modelVersion") or target_model),
+                prompt_tokens=int(usage.get("promptTokenCount") or 0),
+                completion_tokens=int(usage.get("candidatesTokenCount") or 0),
+                raw_response=data,
+            )
+            return parsed, result
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            logger.warning("Cloudflare AI Gateway Vertex AI response parse failed: %s", exc)
             return None

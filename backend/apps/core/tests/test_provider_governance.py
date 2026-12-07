@@ -371,3 +371,216 @@ def test_fish_stt_falls_back_to_direct_fish_only_when_paid_fallback_enabled(
     assert calls[1].endswith("/custom-fish-audio/v1/asr")
     assert result["provider"] == "fish_audio"
     assert result["model"] == "transcribe-2-pro"
+
+
+def test_vertex_gemini_38_flash_standard_and_batch_policies() -> None:
+    from apps.core.provider_governance import CommercialStatus
+
+    std_policy = PROVIDER_POLICIES["google_vertex_ai:gemini-3.8-flash"]
+    assert std_policy.modality == "translation"
+    assert std_policy.billing_tier == BillingTier.CREDIT_COVERED
+    assert std_policy.commercial_status == CommercialStatus.VERIFIED_COMMERCIAL
+    assert std_policy.verified_at == "2026-12-07"
+    assert std_policy.source_url == "https://ai.google.dev/gemini-api/docs/pricing"
+
+    batch_policy = PROVIDER_POLICIES["google_vertex_ai:gemini-3.8-flash-batch"]
+    assert batch_policy.modality == "translation"
+    assert batch_policy.billing_tier == BillingTier.CREDIT_COVERED
+    assert batch_policy.commercial_status == CommercialStatus.VERIFIED_COMMERCIAL
+    assert batch_policy.verified_at == "2026-12-07"
+    assert batch_policy.source_url == "https://ai.google.dev/gemini-api/docs/pricing"
+    assert "50% batch discount" in batch_policy.quota_note
+    assert "never auto-escalates to Standard" in batch_policy.quota_note
+
+    # Fail-closed when allow_paid_fallback=False
+    with pytest.raises(PaidFallbackNotApprovedError):
+        assert_billing_allowed("google_vertex_ai:gemini-3.8-flash", allow_paid_fallback=False)
+    with pytest.raises(PaidFallbackNotApprovedError):
+        assert_billing_allowed("google_vertex_ai:gemini-3.8-flash-batch", allow_paid_fallback=False)
+
+    # Allowed when approved within budget
+    assert (
+        assert_billing_allowed(
+            "google_vertex_ai:gemini-3.8-flash",
+            allow_paid_fallback=True,
+            estimated_cost_usd=0.01,
+            budget_cap_usd=0.05,
+        ).model_id
+        == "gemini-3.8-flash"
+    )
+    assert (
+        assert_billing_allowed(
+            "google_vertex_ai:gemini-3.8-flash-batch",
+            allow_paid_fallback=True,
+            estimated_cost_usd=0.005,
+            budget_cap_usd=0.05,
+        ).model_id
+        == "gemini-3.8-flash-batch"
+    )
+
+
+def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from unittest.mock import patch
+
+    from apps.core.ai_gateway import CloudflareAIGatewayClient
+    from apps.translation.service import OpenAIGatewayTranslationClient
+
+    monkeypatch.setenv("CF_AI_GATEWAY_ACCOUNT_ID", "acct_vertex")
+    monkeypatch.setenv("CF_AI_GATEWAY_ID", "readerpod-gw")
+    monkeypatch.setenv("CF_AIG_TOKEN", "cf-vertex-token")
+    monkeypatch.delenv("CF_AIG_BYOK_ALIAS", raising=False)
+    monkeypatch.delenv("VERTEX_PROJECT_ID", raising=False)
+    monkeypatch.delenv("VERTEX_LOCATION", raising=False)
+    monkeypatch.delenv("VERTEX_GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("AI_GATEWAY_COMPAT_URL", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_AI_GATEWAY_COMPAT_URL", raising=False)
+
+    captured: dict = {}
+
+    class _FakeVertexResponse:
+        def __init__(self, payload: dict) -> None:
+            self._body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    def fake_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeVertexResponse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"text": "internal thought", "thought": True},
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "translated_title": "深度阅读系统",
+                                            "translated_summary": "使用 Vertex AI 进行高质量翻译。",
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                },
+                            ],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 84,
+                    "candidatesTokenCount": 32,
+                    "totalTokenCount": 116,
+                },
+                "modelVersion": "gemini-3.8-flash",
+            }
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        gw = CloudflareAIGatewayClient()
+        parsed_pair = gw.vertex_generate_json(
+            prompt="Translate title and summary",
+            system_instruction="Output valid JSON only.",
+            temperature=0.2,
+            max_tokens=512,
+        )
+
+    assert parsed_pair is not None
+    parsed, meta = parsed_pair
+    assert captured["url"] == (
+        "https://gateway.ai.cloudflare.com/v1/acct_vertex/readerpod-gw/google-vertex-ai/v1/"
+        "projects/crucial-robot-487704-q4/locations/global/"
+        "publishers/google/models/gemini-3.8-flash:generateContent"
+    )
+    assert captured["headers"]["cf-aig-authorization"] == "Bearer cf-vertex-token"
+    assert captured["headers"]["cf-aig-byok-alias"] == "default"
+    assert captured["body"]["systemInstruction"] == {"parts": [{"text": "Output valid JSON only."}]}
+    assert captured["body"]["contents"] == [
+        {"role": "user", "parts": [{"text": "Translate title and summary"}]}
+    ]
+    assert captured["body"]["generationConfig"] == {
+        "responseMimeType": "application/json",
+        "temperature": 0.2,
+        "maxOutputTokens": 512,
+    }
+    assert parsed == {
+        "translated_title": "深度阅读系统",
+        "translated_summary": "使用 Vertex AI 进行高质量翻译。",
+    }
+    assert meta.model == "gemini-3.8-flash"
+    assert meta.prompt_tokens == 84
+    assert meta.completion_tokens == 32
+
+    # OpenAIGatewayTranslationClient prefers Vertex AI gemini-3.8-flash when configured
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        tr_client = OpenAIGatewayTranslationClient()
+        card = tr_client.translate_card(
+            title="Deep Reading Systems",
+            summary="High-quality translation with Vertex AI.",
+            source_lang="en",
+            target_lang="zh-Hans",
+        )
+    assert card.translated_title == "深度阅读系统"
+    assert card.translated_summary == "使用 Vertex AI 进行高质量翻译。"
+    assert card.provider_model == "gemini-3.8-flash"
+    assert card.input_tokens == 84
+    assert card.output_tokens == 32
+
+    # Fallback to /compat/chat/completions when only AI_GATEWAY_COMPAT_URL is configured
+    monkeypatch.delenv("CF_AI_GATEWAY_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CF_AI_GATEWAY_ID", raising=False)
+    monkeypatch.setenv(
+        "AI_GATEWAY_COMPAT_URL",
+        "https://gateway.ai.cloudflare.com/v1/acct_compat/readerpod-gw/compat",
+    )
+
+    compat_captured: dict = {}
+
+    def fake_compat_urlopen(req, timeout=None):
+        compat_captured["url"] = req.full_url
+        return _FakeVertexResponse(
+            {
+                "model": "google-ai-studio/gemini-2.5-flash",
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "translated_title": "兼容模式标题",
+                                    "translated_summary": "兼容模式摘要",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+            }
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_compat_urlopen):
+        tr_compat = OpenAIGatewayTranslationClient()
+        compat_card = tr_compat.translate_card(
+            title="Compat Title",
+            summary="Compat Summary",
+            source_lang="en",
+            target_lang="zh-Hans",
+        )
+    assert compat_captured["url"] == (
+        "https://gateway.ai.cloudflare.com/v1/acct_compat/readerpod-gw/compat/chat/completions"
+    )
+    assert compat_card.translated_title == "兼容模式标题"
+    assert compat_card.provider_model == "google-ai-studio/gemini-2.5-flash"

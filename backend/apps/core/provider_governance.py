@@ -190,6 +190,44 @@ PROVIDER_POLICIES: dict[str, ProviderModelPolicy] = {
         max_concurrency=10,
         timeout_seconds=60.0,
     ),
+    "google_vertex_ai:gemini-3.8-flash": ProviderModelPolicy(
+        provider="google_vertex_ai",
+        model_id="gemini-3.8-flash",
+        modality="translation",
+        billing_tier=BillingTier.CREDIT_COVERED,
+        billing_unit="1m_tokens",
+        unit_price=0.15,
+        currency="USD",
+        quota_note=(
+            "Vertex AI Standard API via Cloudflare AI Gateway BYOK (Google credits, project "
+            "crucial-robot-487704-q4); explicit user-triggered Reader translation only"
+        ),
+        promo_expires_at=None,
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        verified_at="2026-12-07",
+        commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
+        max_concurrency=10,
+        timeout_seconds=45.0,
+    ),
+    "google_vertex_ai:gemini-3.8-flash-batch": ProviderModelPolicy(
+        provider="google_vertex_ai",
+        model_id="gemini-3.8-flash-batch",
+        modality="translation",
+        billing_tier=BillingTier.CREDIT_COVERED,
+        billing_unit="1m_tokens",
+        unit_price=0.075,
+        currency="USD",
+        quota_note=(
+            "Vertex AI Batch API (50% batch discount) for Discover card titles/summaries only; "
+            "never auto-escalates to Standard on failure"
+        ),
+        promo_expires_at=None,
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        verified_at="2026-12-07",
+        commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
+        max_concurrency=10,
+        timeout_seconds=120.0,
+    ),
     "cloudflare_ai_gateway:gemini-2.5-flash": ProviderModelPolicy(
         provider="cloudflare_ai_gateway",
         model_id="google-ai-studio/gemini-2.5-flash",

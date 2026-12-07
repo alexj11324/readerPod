@@ -9,7 +9,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
-from apps.core.ai_gateway import CloudflareAIGatewayClient
+from apps.core.ai_gateway import ChatCompletionResult, CloudflareAIGatewayClient
 from apps.core.provider_governance import (
     PaidFallbackNotApprovedError,
     assert_billing_allowed,
@@ -32,7 +32,7 @@ BCP47_RE = re.compile(r"^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})*$")
 PASSTHROUGH_BLOCK_TYPES = frozenset({"code", "formula", "divider", "image"})
 DEFAULT_PROMPT_VERSION = "v1"
 DEFAULT_SEGMENT_SIZE = 6
-DEFAULT_PROVIDER_MODEL = "google-ai-studio/gemini-2.5-flash"
+DEFAULT_PROVIDER_MODEL = "gemini-3.8-flash"
 DEFAULT_MONTHLY_TOKEN_QUOTA = 2_000_000
 
 
@@ -94,7 +94,12 @@ class TranslationClient(Protocol):
 
 
 class OpenAIGatewayTranslationClient:
-    """Translation client routed via Cloudflare AI Gateway /compat (BYOK + Unified Billing)."""
+    """Generative LLM translation client via Cloudflare AI Gateway.
+
+    Prefers Google Vertex AI `gemini-3.8-flash` (BYOK via Cloudflare AI Gateway,
+    governed by `google_vertex_ai:gemini-3.8-flash`) and falls back to `/compat/chat/completions`
+    when `AI_GATEWAY_COMPAT_URL` or compat credentials are configured.
+    """
 
     def __init__(
         self,
@@ -113,10 +118,15 @@ class OpenAIGatewayTranslationClient:
         self.allow_paid_fallback = allow_paid_fallback
         self.budget_cap_usd = budget_cap_usd
 
-    def _can_call_gateway(self, *, estimated_cost_usd: float = 0.001) -> bool:
+    def _can_call_gateway(
+        self,
+        policy_key: str = "google_vertex_ai:gemini-3.8-flash",
+        *,
+        estimated_cost_usd: float = 0.001,
+    ) -> bool:
         try:
             assert_billing_allowed(
-                "cloudflare_ai_gateway:gemini-2.5-flash",
+                policy_key,
                 allow_paid_fallback=self.allow_paid_fallback,
                 estimated_cost_usd=estimated_cost_usd,
                 budget_cap_usd=self.budget_cap_usd,
@@ -134,6 +144,34 @@ class OpenAIGatewayTranslationClient:
             model=self.model,
         )
 
+    def _request_json_translation(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[dict[str, Any], ChatCompletionResult] | None:
+        gateway = self._gateway_client()
+        if gateway.is_vertex_configured() and self._can_call_gateway(
+            "google_vertex_ai:gemini-3.8-flash"
+        ):
+            vertex_result = gateway.vertex_generate_json(
+                prompt=user_prompt,
+                system_instruction=system_prompt,
+            )
+            if vertex_result is not None:
+                return vertex_result
+
+        if gateway.is_configured() and self._can_call_gateway(
+            "cloudflare_ai_gateway:gemini-2.5-flash"
+        ):
+            return gateway.chat_json(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+            )
+        return None
+
     def translate_card(
         self,
         *,
@@ -142,31 +180,24 @@ class OpenAIGatewayTranslationClient:
         source_lang: str,
         target_lang: str,
     ) -> CardTranslationResult:
-        gateway = self._gateway_client()
-        if gateway.is_configured() and self._can_call_gateway():
-            prompt = (
-                f"Translate the following article card metadata from {source_lang} to {target_lang}. "
-                'Return strict JSON: {"translated_title": "...", "translated_summary": "..."}.\n'
-                f"Title: {title}\nSummary: {summary}"
+        prompt = (
+            f"Translate the following article card metadata from {source_lang} to {target_lang}. "
+            'Return strict JSON: {"translated_title": "...", "translated_summary": "..."}.\n'
+            f"Title: {title}\nSummary: {summary}"
+        )
+        result = self._request_json_translation(
+            system_prompt="You are a precise technical translator. Output valid JSON only.",
+            user_prompt=prompt,
+        )
+        if result is not None:
+            data, resp = result
+            return CardTranslationResult(
+                translated_title=str(data.get("translated_title") or title),
+                translated_summary=str(data.get("translated_summary") or summary),
+                provider_model=resp.model,
+                input_tokens=resp.prompt_tokens,
+                output_tokens=resp.completion_tokens,
             )
-            result = gateway.chat_json(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a precise technical translator. Output valid JSON only.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            if result is not None:
-                data, resp = result
-                return CardTranslationResult(
-                    translated_title=str(data.get("translated_title") or title),
-                    translated_summary=str(data.get("translated_summary") or summary),
-                    provider_model=resp.model,
-                    input_tokens=resp.prompt_tokens,
-                    output_tokens=resp.completion_tokens,
-                )
 
         # Graceful deterministic fallback when AI Gateway is unconfigured or unavailable
         return CardTranslationResult(
@@ -186,54 +217,47 @@ class OpenAIGatewayTranslationClient:
         glossary: dict[str, str],
         segment_index: int,
     ) -> SegmentTranslationResult:
-        gateway = self._gateway_client()
-        if gateway.is_configured() and self._can_call_gateway():
-            payload = [
-                {"locator_id": b["locator_id"], "text": b.get("plain_text", "")}
-                for b in blocks
-            ]
-            prompt = (
-                f"Translate each block from {source_lang} to {target_lang}, preserving every locator_id exactly. "
-                f"Use this glossary for consistent terminology: {json.dumps(glossary, ensure_ascii=False)}. "
-                'Return strict JSON: {"blocks": [{"locator_id": "...", "translated_text": "..."}], "glossary": {}}.\n'
-                f"Input: {json.dumps(payload, ensure_ascii=False)}"
-            )
-            result = gateway.chat_json(
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "You are a precise long-form translator. Output valid JSON only.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-            )
-            if result is not None:
-                data, resp = result
-                raw_items = data.get("blocks")
-                if isinstance(raw_items, list) and raw_items:
-                    translated_map = {
-                        str(item["locator_id"]): str(item.get("translated_text", ""))
-                        for item in raw_items
-                        if isinstance(item, dict) and "locator_id" in item
-                    }
-                    if translated_map:
-                        for b in blocks:
-                            loc_id = b["locator_id"]
-                            if loc_id not in translated_map:
-                                translated_map[loc_id] = (
-                                    f"[{target_lang}] {b.get('plain_text', '')}"
-                                )
-                        return SegmentTranslationResult(
-                            translations_by_locator=translated_map,
-                            glossary_updates=(
-                                dict(data.get("glossary"))
-                                if isinstance(data.get("glossary"), dict)
-                                else {}
-                            ),
-                            provider_model=resp.model,
-                            input_tokens=resp.prompt_tokens,
-                            output_tokens=resp.completion_tokens,
-                        )
+        payload = [
+            {"locator_id": b["locator_id"], "text": b.get("plain_text", "")}
+            for b in blocks
+        ]
+        prompt = (
+            f"Translate each block from {source_lang} to {target_lang}, preserving every locator_id exactly. "
+            f"Use this glossary for consistent terminology: {json.dumps(glossary, ensure_ascii=False)}. "
+            'Return strict JSON: {"blocks": [{"locator_id": "...", "translated_text": "..."}], "glossary": {}}.\n'
+            f"Input: {json.dumps(payload, ensure_ascii=False)}"
+        )
+        result = self._request_json_translation(
+            system_prompt="You are a precise long-form translator. Output valid JSON only.",
+            user_prompt=prompt,
+        )
+        if result is not None:
+            data, resp = result
+            raw_items = data.get("blocks")
+            if isinstance(raw_items, list) and raw_items:
+                translated_map = {
+                    str(item["locator_id"]): str(item.get("translated_text", ""))
+                    for item in raw_items
+                    if isinstance(item, dict) and "locator_id" in item
+                }
+                if translated_map:
+                    for b in blocks:
+                        loc_id = b["locator_id"]
+                        if loc_id not in translated_map:
+                            translated_map[loc_id] = (
+                                f"[{target_lang}] {b.get('plain_text', '')}"
+                            )
+                    return SegmentTranslationResult(
+                        translations_by_locator=translated_map,
+                        glossary_updates=(
+                            dict(data.get("glossary"))
+                            if isinstance(data.get("glossary"), dict)
+                            else {}
+                        ),
+                        provider_model=resp.model,
+                        input_tokens=resp.prompt_tokens,
+                        output_tokens=resp.completion_tokens,
+                    )
 
         # Graceful deterministic fallback when AI Gateway is unconfigured or unavailable
         fallback_map = {
