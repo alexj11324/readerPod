@@ -1,0 +1,78 @@
+name: ReaderPod
+options:
+  bundleIdPrefix: app.readerpod
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "27.0"
+  generateEmptyDirectories: true
+
+packages:
+  ReaderPodCore:
+    path: Packages/ReaderPodCore
+
+targets:
+  ReaderPodApp:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Apps/ReaderPodApp
+    dependencies:
+      - package: ReaderPodCore
+        product: ReaderPodCore
+      - package: ReaderPodCore
+        product: ReaderPodShaders
+      - target: ShareExtension
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios
+        PRODUCT_NAME: ReaderPod
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: NO
+
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Apps/ShareExtension
+    dependencies:
+      - package: ReaderPodCore
+        product: ReaderPodCore
+    info:
+      path: Apps/ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Save to ReaderPod
+        NSExtension:
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsText: true
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionPointIdentifier: com.apple.share-services
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.share
+        SWIFT_VERSION: "6.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGNING_ALLOWED: NO
+        APPLICATION_EXTENSION_API_ONLY: YES
+
+schemes:
+  ReaderPodApp:
+    build:
+      targets:
+        ReaderPodApp: all
+        ShareExtension: all
+    run:
+      config: Debug

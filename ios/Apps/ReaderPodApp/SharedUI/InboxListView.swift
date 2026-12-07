@@ -71,7 +71,7 @@ public struct InboxListView: View {
                         }
                     }
                     .listStyle(.plain)
-                    .environment(\.editMode, .constant(isBulkSelecting ? .active : .inactive))
+                    .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
                 }
             }
 

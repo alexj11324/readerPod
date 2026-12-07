@@ -48,36 +48,7 @@ public struct QueueListView: View {
                         }
                     }
                 } else {
-                    List(selection: isBulkSelecting ? $selectedIDs : nil) {
-                        ForEach(visibleItems) { item in
-                            rowContainer(for: item)
-                                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                    Button {
-                                        store.togglePin(item.id)
-                                    } label: {
-                                        Label(item.isPinned ? "Unpin" : "Pin", systemImage: item.isPinned ? "pin.slash" : "pin")
-                                    }
-                                    .tint(.orange)
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button {
-                                        store.moveItem(item.id, to: .archive)
-                                    } label: {
-                                        Label("Archive", systemImage: "archivebox")
-                                    }
-                                    .tint(.indigo)
-
-                                    Button(role: .destructive) {
-                                        store.deleteItem(item.id)
-                                    } label: {
-                                        Label("Delete", systemImage: "trash")
-                                    }
-                                }
-                        }
-                        .onMove(perform: store.queueSort == .manual ? handleMove : nil)
-                    }
-                    .listStyle(.plain)
-                    .environment(\.editMode, .constant(isBulkSelecting ? .active : .inactive))
+                    queueListContent
                 }
             }
 
@@ -161,6 +132,41 @@ public struct QueueListView: View {
     }
 
     @ViewBuilder
+    private var queueListContent: some View {
+        let selectionBinding: Binding<Set<String>>? = isBulkSelecting ? $selectedIDs : nil
+        List(selection: selectionBinding) {
+            ForEach(visibleItems) { item in
+                rowContainer(for: item)
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        Button {
+                            store.togglePin(item.id)
+                        } label: {
+                            Label(item.isPinned ? "Unpin" : "Pin", systemImage: item.isPinned ? "pin.slash" : "pin")
+                        }
+                        .tint(.orange)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button {
+                            store.moveItem(item.id, to: .archive)
+                        } label: {
+                            Label("Archive", systemImage: "archivebox")
+                        }
+                        .tint(.indigo)
+
+                        Button(role: .destructive) {
+                            store.deleteItem(item.id)
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+            }
+            .onMove(perform: store.queueSort == .manual ? { handleMove(from: $0, to: $1) } : nil)
+        }
+        .listStyle(.plain)
+        .environment(\.editMode, Binding<EditMode>.constant(isBulkSelecting ? .active : .inactive))
+    }
+
+    @ViewBuilder
     private func rowContainer(for item: LibraryItemViewModel) -> some View {
         if usesSplitDetailSelection {
             Button {
@@ -224,7 +230,7 @@ public struct LibraryRowView: View {
                 if item.accessState != .publicFull && item.accessState != .authorizedFull {
                     Image(systemName: item.accessState == .paywallPreview ? "lock.fill" : "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(item.accessState == .paywallPreview ? .secondary : .orange)
+                        .foregroundStyle(item.accessState == .paywallPreview ? Color.secondary : Color.orange)
                         .accessibilityLabel(accessStateAccessibilityLabel)
                 }
             }

@@ -30,6 +30,7 @@ htmlcov/
 .build/
 .swiftpm/
 DerivedData/
+.derivedData/
 *.xcuserdata
 *.xcscmblueprint
 *.xccheckout

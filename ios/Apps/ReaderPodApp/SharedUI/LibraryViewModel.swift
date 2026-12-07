@@ -767,7 +767,7 @@ public extension ReaderPodAppStore {
                 sourceKind: .manualCaption,
                 isTranslatedTrack: false
             ),
-            transcriptSegments: Self.makeSampleTranscriptSegments()
+            transcriptSegments: ReaderPodAppStore.makeSampleTranscriptSegments()
         ),
         LibraryItemViewModel(
             id: "item-queue-3",
