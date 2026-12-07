@@ -817,12 +817,12 @@ struct OnboardingPostCarouselFlow: View {
     private var proTopGlow: some View {
         PaperDitheringView(
             colorBack: .black,
-            colorFront: Color(red: 0.68, green: 0.24, blue: 0.84),
-            shape: .warp,
+            colorFront: Color(red: 0.0, green: 0.698, blue: 1.0).opacity(0.28),
+            shape: .simplex,
             type: .bayer4x4,
-            pixelSize: 3.0,
-            scale: 0.76,
-            speed: 0.55
+            pixelSize: 2.0,
+            scale: 0.60,
+            speed: 0.60
         )
         .ignoresSafeArea()
         .accessibilityHidden(true)

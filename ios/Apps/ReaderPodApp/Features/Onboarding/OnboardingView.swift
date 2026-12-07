@@ -70,15 +70,15 @@ public struct OnboardingView: View {
 
     private var welcomeScreen: some View {
         ZStack(alignment: .bottom) {
-            // Full-screen native 120Hz Metal Paper Shaders Dithering (`warp` + 4x4 Bayer) on pure OLED black
+            // Full-screen native Metal Paper Shaders Dithering (`simplex` + 4x4 Bayer, exact Default #00b2ff on pure #000000)
             PaperDitheringView(
                 colorBack: .black,
-                colorFront: Color(red: 0.0, green: 0.60, blue: 1.0),
-                shape: .warp,
+                colorFront: Color(red: 0.0, green: 0.698, blue: 1.0).opacity(0.28),
+                shape: .simplex,
                 type: .bayer4x4,
-                pixelSize: 3.0,
-                scale: 0.72,
-                speed: 0.55
+                pixelSize: 2.0,
+                scale: 0.60,
+                speed: 0.60
             )
             .ignoresSafeArea()
             .accessibilityHidden(true)

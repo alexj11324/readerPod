@@ -126,13 +126,13 @@ static float getBayerValue(float2 uv, int size) {
 
     float shape = 0.0;
     if (shapeType < 1.5) {
-        // 1: Simplex noise
-        shapeUV *= 0.0025;
+        // 1: Simplex noise (calm, slow organic drift — exact @paper-design/shaders dithering.ts)
+        shapeUV *= 0.0035;
         shape = 0.5 + 0.5 * getSimplexNoise(shapeUV, t);
-        shape = smoothstep(0.3, 0.9, shape);
+        shape = smoothstep(0.32, 0.92, shape);
     } else if (shapeType < 2.5) {
-        // 2: Warp
-        shapeUV *= 0.006;
+        // 2: Warp (exact @paper-design/shaders dithering.ts frequency)
+        shapeUV *= 0.003;
         for (float i = 1.0; i < 6.0; i += 1.0) {
             shapeUV.x += 0.6 / i * cos(i * 2.5 * shapeUV.y + t);
             shapeUV.y += 0.6 / i * cos(i * 1.5 * shapeUV.x + t);
