@@ -830,14 +830,14 @@ struct OnboardingPostCarouselFlow: View {
             Color.black
             PaperDitheringView(
                 colorBack: .black,
-                colorFront: Color(red: 0.337, green: 0.416, blue: 0.620),
+                colorFront: Color(red: 0.412, green: 0.824, blue: 1.0),
                 shape: .simplex,
                 type: .bayer8x8,
-                pixelSize: 2.0,
-                scale: 1.6,
+                pixelSize: 1.9,
+                scale: 1.83,
                 speed: 0.40
             )
-            .opacity(0.45)
+            .opacity(0.77)
             .blendMode(.screen)
         }
         .ignoresSafeArea()
