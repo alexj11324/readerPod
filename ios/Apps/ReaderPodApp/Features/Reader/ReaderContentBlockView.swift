@@ -279,11 +279,25 @@ struct ReaderContentBlockView: View {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.accentColor.opacity(0.65))
                     .frame(width: 3)
+                #if canImport(UIKit)
+                TextKit2ParagraphView(
+                    text: displayText,
+                    font: appearance.fontFamily.bodyUIFont(size: fontSize, italic: true),
+                    lineSpacing: CGFloat(appearance.lineSpacing),
+                    primaryColor: UIColor(theme.secondaryTextColor(for: systemColorScheme)),
+                    dimmedColor: UIColor(theme.secondaryTextColor(for: systemColorScheme).opacity(0.36)),
+                    searchQuery: searchQuery,
+                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                    isAudioPlayingBlock: isAudioPlayingBlock,
+                    audioTickState: audioTickState
+                )
+                #else
                 Text(highlightedAttributedString(displayText))
                     .font(appearance.fontFamily.bodyFont(size: fontSize).italic())
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
                     .fixedSize(horizontal: false, vertical: true)
+                #endif
             }
             .padding(.vertical, 4)
 
@@ -345,11 +359,25 @@ struct ReaderContentBlockView: View {
             }
 
         default:
+            #if canImport(UIKit)
+            TextKit2ParagraphView(
+                text: displayText,
+                font: appearance.fontFamily.bodyUIFont(size: fontSize),
+                lineSpacing: CGFloat(appearance.lineSpacing),
+                primaryColor: UIColor(theme.primaryTextColor(for: systemColorScheme)),
+                dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
+                searchQuery: searchQuery,
+                noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                isAudioPlayingBlock: isAudioPlayingBlock,
+                audioTickState: audioTickState
+            )
+            #else
             Text(highlightedAttributedString(displayText))
                 .font(appearance.fontFamily.bodyFont(size: fontSize))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .lineSpacing(CGFloat(appearance.lineSpacing))
                 .fixedSize(horizontal: false, vertical: true)
+            #endif
         }
     }
 }
