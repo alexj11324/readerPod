@@ -149,3 +149,127 @@ class UnifiedTTSService:
         )
         resp.raise_for_status()
         return resp.content
+
+
+@dataclass(frozen=True)
+class TranscribedSegment:
+    start_ms: int
+    end_ms: int
+    text: str
+    speaker: str | None = None
+
+
+class FishAudioSTTService:
+    """Speech-to-Text (ASR) fallback using Fish Audio `transcribe-2-pro` routed exclusively
+    through Cloudflare AI Gateway (`custom-fish-audio/v1/asr`) with BYOK Stored Keys.
+
+    Used automatically when a Podcast or YouTube episode has no existing text transcript.
+    """
+
+    MODEL_ID = "transcribe-2-pro"
+
+    def __init__(self) -> None:
+        self.cf_account_id = os.getenv("CF_ACCOUNT_ID", "").strip()
+        self.cf_aig_gateway_id = os.getenv("CF_AIG_GATEWAY_ID", "").strip()
+        self.cf_aig_token = os.getenv("CF_AIG_TOKEN", "").strip()
+        self.cf_aig_byok_alias = os.getenv("CF_AIG_BYOK_ALIAS", "default").strip()
+        self.fish_provider_slug = os.getenv("CF_AIG_FISH_PROVIDER", "custom-fish-audio").strip()
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.cf_account_id and self.cf_aig_gateway_id and self.cf_aig_token)
+
+    def asr_endpoint(self) -> str:
+        return (
+            f"https://gateway.ai.cloudflare.com/v1/"
+            f"{self.cf_account_id}/{self.cf_aig_gateway_id}/{self.fish_provider_slug}/v1/asr"
+        )
+
+    def asr_headers(self) -> dict[str, str]:
+        headers = {
+            "cf-aig-authorization": f"Bearer {self.cf_aig_token}",
+            "model": self.MODEL_ID,
+        }
+        if self.cf_aig_byok_alias:
+            headers["cf-aig-byok-alias"] = self.cf_aig_byok_alias
+        return headers
+
+    def transcribe_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "episode.mp3",
+        content_type: str = "audio/mpeg",
+        language: str | None = None,
+        verbatim: bool = False,
+    ) -> dict:
+        if not self.is_configured:
+            raise RuntimeError(
+                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured for Fish Audio STT."
+            )
+        data: dict[str, str] = {
+            "ignore_timestamps": "false",
+            "verbatim": "true" if verbatim else "false",
+        }
+        if language:
+            data["language"] = language
+
+        resp = httpx.post(
+            self.asr_endpoint(),
+            headers=self.asr_headers(),
+            files={"audio": (filename, audio_bytes, content_type)},
+            data=data,
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_segments = payload.get("segments") or []
+        segments: list[TranscribedSegment] = []
+        for seg in raw_segments:
+            text = str(seg.get("text", "")).strip()
+            if not text:
+                continue
+            start_s = float(seg.get("start", 0.0))
+            end_s = float(seg.get("end", start_s))
+            segments.append(
+                TranscribedSegment(
+                    start_ms=max(0, int(start_s * 1000)),
+                    end_ms=max(int(start_s * 1000), int(end_s * 1000)),
+                    text=text,
+                    speaker=seg.get("speaker"),
+                )
+            )
+        return {
+            "model": self.MODEL_ID,
+            "routed_via": "cloudflare_ai_gateway",
+            "text": str(payload.get("text", "")).strip(),
+            "duration_seconds": payload.get("duration"),
+            "segments": [
+                {
+                    "start_ms": s.start_ms,
+                    "end_ms": s.end_ms,
+                    "text": s.text,
+                    "speaker": s.speaker,
+                }
+                for s in segments
+            ],
+        }
+
+    def transcribe_audio_url(
+        self,
+        audio_url: str,
+        *,
+        language: str | None = None,
+        verbatim: bool = False,
+    ) -> dict:
+        """Download lawful public audio URL and transcribe via Fish Audio `transcribe-2-pro`."""
+        audio_resp = httpx.get(audio_url, follow_redirects=True, timeout=60.0)
+        audio_resp.raise_for_status()
+        content_type = audio_resp.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
+        return self.transcribe_bytes(
+            audio_resp.content,
+            filename="audio_source.mp3",
+            content_type=content_type,
+            language=language,
+            verbatim=verbatim,
+        )

@@ -753,11 +753,52 @@ def get_audio_quota(request: Any):
 
 @router.get("/audio/voices", auth=None)
 def list_official_tts_voices(request: Any) -> dict[str, Any]:
-    """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare secret status."""
-    from apps.audio.tts_providers import UnifiedTTSService
+    """Return official Fish Audio, Xiaomi MiMo, and Edge TTS voices + Cloudflare AI Gateway STT/TTS status."""
+    from apps.audio.tts_providers import FishAudioSTTService, UnifiedTTSService
 
     service = UnifiedTTSService()
+    stt = FishAudioSTTService()
     return {
         "providers": service.provider_status(),
+        "stt": {
+            "provider": "fish_audio",
+            "model": stt.MODEL_ID,
+            "routed_via": "cloudflare_ai_gateway",
+            "configured": stt.is_configured,
+        },
         "voices": service.list_voices(),
     }
+
+
+class TranscribeRequestSchema(Schema):
+    audio_url: str
+    language: str | None = None
+    verbatim: bool = False
+
+
+@router.post("/audio/transcribe")
+def transcribe_missing_transcript(
+    request: Any,
+    payload: TranscribeRequestSchema,
+) -> tuple[int, dict[str, Any]]:
+    """Fallback STT via Fish Audio `transcribe-2-pro` routed through Cloudflare AI Gateway."""
+    from apps.audio.tts_providers import FishAudioSTTService
+
+    stt = FishAudioSTTService()
+    if not stt.is_configured:
+        return 503, {
+            "code": "STT_GATEWAY_NOT_CONFIGURED",
+            "message": "Cloudflare AI Gateway credentials are not configured for Fish Audio transcribe-2-pro.",
+        }
+    try:
+        result = stt.transcribe_audio_url(
+            payload.audio_url,
+            language=payload.language,
+            verbatim=payload.verbatim,
+        )
+        return 200, result
+    except Exception as exc:
+        return 502, {
+            "code": "STT_UPSTREAM_ERROR",
+            "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
+        }
