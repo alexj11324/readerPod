@@ -87,12 +87,12 @@ class Highlight(models.Model):
         PURPLE = "purple", "Purple"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
-    user = models.ForeignKey(UserProfile, on_delete=models.CASCADE, related_name="highlights")
+    user = models.ForeignKey(UserProfile, on_delete=models.CASCADE, related_name="sync_highlights")
     library_item = models.ForeignKey(
-        LibraryItem, on_delete=models.CASCADE, related_name="highlights"
+        LibraryItem, on_delete=models.CASCADE, related_name="sync_highlights"
     )
     article = models.ForeignKey(
-        CanonicalArticle, on_delete=models.CASCADE, related_name="highlights"
+        CanonicalArticle, on_delete=models.CASCADE, related_name="sync_highlights"
     )
     locator_id = models.CharField(max_length=48, db_index=True)
     start_offset = models.PositiveIntegerField()

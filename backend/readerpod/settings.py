@@ -20,6 +20,12 @@ INSTALLED_APPS = [
     "apps.extraction",
     "apps.library",
     "apps.ingestion",
+    "apps.discovery",
+    "apps.translation",
+    "apps.audio",
+    "apps.ai_companion",
+    "apps.sync",
+    "apps.extended",
 ]
 
 MIDDLEWARE = [
