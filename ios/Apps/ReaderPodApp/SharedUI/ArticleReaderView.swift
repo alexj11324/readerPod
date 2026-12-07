@@ -868,12 +868,6 @@ public struct ArticleReaderView: View {
         return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
     }
 
-    private var authorInitials: String {
-        let parts = liveItem.authorsDisplay.split(separator: " ")
-        let initials = parts.prefix(2).compactMap { $0.first.map(String.init) }.joined()
-        return initials.isEmpty ? "A" : initials.uppercased()
-    }
-
     private var articleHeader: some View {
         VStack(alignment: .leading, spacing: 12) {
             // Uppercase publication eyebrow
@@ -900,19 +894,17 @@ public struct ArticleReaderView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Clickable Author Row (Avatar + Name · Date · Read Time -> AuthorDetailView)
+            // Clickable Author Row (Favicon + Name · Date · Read Time -> AuthorDetailView)
             Button {
                 isShowingAuthorDetail = true
             } label: {
                 HStack(spacing: 8) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color(red: 0.36, green: 0.49, blue: 0.62).opacity(0.22))
-                            .frame(width: 24, height: 24)
-                        Text(authorInitials)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color(red: 0.24, green: 0.38, blue: 0.54))
-                    }
+                    SourceFaviconView(
+                        domain: liveItem.sourceDomain,
+                        fallbackTitle: liveItem.authorsDisplay,
+                        size: 24,
+                        cornerRadius: 6
+                    )
 
                     Text("\(liveItem.authorsDisplay) · \(formattedPublishDate) · \(liveItem.estimatedMinutes) min")
                         .font(.subheadline)

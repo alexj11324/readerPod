@@ -621,6 +621,16 @@ public enum ArticleTranslationHelper {
     }
 
     private static let curatedZhHansTitles: [String: String] = [
+        "Why Books Don't Work": "为什么书本并不奏效",
+        "The Making of the Modern Library": "现代图书馆的诞生",
+        "How AI Models Develop Internal World Representations": "AI 模型如何形成内部世界表征",
+        "The Architecture of Deep Attention": "深度注意力的架构",
+        "Treat your to-read pile like a river, not a bucket": "把待读清单当作河流，而非水桶",
+        "Things we learned about LLMs in 2024": "2024 年我们关于大语言模型的收获",
+        "Aggregation Theory": "聚合理论",
+        "As We May Think": "诚如所思",
+        "Local-First Software": "本地优先软件",
+        "Why Typography Matters": "为什么排版至关重要",
         "How to Do Great Work": "如何做出伟大的工作",
         "Aggregation, Distribution, and Calm Reading Software": "聚合、分发与克制的阅读软件",
         "The Quiet Return of Long-Form Reading": "长文阅读的静谧回归",
@@ -1614,92 +1624,224 @@ public enum DiscoverCuratedCatalog {
         )
     ]
 
+    public static let modernLibraryBlocks: [ContentBlock] = [
+        ContentBlock(
+            locatorID: "wip_lib_0",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "Before the nineteenth century, most libraries were locked rooms for scholars and patrons—places where books were chained to lecterns or fetched one by one by a clerk behind a rail."
+        ),
+        ContentBlock(
+            locatorID: "wip_lib_1",
+            position: 1,
+            blockType: "paragraph",
+            plainText: "The invention of the modern public library required far more than generous philanthropy. It took open stacks, standardized catalog cards, durable bindings, and electric lighting to turn reading into an everyday civic habit."
+        ),
+        ContentBlock(
+            locatorID: "wip_lib_2",
+            position: 2,
+            blockType: "paragraph",
+            plainText: "When readers were finally allowed to browse shelves directly, serendipity entered the architecture of knowledge. Walking past neighboring titles let curiosity bridge disciplines that no rigid index could anticipate."
+        ),
+        ContentBlock(
+            locatorID: "wip_lib_3",
+            position: 3,
+            blockType: "blockquote",
+            plainText: "A great library is not merely a warehouse of answers; it is a quiet physical instrument for discovering better questions."
+        ),
+        ContentBlock(
+            locatorID: "wip_lib_4",
+            position: 4,
+            blockType: "paragraph",
+            plainText: "Today's digital reading tools inherit the same design tension: how to pair effortless search and global reach with the unhurried calm and browsable serendipity of a well-tended reading room."
+        )
+    ]
+
+    public static let quantaWorldModelsBlocks: [ContentBlock] = [
+        ContentBlock(
+            locatorID: "quanta_wm_0",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "For years, skeptics argued that large language models were nothing more than statistical parrots—memorizing surface correlations between words without constructing any coherent model of the underlying reality those words describe."
+        ),
+        ContentBlock(
+            locatorID: "quanta_wm_1",
+            position: 1,
+            blockType: "paragraph",
+            plainText: "A wave of experiments in mechanistic interpretability has complicated that picture. When researchers trained a transformer solely on sequences of legal Othello moves, linear probes inside its middle layers revealed an explicit representation of the entire eight-by-eight board state."
+        ),
+        ContentBlock(
+            locatorID: "quanta_wm_2",
+            position: 2,
+            blockType: "paragraph",
+            plainText: "Even more striking, when scientists intervened directly on those internal activations to flip a single square, the model immediately adjusted its subsequent move predictions as if the physical board had changed."
+        ),
+        ContentBlock(
+            locatorID: "quanta_wm_3",
+            position: 3,
+            blockType: "blockquote",
+            plainText: "Compression and prediction under tight constraints naturally reward discovering the latent geometry of the world."
+        ),
+        ContentBlock(
+            locatorID: "quanta_wm_4",
+            position: 4,
+            blockType: "paragraph",
+            plainText: "Similar linear structures have since been uncovered for geographic coordinates, historical timelines, and factual consistency—opening a new empirical window into how neural networks generalize."
+        )
+    ]
+
+    public static let aeonDeepAttentionBlocks: [ContentBlock] = [
+        ContentBlock(
+            locatorID: "aeon_att_0",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "We tend to speak about attention as if it were a private muscle: either you possess enough discipline to stay with a difficult text, or you succumb to distraction. That moralized framing misses how deeply human cognition leans on its surrounding environment."
+        ),
+        ContentBlock(
+            locatorID: "aeon_att_1",
+            position: 1,
+            blockType: "paragraph",
+            plainText: "Historians of reading point out that silent, sustained contemplation was never purely internal. Monastic libraries, margins wide enough for glosses, and the physical cadence of turning pages all acted as external scaffolding that gently invited the mind to linger."
+        ),
+        ContentBlock(
+            locatorID: "aeon_att_2",
+            position: 2,
+            blockType: "paragraph",
+            plainText: "Modern feeds invert that architecture. Infinite scroll removes natural stopping cues; red notification badges hijack our orienting reflex; algorithmic ranking rewards immediate emotional arousal over slow comprehension."
+        ),
+        ContentBlock(
+            locatorID: "aeon_att_3",
+            position: 3,
+            blockType: "blockquote",
+            plainText: "Attention is not merely what we force ourselves to look at; it is what a well-crafted environment makes effortless to care about."
+        ),
+        ContentBlock(
+            locatorID: "aeon_att_4",
+            position: 4,
+            blockType: "paragraph",
+            plainText: "Reclaiming deep attention begins with designing calmer digital rooms—spaces where typography breathes, feeds stay out of sight, and a single essay can unfold at human speed."
+        )
+    ]
+
+    public static let whyBooksDontWorkBlocks: [ContentBlock] = [
+        ContentBlock(
+            locatorID: "matuschak_0",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "I've read hundreds of non-fiction books, and if I'm honest, I can recall only a tiny fraction of what was inside them. When I ask thoughtful friends what they remember from a book they praised six months ago, they usually offer a vague two-sentence theme and a single memorable anecdote."
+        ),
+        ContentBlock(
+            locatorID: "matuschak_1",
+            position: 1,
+            blockType: "paragraph",
+            plainText: "Books follow the transmission model of lectures: an author organizes complex mental structures into a linear stream of prose, and the reader passively absorbs that stream from page one to the end. Cognitive science shows that passive exposure creates an illusion of fluency even as details evaporate within days."
+        ),
+        ContentBlock(
+            locatorID: "matuschak_2",
+            position: 2,
+            blockType: "blockquote",
+            plainText: "Reading a book is like listening to a very long, unusually eloquent lecture: it can inspire you and reshape your taste, but without active retrieval it rarely rewires how you think."
+        ),
+        ContentBlock(
+            locatorID: "matuschak_3",
+            position: 3,
+            blockType: "paragraph",
+            plainText: "True mastery requires grappling with ideas over time. When learners reconstruct an argument from memory, test edge cases, and revisit concepts on an expanding schedule, retention jumps dramatically."
+        ),
+        ContentBlock(
+            locatorID: "matuschak_4",
+            position: 4,
+            blockType: "paragraph",
+            plainText: "Books remain extraordinary vessels for sustained nuance and intellectual companionship. The opportunity for modern reading software is to weave reflection, margin questions, and active review directly into the calm rhythm of long-form reading."
+        )
+    ]
+
     public static let topPicksCards: [DiscoverCardItem] = [
         DiscoverCardItem(
-            id: "curated-need-to-read",
-            articleID: "pg-read-2022",
-            canonicalURL: "https://paulgraham.com/read.html",
-            sourceName: "Paul Graham",
-            sourceDomain: "paulgraham.com",
-            authors: ["Paul Graham"],
-            title: "The Need to Read",
-            summary: "Reading about x doesn't just teach you about x; it also teaches you how to write—and writing is a way to have ideas.",
+            id: "curated-modern-library",
+            articleID: "wip-modern-library-2024",
+            canonicalURL: "https://worksinprogress.co/issue/the-making-of-the-modern-library/",
+            sourceName: "Works in Progress",
+            sourceDomain: "worksinprogress.co",
+            authors: ["Works in Progress"],
+            title: "The Making of the Modern Library",
+            summary: "How open stacks, standardized catalogs, and quiet reading rooms transformed books from locked curiosities into everyday civic infrastructure.",
             detectedLanguage: "en",
-            translatedTitle: "阅读的必要",
-            translatedSummary: "阅读不仅让你了解主题本身，更教会你如何写作——而写作正是产生思想的方式。",
-            readingTimeMinutes: 5,
+            translatedTitle: "现代图书馆的诞生",
+            translatedSummary: "开架书库、标准化目录与宁静的阅览室如何将书籍从上锁的藏品转变为日常公共基础设施。",
+            readingTimeMinutes: 16,
             coverImageURL: "https://images.unsplash.com/photo-1507842217343-583bb7270b66?auto=format&fit=crop&w=900&q=80",
             editorialTone: .terracotta,
-            topics: ["Practical Philosophy", "Writing"],
+            topics: ["History of Ideas", "Libraries"],
             reasonKind: .editorialPick,
-            reasonLabel: "Practical Philosophy",
-            publishedAt: makeDate(year: 2022, month: 11, day: 15),
-            blocks: theNeedToReadBlocks
+            reasonLabel: "History of Ideas",
+            publishedAt: makeDate(year: 2024, month: 9, day: 12),
+            blocks: modernLibraryBlocks
         ),
         DiscoverCardItem(
-            id: "curated-writes-write-nots",
-            articleID: "pg-writes-2024",
-            canonicalURL: "https://paulgraham.com/writes.html",
-            sourceName: "Paul Graham",
-            sourceDomain: "paulgraham.com",
-            authors: ["Paul Graham"],
-            title: "Writes and Write-Nots",
-            summary: "In a couple decades there won't be many people who can write. A world of writes and write-nots is a world of thinks and think-nots.",
+            id: "curated-quanta-world-models",
+            articleID: "art-quanta-world-models",
+            canonicalURL: "https://www.quantamagazine.org/how-ai-models-develop-internal-world-representations/",
+            sourceName: "Quanta Magazine",
+            sourceDomain: "quantamagazine.org",
+            authors: ["Quanta Magazine"],
+            title: "How AI Models Develop Internal World Representations",
+            summary: "Mechanistic interpretability experiments reveal that neural networks trained only to predict the next token spontaneously assemble internal maps of space, time, and rules.",
             detectedLanguage: "en",
-            translatedTitle: "写作者与失写者",
-            translatedSummary: "几十年后能写作的人将寥寥无几。写作者与失写者的分化，本质上是思考者与停止思考者的分化。",
-            readingTimeMinutes: 6,
-            coverImageURL: "https://images.unsplash.com/photo-1455390582262-044cdead277a?auto=format&fit=crop&w=900&q=80",
-            editorialTone: .sage,
-            topics: ["Ideas Worth Knowing", "AI & Thinking"],
-            reasonKind: .editorialPick,
-            reasonLabel: "Ideas Worth Knowing",
-            publishedAt: makeDate(year: 2024, month: 10, day: 20),
-            blocks: writesAndWriteNotsBlocks
-        ),
-        DiscoverCardItem(
-            id: "curated-great-work",
-            articleID: "pg-great-work-2023",
-            canonicalURL: "https://paulgraham.com/greatwork.html",
-            sourceName: "Paul Graham",
-            sourceDomain: "paulgraham.com",
-            authors: ["Paul Graham"],
-            title: "How to Do Great Work",
-            summary: "Four steps: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones driven by curiosity.",
-            detectedLanguage: "en",
-            translatedTitle: "如何做出伟大的工作",
-            translatedSummary: "四个步骤：选择一个领域，学习到前沿，留意空白，并在好奇心的驱动下探索最有前景的方向。",
-            readingTimeMinutes: 28,
-            coverImageURL: "https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?auto=format&fit=crop&w=900&q=80",
+            translatedTitle: "AI 模型如何形成内部世界表征",
+            translatedSummary: "机制可解释性实验揭示，仅以预测下一个词元为目标训练的神经网络，会自发构建关于空间、时间与规则的内部地图。",
+            readingTimeMinutes: 12,
+            coverImageURL: "https://images.unsplash.com/photo-1518770660439-4636190af475?auto=format&fit=crop&w=900&q=80",
             editorialTone: .navy,
-            topics: ["Based on your history", "Craft"],
+            topics: ["Science & AI", "Interpretability"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Science & AI",
+            publishedAt: makeDate(year: 2025, month: 2, day: 18),
+            blocks: quantaWorldModelsBlocks
+        ),
+        DiscoverCardItem(
+            id: "curated-aeon-deep-attention",
+            articleID: "art-aeon-deep-attention",
+            canonicalURL: "https://aeon.co/essays/the-architecture-of-deep-attention",
+            sourceName: "Aeon",
+            sourceDomain: "aeon.co",
+            authors: ["Aeon"],
+            title: "The Architecture of Deep Attention",
+            summary: "Sustained attention is not a solitary act of willpower—it is an ecological relationship shaped by the quiet rooms and rhythms we build around our minds.",
+            detectedLanguage: "en",
+            translatedTitle: "深度注意力的架构",
+            translatedSummary: "持久的专注并非孤立的意志力考验，而是由我们为心智搭建的安静空间与阅读节律所塑造的生态关系。",
+            readingTimeMinutes: 11,
+            coverImageURL: "https://images.unsplash.com/photo-1470071459604-3b5ec3a7fe05?auto=format&fit=crop&w=900&q=80",
+            editorialTone: .sage,
+            topics: ["Philosophy", "Focus"],
             reasonKind: .becauseYouRead,
             reasonLabel: "Based on your history",
-            publishedAt: makeDate(year: 2023, month: 7, day: 10),
-            blocks: howToDoGreatWorkBlocks
+            publishedAt: makeDate(year: 2025, month: 1, day: 24),
+            blocks: aeonDeepAttentionBlocks
         )
     ]
 
     public static let staffPickCard: DiscoverCardItem = DiscoverCardItem(
-        id: "curated-staff-pick-writes",
-        articleID: "pg-writes-2024",
-        canonicalURL: "https://paulgraham.com/writes.html",
-        sourceName: "Paul Graham",
-        sourceDomain: "paulgraham.com",
-        authors: ["Paul Graham"],
-        title: "Writes and Write-Nots",
-        summary: "To write well you have to think clearly, and thinking clearly is hard. As AI removes the pressure to write, the divide between writes and write-nots becomes a divide between thinks and think-nots.",
+        id: "curated-staff-pick-books",
+        articleID: "art-matuschak-books",
+        canonicalURL: "https://andymatuschak.org/books/",
+        sourceName: "Andy Matuschak",
+        sourceDomain: "andymatuschak.org",
+        authors: ["Andy Matuschak"],
+        title: "Why Books Don't Work",
+        summary: "People seem to retain remarkably little from non-fiction books they read. What if the passive lecture model of reading is the bottleneck—and how can active mediums help ideas stick?",
         detectedLanguage: "en",
-        translatedTitle: "写作者与失写者",
-        translatedSummary: "写得好需要清晰地思考。当 AI 消除了写作的压力，写作者与失写者的分化将成为思考能力的分水岭。",
-        readingTimeMinutes: 6,
+        translatedTitle: "为什么书本并不奏效",
+        translatedSummary: "人们从非虚构书籍中记住的内容往往少得惊人。如果被动传授的阅读媒介本身就是瓶颈，主动阅读工具该如何让思想真正留存？",
+        readingTimeMinutes: 18,
         coverImageURL: "https://images.unsplash.com/photo-1519681393784-d120267933ba?auto=format&fit=crop&w=1000&q=80",
         editorialTone: .sage,
-        topics: ["Ideas Worth Knowing", "Writing"],
+        topics: ["Learning", "Reading"],
         reasonKind: .editorialPick,
         reasonLabel: "Staff Pick",
-        publishedAt: makeDate(year: 2024, month: 10, day: 20),
-        blocks: writesAndWriteNotsBlocks
+        publishedAt: makeDate(year: 2024, month: 4, day: 12),
+        blocks: whyBooksDontWorkBlocks
     )
 
     public static let becauseYouReadCards: [DiscoverCardItem] = [
@@ -1795,6 +1937,18 @@ public enum ArticleEditorialMetadata {
         let nonHeadingCount = item.blocks.filter { $0.blockType != "heading" }.count
         if nonHeadingCount >= 5 {
             return item.blocks
+        }
+        if item.title.localizedCaseInsensitiveContains("Why Books Don't Work") {
+            return DiscoverCuratedCatalog.whyBooksDontWorkBlocks
+        }
+        if item.title.localizedCaseInsensitiveContains("Modern Library") {
+            return DiscoverCuratedCatalog.modernLibraryBlocks
+        }
+        if item.title.localizedCaseInsensitiveContains("Internal World Representations") {
+            return DiscoverCuratedCatalog.quantaWorldModelsBlocks
+        }
+        if item.title.localizedCaseInsensitiveContains("Deep Attention") {
+            return DiscoverCuratedCatalog.aeonDeepAttentionBlocks
         }
         if item.title.localizedCaseInsensitiveContains("Great Work") {
             return DiscoverCuratedCatalog.howToDoGreatWorkBlocks

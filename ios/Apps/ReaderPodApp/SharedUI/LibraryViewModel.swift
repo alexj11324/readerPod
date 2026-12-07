@@ -419,7 +419,7 @@ public final class ReaderPodAppStore {
     private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
     private static let startTabDefaultsKey = "readerpod.customize.startTab"
     private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
-    private static let currentSeedVersion = 3
+    private static let currentSeedVersion = 4
 
     public var isAuthenticated: Bool = true
     public var hasCompletedOnboarding: Bool {
@@ -459,6 +459,7 @@ public final class ReaderPodAppStore {
 
     public var items: [LibraryItemViewModel]
     public var subscriptions: [FeedSubscriptionItem]
+    public var isRefreshingFeeds: Bool = false
     public var undoSnapshot: LibraryUndoSnapshot?
     public var bannerMessage: String?
 
@@ -988,7 +989,7 @@ public final class ReaderPodAppStore {
         undoSnapshot = nil
     }
 
-    // MARK: - RSS Subscriptions
+    // MARK: - RSS Subscriptions & Live Feed Fetching
 
     public func subscribeFeed(urlString: String, title: String? = nil) -> Bool {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -998,20 +999,201 @@ public final class ReaderPodAppStore {
               let host = url.host?.lowercased() else {
             return false
         }
-        guard !subscriptions.contains(where: { $0.feedURL.caseInsensitiveCompare(trimmed) == .orderedSame }) else {
-            return true
-        }
-        let resolvedTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? host
-        subscriptions.insert(
-            FeedSubscriptionItem(
+        let cleanHost = host.replacingOccurrences(of: "www.", with: "")
+        let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? cleanHost
+
+        let subscriptionID: String
+        if let existing = subscriptions.first(where: { $0.feedURL.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            subscriptionID = existing.id
+        } else {
+            let newSub = FeedSubscriptionItem(
                 feedURL: trimmed,
                 title: resolvedTitle,
-                siteDomain: host,
+                siteDomain: cleanHost,
                 status: .active
-            ),
-            at: 0
-        )
+            )
+            subscriptions.insert(newSub, at: 0)
+            subscriptionID = newSub.id
+        }
+
+        // Asynchronously fetch the live RSS/Atom XML feed and ingest entries into Inbox + sync backend.
+        let usedHostAsTitle = (customTitle == nil || customTitle?.isEmpty == true || customTitle?.caseInsensitiveCompare(host) == .orderedSame || customTitle?.caseInsensitiveCompare(cleanHost) == .orderedSame)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.fetchAndIngestFeed(
+                subscriptionID: subscriptionID,
+                feedURL: trimmed,
+                fallbackDomain: cleanHost,
+                fallbackTitle: resolvedTitle,
+                allowTitleUpdate: usedHostAsTitle
+            )
+            if let apiClient = self.apiClient {
+                _ = try? await apiClient.subscribeFeed(feedURL: trimmed)
+            }
+        }
         return true
+    }
+
+    /// Pull-to-refresh entry point that fetches live RSS/Atom entries from all active subscriptions
+    /// and inserts deduplicated articles into Inbox (persisted to GRDB).
+    @discardableResult
+    public func refreshAllRSSFeeds() async -> Int {
+        guard !isRefreshingFeeds else { return 0 }
+        isRefreshingFeeds = true
+        defer { isRefreshingFeeds = false }
+
+        let activeSubs = subscriptions.filter { $0.status != .paused }
+        guard !activeSubs.isEmpty else { return 0 }
+
+        var fetchedResults: [(FeedSubscriptionItem, Result<ParsedRSSFeed, Error>)] = []
+        await withTaskGroup(of: (FeedSubscriptionItem, Result<ParsedRSSFeed, Error>).self) { group in
+            for sub in activeSubs {
+                group.addTask {
+                    do {
+                        let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: sub.feedURL, maxEntries: 10)
+                        return (sub, .success(parsed))
+                    } catch {
+                        return (sub, .failure(error))
+                    }
+                }
+            }
+            for await result in group {
+                fetchedResults.append(result)
+            }
+        }
+
+        var totalInserted = 0
+        for (sub, result) in fetchedResults {
+            switch result {
+            case .success(let parsed):
+                let inserted = ingestParsedFeed(
+                    parsed,
+                    subscriptionID: sub.id,
+                    fallbackDomain: sub.siteDomain,
+                    fallbackTitle: sub.title,
+                    allowTitleUpdate: false
+                )
+                totalInserted += inserted
+            case .failure(let error):
+                if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
+                    subscriptions[idx].consecutiveFailures += 1
+                    subscriptions[idx].lastErrorCode = error.localizedDescription
+                    if subscriptions[idx].consecutiveFailures >= 3 {
+                        subscriptions[idx].status = .error
+                    }
+                }
+            }
+        }
+
+        if totalInserted > 0 {
+            bannerMessage = "Fetched \(totalInserted) new \(totalInserted == 1 ? "article" : "articles") from your feeds."
+        }
+        return totalInserted
+    }
+
+    private func fetchAndIngestFeed(
+        subscriptionID: String,
+        feedURL: String,
+        fallbackDomain: String,
+        fallbackTitle: String,
+        allowTitleUpdate: Bool
+    ) async {
+        do {
+            let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: feedURL, maxEntries: 12)
+            let inserted = ingestParsedFeed(
+                parsed,
+                subscriptionID: subscriptionID,
+                fallbackDomain: fallbackDomain,
+                fallbackTitle: fallbackTitle,
+                allowTitleUpdate: allowTitleUpdate
+            )
+            if inserted > 0 {
+                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Inbox from \(parsed.feedTitle ?? fallbackTitle)."
+            }
+        } catch {
+            if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
+                subscriptions[idx].consecutiveFailures += 1
+                subscriptions[idx].lastErrorCode = error.localizedDescription
+            }
+        }
+    }
+
+    @discardableResult
+    private func ingestParsedFeed(
+        _ parsed: ParsedRSSFeed,
+        subscriptionID: String,
+        fallbackDomain: String,
+        fallbackTitle: String,
+        allowTitleUpdate: Bool
+    ) -> Int {
+        var existingCanonicalURLs = Set(items.map { $0.canonicalURL.lowercased() })
+        var insertedCount = 0
+        let feedDisplayName = (parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
+        var nextInboxOrder = (items.filter { $0.state == .inbox }.map(\.queueOrder).min() ?? 1000.0) - 100.0
+
+        for entry in parsed.entries {
+            guard let entryURL = URL(string: entry.link) else { continue }
+            let canonical = canonicalizeURLString(entryURL)
+            guard !existingCanonicalURLs.contains(canonical.lowercased()) else { continue }
+            existingCanonicalURLs.insert(canonical.lowercased())
+
+            let entryDomain = (entryURL.host?.lowercased().replacingOccurrences(of: "www.", with: "")) ?? fallbackDomain
+            let authorName = entry.author ?? feedDisplayName
+            let blocks = Self.makeBlocks(
+                title: entry.title,
+                paragraphs: entry.paragraphs.map { ("paragraph", $0) }
+            )
+            let wordCount = entry.paragraphs.reduce(0) { $0 + $1.split(whereSeparator: \.isWhitespace).count }
+            let estimatedMinutes = max(2, min(45, max(1, wordCount / 220)))
+            let stableID = "rss-\(UUID().uuidString.prefix(12))"
+
+            let newItem = LibraryItemViewModel(
+                id: stableID,
+                articleID: "art-\(stableID)",
+                sourceType: .web,
+                canonicalURL: canonical,
+                sourceDomain: entryDomain,
+                title: entry.title,
+                authors: [authorName],
+                summary: entry.summary,
+                state: .inbox,
+                queueOrder: nextInboxOrder,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: estimatedMinutes,
+                publishedAt: entry.publishedAt ?? Date(),
+                savedAt: Date(),
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: blocks,
+                transcriptMetadata: nil,
+                transcriptSegments: []
+            )
+            nextInboxOrder -= 10.0
+            items.insert(newItem, at: 0)
+            persist(newItem, includeContent: true)
+            insertedCount += 1
+        }
+
+        if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
+            if allowTitleUpdate, let realTitle = parsed.feedTitle, !realTitle.isEmpty {
+                subscriptions[idx].title = realTitle
+            }
+            subscriptions[idx].status = .active
+            subscriptions[idx].consecutiveFailures = 0
+            subscriptions[idx].lastErrorCode = nil
+            let domain = subscriptions[idx].siteDomain.lowercased()
+            subscriptions[idx].unreadInboxCount = items.filter {
+                $0.state == .inbox && $0.sourceDomain.lowercased().contains(domain)
+            }.count
+        }
+        return insertedCount
     }
 
     public func unsubscribeFeed(_ id: String, clearUnreadInbox: Bool = false) {
@@ -1043,7 +1225,10 @@ public final class ReaderPodAppStore {
         let legacyStubArticleIDs: Set<String> = [
             "art-yt-cs61a",
             "art-paywall-example",
-            "art-rss-stratechery"
+            "art-rss-stratechery",
+            "art-pg-great-work",
+            "art-pg-need-to-read",
+            "art-pg-writes-and-write-nots"
         ]
         let savedSeedVersion = UserDefaults.standard.integer(forKey: Self.seedVersionKey)
         let hasLegacyStubs = persisted.contains { legacyStubArticleIDs.contains($0.articleID) }
@@ -1179,42 +1364,37 @@ public extension ReaderPodAppStore {
     static let sampleItems: [LibraryItemViewModel] = [
         LibraryItemViewModel(
             id: "item-queue-1",
-            articleID: "art-pg-great-work",
+            articleID: "art-matuschak-books",
             sourceType: .web,
-            canonicalURL: "https://paulgraham.com/greatwork.html",
-            sourceDomain: "paulgraham.com",
-            title: "How to Do Great Work",
-            authors: ["Paul Graham"],
-            summary: "If you collected lists of techniques for doing great work in a lot of different fields, what would the intersection look like? Four steps: choose a field, learn enough to get to the frontier, notice gaps, explore promising ones.",
+            canonicalURL: "https://andymatuschak.org/books/",
+            sourceDomain: "andymatuschak.org",
+            title: "Why Books Don't Work",
+            authors: ["Andy Matuschak"],
+            summary: "People seem to retain remarkably little from non-fiction books they read. What if the lecture-like transmission model of reading itself is the bottleneck—and how can active mediums help ideas stick?",
             state: .queue,
             queueOrder: 1000,
             isPinned: false,
             isFavorite: true,
-            tags: ["essays", "craft"],
-            note: "Re-read section on curiosity and staying upwind.",
+            tags: ["learning", "reading"],
+            note: "Re-read section on spaced repetition and active reading environments.",
             accessState: .publicFull,
             fallbackReason: nil,
             importStatus: "ready",
-            estimatedMinutes: 45,
-            publishedAt: makeDate(year: 2023, month: 7, day: 1),
+            estimatedMinutes: 18,
+            publishedAt: makeDate(year: 2024, month: 4, day: 12),
             savedAt: Date().addingTimeInterval(-3_600 * 9),
             progressLocatorID: nil,
             progressRatio: 0,
             blocks: makeBlocks(
-                title: "How to Do Great Work",
+                title: "Why Books Don't Work",
                 paragraphs: [
-                    ("paragraph", "If you collected lists of techniques for doing great work in a lot of different fields, what would the intersection look like? I decided to find out by making it. Partly my goal was to create a guide that could be used by someone working in any field. But I was also curious about the shape of the intersection. And one thing this exercise shows is that it does have a definite shape; it's not just a point labelled \"work hard.\""),
-                    ("paragraph", "The first step is to decide what to work on. The work you choose needs to have three qualities: it has to be something you have a natural aptitude for, that you have a deep interest in, and that offers scope to do great work. In practice you don't have to worry much about the third criterion. Ambitious people are if anything already too conservative about it. So all you need to do is find something you have an aptitude for and great interest in."),
-                    ("paragraph", "Develop a habit of working on your own projects. Don't let \"work\" mean something other people tell you to do. If you do manage to do great work one day, it will probably be on a project of your own. It may be within some bigger project, but you'll be driving your part of it. What should your projects be? Whatever seems to you excitingly ambitious. As you grow older and your taste in projects evolves, exciting and important will converge."),
-                    ("paragraph", "Four steps: choose a field, learn enough to get to the frontier, notice gaps, explore promising ones. This is how practically everyone who's done great work has done it, from painters to physicists."),
-                    ("paragraph", "Steps two and four will require hard work. It may not be possible to prove that you have to work hard to do great things, but the empirical evidence is on the scale of the evidence for mortality. That's why it's essential to work on something you're deeply interested in. Interest will drive you to work harder than mere diligence ever could. The three most powerful motives are curiosity, delight, and the desire to do something impressive. Sometimes they converge, and that combination is the most powerful of all."),
-                    ("blockquote", "The big prize is to discover a new fractal bud. You notice a crack in the surface of knowledge, pry it open, and there's a whole world inside."),
-                    ("paragraph", "When you read biographies of people who've done great work, it's remarkable how much luck is involved. They discover what to work on as a result of a chance meeting, or by reading a book they happen to pick up. So you need to make yourself a big target for luck, and the way to do that is to be curious. Try lots of things, meet lots of people, read lots of books, ask lots of questions."),
-                    ("paragraph", "Following your interests may sound like a rather passive strategy, but in practice it usually means following them past all sorts of obstacles. You usually have to risk rejection and failure. So it does take a good deal of boldness. But while you need boldness, you don't usually need much planning. In most cases the recipe for doing great work is simply: work hard on excitingly ambitious projects, and something good will come of it."),
-                    ("paragraph", "At each stage do whatever seems most interesting and gives you the best options for the future. I call this approach \"staying upwind.\" This is how most people who've done great work seem to have done it."),
-                    ("paragraph", "Work doesn't just happen when you're trying to. There's a kind of undirected thinking you do when walking or taking a shower or lying in bed that can be very powerful. By letting your mind wander a little, you'll often solve problems you were unable to solve by frontal attack. You have to be working hard in the normal way to benefit from this phenomenon, though. The daydreaming has to be interleaved with deliberate work that feeds it questions."),
-                    ("paragraph", "Consciously cultivate your taste in the work done in your field. Until you know which is the best and what makes it so, you don't know what you're aiming for. And that is what you're aiming for, because if you don't try to be the best, you won't even be good. One way to aim high is to try to make something that people will care about in a hundred years."),
-                    ("paragraph", "Don't try to work in a distinctive style. Just try to do the best job you can; you won't be able to help doing it in a distinctive way. Style is doing things in a distinctive way without trying to. Trying to is affectation. The core of being earnest is being intellectually honest. To see new ideas, you need an exceptionally sharp eye for the truth.")
+                    ("paragraph", "I've read hundreds of non-fiction books, and if I'm honest, I can recall only a tiny fraction of what was inside them. When I ask thoughtful friends what they remember from a book they praised six months ago, they usually offer a vague two-sentence theme and a single memorable anecdote."),
+                    ("paragraph", "It's tempting to blame ourselves for being lazy readers. We tell ourselves we should take better notes, highlight more carefully, or read more slowly. Yet when nearly everyone experiences the same failure mode, the problem usually lies in the medium rather than the audience."),
+                    ("paragraph", "Books follow the transmission model of lectures: an author organizes complex mental structures into a linear stream of prose, and the reader passively absorbs that stream from page one to the end. Cognitive science has shown for decades that passive exposure creates an illusion of fluency—everything makes sense as you read it, so it feels like learning, even as the details evaporate within days."),
+                    ("blockquote", "Reading a book is like listening to a very long, unusually eloquent lecture: it can inspire you and reshape your taste, but without active retrieval it rarely rewires how you think."),
+                    ("paragraph", "True mastery requires grappling with ideas over time. When learners are asked to reconstruct an argument from memory, test edge cases, and revisit concepts on an expanding schedule, retention jumps dramatically. Spaced repetition systems demonstrate that memory is not a fixed trait—it can be made a deliberate choice."),
+                    ("paragraph", "What might a modern reading environment look like if it honored how human memory actually works? Rather than treating highlights as dead clippings in a forgotten folder, a calm reader can weave reflection, margin questions, and periodic review directly into the flow of long-form essays."),
+                    ("paragraph", "Books remain extraordinary vessels for sustained nuance, narrative immersion, and intellectual companionship. The goal isn't to replace deep reading with flashcards, but to build tools that help the ideas we care about most become durable parts of our everyday judgment.")
                 ]
             ),
             transcriptMetadata: nil,
@@ -1222,40 +1402,36 @@ public extension ReaderPodAppStore {
         ),
         LibraryItemViewModel(
             id: "item-queue-2",
-            articleID: "art-pg-need-to-read",
+            articleID: "art-quanta-world-models",
             sourceType: .web,
-            canonicalURL: "https://paulgraham.com/read.html",
-            sourceDomain: "paulgraham.com",
-            title: "The Need to Read",
-            authors: ["Paul Graham"],
-            summary: "Reading about x doesn't just teach you about x; it also teaches you how to write. Writing is not just a way to convey ideas, but also a way to have them.",
+            canonicalURL: "https://www.quantamagazine.org/how-ai-models-develop-internal-world-representations/",
+            sourceDomain: "quantamagazine.org",
+            title: "How AI Models Develop Internal World Representations",
+            authors: ["Quanta Magazine"],
+            summary: "Mechanistic interpretability researchers are finding that large neural networks trained only to predict the next token spontaneously assemble structured internal maps of space, time, and rules.",
             state: .queue,
             queueOrder: 2000,
             isPinned: false,
             isFavorite: false,
-            tags: ["reading"],
+            tags: ["ai", "science"],
             note: "",
             accessState: .publicFull,
             fallbackReason: nil,
             importStatus: "ready",
-            estimatedMinutes: 3,
-            publishedAt: makeDate(year: 2022, month: 11, day: 1),
+            estimatedMinutes: 12,
+            publishedAt: makeDate(year: 2025, month: 2, day: 18),
             savedAt: Date().addingTimeInterval(-86_400 * 2),
             progressLocatorID: nil,
             progressRatio: 1.0,
             blocks: makeBlocks(
-                title: "The Need to Read",
+                title: "How AI Models Develop Internal World Representations",
                 paragraphs: [
-                    ("paragraph", "In the science fiction books I read as a kid, reading had often been replaced by some more efficient way of acquiring knowledge. Mysterious \"tapes\" would load it into one's brain like a program being loaded into a computer."),
-                    ("paragraph", "That sort of thing is unlikely to happen anytime soon. Not just because it would be hard to build a replacement for reading, but because even if one existed, it would be insufficient. Reading about x doesn't just teach you about x; it also teaches you how to write."),
-                    ("paragraph", "Would that matter? If we replaced reading, would anyone need to be good at writing?"),
-                    ("paragraph", "The reason it would matter is that writing is not just a way to convey ideas, but also a way to have them."),
-                    ("paragraph", "A good writer doesn't just think, and then write down what he thought, as a sort of transcript. A good writer will almost always discover new things in the process of writing. And there is, as far as I know, no substitute for this kind of discovery. Talking about your ideas with other people is a good way to develop them. But even after doing this, you'll find you still discover new things when you sit down to write. There is a kind of thinking that can only be done by writing."),
-                    ("paragraph", "There are of course kinds of thinking that can be done without writing. If you don't need to go too deeply into a problem, you can solve it without writing. If you're thinking about how two pieces of machinery should fit together, writing about it probably won't help much. And when a problem can be described formally, you can sometimes solve it in your head. But if you need to solve a complicated, ill-defined problem, it will almost always help to write about it. Which in turn means that someone who's not good at writing will almost always be at a disadvantage in solving such problems."),
-                    ("blockquote", "You can't think well without writing well, and you can't write well without reading well. And I mean that last \"well\" in both senses. You have to be good at reading, and read good things."),
-                    ("paragraph", "People who just want information may find other ways to get it. But people who want to have ideas can't afford to."),
-                    ("paragraph", "Note 1: Audiobooks can give you examples of good writing, but having them read to you doesn't teach you as much about writing as reading them yourself."),
-                    ("paragraph", "Note 2: By \"good at reading\" I don't mean good at the mechanics of reading. You don't have to be good at extracting words from the page so much as extracting meaning from the words.")
+                    ("paragraph", "For years, skeptics argued that large language models were nothing more than statistical parrots—memorizing surface correlations between words without constructing any coherent model of the underlying reality those words describe."),
+                    ("paragraph", "A wave of experiments in mechanistic interpretability has complicated that picture. When researchers trained a transformer solely on sequences of legal Othello moves—never showing it a board or teaching it the rules—the network did not merely memorize move patterns. Linear probes inside its middle layers revealed a crisp, explicit representation of the entire eight-by-eight board state."),
+                    ("paragraph", "Even more striking, when scientists intervened directly on those internal activations to flip a single square from black to white, the model immediately adjusted its subsequent move predictions as if the physical board had changed. The representation wasn't a coincidence; the network was actively computing with it."),
+                    ("blockquote", "Compression and prediction under tight constraints naturally reward discovering the latent geometry of the world."),
+                    ("paragraph", "Similar linear structures have since been uncovered for geographic coordinates, historical timelines, and even the truth value of simple factual statements. Rather than storing millions of isolated trivia facts, gradient descent discovers compact geometric axes that generalize across unseen combinations."),
+                    ("paragraph", "Yet these internal maps remain partial and fragile. A model can encode a remarkably accurate map of European cities while still failing basic spatial reasoning when a prompt shifts slightly out of distribution. Mapping where genuine world models end and brittle heuristics begin is now one of the defining scientific quests in modern AI.")
                 ]
             ),
             transcriptMetadata: nil,
@@ -1263,40 +1439,36 @@ public extension ReaderPodAppStore {
         ),
         LibraryItemViewModel(
             id: "item-queue-3",
-            articleID: "art-pg-writes-and-write-nots",
+            articleID: "art-aeon-deep-attention",
             sourceType: .web,
-            canonicalURL: "https://paulgraham.com/writes.html",
-            sourceDomain: "paulgraham.com",
-            title: "Writes and Write-Nots",
-            authors: ["Paul Graham"],
-            summary: "I'm usually reluctant to make predictions about technology, but I feel fairly confident about this one: in a couple decades there won't be many people who can write.",
+            canonicalURL: "https://aeon.co/essays/the-architecture-of-deep-attention",
+            sourceDomain: "aeon.co",
+            title: "The Architecture of Deep Attention",
+            authors: ["Aeon"],
+            summary: "Sustained attention is not a solitary act of willpower—it is an ecological relationship shaped by the quiet rooms, unhurried typography, and deliberate rhythms we build around our minds.",
             state: .queue,
             queueOrder: 3000,
             isPinned: false,
             isFavorite: false,
-            tags: ["writing", "ai"],
+            tags: ["focus", "philosophy"],
             note: "",
             accessState: .publicFull,
             fallbackReason: nil,
             importStatus: "ready",
-            estimatedMinutes: 4,
-            publishedAt: makeDate(year: 2024, month: 10, day: 1),
+            estimatedMinutes: 11,
+            publishedAt: makeDate(year: 2025, month: 1, day: 24),
             savedAt: Date().addingTimeInterval(-86_400 * 3),
             progressLocatorID: nil,
             progressRatio: 0,
             blocks: makeBlocks(
-                title: "Writes and Write-Nots",
+                title: "The Architecture of Deep Attention",
                 paragraphs: [
-                    ("paragraph", "I'm usually reluctant to make predictions about technology, but I feel fairly confident about this one: in a couple decades there won't be many people who can write."),
-                    ("paragraph", "One of the strangest things you learn if you're a writer is how many people have trouble writing. Doctors know how many people have a mole they're worried about; people who are good at setting up computers know how many people aren't; writers know how many people need help writing."),
-                    ("paragraph", "The reason so many people have trouble writing is that it's fundamentally difficult. To write well you have to think clearly, and thinking clearly is hard. And yet writing pervades many jobs, and the more prestigious the job, the more writing it tends to require."),
-                    ("paragraph", "These two powerful opposing forces, the pervasive expectation of writing and the irreducible difficulty of doing it, create enormous pressure. This is why eminent professors often turn out to have resorted to plagiarism. The most striking thing to me about these cases is the pettiness of the thefts. The stuff they steal is usually the most mundane boilerplate — the sort of thing that anyone who was even halfway decent at writing could turn out with no effort at all."),
-                    ("paragraph", "Till recently there was no convenient escape valve for the pressure created by these opposing forces. You could pay someone to write for you, or plagiarize, but if you couldn't buy or steal words, you had to write them yourself. And as a result nearly everyone who was expected to write had to learn how."),
-                    ("paragraph", "Not anymore. AI has blown this world open. Almost all pressure to write has dissipated. You can have AI do it for you, both in school and at work. The result will be a world divided into writes and write-nots. There will still be some people who can write. Some of us like it. But the middle ground between those who are good at writing and those who can't write at all will disappear."),
-                    ("paragraph", "Is that so bad? Isn't it common for skills to disappear when technology makes them obsolete? There aren't many blacksmiths left, and it doesn't seem to be a problem. Yes, it's bad. The reason is something I mentioned earlier: writing is thinking. In fact there's a kind of thinking that can only be done by writing. You can't make this point better than Leslie Lamport did:"),
-                    ("blockquote", "If you're thinking without writing, you only think you're thinking."),
-                    ("paragraph", "So a world divided into writes and write-nots is more dangerous than it sounds. It will be a world of thinks and think-nots. I know which half I want to be in, and I bet you do too."),
-                    ("paragraph", "This situation is not unprecedented. In preindustrial times most people's jobs made them strong. Now if you want to be strong, you work out. So there are still strong people, but only those who choose to be. It will be the same with writing. There will still be smart people, but only those who choose to be.")
+                    ("paragraph", "We tend to speak about attention as if it were a private muscle: either you possess enough discipline to stay with a difficult text, or you succumb to distraction. That moralized framing misses how deeply human cognition leans on its surrounding environment."),
+                    ("paragraph", "Historians of reading point out that silent, sustained contemplation was never purely internal. Monastic libraries, margins wide enough for glosses, and the physical cadence of turning pages all acted as external scaffolding that gently invited the mind to linger."),
+                    ("paragraph", "Modern feeds invert that architecture. Infinite scroll removes natural stopping cues; red notification badges hijack our orienting reflex; algorithmic ranking rewards immediate emotional arousal over slow comprehension. Asking willpower alone to defeat an industrial-scale attention economy is an uneven fight."),
+                    ("blockquote", "Attention is not merely what we force ourselves to look at; it is what a well-crafted environment makes effortless to care about."),
+                    ("paragraph", "Reclaiming deep attention begins with designing calmer digital rooms. When a reading space strips away navigation clutter, separates discovery from your quiet reading queue, and lets typography breathe, focus stops feeling like a battle and starts feeling like relief."),
+                    ("paragraph", "Over time, those small environmental choices compound. A twenty-minute evening session with a single essay, uninterrupted by feeds or alerts, restores a slower register of thought—one capable of holding nuance, ambiguity, and genuine curiosity.")
                 ]
             ),
             transcriptMetadata: nil,
@@ -1331,6 +1503,7 @@ public extension ReaderPodAppStore {
                     ("paragraph", "Most readers treat their list of saved articles and books like a bucket that demands to be emptied. Every new recommendation adds weight, until opening your reading app feels less like curiosity and more like overdue chores."),
                     ("paragraph", "The healthier mental model is to treat your reading queue like a river: a stream that flows past you, from which you pluck a few intriguing pieces here and there, without any guilt about the rest flowing onward to the sea."),
                     ("paragraph", "Once you accept that you will never read everything worth reading, your attention shifts from throughput to resonance. You read what genuinely pulls at your curiosity today, archive what no longer fits, and leave room for deeper reflection."),
+                    ("blockquote", "You don't have to drink the entire river to enjoy a cold glass of water."),
                     ("paragraph", "Good reading software should reinforce that calm rhythm — making it effortless to save things when they catch your eye, and equally effortless to let them go when the moment has passed.")
                 ]
             ),
@@ -1356,7 +1529,7 @@ public extension ReaderPodAppStore {
             fallbackReason: nil,
             importStatus: "ready",
             estimatedMinutes: 14,
-            publishedAt: makeDate(year: 2024, month: 12, day: 31),
+            publishedAt: Date().addingTimeInterval(-3_600 * 5),
             savedAt: Date().addingTimeInterval(-3_600 * 3),
             progressLocatorID: nil,
             progressRatio: 0,
@@ -1391,7 +1564,7 @@ public extension ReaderPodAppStore {
             fallbackReason: nil,
             importStatus: "ready",
             estimatedMinutes: 9,
-            publishedAt: makeDate(year: 2015, month: 7, day: 21),
+            publishedAt: Date().addingTimeInterval(-86_400 * 1),
             savedAt: Date().addingTimeInterval(-3_600 * 6),
             progressLocatorID: nil,
             progressRatio: 0,
@@ -1432,9 +1605,19 @@ public extension ReaderPodAppStore {
         ),
         FeedSubscriptionItem(
             id: "sub-3",
-            feedURL: "https://paulgraham.com/rss.html",
-            title: "Paul Graham Essays",
-            siteDomain: "paulgraham.com",
+            feedURL: "https://worksinprogress.co/feed.xml",
+            title: "Works in Progress",
+            siteDomain: "worksinprogress.co",
+            status: .active,
+            lastErrorCode: nil,
+            consecutiveFailures: 0,
+            unreadInboxCount: 0
+        ),
+        FeedSubscriptionItem(
+            id: "sub-4",
+            feedURL: "https://www.quantamagazine.org/feed/",
+            title: "Quanta Magazine",
+            siteDomain: "quantamagazine.org",
             status: .active,
             lastErrorCode: nil,
             consecutiveFailures: 0,

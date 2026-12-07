@@ -101,7 +101,16 @@ public struct InboxListView: View {
 
             Group {
                 if visibleItems.isEmpty && !shouldShowGmailBanner && !store.inboxFilter.isActive {
-                    minimalEmptyState
+                    ScrollView(.vertical) {
+                        minimalEmptyState
+                            .containerRelativeFrame(.vertical)
+                    }
+                    .refreshable {
+                        let added = await store.refreshAllRSSFeeds()
+                        if added > 0 {
+                            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
+                        }
+                    }
                 } else {
                     List(selection: isBulkSelecting ? $selectedIDs : nil) {
                         if store.inboxFilter.isActive && !isBulkSelecting {
@@ -184,6 +193,12 @@ public struct InboxListView: View {
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .background(surfaceBackground)
+                    .refreshable {
+                        let added = await store.refreshAllRSSFeeds()
+                        if added > 0 {
+                            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
+                        }
+                    }
                     .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
                 }
             }
@@ -614,7 +629,12 @@ private struct InboxArticleRowView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            PublicationMonogramView(item: item)
+            SourceFaviconView(
+                domain: item.sourceDomain,
+                fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+                size: 40,
+                cornerRadius: 10
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title)

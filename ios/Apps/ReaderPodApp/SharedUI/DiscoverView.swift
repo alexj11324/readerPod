@@ -53,7 +53,7 @@ public struct DiscoverView: View {
     }
 
     private var recentlyReadTitle: String {
-        store.items.first(where: { !$0.isTranscriptItem })?.title ?? "How to Do Great Work"
+        store.items.first(where: { !$0.isTranscriptItem })?.title ?? "Why Books Don't Work"
     }
 
     public var body: some View {
@@ -274,7 +274,14 @@ public struct DiscoverView: View {
                 .clipped()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
+                    HStack(spacing: 8) {
+                        SourceFaviconView(
+                            domain: card.sourceDomain,
+                            fallbackTitle: card.primaryAuthor,
+                            size: 20,
+                            cornerRadius: 5
+                        )
+
                         Text(card.primaryAuthor)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)

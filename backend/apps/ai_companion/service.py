@@ -8,10 +8,9 @@ from decimal import Decimal
 from typing import Any, Protocol
 from uuid import UUID
 
-from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
-from openai import APITimeoutError, OpenAI
+from openai import APITimeoutError
 
 from apps.accounts.models import UserProfile
 from apps.ai_companion.grounding import (
@@ -19,6 +18,7 @@ from apps.ai_companion.grounding import (
     run_citation_grounding_gate,
 )
 from apps.ai_companion.models import CoReaderMessage, CoReaderThread, CoReaderUsageLedger
+from apps.core.ai_gateway import CloudflareAIGatewayClient, _strip_json_fences
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
@@ -133,38 +133,96 @@ def _build_user_prompt(ctx: LLMRequestContext) -> str:
 
 
 class CloudflareAIGatewayLLMProvider:
-    """Routes Co-Reader requests via official openai SDK -> Cloudflare AI Gateway /compat."""
+    """Routes Co-Reader requests via Cloudflare AI Gateway /compat (BYOK + Unified Billing)."""
 
     def __init__(
         self,
         *,
         client: Any | None = None,
+        gateway_client: CloudflareAIGatewayClient | None = None,
         model: str | None = None,
         timeout_seconds: float = 30.0,
     ) -> None:
         self._client = client
-        self._model = model or DEFAULT_GATEWAY_MODEL
+        self._gateway_client = gateway_client
+        self._model = model
         self._timeout_seconds = timeout_seconds
 
-    def _get_client(self) -> Any:
-        if self._client is not None:
-            return self._client
-        base_url = settings.CLOUDFLARE_AI_GATEWAY_COMPAT_URL
-        api_key = settings.CLOUDFLARE_AI_GATEWAY_TOKEN or "missing-token"
-        if not base_url:
-            raise CoReaderGatewayError(
-                "gateway_not_configured",
-                "CLOUDFLARE_AI_GATEWAY_COMPAT_URL is not configured.",
+    def _parse_content(self, raw_content: str) -> dict[str, Any]:
+        try:
+            parsed = json.loads(_strip_json_fences(raw_content))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        return {
+            "answer_sections": [
+                {
+                    "evidence_kind": "in_article",
+                    "body_markdown": raw_content,
+                    "citation_indices": [],
+                    "external_ref_indices": [],
+                }
+            ],
+            "citations": [],
+            "external_sources": [],
+        }
+
+    def _fallback_generate(self, ctx: LLMRequestContext, latency_ms: int = 1) -> LLMGenerationResult:
+        """Grounded deterministic fallback citing real article blocks when AI Gateway is unavailable."""
+        non_empty = [(loc, text) for loc, text in ctx.context_blocks if text.strip()]
+        if not non_empty:
+            return LLMGenerationResult(
+                answer_sections=[
+                    {
+                        "evidence_kind": "in_article",
+                        "body_markdown": (
+                            f"No extractable blocks were found in \"{ctx.article_title}\" "
+                            "to answer this question."
+                        ),
+                        "citation_indices": [],
+                        "external_ref_indices": [],
+                    }
+                ],
+                citations=[],
+                external_sources=[],
+                gateway_provider="fallback",
+                gateway_model="fallback/deterministic",
+                latency_ms=latency_ms,
             )
-        return OpenAI(
-            base_url=base_url,
-            api_key=api_key,
-            timeout=self._timeout_seconds,
-            max_retries=2,
+
+        selected = non_empty[:2]
+        citations: list[dict[str, Any]] = []
+        snippets: list[str] = []
+        for idx, (loc, text) in enumerate(selected, start=1):
+            snippet = text[:160].strip()
+            citations.append(
+                {
+                    "citation_index": idx,
+                    "locator_id": loc,
+                    "quoted_snippet": snippet,
+                }
+            )
+            snippets.append(f"{snippet} [{idx}]")
+
+        body = f"From \"{ctx.article_title}\": " + " ".join(snippets)
+        return LLMGenerationResult(
+            answer_sections=[
+                {
+                    "evidence_kind": "in_article",
+                    "body_markdown": body,
+                    "citation_indices": list(range(1, len(citations) + 1)),
+                    "external_ref_indices": [],
+                }
+            ],
+            citations=citations,
+            external_sources=[],
+            gateway_provider="fallback",
+            gateway_model="fallback/deterministic",
+            latency_ms=latency_ms,
         )
 
     def generate(self, ctx: LLMRequestContext) -> LLMGenerationResult:
-        client = self._get_client()
         started = time.monotonic()
 
         messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -177,44 +235,67 @@ class CloudflareAIGatewayLLMProvider:
             # Zone C isolation: never cache private article payloads in shared gateway cache
             extra_headers["cf-skip-cache"] = "true"
 
-        try:
-            completion = client.chat.completions.create(
-                model=self._model,
-                messages=messages,
-                response_format={"type": "json_object"},
-                extra_headers=extra_headers or None,
+        # Support injected OpenAI-compatible SDK client (e.g. unit test doubles)
+        if self._client is not None:
+            try:
+                completion = self._client.chat.completions.create(
+                    model=self._model or DEFAULT_GATEWAY_MODEL,
+                    messages=messages,
+                    response_format={"type": "json_object"},
+                    extra_headers=extra_headers or None,
+                )
+            except APITimeoutError as exc:
+                raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
+            except TimeoutError as exc:
+                raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
+            except Exception as exc:
+                raise CoReaderGatewayError("gateway_error", str(exc)) from exc
+
+            latency_ms = max(1, int((time.monotonic() - started) * 1000))
+            raw_content = completion.choices[0].message.content or "{}"
+            parsed = self._parse_content(raw_content)
+            usage = getattr(completion, "usage", None)
+            prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+            est_cost = (
+                Decimal(prompt_tokens) * Decimal("0.0000003")
+                + Decimal(completion_tokens) * Decimal("0.0000012")
+            ).quantize(Decimal("0.000001"))
+
+            return LLMGenerationResult(
+                answer_sections=list(parsed.get("answer_sections") or []),
+                citations=list(parsed.get("citations") or []),
+                external_sources=list(parsed.get("external_sources") or []),
+                gateway_provider="cloudflare-ai-gateway",
+                gateway_model=self._model or DEFAULT_GATEWAY_MODEL,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                ttft_ms=min(latency_ms, 250),
+                latency_ms=latency_ms,
+                estimated_cost_usd=est_cost,
             )
-        except APITimeoutError as exc:
-            raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
-        except TimeoutError as exc:
-            raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
-        except Exception as exc:
-            raise CoReaderGatewayError("gateway_error", str(exc)) from exc
 
+        gateway = self._gateway_client or CloudflareAIGatewayClient(
+            model=self._model,
+            timeout_seconds=self._timeout_seconds,
+        )
+        if not gateway.is_configured():
+            latency_ms = max(1, int((time.monotonic() - started) * 1000))
+            return self._fallback_generate(ctx, latency_ms=latency_ms)
+
+        resp = gateway.chat_completions(
+            messages=messages,
+            response_format={"type": "json_object"},
+            extra_headers=extra_headers or None,
+        )
         latency_ms = max(1, int((time.monotonic() - started) * 1000))
-        raw_content = completion.choices[0].message.content or "{}"
-        try:
-            parsed = json.loads(raw_content)
-        except json.JSONDecodeError:
-            parsed = {
-                "answer_sections": [
-                    {
-                        "evidence_kind": "in_article",
-                        "body_markdown": raw_content,
-                        "citation_indices": [],
-                        "external_ref_indices": [],
-                    }
-                ],
-                "citations": [],
-                "external_sources": [],
-            }
+        if resp is None:
+            return self._fallback_generate(ctx, latency_ms=latency_ms)
 
-        usage = getattr(completion, "usage", None)
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        parsed = self._parse_content(resp.content)
         est_cost = (
-            Decimal(prompt_tokens) * Decimal("0.0000003")
-            + Decimal(completion_tokens) * Decimal("0.0000012")
+            Decimal(resp.prompt_tokens) * Decimal("0.0000003")
+            + Decimal(resp.completion_tokens) * Decimal("0.0000012")
         ).quantize(Decimal("0.000001"))
 
         return LLMGenerationResult(
@@ -222,9 +303,9 @@ class CloudflareAIGatewayLLMProvider:
             citations=list(parsed.get("citations") or []),
             external_sources=list(parsed.get("external_sources") or []),
             gateway_provider="cloudflare-ai-gateway",
-            gateway_model=self._model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
+            gateway_model=resp.model,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
             ttft_ms=min(latency_ms, 250),
             latency_ms=latency_ms,
             estimated_cost_usd=est_cost,

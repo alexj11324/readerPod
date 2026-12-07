@@ -2,6 +2,7 @@ import ReaderPodCore
 import StoreKit
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Mobbin Matter & Figma Profile + sub-screens:
 /// - 06A Profile & Account (`34:1569`–`34:2561`)
@@ -702,9 +703,11 @@ private struct GmailConnectionDetailView: View {
 
 private struct SendToKindleDetailView: View {
     @Bindable var store: ReaderPodAppStore
+    @Environment(\.openURL) private var openURL
     @State private var draftKindleEmail: String = ""
     @State private var savedConfirmation: Bool = false
     @State private var copiedSender: Bool = false
+    @State private var mailUnavailableAlert: Bool = false
 
     private var trimmedDraft: String {
         draftKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -712,6 +715,51 @@ private struct SendToKindleDetailView: View {
 
     private var isDraftValid: Bool {
         isValidEmailAddress(trimmedDraft)
+    }
+
+    private var activeKindleEmail: String {
+        let saved = store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isValidEmailAddress(saved) { return saved }
+        return isDraftValid ? trimmedDraft : ""
+    }
+
+    private var latestQueueArticle: LibraryItemViewModel? {
+        store.items
+            .filter { $0.state == .queue }
+            .sorted { $0.queueOrder < $1.queueOrder }
+            .first ?? store.items.first
+    }
+
+    private func formattedArticlePayload(for item: LibraryItemViewModel) -> String {
+        var lines: [String] = [item.title]
+        if !item.authors.isEmpty {
+            lines.append("By \(item.authors.joined(separator: ", "))")
+        }
+        if !item.canonicalURL.isEmpty {
+            lines.append(item.canonicalURL)
+        }
+        lines.append("")
+        let bodyBlocks = item.blocks.map(\.plainText).filter { !$0.isEmpty }
+        if !bodyBlocks.isEmpty {
+            let joined = bodyBlocks.joined(separator: "\n\n")
+            // Keep mailto body within practical URL length bounds while preserving real article text.
+            lines.append(String(joined.prefix(6000)))
+        } else if !item.summary.isEmpty {
+            lines.append(item.summary)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func kindleMailtoURL(for item: LibraryItemViewModel, recipient: String) -> URL? {
+        guard !recipient.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = recipient
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: item.title),
+            URLQueryItem(name: "body", value: formattedArticlePayload(for: item))
+        ]
+        return components.url
     }
 
     var body: some View {
@@ -757,12 +805,66 @@ private struct SendToKindleDetailView: View {
                     }
                 }
             }
+
+            Section {
+                if let article = latestQueueArticle {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(article.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text(article.authorsDisplay)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.vertical, 2)
+
+                    Button {
+                        if let mailURL = kindleMailtoURL(for: article, recipient: activeKindleEmail) {
+                            openURL(mailURL) { accepted in
+                                if !accepted {
+                                    mailUnavailableAlert = true
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("Send Latest Queue Article to Kindle", systemImage: "paperplane.fill")
+                    }
+                    .disabled(activeKindleEmail.isEmpty)
+
+                    ShareLink(
+                        item: formattedArticlePayload(for: article),
+                        subject: Text(article.title),
+                        message: Text(article.canonicalURL)
+                    ) {
+                        Label("Share to Kindle App or Mail", systemImage: "square.and.arrow.up")
+                    }
+                } else {
+                    Text("Save an article to your Queue to send it to Kindle.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Send Now")
+            } footer: {
+                if activeKindleEmail.isEmpty {
+                    Text("Save your @kindle.com address above to enable one-tap email handoff, or use Share to send directly to the Kindle app.")
+                } else {
+                    Text("Opens a pre-filled email to \(activeKindleEmail) with the article title, URL, and text, or lets you hand off directly via the iOS Share Sheet.")
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Send to Kindle")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             draftKindleEmail = store.userKindleEmail
+        }
+        .alert("Mail App Unavailable", isPresented: $mailUnavailableAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Apple Mail is not configured on this device. Use \"Share to Kindle App or Mail\" to hand off the article directly.")
         }
     }
 }
@@ -804,12 +906,16 @@ private struct HighlightSyncProviderView: View {
 struct ImportLibraryView: View {
     @Bindable var store: ReaderPodAppStore
     @State private var emailRequested: Bool = false
+    @State private var isPresentingFileImporter: Bool = false
+    @State private var importAlertTitle: String = ""
+    @State private var importAlertMessage: String = ""
+    @State private var isPresentingImportAlert: Bool = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
                 // Intro card
-                Text("Import a library from Pocket, Instapaper, Readwise, or other services. We support any CSV format as long as one column contains URLs.")
+                Text("Import a library from Pocket, Instapaper, Readwise, Kindle My Clippings.txt, or local files. Choose a file directly on this device or follow the email guide below.")
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -818,6 +924,29 @@ struct ImportLibraryView: View {
                         Color(.secondarySystemGroupedBackground),
                         in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                     )
+
+                // Direct native file picker CTA
+                Button {
+                    isPresentingFileImporter = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "doc.badge.plus")
+                            .font(.body.weight(.semibold))
+                        Text("Choose File (Kindle Clippings, CSV, HTML, PDF, EPUB)")
+                            .font(.subheadline.weight(.semibold))
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .opacity(0.8)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 15)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
 
                 // Step 1 card
                 VStack(alignment: .leading, spacing: 0) {
@@ -879,6 +1008,36 @@ struct ImportLibraryView: View {
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("Import a library")
         .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(
+            isPresented: $isPresentingFileImporter,
+            allowedContentTypes: FileImportService.supportedContentTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                do {
+                    let entries = try FileImportService.importFile(at: url)
+                    let summary = store.importParsedEntries(entries)
+                    importAlertTitle = "Import Complete"
+                    importAlertMessage = "Imported \(summary.itemsAdded) items and \(summary.highlightsAdded) highlights into your Queue"
+                    isPresentingImportAlert = true
+                } catch {
+                    importAlertTitle = "Import Failed"
+                    importAlertMessage = error.localizedDescription
+                    isPresentingImportAlert = true
+                }
+            case .failure(let error):
+                importAlertTitle = "Import Failed"
+                importAlertMessage = error.localizedDescription
+                isPresentingImportAlert = true
+            }
+        }
+        .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importAlertMessage)
+        }
     }
 }
 

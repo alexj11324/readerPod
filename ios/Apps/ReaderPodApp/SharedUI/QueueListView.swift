@@ -765,167 +765,13 @@ public struct MatterOverflowMenu: View {
 public struct PublicationMonogramView: View {
     public let item: LibraryItemViewModel
 
-    private struct EditorialStyle {
-        let background: Color
-        let foreground: Color
-        let text: String?
-        let systemImage: String?
-        let fontDesign: Font.Design
-        let isItalic: Bool
-        let hasLightBorder: Bool
-    }
-
-    private var style: EditorialStyle {
-        let domain = item.sourceDomain.lowercased()
-        if domain.contains("nytimes.com") {
-            return EditorialStyle(
-                background: Color(red: 0.08, green: 0.08, blue: 0.09),
-                foreground: .white,
-                text: "T",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("paulgraham.com") {
-            return EditorialStyle(
-                background: Color(red: 0.91, green: 0.37, blue: 0.09),
-                foreground: .white,
-                text: "PG",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("oliverburkeman.com") {
-            return EditorialStyle(
-                background: Color.white,
-                foreground: Color(red: 0.12, green: 0.12, blue: 0.14),
-                text: "OB",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: false,
-                hasLightBorder: true
-            )
-        }
-        if domain.contains("simonwillison.net") {
-            return EditorialStyle(
-                background: Color(red: 0.18, green: 0.42, blue: 0.72),
-                foreground: .white,
-                text: "SW",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("youtube.com") || domain.contains("youtu.be") || item.sourceType == .youtube {
-            return EditorialStyle(
-                background: Color(red: 0.96, green: 0.88, blue: 0.12),
-                foreground: Color(red: 0.08, green: 0.08, blue: 0.09),
-                text: "V",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: true,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("theatlantic.com") {
-            return EditorialStyle(
-                background: Color(red: 0.72, green: 0.11, blue: 0.14),
-                foreground: .white,
-                text: "A",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: true,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("stratechery.com") {
-            return EditorialStyle(
-                background: Color(red: 0.11, green: 0.27, blue: 0.20),
-                foreground: .white,
-                text: "S",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("mp.weixin.qq.com") || item.sourceType == .wechat {
-            return EditorialStyle(
-                background: Color(red: 0.03, green: 0.72, blue: 0.35),
-                foreground: .white,
-                text: "文",
-                systemImage: nil,
-                fontDesign: .serif,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-        if domain.contains("x.com") || domain.contains("twitter.com") || item.sourceType == .xPost || item.sourceType == .xArticle {
-            return EditorialStyle(
-                background: Color(red: 0.09, green: 0.10, blue: 0.12),
-                foreground: .white,
-                text: "𝕏",
-                systemImage: nil,
-                fontDesign: .default,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-        if item.sourceType == .podcast || domain.contains("podcasts.apple.com") || domain.contains("spotify.com") {
-            return EditorialStyle(
-                background: Color(red: 0.36, green: 0.24, blue: 0.84),
-                foreground: .white,
-                text: nil,
-                systemImage: "headphones",
-                fontDesign: .default,
-                isItalic: false,
-                hasLightBorder: false
-            )
-        }
-
-        let cleaned = domain.replacingOccurrences(of: "www.", with: "")
-        let primaryLabel = cleaned.split(separator: ".").first.map(String.init) ?? item.title
-        let initials = String(primaryLabel.prefix(2)).uppercased()
-        return EditorialStyle(
-            background: Color.white,
-            foreground: Color(red: 0.14, green: 0.14, blue: 0.16),
-            text: initials.isEmpty ? "R" : initials,
-            systemImage: nil,
-            fontDesign: .serif,
-            isItalic: false,
-            hasLightBorder: true
-        )
-    }
-
     public var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(style.background)
-
-            if let systemImage = style.systemImage {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(style.foreground)
-            } else if let text = style.text {
-                Text(text)
-                    .font(.system(size: text.count > 1 ? 15 : 19, weight: .bold, design: style.fontDesign))
-                    .italic(style.isItalic)
-                    .foregroundStyle(style.foreground)
-                    .minimumScaleFactor(0.7)
-                    .lineLimit(1)
-            }
-        }
-        .frame(width: 40, height: 40)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(style.hasLightBorder ? 0.10 : 0.05), lineWidth: 0.5)
+        SourceFaviconView(
+            domain: item.sourceDomain,
+            fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+            size: 40,
+            cornerRadius: 10
         )
-        .accessibilityHidden(true)
     }
 }
 
@@ -983,8 +829,13 @@ public struct LibraryRowView: View {
 
     public var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            PublicationMonogramView(item: item)
-                .padding(.top, 2)
+            SourceFaviconView(
+                domain: item.sourceDomain,
+                fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+                size: 40,
+                cornerRadius: 10
+            )
+            .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {

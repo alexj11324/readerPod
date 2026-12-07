@@ -206,6 +206,12 @@ public struct SubscriptionsView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 72)
             }
+            .refreshable {
+                let added = await store.refreshAllRSSFeeds()
+                if added > 0 {
+                    showToast("Fetched \(added) new \(added == 1 ? "article" : "articles") to Inbox")
+                }
+            }
 
             // Full-width dark rounded-rect toast with optional Undo action (Figma 32:1325)
             if let toastMessage {
@@ -538,53 +544,6 @@ private enum DiscoverWritersCatalog {
     }
 }
 
-// MARK: - Monogram Avatar
-
-private struct WriterMonogramBadge: View {
-    let title: String
-    let domain: String
-    var size: CGFloat = 44
-    var cornerRadius: CGFloat = 11
-
-    private static let palette: [Color] = [
-        Color(red: 0.85, green: 0.78, blue: 0.34),
-        Color(red: 0.72, green: 0.26, blue: 0.24),
-        Color(red: 0.22, green: 0.22, blue: 0.24),
-        Color(red: 0.50, green: 0.57, blue: 0.68),
-        Color(red: 0.84, green: 0.50, blue: 0.22),
-        Color(red: 0.44, green: 0.56, blue: 0.42),
-        Color(red: 0.36, green: 0.52, blue: 0.50),
-        Color(red: 0.68, green: 0.66, blue: 0.64)
-    ]
-
-    private var initials: String {
-        let cleaned = title.replacingOccurrences(of: "www.", with: "")
-        let words = cleaned.split(whereSeparator: { $0.isWhitespace || $0 == "." })
-        if words.count >= 2, let first = words[0].first, let second = words[1].first {
-            return "\(first)\(second)".uppercased()
-        }
-        return String(cleaned.prefix(1)).uppercased()
-    }
-
-    private var baseColor: Color {
-        let seed = (title + domain).unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return Self.palette[abs(seed) % Self.palette.count]
-    }
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(baseColor)
-                .frame(width: size, height: size)
-
-            Text(initials)
-                .font(.system(size: size * 0.36, weight: .bold))
-                .foregroundStyle(.white.opacity(0.92))
-        }
-        .accessibilityHidden(true)
-    }
-}
-
 // MARK: - Borderless Following Row Content (Figma 32:1024)
 
 private struct FollowingFeedLinkContent: View {
@@ -593,7 +552,12 @@ private struct FollowingFeedLinkContent: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            WriterMonogramBadge(title: subscription.title, domain: subscription.siteDomain)
+            SourceFaviconView(
+                domain: subscription.siteDomain,
+                fallbackTitle: subscription.title,
+                size: 44,
+                cornerRadius: 11
+            )
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(subscription.title)
@@ -782,9 +746,9 @@ private struct DiscoverWritersView: View {
                                 )
                             } label: {
                                 VStack(spacing: 8) {
-                                    WriterMonogramBadge(
-                                        title: writer.name,
+                                    SourceFaviconView(
                                         domain: writer.domain,
+                                        fallbackTitle: writer.name,
                                         size: 96,
                                         cornerRadius: 20
                                     )
@@ -830,9 +794,12 @@ private struct DiscoverWritersView: View {
                 )
             } label: {
                 HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color(.systemGray4))
-                        .frame(width: 44, height: 44)
+                    SourceFaviconView(
+                        domain: domain,
+                        fallbackTitle: domain,
+                        size: 44,
+                        cornerRadius: 10
+                    )
 
                     Text(domain)
                         .font(.system(size: 16, weight: .semibold))
@@ -865,7 +832,12 @@ private struct DiscoverWritersView: View {
                 FeedDetailView(store: store, target: .suggested(writer), onToast: onToast)
             } label: {
                 HStack(spacing: 12) {
-                    WriterMonogramBadge(title: writer.name, domain: writer.domain)
+                    SourceFaviconView(
+                        domain: writer.domain,
+                        fallbackTitle: writer.name,
+                        size: 44,
+                        cornerRadius: 11
+                    )
                     Text(writer.name)
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
@@ -933,7 +905,12 @@ private struct WriterCategoryListView: View {
                             )
                         } label: {
                             HStack(spacing: 12) {
-                                WriterMonogramBadge(title: writer.name, domain: writer.domain)
+                                SourceFaviconView(
+                                    domain: writer.domain,
+                                    fallbackTitle: writer.name,
+                                    size: 44,
+                                    cornerRadius: 11
+                                )
                                 Text(writer.name)
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundStyle(.primary)
@@ -1037,9 +1014,9 @@ private struct FeedDetailView: View {
     var body: some View {
         ScrollView(.vertical) {
             VStack(spacing: 18) {
-                WriterMonogramBadge(
-                    title: target.title,
+                SourceFaviconView(
                     domain: target.domain,
+                    fallbackTitle: target.title,
                     size: 88,
                     cornerRadius: 22
                 )

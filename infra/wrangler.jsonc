@@ -6,7 +6,10 @@
   "vars": {
     "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
     "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",
-    "CLOUDFLARE_R2_BUCKET": "readerpod-content"
+    "CLOUDFLARE_R2_BUCKET": "readerpod-content",
+    "CF_AI_GATEWAY_ACCOUNT_ID": "",
+    "CF_AI_GATEWAY_ID": "readerpod-gateway",
+    "AI_GATEWAY_MODEL": "google-ai-studio/gemini-2.5-flash"
   },
   "containers": [
     {
