@@ -1,11 +1,14 @@
-"""Unified official TTS voice catalog & synthesis client for ReaderPod.
+"""Unified official TTS voice catalog & synthesis client routed 100% through Cloudflare AI Gateway.
 
-Supports the 3 configured official providers:
-- **Fish Audio** (`FISH_API_KEY` from Cloudflare Worker secret -> `https://api.fish.audio/v1/tts`)
-- **Xiaomi MiMo** (`MIMO_API_KEY` from Cloudflare Worker secret -> MiMo TTS API / Cloudflare AI Gateway)
+Architecture (Cloudflare AI Gateway Custom Providers + BYOK Stored Keys):
+- **Fish Audio** (`custom-fish-audio` registered in Cloudflare AI Gateway -> `https://api.fish.audio`)
+- **Xiaomi MiMo** (`custom-xiaomi-mimo` registered in Cloudflare AI Gateway -> `https://api.xiaomimimo.com`)
 - **Microsoft Edge TTS** (official neural voices)
 
-All providers use official built-in voices only.
+Provider API keys (`FISH_API_KEY`, `MIMO_API_KEY`) live exclusively inside Cloudflare AI Gateway
+Provider Keys (Secrets Store / BYOK). Application code authenticates only to Cloudflare AI Gateway
+using `cf-aig-authorization: Bearer <CF_AIG_TOKEN>`, giving unified observability, caching, rate
+limiting, and zero raw vendor secrets in the application container.
 """
 
 from __future__ import annotations
@@ -54,23 +57,44 @@ OFFICIAL_TTS_VOICES: tuple[OfficialVoiceSpec, ...] = (
 
 
 class UnifiedTTSService:
-    """Routes official TTS synthesis requests through Fish Audio, Xiaomi MiMo, or Edge TTS."""
+    """Routes all Fish Audio and Xiaomi MiMo TTS calls exclusively through Cloudflare AI Gateway."""
 
     def __init__(self) -> None:
-        self.fish_api_key = os.getenv("FISH_API_KEY", "").strip()
-        self.mimo_api_key = os.getenv("MIMO_API_KEY", "").strip()
-        self.mimo_model = os.getenv("MIMO_TTS_MODEL", "mimo-v2.6-tts").strip()
-        self.mimo_base_url = os.getenv("MIMO_TTS_BASE_URL", "https://api.xiaomimimo.com/v1").rstrip("/")
         self.cf_account_id = os.getenv("CF_ACCOUNT_ID", "").strip()
         self.cf_aig_gateway_id = os.getenv("CF_AIG_GATEWAY_ID", "").strip()
         self.cf_aig_token = os.getenv("CF_AIG_TOKEN", "").strip()
+        self.cf_aig_byok_alias = os.getenv("CF_AIG_BYOK_ALIAS", "default").strip()
+        self.fish_provider_slug = os.getenv("CF_AIG_FISH_PROVIDER", "custom-fish-audio").strip()
+        self.mimo_provider_slug = os.getenv("CF_AIG_MIMO_PROVIDER", "custom-xiaomi-mimo").strip()
+        self.mimo_model = os.getenv("MIMO_TTS_MODEL", "mimo-v2.6-tts").strip()
+
+    @property
+    def is_gateway_configured(self) -> bool:
+        return bool(self.cf_account_id and self.cf_aig_gateway_id and self.cf_aig_token)
+
+    def _gateway_url(self, provider_slug: str, path: str) -> str:
+        clean_path = path.lstrip("/")
+        return (
+            f"https://gateway.ai.cloudflare.com/v1/"
+            f"{self.cf_account_id}/{self.cf_aig_gateway_id}/{provider_slug}/{clean_path}"
+        )
+
+    def _gateway_headers(self) -> dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "cf-aig-authorization": f"Bearer {self.cf_aig_token}",
+        }
+        if self.cf_aig_byok_alias:
+            headers["cf-aig-byok-alias"] = self.cf_aig_byok_alias
+        return headers
 
     def provider_status(self) -> dict[str, bool]:
+        gw_ready = self.is_gateway_configured
         return {
-            "fish_audio": bool(self.fish_api_key),
-            "xiaomi_mimo": bool(self.mimo_api_key),
+            "cloudflare_ai_gateway": gw_ready,
+            "fish_audio": gw_ready,
+            "xiaomi_mimo": gw_ready,
             "edge_tts": True,
-            "cloudflare_ai_gateway": bool(self.cf_account_id and self.cf_aig_gateway_id),
         }
 
     def list_voices(self) -> list[dict]:
@@ -85,22 +109,22 @@ class UnifiedTTSService:
                 "subtitle": v.subtitle,
                 "orb_colors": list(v.orb_colors),
                 "configured": status.get(v.provider, False),
+                "routed_via": "cloudflare_ai_gateway" if v.provider != "edge_tts" else "edge_neural",
             }
             for v in OFFICIAL_TTS_VOICES
         ]
 
     def synthesize_fish_audio(self, text: str, reference_id: str | None = None) -> bytes:
-        if not self.fish_api_key:
-            raise RuntimeError("FISH_API_KEY is not configured in Cloudflare Worker secrets.")
+        if not self.is_gateway_configured:
+            raise RuntimeError(
+                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
+            )
         payload: dict = {"text": text, "format": "mp3"}
         if reference_id and not reference_id.startswith("fish_official_"):
             payload["reference_id"] = reference_id
         resp = httpx.post(
-            "https://api.fish.audio/v1/tts",
-            headers={
-                "Authorization": f"Bearer {self.fish_api_key}",
-                "Content-Type": "application/json",
-            },
+            self._gateway_url(self.fish_provider_slug, "v1/tts"),
+            headers=self._gateway_headers(),
             json=payload,
             timeout=30.0,
         )
@@ -108,14 +132,13 @@ class UnifiedTTSService:
         return resp.content
 
     def synthesize_mimo_tts(self, text: str, voice_id: str) -> bytes:
-        if not self.mimo_api_key:
-            raise RuntimeError("MIMO_API_KEY is not configured in Cloudflare Worker secrets.")
+        if not self.is_gateway_configured:
+            raise RuntimeError(
+                "Cloudflare AI Gateway (CF_ACCOUNT_ID / CF_AIG_GATEWAY_ID / CF_AIG_TOKEN) is not configured."
+            )
         resp = httpx.post(
-            f"{self.mimo_base_url}/audio/speech",
-            headers={
-                "Authorization": f"Bearer {self.mimo_api_key}",
-                "Content-Type": "application/json",
-            },
+            self._gateway_url(self.mimo_provider_slug, "v1/audio/speech"),
+            headers=self._gateway_headers(),
             json={
                 "model": self.mimo_model,
                 "voice": voice_id,
