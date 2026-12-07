@@ -150,6 +150,22 @@ class UnifiedTTSService:
         resp.raise_for_status()
         return resp.content
 
+    def synthesize_edge_tts(self, text: str, voice_id: str) -> bytes:
+        """Synthesize official Microsoft Edge neural TTS audio (MP3 bytes)."""
+        import asyncio
+
+        import edge_tts
+
+        async def _collect() -> bytes:
+            communicate = edge_tts.Communicate(text=text, voice=voice_id)
+            chunks: list[bytes] = []
+            async for chunk in communicate.stream():
+                if chunk.get("type") == "audio" and chunk.get("data"):
+                    chunks.append(chunk["data"])
+            return b"".join(chunks)
+
+        return asyncio.run(_collect())
+
 
 @dataclass(frozen=True)
 class TranscribedSegment:

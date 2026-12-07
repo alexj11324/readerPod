@@ -370,23 +370,46 @@ public final class AudioPlayerController: NSObject {
         return blockDurations.prefix(min(index, blockDurations.count)).reduce(0, +)
     }
 
+    private static let noveltyVoiceNameTokens: [String] = [
+        "albert", "bad news", "bahh", "bells", "boing", "bubbles", "cellos",
+        "deranged", "good news", "hysterical", "jester", "junior", "kathy",
+        "organ", "princess", "ralph", "superstar", "trinoids", "whisper",
+        "wobble", "zarvox", "fred", "eloquence", "eddy", "flo", "grandma",
+        "grandpa", "reed", "rocko", "sandy", "shelley"
+    ]
+
     private func resolvedVoiceAndPitch(for localeID: String) -> (AVSpeechSynthesisVoice?, Float) {
         let langPrefix = String(localeID.prefix(2)).lowercased()
-        let exactMatches = AVSpeechSynthesisVoice.speechVoices().filter {
+        let naturalVoices = AVSpeechSynthesisVoice.speechVoices().filter { voice in
+            if voice.voiceTraits.contains(.isNoveltyVoice) { return false }
+            let lowerName = voice.name.lowercased()
+            let lowerID = voice.identifier.lowercased()
+            if lowerID.contains("eloquence") || lowerID.contains("speech.synthesis.voice") {
+                return false
+            }
+            return !Self.noveltyVoiceNameTokens.contains(where: { lowerName.contains($0) || lowerID.contains($0) })
+        }
+
+        let exactMatches = naturalVoices.filter {
             $0.language.caseInsensitiveCompare(localeID) == .orderedSame
         }
-        let prefixMatches = AVSpeechSynthesisVoice.speechVoices().filter {
+        let prefixMatches = naturalVoices.filter {
             $0.language.lowercased().hasPrefix(langPrefix)
         }
-        let candidates = !exactMatches.isEmpty ? exactMatches : prefixMatches
-        let voiceIndex = Self.availableVoices.firstIndex(of: selectedVoiceName) ?? 0
-
-        if candidates.count > 1 {
-            return (candidates[voiceIndex % candidates.count], 1.0)
+        let sortedCandidates = (!exactMatches.isEmpty ? exactMatches : prefixMatches).sorted { lhs, rhs in
+            if lhs.quality != rhs.quality {
+                return lhs.quality.rawValue > rhs.quality.rawValue
+            }
+            return lhs.name < rhs.name
         }
-        let pitchVariants: [Float] = [1.0, 1.08, 0.90, 1.04]
-        let voice = candidates.first ?? AVSpeechSynthesisVoice(language: localeID)
-        return (voice, pitchVariants[voiceIndex % pitchVariants.count])
+
+        let voiceIndex = Self.availableVoices.firstIndex(of: selectedVoiceName) ?? 0
+        if sortedCandidates.count > 1 {
+            return (sortedCandidates[voiceIndex % sortedCandidates.count], 1.0)
+        }
+        let subtlePitchVariants: [Float] = [1.0, 1.04, 0.96, 1.02]
+        let voice = sortedCandidates.first ?? AVSpeechSynthesisVoice(language: localeID)
+        return (voice, subtlePitchVariants[voiceIndex % subtlePitchVariants.count])
     }
 
     private func speakCurrentBlock() {
