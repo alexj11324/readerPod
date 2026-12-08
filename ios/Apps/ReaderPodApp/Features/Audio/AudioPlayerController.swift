@@ -1693,8 +1693,11 @@ public enum SpokenTextHighlighter {
 
 extension AudioPlayerController: AVAudioPlayerDelegate {
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let finishedPlayerID = ObjectIdentifier(player)
         Task { @MainActor in
-            guard self.isPlaying, self.cloudAudioPlayer === player else { return }
+            guard self.isPlaying,
+                  let activePlayer = self.cloudAudioPlayer,
+                  ObjectIdentifier(activePlayer) == finishedPlayerID else { return }
             self.stopCloudWordTimer()
             self.advanceAfterBlockFinished()
         }
