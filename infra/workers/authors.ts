@@ -29,6 +29,24 @@ export type AuthorAvatarSource =
   | "multi_author_publication"
   | "none";
 
+export type AvatarLicense =
+  | "first_party"
+  | "cc0"
+  | "public_domain"
+  | "cc_by"
+  | "cc_by_sa"
+  | "platform_profile"
+  | "unknown";
+
+export interface PostHogEnv {
+  POSTHOG_PROJECT_TOKEN?: string;
+  POSTHOG_HOST?: string;
+}
+
+export interface AuthorResolveEnv extends PostHogEnv {
+  CONTENT_BUCKET?: R2Bucket;
+}
+
 export interface ResolvedAuthorArticle {
   title: string;
   url: string;
@@ -45,6 +63,11 @@ export interface AuthorResolvePayload {
   feed_url: string | null;
   articles: ResolvedAuthorArticle[];
   source: AuthorAvatarSource;
+  avatar_source: AuthorAvatarSource;
+  avatar_license: AvatarLicense | null;
+  avatar_attribution: string | null;
+  same_as: string[];
+  bio: string | null;
 }
 
 interface CloudflareCacheStorage extends CacheStorage {
@@ -59,13 +82,20 @@ interface MastodonProfileRef {
 interface ExtractedPageSignals {
   displayName: string | null;
   ogSiteName: string | null;
+  metaDescription: string | null;
   jsonLdAuthorName: string | null;
+  jsonLdAuthorBio: string | null;
   jsonLdAuthorImage: string | null;
+  jsonLdAuthorUrl: string | null;
+  jsonLdSameAs: string[];
+  jsonLdPersonNames: string[];
+  jsonLdPublisherLogo: string | null;
   jsonLdGithubUser: string | null;
   jsonLdTwitterHandle: string | null;
   relMeGithubUser: string | null;
   relMeTwitterHandle: string | null;
   relMeMastodon: MastodonProfileRef | null;
+  relMeUrls: string[];
   twitterCreatorHandle: string | null;
   twitterSiteHandle: string | null;
   githubProfileLinkUser: string | null;
@@ -81,9 +111,64 @@ interface ExtractedPageSignals {
 const CACHE_TTL_SECONDS = 604800; // 7 days
 const PAGE_FETCH_TIMEOUT_MS = 5000;
 const EXTERNAL_CHECK_TIMEOUT_MS = 3000;
+const POSTHOG_CAPTURE_TIMEOUT_MS = 2500;
+const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
+const MAX_R2_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_HTML_CHARS = 650_000;
 const MAX_RESOLVED_ARTICLES = 25;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
+
+export function capturePostHogEvent(
+  env: PostHogEnv | undefined,
+  event: string,
+  properties: Record<string, unknown>,
+  ctx?: ExecutionContext
+): void {
+  const token = env?.POSTHOG_PROJECT_TOKEN?.trim();
+  if (!token) return;
+
+  const rawHost = (env?.POSTHOG_HOST || DEFAULT_POSTHOG_HOST).trim().replace(/\/+$/, "");
+  const endpoint = `${rawHost}/capture/`;
+  const distinctId =
+    typeof properties.distinct_id === "string" && properties.distinct_id.trim()
+      ? properties.distinct_id.trim()
+      : typeof properties.domain === "string" && properties.domain.trim()
+        ? `domain:${properties.domain.trim()}`
+        : "readerpod-edge-worker";
+
+  const task = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), POSTHOG_CAPTURE_TIMEOUT_MS);
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          api_key: token,
+          event,
+          distinct_id: distinctId,
+          properties: {
+            $lib: "readerpod-cloudflare-worker",
+            ...properties,
+          },
+          timestamp: new Date().toISOString(),
+        }),
+      });
+      await resp.body?.cancel().catch(() => {});
+    } catch {
+      // Never let telemetry failures impact edge responses
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  if (ctx) {
+    ctx.waitUntil(task);
+  }
+}
 
 const COMMON_FEED_PATHS = [
   "/feed",
@@ -594,14 +679,41 @@ function collectSameAsUrls(value: unknown): string[] {
   return [];
 }
 
-function isPersonType(rawType: unknown): boolean {
+function matchesSchemaType(rawType: unknown, target: string): boolean {
+  const lower = target.toLowerCase();
   if (typeof rawType === "string") {
-    return rawType.toLowerCase() === "person";
+    const cleaned = rawType.toLowerCase().replace(/^https?:\/\/schema\.org\//, "");
+    return cleaned === lower;
   }
   if (Array.isArray(rawType)) {
-    return rawType.some((t) => typeof t === "string" && t.toLowerCase() === "person");
+    return rawType.some((t) => matchesSchemaType(t, target));
   }
   return false;
+}
+
+function isPersonType(rawType: unknown): boolean {
+  return matchesSchemaType(rawType, "person");
+}
+
+function isProfilePageType(rawType: unknown): boolean {
+  return matchesSchemaType(rawType, "profilepage");
+}
+
+function isOrganizationType(rawType: unknown): boolean {
+  return (
+    matchesSchemaType(rawType, "organization") ||
+    matchesSchemaType(rawType, "newsmediaorganization") ||
+    matchesSchemaType(rawType, "publisher")
+  );
+}
+
+function cleanBioText(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = decodeHtmlEntities(raw.replace(/<[^>]+>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 4) return null;
+  return cleaned.length > 500 ? `${cleaned.slice(0, 497).trimEnd()}...` : cleaned;
 }
 
 function extractJsonLdSignals(
@@ -609,41 +721,78 @@ function extractJsonLdSignals(
   baseUrl: string
 ): {
   authorName: string | null;
+  authorBio: string | null;
   authorImage: string | null;
+  authorUrl: string | null;
+  sameAs: string[];
+  personNames: string[];
+  publisherLogoUrl: string | null;
   githubUser: string | null;
   twitterHandle: string | null;
 } {
   let authorName: string | null = null;
+  let authorBio: string | null = null;
   let authorImage: string | null = null;
+  let authorUrl: string | null = null;
+  let publisherLogoUrl: string | null = null;
   let githubUser: string | null = null;
   let twitterHandle: string | null = null;
 
-  const scriptRegex =
-    /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-  let match: RegExpExecArray | null;
+  const sameAsSet = new Set<string>();
+  const personNameSet = new Set<string>();
+
+  const recordPersonName = (rawName: string) => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return;
+    if (!authorName) {
+      authorName = trimmed;
+    }
+    personNameSet.add(trimmed);
+  };
+
+  const recordSameAsUrl = (rawUrl: string) => {
+    const resolved = resolveAbsoluteHttpUrl(rawUrl, baseUrl);
+    if (!resolved) return;
+    sameAsSet.add(resolved);
+    if (!githubUser) {
+      const gh = extractGithubUsername(resolved);
+      if (gh) githubUser = gh;
+    }
+    if (!twitterHandle) {
+      const tw = extractTwitterHandleFromUrl(resolved);
+      if (tw) twitterHandle = tw;
+    }
+  };
 
   const inspectPerson = (node: Record<string, unknown>) => {
-    if (!authorName && typeof node.name === "string" && node.name.trim()) {
-      authorName = node.name.trim();
+    if (typeof node.name === "string" && node.name.trim()) {
+      recordPersonName(node.name);
+    }
+    if (!authorBio) {
+      const desc =
+        (typeof node.description === "string" && cleanBioText(node.description)) ||
+        (typeof node.jobTitle === "string" && cleanBioText(node.jobTitle)) ||
+        null;
+      if (desc) authorBio = desc;
     }
     if (!authorImage) {
       const img = extractImageUrlFromJsonLdField(node.image, baseUrl);
       if (img) authorImage = img;
     }
+    if (!authorUrl && typeof node.url === "string") {
+      const resolvedUrl = resolveAbsoluteHttpUrl(node.url, baseUrl);
+      if (resolvedUrl) {
+        authorUrl = resolvedUrl;
+        sameAsSet.add(resolvedUrl);
+      }
+    }
     for (const sameAs of collectSameAsUrls(node.sameAs)) {
-      if (!githubUser) {
-        const gh = extractGithubUsername(sameAs);
-        if (gh) githubUser = gh;
-      }
-      if (!twitterHandle) {
-        const tw = extractTwitterHandleFromUrl(sameAs);
-        if (tw) twitterHandle = tw;
-      }
+      recordSameAsUrl(sameAs);
     }
   };
 
   const inspectNode = (node: unknown, depth: number) => {
-    if (!node || depth > 5) return;
+    if (!node || depth > 6) return;
     if (Array.isArray(node)) {
       for (const item of node) inspectNode(item, depth + 1);
       return;
@@ -651,23 +800,53 @@ function extractJsonLdSignals(
     if (typeof node !== "object") return;
     const obj = node as Record<string, unknown>;
 
+    // Schema.org ProfilePage structured extraction FIRST
+    if (isProfilePageType(obj["@type"])) {
+      if (obj.mainEntity && typeof obj.mainEntity === "object") {
+        inspectPerson(obj.mainEntity as Record<string, unknown>);
+      }
+      if (obj.about && typeof obj.about === "object") {
+        inspectPerson(obj.about as Record<string, unknown>);
+      }
+      for (const sameAs of collectSameAsUrls(obj.sameAs)) {
+        recordSameAsUrl(sameAs);
+      }
+    }
+
     if (isPersonType(obj["@type"])) {
       inspectPerson(obj);
+    }
+
+    // Strict 4-class separation: Organization/Publisher logos are NEVER treated as author portraits.
+    if (isOrganizationType(obj["@type"]) && !publisherLogoUrl) {
+      const logo = extractImageUrlFromJsonLdField(obj.logo, baseUrl);
+      if (logo) publisherLogoUrl = logo;
+    }
+    if (!publisherLogoUrl && obj.publisher && typeof obj.publisher === "object") {
+      const pub = obj.publisher as Record<string, unknown>;
+      const logo = extractImageUrlFromJsonLdField(pub.logo, baseUrl);
+      if (logo) publisherLogoUrl = logo;
     }
 
     if (obj.author) {
       const authors = Array.isArray(obj.author) ? obj.author : [obj.author];
       for (const a of authors) {
-        if (typeof a === "string" && !authorName && a.trim()) {
-          authorName = a.trim();
+        if (typeof a === "string" && a.trim()) {
+          recordPersonName(a);
         } else if (a && typeof a === "object") {
-          inspectPerson(a as Record<string, unknown>);
+          const authorObj = a as Record<string, unknown>;
+          if (!isOrganizationType(authorObj["@type"])) {
+            inspectPerson(authorObj);
+          }
         }
       }
     }
 
     if (obj.creator && typeof obj.creator === "object") {
-      inspectPerson(obj.creator as Record<string, unknown>);
+      const creatorObj = obj.creator as Record<string, unknown>;
+      if (!isOrganizationType(creatorObj["@type"])) {
+        inspectPerson(creatorObj);
+      }
     }
 
     if (obj.mainEntity) {
@@ -677,6 +856,10 @@ function extractJsonLdSignals(
       inspectNode(obj["@graph"], depth + 1);
     }
   };
+
+  const scriptRegex =
+    /<script\b[^>]*type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
 
   while ((match = scriptRegex.exec(html)) !== null) {
     const rawJson = match[1].trim();
@@ -689,7 +872,17 @@ function extractJsonLdSignals(
     }
   }
 
-  return { authorName, authorImage, githubUser, twitterHandle };
+  return {
+    authorName,
+    authorBio,
+    authorImage,
+    authorUrl,
+    sameAs: Array.from(sameAsSet),
+    personNames: Array.from(personNameSet),
+    publisherLogoUrl,
+    githubUser,
+    twitterHandle,
+  };
 }
 
 function cleanPageTitle(rawTitle: string): string | null {
@@ -708,6 +901,7 @@ function extractSignalsFromHtml(
   const jsonLd = extractJsonLdSignals(html, baseUrl);
 
   let metaAuthor: string | null = null;
+  let metaDescription: string | null = null;
   let ogSiteName: string | null = null;
   let ogImageUrl: string | null = null;
   let twitterImageUrl: string | null = null;
@@ -716,6 +910,7 @@ function extractSignalsFromHtml(
   let relMeGithubUser: string | null = null;
   let relMeTwitterHandle: string | null = null;
   let relMeMastodon: MastodonProfileRef | null = null;
+  const relMeUrlSet = new Set<string>();
   let githubProfileLinkUser: string | null = null;
   let twitterProfileLinkHandle: string | null = null;
   let htmlAvatarImgUrl: string | null = null;
@@ -744,6 +939,8 @@ function extractSignalsFromHtml(
 
     if (name === "author" && !metaAuthor) {
       metaAuthor = content.slice(0, 80);
+    } else if ((name === "description" || name === "og:description") && !metaDescription) {
+      metaDescription = cleanBioText(content);
     } else if (name === "og:site_name" && !ogSiteName) {
       ogSiteName = content.slice(0, 80);
     } else if (name === "og:image" && !ogImageUrl) {
@@ -772,6 +969,7 @@ function extractSignalsFromHtml(
     if (relTokens.includes("me")) {
       const abs = resolveAbsoluteHttpUrl(href, baseUrl);
       if (abs) {
+        relMeUrlSet.add(abs);
         if (!relMeGithubUser) {
           const gh = extractGithubUsername(abs);
           if (gh) relMeGithubUser = gh;
@@ -831,6 +1029,7 @@ function extractSignalsFromHtml(
         .split(/\s+/)
         .filter(Boolean);
       if (relTokens.includes("me")) {
+        relMeUrlSet.add(abs);
         if (!relMeGithubUser) {
           const gh = extractGithubUsername(abs);
           if (gh) relMeGithubUser = gh;
@@ -920,13 +1119,20 @@ function extractSignalsFromHtml(
   return {
     displayName,
     ogSiteName,
+    metaDescription,
     jsonLdAuthorName: jsonLd.authorName,
+    jsonLdAuthorBio: jsonLd.authorBio,
     jsonLdAuthorImage: jsonLd.authorImage,
+    jsonLdAuthorUrl: jsonLd.authorUrl,
+    jsonLdSameAs: jsonLd.sameAs,
+    jsonLdPersonNames: jsonLd.personNames,
+    jsonLdPublisherLogo: jsonLd.publisherLogoUrl,
     jsonLdGithubUser: jsonLd.githubUser,
     jsonLdTwitterHandle: jsonLd.twitterHandle,
     relMeGithubUser,
     relMeTwitterHandle,
     relMeMastodon,
+    relMeUrls: Array.from(relMeUrlSet),
     twitterCreatorHandle,
     twitterSiteHandle,
     githubProfileLinkUser,
@@ -947,16 +1153,32 @@ function mergeSignals(
   const mergedIndexUrls = Array.from(
     new Set([...primary.indexPageUrls, ...secondary.indexPageUrls])
   );
+  const mergedSameAs = Array.from(
+    new Set([...primary.jsonLdSameAs, ...secondary.jsonLdSameAs])
+  );
+  const mergedPersonNames = Array.from(
+    new Set([...primary.jsonLdPersonNames, ...secondary.jsonLdPersonNames])
+  );
+  const mergedRelMeUrls = Array.from(
+    new Set([...primary.relMeUrls, ...secondary.relMeUrls])
+  );
   return {
     displayName: primary.displayName ?? secondary.displayName,
     ogSiteName: primary.ogSiteName ?? secondary.ogSiteName,
+    metaDescription: primary.metaDescription ?? secondary.metaDescription,
     jsonLdAuthorName: primary.jsonLdAuthorName ?? secondary.jsonLdAuthorName,
+    jsonLdAuthorBio: primary.jsonLdAuthorBio ?? secondary.jsonLdAuthorBio,
     jsonLdAuthorImage: primary.jsonLdAuthorImage ?? secondary.jsonLdAuthorImage,
+    jsonLdAuthorUrl: primary.jsonLdAuthorUrl ?? secondary.jsonLdAuthorUrl,
+    jsonLdSameAs: mergedSameAs,
+    jsonLdPersonNames: mergedPersonNames,
+    jsonLdPublisherLogo: primary.jsonLdPublisherLogo ?? secondary.jsonLdPublisherLogo,
     jsonLdGithubUser: primary.jsonLdGithubUser ?? secondary.jsonLdGithubUser,
     jsonLdTwitterHandle: primary.jsonLdTwitterHandle ?? secondary.jsonLdTwitterHandle,
     relMeGithubUser: primary.relMeGithubUser ?? secondary.relMeGithubUser,
     relMeTwitterHandle: primary.relMeTwitterHandle ?? secondary.relMeTwitterHandle,
     relMeMastodon: primary.relMeMastodon ?? secondary.relMeMastodon,
+    relMeUrls: mergedRelMeUrls,
     twitterCreatorHandle: primary.twitterCreatorHandle ?? secondary.twitterCreatorHandle,
     twitterSiteHandle: primary.twitterSiteHandle ?? secondary.twitterSiteHandle,
     githubProfileLinkUser: primary.githubProfileLinkUser ?? secondary.githubProfileLinkUser,
@@ -1420,9 +1642,119 @@ async function fetchGoogleNewsRssArticles(
   }
 }
 
+interface WikimediaLicenseInfo {
+  license: AvatarLicense;
+  attribution: string | null;
+}
+
+interface ResolvedWikipediaPortrait {
+  avatarUrl: string;
+  displayName: string | null;
+  pageUrl: string | null;
+  bio: string | null;
+  license: AvatarLicense;
+  attribution: string | null;
+}
+
+function extractWikimediaFileName(imageUrl: string): string | null {
+  try {
+    const parsed = new URL(imageUrl);
+    if (!parsed.hostname.toLowerCase().endsWith("wikimedia.org")) return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const thumbIdx = segments.indexOf("thumb");
+    if (thumbIdx >= 0 && segments.length > thumbIdx + 3) {
+      return `File:${decodeURIComponent(segments[thumbIdx + 3])}`;
+    }
+    const last = segments[segments.length - 1];
+    if (last && /\.[a-z0-9]{2,5}$/i.test(last)) {
+      return `File:${decodeURIComponent(last)}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function classifyWikimediaLicense(rawShortName: string): AvatarLicense {
+  const lower = rawShortName.toLowerCase();
+  if (lower.includes("cc0")) return "cc0";
+  if (lower.includes("public domain") || lower === "pd" || lower.startsWith("pd-")) {
+    return "public_domain";
+  }
+  if (lower.includes("cc by-sa") || lower.includes("cc-by-sa")) return "cc_by_sa";
+  if (lower.includes("cc by") || lower.includes("cc-by")) return "cc_by";
+  return "unknown";
+}
+
+async function fetchWikimediaAttribution(imageUrl: string): Promise<WikimediaLicenseInfo> {
+  const fileTitle = extractWikimediaFileName(imageUrl);
+  if (!fileTitle) {
+    return { license: "unknown", attribution: "Wikipedia" };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
+  try {
+    const apiUrl =
+      `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(fileTitle)}` +
+      `&prop=imageinfo&iiprop=extmetadata&format=json`;
+    const resp = await fetch(apiUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "application/json",
+      },
+    });
+    if (!resp.ok) {
+      return { license: "cc_by_sa", attribution: `Wikimedia Commons (${fileTitle})` };
+    }
+    const data = (await resp.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            imageinfo?: Array<{
+              extmetadata?: {
+                LicenseShortName?: { value?: string };
+                Artist?: { value?: string };
+                Credit?: { value?: string };
+              };
+            }>;
+          }
+        >;
+      };
+    };
+    const pages = data.query?.pages;
+    const firstPage = pages ? Object.values(pages)[0] : undefined;
+    const meta = firstPage?.imageinfo?.[0]?.extmetadata;
+    const licenseShort = stripTagsAndClean(meta?.LicenseShortName?.value || "");
+    const artist = stripTagsAndClean(meta?.Artist?.value || "");
+    const license = licenseShort ? classifyWikimediaLicense(licenseShort) : "cc_by_sa";
+
+    const parts: string[] = [];
+    if (artist) parts.push(`Photo by ${artist.slice(0, 120)}`);
+    if (licenseShort) parts.push(licenseShort);
+    parts.push("via Wikimedia Commons");
+
+    return {
+      license,
+      attribution: parts.join(" · "),
+    };
+  } catch {
+    return { license: "cc_by_sa", attribution: `Wikimedia Commons (${fileTitle})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function resolveWikipediaPortrait(
   nameCandidates: string[]
-): Promise<{ avatarUrl: string; displayName: string | null } | null> {
+): Promise<{
+  result: ResolvedWikipediaPortrait | null;
+  disambiguationCandidates: string[];
+}> {
   const uniqueNames = Array.from(
     new Set(
       nameCandidates
@@ -1430,6 +1762,7 @@ async function resolveWikipediaPortrait(
         .filter((n) => n.length >= 4 && !n.includes(".") && n.split(/\s+/).length >= 2)
     )
   ).slice(0, 3);
+  const disambiguationCandidates: string[] = [];
 
   for (const name of uniqueNames) {
     const controller = new AbortController();
@@ -1453,16 +1786,33 @@ async function resolveWikipediaPortrait(
         extract?: string;
         thumbnail?: { source?: string };
         originalimage?: { source?: string };
+        content_urls?: { desktop?: { page?: string } };
       };
+      if (data.type === "disambiguation") {
+        disambiguationCandidates.push(name);
+        continue;
+      }
       if (data.type !== "standard") continue;
       const imageUrl = data.thumbnail?.source || data.originalimage?.source;
       if (!imageUrl || !imageUrl.startsWith("http")) continue;
       const combined = `${data.description || ""} ${(data.extract || "").slice(0, 300)}`.toLowerCase();
       const looksLikePerson = WIKIPEDIA_PERSON_KEYWORDS.some((kw) => combined.includes(kw));
       if (!looksLikePerson) continue;
+
+      const wmInfo = await fetchWikimediaAttribution(imageUrl);
+      const pageUrl = data.content_urls?.desktop?.page || `https://en.wikipedia.org/wiki/${slug}`;
+      const bio = cleanBioText(data.description || data.extract || null);
+
       return {
-        avatarUrl: imageUrl,
-        displayName: (data.title || "").trim() || null,
+        result: {
+          avatarUrl: imageUrl,
+          displayName: (data.title || "").trim() || null,
+          pageUrl,
+          bio,
+          license: wmInfo.license,
+          attribution: wmInfo.attribution,
+        },
+        disambiguationCandidates,
       };
     } catch {
       // Ignore Wikipedia lookup failures and try next candidate
@@ -1470,12 +1820,155 @@ async function resolveWikipediaPortrait(
       clearTimeout(timer);
     }
   }
-  return null;
+  return { result: null, disambiguationCandidates };
+}
+
+function namesConflict(a: string, b: string): boolean {
+  const normA = a
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+    .trim();
+  const normB = b
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+    .trim();
+  if (!normA || !normB) return false;
+  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return false;
+  const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
+  const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
+  for (const t of tokensA) {
+    if (tokensB.has(t)) return false;
+  }
+  return true;
+}
+
+function inferDefaultAvatarLicense(source: AuthorAvatarSource): AvatarLicense | null {
+  switch (source) {
+    case "json_ld_author_image":
+    case "html_avatar_img":
+    case "og_image":
+    case "apple_touch_icon":
+      return "first_party";
+    case "rel_me_github":
+    case "json_ld_sameas_github":
+    case "rel_me_mastodon":
+    case "rel_me_x":
+    case "json_ld_sameas_x":
+    case "twitter_creator":
+    case "github_profile_link":
+    case "twitter_profile_link":
+    case "unavatar_domain":
+      return "platform_profile";
+    case "wikipedia_portrait":
+      return "cc_by_sa";
+    case "multi_author_publication":
+    case "none":
+      return null;
+  }
+}
+
+function isCacheableAvatarLicense(license: AvatarLicense | null): boolean {
+  return (
+    license === "first_party" ||
+    license === "cc0" ||
+    license === "public_domain" ||
+    license === "cc_by" ||
+    license === "cc_by_sa"
+  );
+}
+
+async function computeAvatarR2Key(domain: string, avatarUrl: string): Promise<string> {
+  const bytes = new TextEncoder().encode(`${domain.toLowerCase()}:${avatarUrl}`);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const hex = Array.from(new Uint8Array(digest).slice(0, 12))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `authors/${hex}.jpg`;
+}
+
+function scheduleR2AvatarCache(
+  env: AuthorResolveEnv | undefined,
+  ctx: ExecutionContext | undefined,
+  domain: string,
+  avatarUrl: string,
+  avatarLicense: AvatarLicense | null
+): void {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket || !isCacheableAvatarLicense(avatarLicense)) return;
+
+  const task = (async () => {
+    try {
+      const key = await computeAvatarR2Key(domain, avatarUrl);
+      const existing = await bucket.get(key);
+      if (existing) return;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
+      try {
+        const resp = await fetch(avatarUrl, {
+          method: "GET",
+          redirect: "follow",
+          signal: controller.signal,
+          headers: {
+            "User-Agent": USER_AGENT,
+            Accept: "image/*,*/*;q=0.8",
+          },
+        });
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          capturePostHogEvent(
+            env,
+            "author_avatar_fetch_failed",
+            { domain, stage: "r2_cache_fetch", candidate_url: avatarUrl, status: resp.status },
+            ctx
+          );
+          return;
+        }
+        const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+        if (!contentType.startsWith("image/")) {
+          await resp.body?.cancel().catch(() => {});
+          capturePostHogEvent(
+            env,
+            "author_avatar_fetch_failed",
+            { domain, stage: "r2_cache_content_type", candidate_url: avatarUrl, content_type: contentType },
+            ctx
+          );
+          return;
+        }
+        const buf = await resp.arrayBuffer();
+        if (buf.byteLength === 0 || buf.byteLength > MAX_R2_AVATAR_BYTES) {
+          return;
+        }
+        const putWithMeta = bucket.put as (
+          k: string,
+          v: unknown,
+          opts?: { httpMetadata?: { contentType?: string } }
+        ) => Promise<unknown>;
+        await putWithMeta.call(bucket, key, buf, {
+          httpMetadata: { contentType: contentType.split(";")[0].trim() || "image/jpeg" },
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      capturePostHogEvent(
+        env,
+        "author_avatar_fetch_failed",
+        { domain, stage: "r2_cache_error", candidate_url: avatarUrl },
+        ctx
+      );
+    }
+  })();
+
+  if (ctx) {
+    ctx.waitUntil(task);
+  }
 }
 
 export async function handleAuthorResolve(
   request: Request,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  env?: AuthorResolveEnv
 ): Promise<Response> {
   const reqUrl = new URL(request.url);
   const rawDomain = reqUrl.searchParams.get("domain");
@@ -1496,6 +1989,12 @@ export async function handleAuthorResolve(
 
   // Multi-author publication guard: never return publication logos as personal portraits.
   if (isMultiAuthorHost(domain)) {
+    capturePostHogEvent(
+      env,
+      "publisher_logo_missing",
+      { domain, is_multi_author: true, author_hint: rawAuthor || null },
+      ctx
+    );
     const payload: AuthorResolvePayload = {
       domain,
       display_name: rawAuthor || domain,
@@ -1504,12 +2003,17 @@ export async function handleAuthorResolve(
       feed_url: null,
       articles: [],
       source: "multi_author_publication",
+      avatar_source: "multi_author_publication",
+      avatar_license: null,
+      avatar_attribution: null,
+      same_as: [],
+      bio: null,
     };
     return buildJsonResponse(payload, "MISS");
   }
 
   const cache = getEdgeCache();
-  const cacheKeyUrl = `https://authors-cache.readerpod.internal/v1/authors/resolve?v=3&domain=${encodeURIComponent(domain)}`;
+  const cacheKeyUrl = `https://authors-cache.readerpod.internal/v1/authors/resolve?v=4&domain=${encodeURIComponent(domain)}`;
   const cacheKey = new Request(cacheKeyUrl, { method: "GET" });
 
   if (cache && !bypassCache) {
@@ -1523,6 +2027,9 @@ export async function handleAuthorResolve(
           }
           if (!Array.isArray(cachedPayload.articles)) {
             cachedPayload.articles = [];
+          }
+          if (!Array.isArray(cachedPayload.same_as)) {
+            cachedPayload.same_as = [];
           }
           return buildJsonResponse(cachedPayload, "HIT");
         } catch {
@@ -1550,16 +2057,32 @@ export async function handleAuthorResolve(
       : Promise.resolve(null),
   ]);
 
+  if (!homepagePage && !articlePage) {
+    capturePostHogEvent(
+      env,
+      "author_discovery_failed",
+      { domain, article_url: safeArticleUrl, author_hint: rawAuthor || null },
+      ctx
+    );
+  }
+
   let signals: ExtractedPageSignals = {
     displayName: null,
     ogSiteName: null,
+    metaDescription: null,
     jsonLdAuthorName: null,
+    jsonLdAuthorBio: null,
     jsonLdAuthorImage: null,
+    jsonLdAuthorUrl: null,
+    jsonLdSameAs: [],
+    jsonLdPersonNames: [],
+    jsonLdPublisherLogo: null,
     jsonLdGithubUser: null,
     jsonLdTwitterHandle: null,
     relMeGithubUser: null,
     relMeTwitterHandle: null,
     relMeMastodon: null,
+    relMeUrls: [],
     twitterCreatorHandle: null,
     twitterSiteHandle: null,
     githubProfileLinkUser: null,
@@ -1580,6 +2103,50 @@ export async function handleAuthorResolve(
     signals = mergeSignals(signals, articleSignals);
   }
 
+  // Detect identity conflicts in Schema.org Person nodes or against caller author hint
+  if (signals.jsonLdPersonNames.length > 1) {
+    const first = signals.jsonLdPersonNames[0];
+    const hasConflict = signals.jsonLdPersonNames.slice(1).some((other) => namesConflict(first, other));
+    if (hasConflict) {
+      capturePostHogEvent(
+        env,
+        "author_identity_conflict",
+        {
+          domain,
+          reason: "multiple_json_ld_persons",
+          author_hint: rawAuthor || null,
+          resolved_name: first,
+          candidates: signals.jsonLdPersonNames.slice(0, 5),
+        },
+        ctx
+      );
+    }
+  }
+  if (rawAuthor && signals.jsonLdAuthorName && namesConflict(rawAuthor, signals.jsonLdAuthorName)) {
+    capturePostHogEvent(
+      env,
+      "author_identity_conflict",
+      {
+        domain,
+        reason: "hint_mismatch_json_ld",
+        author_hint: rawAuthor,
+        resolved_name: signals.jsonLdAuthorName,
+        candidates: [rawAuthor, signals.jsonLdAuthorName],
+      },
+      ctx
+    );
+  }
+
+  // Publisher logo observability (strictly separated from personal Author Avatar)
+  if ((homepagePage || articlePage) && !signals.jsonLdPublisherLogo && !signals.appleTouchIconUrl) {
+    capturePostHogEvent(
+      env,
+      "publisher_logo_missing",
+      { domain, is_multi_author: false },
+      ctx
+    );
+  }
+
   const canonicalOrigin = (() => {
     if (homepagePage?.finalUrl) {
       try {
@@ -1593,11 +2160,15 @@ export async function handleAuthorResolve(
 
   let avatarUrl: string | null = null;
   let source: AuthorAvatarSource = "none";
+  let avatarLicense: AvatarLicense | null = null;
+  let avatarAttribution: string | null = null;
   let mastodonDisplayName: string | null = null;
   let wikipediaDisplayName: string | null = null;
+  let wikipediaPageUrl: string | null = null;
+  let wikipediaBio: string | null = null;
 
   // Avatar priority pipeline:
-  // 1. JSON-LD author.image
+  // 1. Schema.org Person / ProfilePage JSON-LD author.image
   if (signals.jsonLdAuthorImage) {
     avatarUrl = signals.jsonLdAuthorImage;
     source = "json_ld_author_image";
@@ -1619,6 +2190,17 @@ export async function handleAuthorResolve(
       avatarUrl = masto.avatarUrl;
       mastodonDisplayName = masto.displayName;
       source = "rel_me_mastodon";
+    } else {
+      capturePostHogEvent(
+        env,
+        "author_avatar_fetch_failed",
+        {
+          domain,
+          stage: "rel_me_mastodon",
+          candidate_url: `${signals.relMeMastodon.origin}/@${signals.relMeMastodon.username}`,
+        },
+        ctx
+      );
     }
   }
 
@@ -1648,7 +2230,7 @@ export async function handleAuthorResolve(
     avatarUrl = signals.htmlAvatarImgUrl;
     source = "html_avatar_img";
   }
-  // 10. Universal Wikipedia REST Summary API portrait fallback (real author portrait over favicons/book covers)
+  // 10. Universal Wikipedia REST Summary API portrait fallback (with Wikimedia Commons license & attribution)
   if (!avatarUrl) {
     const wikiCandidates = [
       signals.jsonLdAuthorName,
@@ -1656,10 +2238,28 @@ export async function handleAuthorResolve(
       signals.displayName,
       rawAuthor,
     ].filter((c): c is string => Boolean(c));
-    const wiki = await resolveWikipediaPortrait(wikiCandidates);
-    if (wiki) {
-      avatarUrl = wiki.avatarUrl;
-      wikipediaDisplayName = wiki.displayName;
+    const wikiLookup = await resolveWikipediaPortrait(wikiCandidates);
+    if (wikiLookup.disambiguationCandidates.length > 0) {
+      capturePostHogEvent(
+        env,
+        "author_identity_conflict",
+        {
+          domain,
+          reason: "wikipedia_disambiguation",
+          author_hint: rawAuthor || null,
+          resolved_name: wikiLookup.result?.displayName || null,
+          candidates: wikiLookup.disambiguationCandidates,
+        },
+        ctx
+      );
+    }
+    if (wikiLookup.result) {
+      avatarUrl = wikiLookup.result.avatarUrl;
+      wikipediaDisplayName = wikiLookup.result.displayName;
+      wikipediaPageUrl = wikiLookup.result.pageUrl;
+      wikipediaBio = wikiLookup.result.bio;
+      avatarLicense = wikiLookup.result.license;
+      avatarAttribution = wikiLookup.result.attribution;
       source = "wikipedia_portrait";
     }
   }
@@ -1669,6 +2269,13 @@ export async function handleAuthorResolve(
     if (await headCheckImageUrl(twAvatarUrl, EXTERNAL_CHECK_TIMEOUT_MS)) {
       avatarUrl = twAvatarUrl;
       source = "twitter_profile_link";
+    } else {
+      capturePostHogEvent(
+        env,
+        "author_avatar_fetch_failed",
+        { domain, stage: "twitter_profile_link", candidate_url: twAvatarUrl },
+        ctx
+      );
     }
   }
   // 12. Personal-site og:image / twitter:image fallback (verified image)
@@ -1676,6 +2283,13 @@ export async function handleAuthorResolve(
     if (await headCheckImageUrl(signals.ogImageUrl, EXTERNAL_CHECK_TIMEOUT_MS)) {
       avatarUrl = signals.ogImageUrl;
       source = "og_image";
+    } else {
+      capturePostHogEvent(
+        env,
+        "author_avatar_fetch_failed",
+        { domain, stage: "og_image", candidate_url: signals.ogImageUrl },
+        ctx
+      );
     }
   }
   // 13. Verified unavatar.io/<domain>?fallback=false fallback
@@ -1685,12 +2299,23 @@ export async function handleAuthorResolve(
     if (isValidImage) {
       avatarUrl = unavatarDomainUrl;
       source = "unavatar_domain";
+    } else {
+      capturePostHogEvent(
+        env,
+        "author_avatar_fetch_failed",
+        { domain, stage: "unavatar_domain", candidate_url: unavatarDomainUrl },
+        ctx
+      );
     }
   }
   // 14. Last-resort apple-touch-icon fallback
   if (!avatarUrl && signals.appleTouchIconUrl) {
     avatarUrl = signals.appleTouchIconUrl;
     source = "apple_touch_icon";
+  }
+
+  if (!avatarLicense) {
+    avatarLicense = inferDefaultAvatarLicense(source);
   }
 
   const displayName =
@@ -1702,6 +2327,32 @@ export async function handleAuthorResolve(
     signals.htmlAvatarImgAlt ||
     signals.displayName ||
     domain;
+
+  const sameAsList = Array.from(
+    new Set([
+      ...(signals.jsonLdAuthorUrl ? [signals.jsonLdAuthorUrl] : []),
+      ...signals.jsonLdSameAs,
+      ...signals.relMeUrls,
+      ...(wikipediaPageUrl ? [wikipediaPageUrl] : []),
+    ])
+  ).slice(0, 25);
+
+  const bio = signals.jsonLdAuthorBio || wikipediaBio || signals.metaDescription || null;
+
+  if (!avatarUrl) {
+    capturePostHogEvent(
+      env,
+      "author_avatar_missing",
+      {
+        domain,
+        display_name: displayName,
+        same_as_count: sameAsList.length,
+      },
+      ctx
+    );
+  } else {
+    scheduleR2AvatarCache(env, ctx, domain, avatarUrl, avatarLicense);
+  }
 
   // Universal feed & article discovery:
   // 1. HTML <link rel="alternate"> RSS/Atom/JSON Feed
@@ -1728,6 +2379,19 @@ export async function handleAuthorResolve(
     articles = await fetchGoogleNewsRssArticles(displayName);
   }
 
+  if (!feedUrl) {
+    capturePostHogEvent(
+      env,
+      "author_feed_fetch_failed",
+      {
+        domain,
+        display_name: displayName,
+        fallback_articles_count: articles.length,
+      },
+      ctx
+    );
+  }
+
   const payload: AuthorResolvePayload = {
     domain,
     display_name: displayName,
@@ -1736,6 +2400,11 @@ export async function handleAuthorResolve(
     feed_url: feedUrl,
     articles,
     source,
+    avatar_source: source,
+    avatar_license: avatarLicense,
+    avatar_attribution: avatarAttribution,
+    same_as: sameAsList,
+    bio,
   };
 
   const response = buildJsonResponse(payload, "MISS");

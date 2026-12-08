@@ -521,13 +521,13 @@ export default {
       return handleListDynamicVoices(request);
     }
     if (request.method === "GET" && url.pathname === "/v1/authors/resolve") {
-      return handleAuthorResolve(request, ctx);
+      return handleAuthorResolve(request, ctx, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       return handleEntityResolve(request, env, callVertexGemini);
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
-      return handleWebExtract(request);
+      return handleWebExtract(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/stt/transcribe") {
       const rewrittenUrl = new URL(request.url);

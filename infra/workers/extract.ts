@@ -1,5 +1,6 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom/worker";
+import { capturePostHogEvent, type PostHogEnv } from "./authors";
 
 export interface ExtractedBlock {
   locator_id: string;
@@ -1240,7 +1241,11 @@ class UnsupportedContentTypeError extends Error {
   }
 }
 
-export async function handleWebExtract(request: Request): Promise<Response> {
+export async function handleWebExtract(
+  request: Request,
+  env?: PostHogEnv,
+  ctx?: ExecutionContext
+): Promise<Response> {
   try {
     const body = (await request.json()) as { url?: string; html?: string };
     const rawUrl = (body.url || "").trim();
@@ -1284,6 +1289,20 @@ export async function handleWebExtract(request: Request): Promise<Response> {
     }
 
     const extracted = await extractArticleFromHtml(html, effectiveUrl);
+    const hasCoverBlock = extracted.blocks.some((b) => b.block_type === "cover");
+    if (!extracted.hero_image_url && !hasCoverBlock) {
+      capturePostHogEvent(
+        env,
+        "article_cover_missing",
+        {
+          domain: parsedUrl.hostname.toLowerCase().replace(/^www\./, ""),
+          url: effectiveUrl,
+          has_inline_images: extracted.blocks.some((b) => b.block_type === "image"),
+          block_count: extracted.blocks.length,
+        },
+        ctx
+      );
+    }
     return Response.json(extracted, {
       status: 200,
       headers: {
