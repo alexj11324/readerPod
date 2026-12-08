@@ -8,12 +8,24 @@ import UIKit
 
 struct DiscoverWritersView: View {
     @Bindable var store: ReaderPodAppStore
+    let usesSplitDetailSelection: Bool
     let onToast: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText: String = ""
     @State private var feedErrorAlertMessage: String?
+    @State private var localToastMessage: String?
     @FocusState private var isSearchFocused: Bool
+
+    init(
+        store: ReaderPodAppStore,
+        usesSplitDetailSelection: Bool = false,
+        onToast: @escaping (String) -> Void
+    ) {
+        self.store = store
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.onToast = onToast
+    }
 
     private var surfaceBackground: Color {
         ReaderPodPalette.surfaceBackground(for: colorScheme)
@@ -48,73 +60,86 @@ struct DiscoverWritersView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 22) {
-                // Search or add feed URL bar (Figma 32:1617 / 32:2077)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-
-                    TextField("Search or add feed URL", text: $searchText)
-                        .font(.subheadline)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-                        .focused($isSearchFocused)
-
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.subheadline)
-                                .foregroundStyle(.tertiary)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Clear search")
-                    }
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 44)
-                .readerPodGlassCapsule(prominent: false)
-                .padding(.horizontal, 16)
-
-                if let candidate = resolvedURLCandidate {
-                    // Inline URL Feed Search Result (Figma 32:2077)
-                    urlResultRow(domain: candidate.domain, feedURL: candidate.feedURL)
-                        .padding(.horizontal, 16)
-                }
-
-                if !trimmedQuery.isEmpty {
-                    if !matchingWriters.isEmpty {
-                        LazyVStack(spacing: 14) {
-                            ForEach(matchingWriters) { writer in
-                                writerListRow(writer)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    } else if resolvedURLCandidate == nil {
-                        Text("No matching writers. Paste a website or RSS feed URL to follow directly.")
-                            .font(.subheadline)
+        ZStack(alignment: .bottom) {
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 22) {
+                    // Search or add feed URL bar (Figma 32:1617 / 32:2077)
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 12)
+
+                        TextField("Search or add feed URL", text: $searchText)
+                            .font(.subheadline)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.search)
+                            .focused($isSearchFocused)
+                            .onSubmit {
+                                isSearchFocused = false
+                            }
+
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
+                        }
                     }
-                } else {
-                    // Horizontal category carousels (Figma 32:1454)
-                    ForEach(WriterCategory.allCases) { category in
-                        categoryCarousel(for: category)
+                    .padding(.horizontal, 14)
+                    .frame(height: 44)
+                    .readerPodGlassCapsule(prominent: false)
+                    .padding(.horizontal, 16)
+
+                    if let candidate = resolvedURLCandidate {
+                        // Inline URL Feed Search Result (Figma 32:2077)
+                        urlResultRow(domain: candidate.domain, feedURL: candidate.feedURL)
+                            .padding(.horizontal, 16)
+                    }
+
+                    if !trimmedQuery.isEmpty {
+                        if !matchingWriters.isEmpty {
+                            LazyVStack(spacing: 14) {
+                                ForEach(matchingWriters) { writer in
+                                    writerListRow(writer)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                        } else if resolvedURLCandidate == nil {
+                            Text("No matching writers. Paste a website or RSS feed URL to follow directly.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 16)
+                                .padding(.top, 12)
+                        }
+                    } else {
+                        // Horizontal category carousels (Figma 32:1454)
+                        ForEach(WriterCategory.allCases) { category in
+                            categoryCarousel(for: category)
+                        }
                     }
                 }
+                .padding(.top, 8)
+                .padding(.bottom, 72)
             }
-            .padding(.top, 8)
-            .padding(.bottom, 36)
+            .scrollDismissesKeyboard(.interactively)
+            .background(surfaceBackground.ignoresSafeArea())
+
+            if let localToastMessage {
+                DiscoverDarkToastBar(message: localToastMessage)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .background(surfaceBackground.ignoresSafeArea())
         .navigationTitle("Discover Writers")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -141,6 +166,7 @@ struct DiscoverWritersView: View {
                     category: category,
                     writers: writers,
                     store: store,
+                    usesSplitDetailSelection: usesSplitDetailSelection,
                     onToast: onToast
                 )
             } label: {
@@ -167,6 +193,7 @@ struct DiscoverWritersView: View {
                                 FeedDetailView(
                                     store: store,
                                     target: .suggested(writer),
+                                    usesSplitDetailSelection: usesSplitDetailSelection,
                                     onToast: onToast
                                 )
                             } label: {
@@ -210,17 +237,20 @@ struct DiscoverWritersView: View {
 
     private func urlResultRow(domain: String, feedURL: String) -> some View {
         let normalizedFeed = FeedURLMatcher.normalize(feedURL)
+        let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
+        let isMultiAuthorCandidate = FeedURLMatcher.isMultiAuthorSource(domain: domain, feedURL: feedURL)
         let existing = store.subscriptions.first {
             FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
-        } ?? store.subscriptions.first {
-            !FeedURLMatcher.isMultiAuthorFeedURL($0.feedURL)
-                && $0.siteDomain.caseInsensitiveCompare(domain) == .orderedSame
-        }
+        } ?? (isMultiAuthorCandidate || cleanDomain.isEmpty ? nil : store.subscriptions.first {
+            !FeedURLMatcher.isMultiAuthorSource(domain: $0.siteDomain, feedURL: $0.feedURL)
+                && FeedURLMatcher.normalizeDomain($0.siteDomain) == cleanDomain
+        })
         return HStack(spacing: 12) {
             NavigationLink {
                 FeedDetailView(
                     store: store,
                     target: .customURL(domain: domain, feedURL: feedURL),
+                    usesSplitDetailSelection: usesSplitDetailSelection,
                     onToast: onToast
                 )
             } label: {
@@ -245,9 +275,9 @@ struct DiscoverWritersView: View {
             Button {
                 if let existing {
                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                    onToast("Unfollowed \(domain)")
+                    showLocalToast("Unfollowed \(domain)")
                 } else if store.subscribeFeed(urlString: feedURL, title: domain) {
-                    onToast("Following \(domain)")
+                    showLocalToast("Following \(domain)")
                 } else {
                     feedErrorAlertMessage = "Couldn't subscribe to \"\(domain)\". Please verify the feed URL and try again."
                 }
@@ -262,7 +292,12 @@ struct DiscoverWritersView: View {
         let followed = isFollowed(writer)
         return HStack(spacing: 12) {
             NavigationLink {
-                FeedDetailView(store: store, target: .suggested(writer), onToast: onToast)
+                FeedDetailView(
+                    store: store,
+                    target: .suggested(writer),
+                    usesSplitDetailSelection: usesSplitDetailSelection,
+                    onToast: onToast
+                )
             } label: {
                 HStack(spacing: 12) {
                     SourceFaviconView(
@@ -271,10 +306,16 @@ struct DiscoverWritersView: View {
                         size: 44,
                         cornerRadius: 11
                     )
-                    Text(writer.name)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(writer.name)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(writer.domain)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
             .buttonStyle(.plain)
@@ -307,11 +348,26 @@ struct DiscoverWritersView: View {
     private func toggleFollow(_ writer: SuggestedWriter) {
         if let existing = matchingSubscription(for: writer) {
             store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-            onToast("Unfollowed \(writer.name)")
+            showLocalToast("Unfollowed \(writer.name)")
         } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
-            onToast("Following \(writer.name)")
+            showLocalToast("Following \(writer.name)")
         } else {
             feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+        }
+    }
+
+    private func showLocalToast(_ message: String) {
+        onToast(message)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            localToastMessage = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if localToastMessage == message {
+                    localToastMessage = nil
+                }
+            }
         }
     }
 }
@@ -322,68 +378,100 @@ struct WriterCategoryListView: View {
     let category: WriterCategory
     let writers: [SuggestedWriter]
     @Bindable var store: ReaderPodAppStore
+    let usesSplitDetailSelection: Bool
     let onToast: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedErrorAlertMessage: String?
+    @State private var localToastMessage: String?
+
+    init(
+        category: WriterCategory,
+        writers: [SuggestedWriter],
+        store: ReaderPodAppStore,
+        usesSplitDetailSelection: Bool = false,
+        onToast: @escaping (String) -> Void
+    ) {
+        self.category = category
+        self.writers = writers
+        self.store = store
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.onToast = onToast
+    }
 
     var body: some View {
-        ScrollView(.vertical) {
-            LazyVStack(spacing: 16) {
-                ForEach(writers) { writer in
-                    let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
-                    let existing = store.subscriptions.first {
-                        FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
-                    } ?? store.subscriptions.first {
-                        $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
-                    }
+        ZStack(alignment: .bottom) {
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 16) {
+                    ForEach(writers) { writer in
+                        let normalizedFeed = FeedURLMatcher.normalize(writer.feedURL)
+                        let existing = store.subscriptions.first {
+                            FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
+                        } ?? store.subscriptions.first {
+                            $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
+                        }
 
-                    HStack(spacing: 12) {
-                        NavigationLink {
-                            FeedDetailView(
-                                store: store,
-                                target: .suggested(writer),
-                                onToast: onToast
-                            )
-                        } label: {
-                            HStack(spacing: 12) {
-                                SourceFaviconView(
-                                    domain: writer.domain,
-                                    fallbackTitle: writer.name,
-                                    size: 44,
-                                    cornerRadius: 11
+                        HStack(spacing: 12) {
+                            NavigationLink {
+                                FeedDetailView(
+                                    store: store,
+                                    target: .suggested(writer),
+                                    usesSplitDetailSelection: usesSplitDetailSelection,
+                                    onToast: onToast
                                 )
-                                Text(writer.name)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    SourceFaviconView(
+                                        domain: writer.domain,
+                                        fallbackTitle: writer.name,
+                                        size: 44,
+                                        cornerRadius: 11
+                                    )
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(writer.name)
+                                            .font(.system(size: 16, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(writer.domain)
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
                             }
-                        }
-                        .buttonStyle(.plain)
+                            .buttonStyle(.plain)
 
-                        Spacer(minLength: 8)
+                            Spacer(minLength: 8)
 
-                        Button {
-                            if let existing {
-                                store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                                onToast("Unfollowed \(writer.name)")
-                            } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
-                                onToast("Following \(writer.name)")
-                            } else {
-                                feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+                            Button {
+                                if let existing {
+                                    store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
+                                    showLocalToast("Unfollowed \(writer.name)")
+                                } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
+                                    showLocalToast("Following \(writer.name)")
+                                } else {
+                                    feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+                                }
+                            } label: {
+                                SoftBlueFollowPill(isFollowing: existing != nil)
                             }
-                        } label: {
-                            SoftBlueFollowPill(isFollowing: existing != nil)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 72)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 32)
+            .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
+
+            if let localToastMessage {
+                DiscoverDarkToastBar(message: localToastMessage)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
@@ -399,6 +487,21 @@ struct WriterCategoryListView: View {
             }
         } message: {
             Text(feedErrorAlertMessage ?? "")
+        }
+    }
+
+    private func showLocalToast(_ message: String) {
+        onToast(message)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            localToastMessage = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if localToastMessage == message {
+                    localToastMessage = nil
+                }
+            }
         }
     }
 }
@@ -474,10 +577,28 @@ private enum FeedURLMatcher {
 struct FeedDetailView: View {
     @Bindable var store: ReaderPodAppStore
     let target: FeedDetailTarget
+    let usesSplitDetailSelection: Bool
     let onToast: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedErrorAlertMessage: String?
+    @State private var localToastMessage: String?
+    @State private var previewEntries: [RSSFeedEntry] = []
+    @State private var isLoadingPreview: Bool = false
+    @State private var previewErrorMessage: String?
+    @State private var activeReaderItem: LibraryItemViewModel? = nil
+
+    init(
+        store: ReaderPodAppStore,
+        target: FeedDetailTarget,
+        usesSplitDetailSelection: Bool = false,
+        onToast: @escaping (String) -> Void
+    ) {
+        self.store = store
+        self.target = target
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.onToast = onToast
+    }
 
     private var activeSubscription: FeedSubscriptionItem? {
         let normalizedTargetURL = FeedURLMatcher.normalize(target.feedURL)
@@ -537,89 +658,259 @@ struct FeedDetailView: View {
         .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
     }
 
+    private var filteredPreviewEntries: [RSSFeedEntry] {
+        let existingURLs = Set(matchingItems.map { FeedURLMatcher.normalize($0.canonicalURL) })
+        let existingTitles = Set(matchingItems.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        return previewEntries.filter { entry in
+            let normLink = FeedURLMatcher.normalize(entry.link)
+            let normTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normLink.isEmpty && existingURLs.contains(normLink) {
+                return false
+            }
+            if !normTitle.isEmpty && existingTitles.contains(normTitle) {
+                return false
+            }
+            return true
+        }
+    }
+
+    private var activeSubscriptionError: String? {
+        guard let sub = activeSubscription,
+              sub.status == .error || sub.consecutiveFailures > 0,
+              let code = sub.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !code.isEmpty else {
+            return nil
+        }
+        return code
+    }
+
     var body: some View {
-        ScrollView(.vertical) {
-            VStack(spacing: 18) {
-                SourceFaviconView(
-                    domain: target.domain,
-                    fallbackTitle: target.title,
-                    size: 88,
-                    cornerRadius: 22
-                )
-                .padding(.top, 24)
+        ZStack(alignment: .bottom) {
+            ScrollView(.vertical) {
+                VStack(spacing: 18) {
+                    SourceFaviconView(
+                        domain: target.domain,
+                        fallbackTitle: target.title,
+                        size: 88,
+                        cornerRadius: 22
+                    )
+                    .padding(.top, 24)
 
-                Text(target.title)
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .multilineTextAlignment(.center)
+                    VStack(spacing: 4) {
+                        Text(target.title)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.center)
 
-                Button {
-                    if let sub = activeSubscription {
-                        store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
-                        onToast("Unfollowed \(target.title)")
-                    } else if store.subscribeFeed(urlString: target.feedURL, title: target.title) {
-                        onToast("Following \(target.title)")
-                    } else {
-                        feedErrorAlertMessage = "Couldn't subscribe to \"\(target.title)\". Please verify the feed URL and try again."
-                    }
-                } label: {
-                    Text(isFollowing ? "Following" : "Follow")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
-                        .padding(.horizontal, 26)
-                        .frame(height: 40)
-                        .readerPodGlassCapsule(prominent: !isFollowing)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if matchingItems.isEmpty {
-                    VStack(spacing: 12) {
-                        Text("No articles from \(target.title) in your library yet.")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Text("New posts from this feed will appear in your Inbox when they publish.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-                    .padding(.top, 48)
-                } else {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Text("Recent Articles")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 12)
-
-                        LazyVStack(spacing: 14) {
-                            ForEach(matchingItems) { item in
-                                let highlightCount = store.annotations(for: item.id).count
-                                NavigationLink {
-                                    ArticleReaderView(item: item, store: store)
-                                } label: {
-                                    LibraryRowView(
-                                        item: item,
-                                        previewStyle: store.previewStyle,
-                                        highlightCount: highlightCount
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
+                        if !target.domain.isEmpty {
+                            Text(target.domain)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
+
+                    Button {
+                        if let sub = activeSubscription {
+                            store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
+                            showLocalToast("Unfollowed \(target.title)")
+                        } else if store.subscribeFeed(urlString: target.feedURL, title: target.title) {
+                            showLocalToast("Following \(target.title)")
+                        } else {
+                            feedErrorAlertMessage = "Couldn't subscribe to \"\(target.title)\". Please verify the feed URL and try again."
+                        }
+                    } label: {
+                        Text(isFollowing ? "Following" : "Follow")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
+                            .padding(.horizontal, 26)
+                            .frame(height: 40)
+                            .readerPodGlassCapsule(prominent: !isFollowing)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if let subError = activeSubscriptionError {
+                        let isRetrying = store.isRefreshingFeeds || isLoadingPreview
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(subError)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                Task {
+                                    _ = await store.refreshAllRSSFeeds()
+                                    await loadLiveFeedPreview()
+                                }
+                            } label: {
+                                Text(isRetrying ? "Retrying…" : "Retry")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 36)
+                                    .readerPodGlassCapsule(prominent: false)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isRetrying)
+                            .opacity(isRetrying ? 0.6 : 1.0)
+                        }
+                        .padding(12)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .padding(.horizontal, 16)
+                    }
+
+                    if !matchingItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("Recent Articles")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 12)
+
+                            LazyVStack(spacing: 14) {
+                                ForEach(matchingItems) { item in
+                                    let highlightCount = store.annotations(for: item.id).count
+                                    Button {
+                                        openLibraryItem(item)
+                                    } label: {
+                                        LibraryRowView(
+                                            item: item,
+                                            previewStyle: store.previewStyle,
+                                            highlightCount: highlightCount
+                                        )
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                    }
+
+                    if isLoadingPreview {
+                        HStack(spacing: 10) {
+                            ProgressView()
+                            Text("Loading latest feed entries…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 16)
+                    } else if let previewErrorMessage {
+                        VStack(spacing: 10) {
+                            Text(previewErrorMessage)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                Task {
+                                    await loadLiveFeedPreview()
+                                }
+                            } label: {
+                                Text("Retry")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .padding(.horizontal, 18)
+                                    .frame(height: 44)
+                                    .readerPodGlassCapsule(prominent: true)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 16)
+                    } else if !filteredPreviewEntries.isEmpty {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text(matchingItems.isEmpty ? "Latest from Feed" : "More from Feed")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 12)
+
+                            LazyVStack(spacing: 14) {
+                                ForEach(Array(filteredPreviewEntries.enumerated()), id: \.offset) { idx, entry in
+                                    Button {
+                                        openPreviewEntry(entry, index: idx)
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 12) {
+                                            SourceFaviconView(
+                                                domain: target.domain,
+                                                fallbackTitle: target.title,
+                                                size: 40,
+                                                cornerRadius: 10
+                                            )
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(entry.title)
+                                                    .font(.system(size: 16, weight: .semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+
+                                                if !entry.summary.isEmpty {
+                                                    Text(entry.summary)
+                                                        .font(.footnote)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.leading)
+                                                }
+
+                                                if let pubDate = entry.publishedAt {
+                                                    Text(pubDate.formatted(.dateTime.month(.abbreviated).day().year()))
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.vertical, 2)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                    } else if matchingItems.isEmpty {
+                        VStack(spacing: 12) {
+                            Text("No articles from \(target.title) in your library yet.")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text("New posts from this feed will appear in your Inbox when they publish.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 36)
+                        .padding(.top, 32)
+                    }
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 72)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.bottom, 48)
+            .refreshable {
+                await loadLiveFeedPreview()
+            }
+            .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
+
+            if let localToastMessage {
+                DiscoverDarkToastBar(message: localToastMessage)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
-        .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
+        .navigationDestination(item: $activeReaderItem) { item in
+            ArticleReaderView(item: item, store: store)
+        }
+        .task(id: target.feedURL) {
+            await loadLiveFeedPreview()
+        }
         .alert(
             "Unable to Follow Feed",
             isPresented: Binding(
@@ -632,6 +923,116 @@ struct FeedDetailView: View {
             }
         } message: {
             Text(feedErrorAlertMessage ?? "")
+        }
+    }
+
+    @MainActor
+    private func loadLiveFeedPreview() async {
+        let feedURL = target.feedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !feedURL.isEmpty else { return }
+        isLoadingPreview = true
+        previewErrorMessage = nil
+        defer { isLoadingPreview = false }
+
+        do {
+            let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: feedURL, maxEntries: 15)
+            previewEntries = parsed.entries
+        } catch {
+            previewErrorMessage = Self.friendlyPreviewErrorMessage(for: error)
+        }
+    }
+
+    private static func friendlyPreviewErrorMessage(for error: Error) -> String {
+        if let feedError = error as? RSSFeedFetcherError {
+            switch feedError {
+            case .invalidURL:
+                return "This feed address isn't valid. Check the URL and try again."
+            case .httpError(let status):
+                if status == 404 {
+                    return "This feed couldn't be found right now."
+                } else if status == 403 || status == 401 {
+                    return "This feed requires access permissions and couldn't be loaded."
+                } else if (500...599).contains(status) {
+                    return "The publisher's server is temporarily unavailable. Try again later."
+                }
+                return "Couldn't reach this feed right now. Try again later."
+            case .parseFailed:
+                return "This site didn't return a readable RSS or Atom feed."
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "You're offline. Connect to the internet to load this feed."
+            case .timedOut:
+                return "The feed took too long to respond. Try again."
+            default:
+                return "Couldn't load this feed right now. Check your connection and try again."
+            }
+        }
+        return "Couldn't load this feed right now. Try again later."
+    }
+
+    private func openLibraryItem(_ item: LibraryItemViewModel) {
+        if usesSplitDetailSelection {
+            store.selectedArticleID = item.id
+        } else {
+            activeReaderItem = item
+        }
+    }
+
+    private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {
+        let paragraphTexts = entry.paragraphs.isEmpty
+            ? (entry.summary.isEmpty ? [] : [entry.summary])
+            : entry.paragraphs
+        let blocks = paragraphTexts.enumerated().map { offset, text in
+            ContentBlock(
+                locatorID: "feed-\(index)-p-\(offset)",
+                position: offset,
+                blockType: "paragraph",
+                plainText: text
+            )
+        }
+        let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAuthor = (author?.isEmpty == false) ? author! : target.title
+        let stableID = entry.link.isEmpty ? "feed-\(target.domain)-\(index)" : "feed-\(entry.link)"
+        let card = DiscoverCardItem(
+            id: stableID,
+            articleID: stableID,
+            canonicalURL: entry.link,
+            sourceName: target.title,
+            sourceDomain: target.domain,
+            authors: [resolvedAuthor],
+            title: entry.title,
+            summary: entry.summary,
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: max(1, min(60, Int(ceil(Double(max(paragraphTexts.joined(separator: " ").split(whereSeparator: \.isWhitespace).count, 220)) / 220.0)))),
+            coverImageURL: nil,
+            editorialTone: .slate,
+            topics: [],
+            reasonKind: .favoriteAuthor,
+            reasonLabel: "From \(target.title)",
+            publishedAt: entry.publishedAt ?? Date(),
+            blocks: blocks
+        )
+        let saved = store.saveDiscoverCard(card)
+        openLibraryItem(saved)
+    }
+
+    private func showLocalToast(_ message: String) {
+        onToast(message)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            localToastMessage = message
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.4))
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if localToastMessage == message {
+                    localToastMessage = nil
+                }
+            }
         }
     }
 }

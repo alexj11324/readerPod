@@ -97,9 +97,22 @@ private struct ArticleNotebookContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @State private var articleNoteDraft: String = ""
+    @FocusState private var isArticleNoteFocused: Bool
     @State private var editingAnnotation: ReaderAnnotation? = nil
     @State private var isConfirmingClearHighlights: Bool = false
-    @State private var copiedToastMessage: String? = nil
+    @State private var toastState: NotebookToastState? = nil
+
+    private struct NotebookToastState: Equatable {
+        let id = UUID()
+        let icon: String
+        let message: String
+        let undoAction: UndoAction?
+
+        enum UndoAction: Equatable {
+            case restoreAnnotation(ReaderAnnotation)
+            case restoreNote(annotationID: String, previousNote: String)
+        }
+    }
 
     private var liveItem: LibraryItemViewModel? {
         guard let item else { return nil }
@@ -230,6 +243,7 @@ private struct ArticleNotebookContentView: View {
                                     .font(.body)
                                     .foregroundStyle(.primary)
                                     .lineLimit(1...4)
+                                    .focused($isArticleNoteFocused)
                             }
 
                             if scopedAnnotations.isEmpty {
@@ -241,7 +255,11 @@ private struct ArticleNotebookContentView: View {
                                 .padding(.top, 24)
                             } else {
                                 ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
-                                    highlightEntryRow(ann, percent: readingPercent(for: ann, in: liveItem, index: index))
+                                    highlightEntryRow(
+                                        ann,
+                                        percent: readingPercent(for: ann, in: liveItem, index: index),
+                                        canJump: liveItem != nil
+                                    )
                                 }
                             }
                         } else if groupedAnnotations.isEmpty {
@@ -280,7 +298,11 @@ private struct ArticleNotebookContentView: View {
                                     }
 
                                     ForEach(Array(group.annotations.enumerated()), id: \.element.id) { index, ann in
-                                        highlightEntryRow(ann, percent: readingPercent(for: ann, in: group.item, index: index))
+                                        highlightEntryRow(
+                                            ann,
+                                            percent: readingPercent(for: ann, in: group.item, index: index),
+                                            canJump: group.item != nil
+                                        )
                                     }
                                 }
                                 .padding(.bottom, 8)
@@ -291,19 +313,39 @@ private struct ArticleNotebookContentView: View {
                     .padding(.top, isPresentedAsSheet ? 6 : 12)
                     .padding(.bottom, 32)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
 
-            if let toast = copiedToastMessage {
-                DiscoverDarkToastBar(systemImage: "doc.on.doc", message: toast)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            if let toast = toastState {
+                DiscoverDarkToastBar(
+                    systemImage: toast.icon,
+                    message: toast.message,
+                    undoTitle: toast.undoAction != nil ? "Undo" : nil,
+                    onUndo: toast.undoAction.map { action in
+                        {
+                            performToastUndo(action)
+                            withAnimation(.snappy) {
+                                toastState = nil
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .background(surfaceBackground.ignoresSafeArea())
         .navigationTitle(isPresentedAsSheet ? "" : "Highlights")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") {
+                    isArticleNoteFocused = false
+                }
+                .fontWeight(.semibold)
+            }
             if !isPresentedAsSheet {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
@@ -396,7 +438,7 @@ private struct ArticleNotebookContentView: View {
         .accessibilityLabel("Notebook options")
     }
 
-    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int) -> some View {
+    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int, canJump: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // Percentage + 6-item Context Menu (`...`)
             HStack {
@@ -412,18 +454,25 @@ private struct ArticleNotebookContentView: View {
                     } label: {
                         Label("Go to highlight", systemImage: "arrow.turn.up.right")
                     }
+                    .disabled(!canJump)
 
                     Button {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = ann.quotedText
                         #endif
-                        showCopiedToast("Copied highlight")
+                        showToast(icon: "doc.on.doc", message: "Copied highlight")
                     } label: {
                         Label("Copy highlight", systemImage: "doc.on.doc")
                     }
 
                     Button(role: .destructive) {
+                        let deleted = ann
                         store.deleteAnnotation(id: ann.id)
+                        showToast(
+                            icon: "trash",
+                            message: "Highlight deleted",
+                            undoAction: .restoreAnnotation(deleted)
+                        )
                     } label: {
                         Label("Delete highlight", systemImage: "trash")
                     }
@@ -434,7 +483,7 @@ private struct ArticleNotebookContentView: View {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = ann.noteBody
                         #endif
-                        showCopiedToast("Copied note")
+                        showToast(icon: "doc.on.doc", message: "Copied note")
                     } label: {
                         Label("Copy note", systemImage: "doc.on.doc")
                     }
@@ -447,7 +496,13 @@ private struct ArticleNotebookContentView: View {
                     }
 
                     Button(role: .destructive) {
+                        let previousNote = ann.noteBody
                         store.updateAnnotationNote(id: ann.id, noteBody: "")
+                        showToast(
+                            icon: "trash",
+                            message: "Note deleted",
+                            undoAction: .restoreNote(annotationID: ann.id, previousNote: previousNote)
+                        )
                     } label: {
                         Label("Delete note", systemImage: "trash")
                     }
@@ -481,6 +536,7 @@ private struct ArticleNotebookContentView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!canJump)
             }
 
             // Inline `| Notes` Row Directly Below
@@ -514,20 +570,36 @@ private struct ArticleNotebookContentView: View {
         #if canImport(UIKit)
         UIPasteboard.general.string = joined
         #endif
-        showCopiedToast("Copied")
+        showToast(icon: "doc.on.doc", message: "Copied")
     }
 
-    private func showCopiedToast(_ message: String = "Copied") {
+    private func showToast(
+        icon: String,
+        message: String,
+        undoAction: NotebookToastState.UndoAction? = nil
+    ) {
+        let next = NotebookToastState(icon: icon, message: message, undoAction: undoAction)
         withAnimation(.snappy) {
-            copiedToastMessage = message
+            toastState = next
         }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2000))
-            if copiedToastMessage == message {
+            try? await Task.sleep(for: .milliseconds(undoAction != nil ? 4000 : 2000))
+            if toastState == next {
                 withAnimation(.snappy) {
-                    copiedToastMessage = nil
+                    toastState = nil
                 }
             }
+        }
+    }
+
+    private func performToastUndo(_ action: NotebookToastState.UndoAction) {
+        switch action {
+        case .restoreAnnotation(let ann):
+            if !store.annotations.contains(where: { $0.id == ann.id }) {
+                store.annotations.insert(ann, at: 0)
+            }
+        case .restoreNote(let annotationID, let previousNote):
+            store.updateAnnotationNote(id: annotationID, noteBody: previousNote)
         }
     }
 }
@@ -538,12 +610,18 @@ private struct NotebookNoteEditSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var noteText: String
+    @State private var isConfirmingDiscard: Bool = false
     @FocusState private var isNoteFocused: Bool
 
     init(annotation: ReaderAnnotation, onSave: @escaping (String) -> Void) {
         self.annotation = annotation
         self.onSave = onSave
         self._noteText = State(initialValue: annotation.noteBody)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+            != annotation.noteBody.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     var body: some View {
@@ -599,7 +677,13 @@ private struct NotebookNoteEditSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            isConfirmingDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -609,10 +693,15 @@ private struct NotebookNoteEditSheet: View {
                     .fontWeight(.semibold)
                 }
             }
+            .confirmationDialog("Discard note changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
+            }
             .onAppear {
                 isNoteFocused = true
             }
         }
+        .interactiveDismissDisabled(hasUnsavedChanges)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }

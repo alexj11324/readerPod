@@ -687,6 +687,7 @@ public final class LiveTranslationCache {
 
     public private(set) var translations: [String: String]
     public private(set) var inFlightArticleKeys: Set<String> = []
+    public private(set) var failedArticleKeys: Set<String> = []
 
     private struct ArticleTranslationResponseDTO: Decodable {
         struct BlockDTO: Decodable {
@@ -727,6 +728,10 @@ public final class LiveTranslationCache {
         inFlightArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
     }
 
+    public func hasFailed(articleID: String, targetLanguage: SupportedLanguage) -> Bool {
+        failedArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
+    }
+
     public func requestArticleTranslation(
         articleID: String,
         blocks: [ContentBlock],
@@ -763,10 +768,14 @@ public final class LiveTranslationCache {
             }
             return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) == block.plainText
         }
-        guard !untranslatedBlocks.isEmpty else { return }
-
         let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
+        guard !untranslatedBlocks.isEmpty else {
+            failedArticleKeys.remove(flightKey)
+            return
+        }
+
         guard !inFlightArticleKeys.contains(flightKey) else { return }
+        failedArticleKeys.remove(flightKey)
         inFlightArticleKeys.insert(flightKey)
         defer { inFlightArticleKeys.remove(flightKey) }
 
@@ -808,12 +817,11 @@ public final class LiveTranslationCache {
             let blocks: [EdgeBlockTranslationDTO]
         }
 
-        let targetBlocks = Array(untranslatedBlocks.prefix(180))
         var batches: [[EdgeBlockInputDTO]] = []
         var currentBatch: [EdgeBlockInputDTO] = []
         var currentChars = 0
 
-        for block in targetBlocks {
+        for block in untranslatedBlocks {
             let isFirstBatch = batches.isEmpty
             let maxBlocks = isFirstBatch ? 4 : 6
             let maxChars = isFirstBatch ? 1000 : 1800
@@ -835,7 +843,8 @@ public final class LiveTranslationCache {
         let maxConcurrency = 4
         let logger = Self.logger
 
-        @Sendable func translateBatch(_ batch: [EdgeBlockInputDTO]) async -> [(String, String)] {
+        @Sendable func translateBatch(_ batch: [EdgeBlockInputDTO]) async -> ([(String, String)], Bool) {
+            if Task.isCancelled { return ([], false) }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.timeoutInterval = 30
@@ -850,16 +859,16 @@ public final class LiveTranslationCache {
                 article_context: articleContext,
                 blocks: batch
             )
-            guard let bodyData = try? JSONEncoder().encode(payload) else { return [] }
+            guard let bodyData = try? JSONEncoder().encode(payload) else { return ([], true) }
             request.httpBody = bodyData
 
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    return []
+                    return ([], !Task.isCancelled)
                 }
                 let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
-                return decoded.blocks.compactMap { block in
+                let pairs: [(String, String)] = decoded.blocks.compactMap { block in
                     guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !rawText.isEmpty,
                           !rawText.hasPrefix(fallbackPrefix) else {
@@ -867,16 +876,24 @@ public final class LiveTranslationCache {
                     }
                     return (block.locator_id, rawText)
                 }
+                let batchFailed = !batch.isEmpty && pairs.isEmpty
+                return (pairs, batchFailed)
+            } catch is CancellationError {
+                return ([], false)
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                return ([], false)
             } catch {
+                if Task.isCancelled { return ([], false) }
                 logger.error("Edge block translation batch failed for \(articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                return []
+                return ([], true)
             }
         }
 
         var nextBatchIndex = 0
         var didModifyAny = false
+        var anyBatchFailed = false
 
-        await withTaskGroup(of: [(String, String)].self) { group in
+        await withTaskGroup(of: ([(String, String)], Bool).self) { group in
             let initialCount = min(maxConcurrency, batches.count)
             for _ in 0..<initialCount {
                 let batch = batches[nextBatchIndex]
@@ -886,7 +903,10 @@ public final class LiveTranslationCache {
                 }
             }
 
-            for await pairs in group {
+            for await (pairs, batchFailed) in group {
+                if batchFailed {
+                    anyBatchFailed = true
+                }
                 if !pairs.isEmpty {
                     var updated = translations
                     var didAdd = false
@@ -902,7 +922,7 @@ public final class LiveTranslationCache {
                         didModifyAny = true
                     }
                 }
-                if nextBatchIndex < batches.count {
+                if !Task.isCancelled && nextBatchIndex < batches.count {
                     let batch = batches[nextBatchIndex]
                     nextBatchIndex += 1
                     group.addTask {
@@ -910,6 +930,12 @@ public final class LiveTranslationCache {
                     }
                 }
             }
+        }
+
+        if anyBatchFailed && !Task.isCancelled {
+            failedArticleKeys.insert(flightKey)
+        } else if !Task.isCancelled {
+            failedArticleKeys.remove(flightKey)
         }
 
         if didModifyAny {

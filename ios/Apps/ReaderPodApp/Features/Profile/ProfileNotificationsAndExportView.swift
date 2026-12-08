@@ -13,20 +13,12 @@ struct CustomizeSettingsView: View {
     @Bindable var store: ReaderPodAppStore
 
     @AppStorage("readerpod.customize.startTab") private var startTabRaw: String = PrimaryDestination.queue.rawValue
-    @AppStorage("readerpod.customize.showLengthIn") private var showLengthIn: String = "Reading time"
     @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
     @AppStorage("readerpod.customize.ttsAutoDetect") private var ttsAutoDetectLanguage: Bool = true
-    @AppStorage("readerpod.audio.voice") private var ttsVoice: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
     @AppStorage("readerpod.customize.headphoneDouble") private var doubleSqueezeAction: String = "Highlight text"
     @AppStorage("readerpod.customize.headphoneTriple") private var tripleSqueezeAction: String = "Jump back"
-    @State private var selectedPlaybackRate: Double = 1.0
 
     private let startTabOptions: [PrimaryDestination] = [.queue, .inbox, .discover]
-    private let lengthOptions: [String] = ["Reading time", "Word count"]
-    private var voiceOptions: [String] {
-        AudioPlayerController.availableVoices
-    }
-    private let speedPresets: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
     private let headphoneActions: [String] = [
         "Highlight text",
         "Jump back",
@@ -61,13 +53,6 @@ struct CustomizeSettingsView: View {
 
             // 3. Reading Options
             Section("Reading Options") {
-                Picker("Show length in", selection: $showLengthIn) {
-                    ForEach(lengthOptions, id: \.self) { option in
-                        Text(option).tag(option)
-                    }
-                }
-                .pickerStyle(.menu)
-
                 Toggle("Keep screen awake", isOn: $keepScreenAwake)
                     .onChange(of: keepScreenAwake) { _, newValue in
                         UIApplication.shared.isIdleTimerDisabled = newValue
@@ -78,19 +63,9 @@ struct CustomizeSettingsView: View {
             Section("Text to Speech") {
                 Toggle("Auto-detect language", isOn: $ttsAutoDetectLanguage)
 
-                Picker("Voice", selection: $ttsVoice) {
-                    ForEach(voiceOptions, id: \.self) { voice in
-                        Text(voice).tag(voice)
-                    }
+                NavigationLink("Voice & Playback Speed") {
+                    LanguageAudioSettingsView(store: store)
                 }
-                .pickerStyle(.menu)
-
-                Picker("Speed", selection: $selectedPlaybackRate) {
-                    ForEach(speedPresets, id: \.self) { rate in
-                        Text(formatPlaybackSpeed(rate)).tag(rate)
-                    }
-                }
-                .pickerStyle(.menu)
             }
 
             // 5. Headphone Gestures
@@ -115,24 +90,6 @@ struct CustomizeSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
-            selectedPlaybackRate = store.audioPlayer.playbackRate
-            if voiceOptions.contains(ttsVoice) {
-                if store.audioPlayer.selectedVoiceName != ttsVoice {
-                    store.audioPlayer.selectVoice(ttsVoice)
-                }
-            } else {
-                ttsVoice = store.audioPlayer.selectedVoiceName
-            }
-        }
-        .onChange(of: ttsVoice) { _, newValue in
-            if store.audioPlayer.selectedVoiceName != newValue {
-                store.audioPlayer.selectVoice(newValue)
-            }
-        }
-        .onChange(of: selectedPlaybackRate) { _, newValue in
-            if store.audioPlayer.playbackRate != newValue {
-                store.audioPlayer.setPlaybackRate(newValue)
-            }
         }
     }
 }
@@ -148,25 +105,21 @@ struct NotificationsOverviewView: View {
     var body: some View {
         List {
             Section {
-                Button {
-                    togglePushNotifications()
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Push Notifications")
-                                .font(.body)
-                                .foregroundStyle(.primary)
-                            Text(pushNotificationsEnabled ? "Enabled" : "Disabled")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: pushNotificationsEnabled ? "checkmark.circle.fill" : "circle")
-                            .font(.title3)
-                            .foregroundStyle(pushNotificationsEnabled ? .green : .secondary)
+                Toggle(isOn: Binding(
+                    get: { pushNotificationsEnabled },
+                    set: { newValue in
+                        setPushNotifications(enabled: newValue)
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Push Notifications")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        Text(pushNotificationsEnabled ? "Enabled" : "Disabled")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .buttonStyle(.plain)
 
                 NavigationLink {
                     WriterNotificationsListView(store: store)
@@ -213,8 +166,8 @@ struct NotificationsOverviewView: View {
         }
     }
 
-    private func togglePushNotifications() {
-        if pushNotificationsEnabled {
+    private func setPushNotifications(enabled: Bool) {
+        if !enabled {
             pushNotificationsEnabled = false
             return
         }
@@ -272,8 +225,12 @@ struct WriterNotificationsListView: View {
     @State private var enabledByFeedID: [String: Bool] = [:]
     @State private var notificationAlertMessage: String? = nil
 
-    private static func notificationStorageKey(for feedID: String) -> String {
-        "readerpod.notifications.feed.\(feedID)"
+    private static func notificationStorageKey(siteDomain: String, title: String) -> String {
+        let normalizedDomain = AuthorDirectory.normalizedDomain(from: siteDomain)
+        let domainKey = normalizedDomain.isEmpty
+            ? title.lowercased().replacingOccurrences(of: " ", with: "-")
+            : normalizedDomain
+        return "readerpod.notifications.feed.\(domainKey)"
     }
 
     private var writers: [FollowedWriterNotification] {
@@ -286,8 +243,9 @@ struct WriterNotificationsListView: View {
                 case .rssFeeds: return "RSS Feed · \(sub.siteDomain)"
                 }
             }()
+            let storageKey = Self.notificationStorageKey(siteDomain: sub.siteDomain, title: sub.title)
             let isEnabled = enabledByFeedID[sub.id]
-                ?? UserDefaults.standard.bool(forKey: Self.notificationStorageKey(for: sub.id))
+                ?? UserDefaults.standard.bool(forKey: storageKey)
             return FollowedWriterNotification(
                 id: sub.id,
                 name: sub.title,
@@ -420,7 +378,7 @@ struct WriterNotificationsListView: View {
                                     Spacer()
 
                                     Button {
-                                        toggleWriterNotification(id: writer.id)
+                                        toggleWriterNotification(for: writer)
                                     } label: {
                                         Image(systemName: writer.isEnabled ? "bell.fill" : "bell")
                                             .font(.body)
@@ -466,8 +424,22 @@ struct WriterNotificationsListView: View {
                         .font(.body)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
                 }
-                .padding(.horizontal, 16)
+                .padding(.leading, 16)
+                .padding(.trailing, searchText.isEmpty ? 16 : 4)
                 .frame(height: 46)
                 .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                 .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
@@ -479,7 +451,8 @@ struct WriterNotificationsListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             for sub in store.subscriptions {
-                enabledByFeedID[sub.id] = UserDefaults.standard.bool(forKey: Self.notificationStorageKey(for: sub.id))
+                let key = Self.notificationStorageKey(siteDomain: sub.siteDomain, title: sub.title)
+                enabledByFeedID[sub.id] = UserDefaults.standard.bool(forKey: key)
             }
         }
         .alert("Notifications Disabled in Settings", isPresented: Binding(
@@ -497,8 +470,9 @@ struct WriterNotificationsListView: View {
         }
     }
 
-    private func toggleWriterNotification(id: String) {
-        let key = Self.notificationStorageKey(for: id)
+    private func toggleWriterNotification(for writer: FollowedWriterNotification) {
+        let id = writer.id
+        let key = Self.notificationStorageKey(siteDomain: writer.siteDomain, title: writer.name)
         let current = enabledByFeedID[id] ?? UserDefaults.standard.bool(forKey: key)
         if current {
             enabledByFeedID[id] = false

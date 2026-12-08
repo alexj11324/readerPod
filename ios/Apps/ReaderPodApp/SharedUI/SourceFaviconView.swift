@@ -154,6 +154,21 @@ public struct SourceFaviconView: View {
         Color(.secondarySystemGroupedBackground)
     }
 
+    private var remoteFaviconBackground: Color {
+        colorScheme == .dark ? Color.white.opacity(0.90) : containerBackground
+    }
+
+    private var fallbackInitial: String? {
+        let candidate = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = candidate.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(first).uppercased()
+        }
+        if let first = cleanDomain.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(first).uppercased()
+        }
+        return nil
+    }
+
     public var body: some View {
         ZStack {
             if let artworkURL {
@@ -196,7 +211,7 @@ public struct SourceFaviconView: View {
                 case .success(let image):
                     ZStack {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(containerBackground)
+                            .fill(remoteFaviconBackground)
 
                         image
                             .resizable()
@@ -227,9 +242,15 @@ public struct SourceFaviconView: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .fill(Color(.secondarySystemFill))
 
-            Image(systemName: "globe")
-                .font(.system(size: max(12, size * 0.44), weight: .medium))
-                .foregroundStyle(.secondary)
+            if let initial = fallbackInitial {
+                Text(initial)
+                    .font(.system(size: max(12, size * 0.44), weight: .semibold, design: .rounded))
+                    .foregroundStyle(.secondary)
+            } else {
+                Image(systemName: "globe")
+                    .font(.system(size: max(12, size * 0.44), weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 }

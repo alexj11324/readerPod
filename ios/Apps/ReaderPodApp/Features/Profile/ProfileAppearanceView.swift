@@ -228,8 +228,10 @@ struct AppAppearanceSettingsView: View {
                             Button {
                                 if isEffectiveDark {
                                     darkInterfaceColor = swatch.id
+                                    selectedThemeMode = "dark"
                                 } else {
                                     lightInterfaceColor = swatch.id
+                                    selectedThemeMode = "light"
                                 }
                                 setReaderTheme(swatch.readerTheme)
                             } label: {
@@ -262,50 +264,52 @@ struct AppAppearanceSettingsView: View {
                     )
                 }
 
-                // Bottom: Bundled App Icon card (real BrandAppIcon asset — zero fake hand-drawn paths)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("App Icon")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 4)
+                // Bottom: Bundled App Icon card (only shown when multiple alternate icons are available)
+                if appIcons.count > 1 {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("App Icon")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
 
-                    HStack(spacing: 16) {
-                        ForEach(appIcons) { icon in
-                            let isSelected = selectedAppIcon == icon.id
-                            Button {
-                                applyAlternateAppIcon(icon)
-                            } label: {
-                                HStack(spacing: 14) {
-                                    AppIconTilePreview(isSelected: isSelected)
+                        HStack(spacing: 16) {
+                            ForEach(appIcons) { icon in
+                                let isSelected = selectedAppIcon == icon.id
+                                Button {
+                                    applyAlternateAppIcon(icon)
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        AppIconTilePreview(isSelected: isSelected)
 
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(icon.title)
-                                            .font(.body.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        Text("ReaderPod standard icon")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(icon.title)
+                                                .font(.body.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            Text("ReaderPod standard icon")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
 
-                                    Spacer()
+                                        Spacer()
 
-                                    if isSelected {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.title3)
-                                            .foregroundStyle(Color.accentColor)
+                                        if isSelected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.title3)
+                                                .foregroundStyle(Color.accentColor)
+                                        }
                                     }
                                 }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("\(icon.title) App Icon")
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(icon.title) App Icon")
-                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                         }
+                        .padding(16)
+                        .background(
+                            Color(.secondarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        )
                     }
-                    .padding(16)
-                    .background(
-                        Color(.secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    )
                 }
             }
             .padding(.horizontal, 16)

@@ -175,17 +175,11 @@ public struct ProfileSheetView: View {
                     Button {
                         isPresentingFeedbackSheet = true
                     } label: {
-                        HStack {
-                            ProfileSettingsRow(
-                                icon: "paperplane.fill",
-                                iconColor: Color(red: 0.22, green: 0.80, blue: 0.40),
-                                title: "Send feedback"
-                            )
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
+                        ProfileSettingsRow(
+                            icon: "paperplane.fill",
+                            iconColor: Color(red: 0.22, green: 0.80, blue: 0.40),
+                            title: "Send feedback"
+                        )
                     }
                     .buttonStyle(.plain)
 
@@ -543,7 +537,9 @@ struct AccountSettingsView: View {
     @State private var pendingEmailTarget: String = ""
     @State private var emailVerificationCode: String = ""
     @State private var isSendingEmailCode: Bool = false
+    @State private var isVerifyingEmailCode: Bool = false
     @State private var isDeletingAccount: Bool = false
+    @State private var isSigningOut: Bool = false
     @State private var accountAlertTitle: String = ""
     @State private var accountAlertMessage: String = ""
     @State private var isPresentingAccountAlert: Bool = false
@@ -575,12 +571,12 @@ struct AccountSettingsView: View {
                     .font(.body)
                     .foregroundStyle(displayedEmail == "Not signed in" ? .secondary : .primary)
 
-                Button(isSendingEmailCode ? "Sending verification code…" : "Change email") {
+                Button(isSendingEmailCode ? "Sending verification code…" : (isVerifyingEmailCode ? "Verifying email…" : "Change email")) {
                     pendingEmailInput = ""
                     isPresentingChangeEmailAlert = true
                 }
                 .foregroundStyle(isSignedIn ? Color.accentColor : Color.secondary)
-                .disabled(isSendingEmailCode || !isSignedIn)
+                .disabled(isSendingEmailCode || isVerifyingEmailCode || !isSignedIn)
             }
 
             Section {
@@ -606,16 +602,20 @@ struct AccountSettingsView: View {
                 }
 
                 Section {
-                    Button("Sign Out") {
+                    Button(isSigningOut ? "Signing out…" : "Sign Out") {
                         isPresentingSignOutAlert = true
                     }
                     .foregroundStyle(Color.accentColor)
+                    .disabled(isSigningOut)
                 }
             } else {
                 Section {
                     Button("Sign In") {
                         onAccountClosed()
-                        store.replayOnboarding()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(160))
+                            store.replayOnboarding()
+                        }
                     }
                     .foregroundStyle(Color.accentColor)
                 } footer: {
@@ -659,6 +659,7 @@ struct AccountSettingsView: View {
             Button("Verify") {
                 verifyPendingEmailChange()
             }
+            .disabled(isVerifyingEmailCode)
             Button("Cancel", role: .cancel) {
                 emailVerificationCode = ""
             }
@@ -666,7 +667,15 @@ struct AccountSettingsView: View {
             Text("Enter the verification code sent to \(pendingEmailTarget).")
         }
         .alert(accountAlertTitle, isPresented: $isPresentingAccountAlert) {
-            Button("OK", role: .cancel) {}
+            if accountAlertTitle == "Verification Failed" && pendingEmailAddress != nil {
+                Button("Try Again") {
+                    emailVerificationCode = ""
+                    isPresentingVerifyEmailAlert = true
+                }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
         } message: {
             Text(accountAlertMessage)
         }
@@ -681,7 +690,10 @@ struct AccountSettingsView: View {
         .alert("Sign out of ReaderPod?", isPresented: $isPresentingSignOutAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Sign Out", role: .destructive) {
-                Task {
+                guard !isSigningOut else { return }
+                isSigningOut = true
+                Task { @MainActor in
+                    defer { isSigningOut = false }
                     await store.signOut()
                     onAccountClosed()
                 }
@@ -711,6 +723,7 @@ struct AccountSettingsView: View {
     }
 
     private func verifyPendingEmailChange() {
+        guard !isVerifyingEmailCode else { return }
         let code = emailVerificationCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let target = pendingEmailAddress, !code.isEmpty else {
             accountAlertTitle = "Verification Required"
@@ -718,7 +731,9 @@ struct AccountSettingsView: View {
             isPresentingAccountAlert = true
             return
         }
+        isVerifyingEmailCode = true
         Task { @MainActor in
+            defer { isVerifyingEmailCode = false }
             do {
                 try await LiveServicesManager.verifyEmailChange(code: code, emailAddress: target)
                 userEmail = pendingEmailTarget

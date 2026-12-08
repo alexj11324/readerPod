@@ -274,20 +274,30 @@ public struct ArchiveListView: View {
             } else {
                 List {
                     ForEach(archivedItems) { item in
+                        let highlightCount = store.annotations(for: item.id).count
+                        let isRead = item.progressRatio >= 0.95
                         Group {
                             if usesSplitDetailSelection {
                                 Button {
                                     store.selectedArticleID = item.id
                                 } label: {
-                                    LibraryRowView(item: item, previewStyle: store.previewStyle)
+                                    LibraryRowView(
+                                        item: item,
+                                        previewStyle: store.previewStyle,
+                                        highlightCount: highlightCount
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             } else {
                                 Button {
                                     activeReaderItem = item
                                 } label: {
-                                    LibraryRowView(item: item, previewStyle: store.previewStyle)
-                                        .contentShape(Rectangle())
+                                    LibraryRowView(
+                                        item: item,
+                                        previewStyle: store.previewStyle,
+                                        highlightCount: highlightCount
+                                    )
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -295,6 +305,26 @@ public struct ArchiveListView: View {
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                        .contextMenu {
+                            Button {
+                                store.moveItem(item.id, to: .queue)
+                            } label: {
+                                Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                            }
+                            Button {
+                                store.setReadStatus(itemID: item.id, isRead: !isRead)
+                            } label: {
+                                Label(
+                                    isRead ? "Mark as Unread" : "Mark as Read",
+                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                )
+                            }
+                            Button(role: .destructive) {
+                                store.deleteItem(item.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
                             Button {
                                 store.moveItem(item.id, to: .queue)
@@ -303,7 +333,7 @@ public struct ArchiveListView: View {
                             }
                             .tint(.blue)
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 store.deleteItem(item.id)
                             } label: {

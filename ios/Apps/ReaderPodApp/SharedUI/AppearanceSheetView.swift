@@ -12,6 +12,7 @@ public struct AppearanceSheetView: View {
     public let onActivateSearch: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dismiss) private var dismiss
     @State private var isShowingFontPicker: Bool = false
 
     public init(
@@ -183,9 +184,14 @@ public struct AppearanceSheetView: View {
 
                         // Line Spacing Row
                         HStack {
-                            Text("Line spacing")
-                                .font(.body)
-                                .foregroundStyle(.primary)
+                            HStack(spacing: 6) {
+                                Text("Line spacing")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text("\(Int(settings.lineSpacing))pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
                             Spacer()
                             pairedCapsuleStepper(
                                 canDecrease: settings.lineSpacing > 2,
@@ -211,9 +217,14 @@ public struct AppearanceSheetView: View {
 
                         // Margins Row
                         HStack {
-                            Text("Margins")
-                                .font(.body)
-                                .foregroundStyle(.primary)
+                            HStack(spacing: 6) {
+                                Text("Margins")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text(settings.marginWidth.label)
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                            }
                             Spacer()
                             pairedCapsuleStepper(
                                 canDecrease: settings.marginWidth != .compact,
@@ -250,10 +261,26 @@ public struct AppearanceSheetView: View {
                     .background(cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 20)
+                .padding(.top, 12)
                 .padding(.bottom, 24)
             }
             .background(sheetBackground.ignoresSafeArea())
+            .navigationTitle("Appearance")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Reset") {
+                        settings = ReaderAppearanceSettings()
+                    }
+                    .disabled(settings == ReaderAppearanceSettings())
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
             .navigationDestination(isPresented: $isShowingFontPicker) {
                 FontPickerListView(
                     selectedFont: $settings.fontFamily,
@@ -262,9 +289,9 @@ public struct AppearanceSheetView: View {
                 )
             }
         }
-        .presentationDetents([.height(448), .large])
+        .presentationDetents([.height(500), .large])
         .presentationDragIndicator(.visible)
-        .presentationBackgroundInteraction(.enabled(upThrough: .height(448)))
+        .presentationBackgroundInteraction(.enabled(upThrough: .height(500)))
         .presentationBackground(sheetBackground)
         .sensoryFeedback(.selection, trigger: settings.theme)
         .sensoryFeedback(.impact(weight: .light, intensity: 0.75), trigger: settings.fontSize)
@@ -306,7 +333,7 @@ public struct AppearanceSheetView: View {
                     }
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 36)
+                    .frame(minHeight: 44)
                     .background(
                         isSelected ? activeSegmentSurface : Color.clear,
                         in: Capsule()
@@ -369,7 +396,7 @@ public struct AppearanceSheetView: View {
             Button(action: onDecrease) {
                 leftContent()
                     .foregroundStyle(canDecrease ? .primary : .tertiary)
-                    .frame(width: 48, height: 34)
+                    .frame(minWidth: 48, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -383,7 +410,7 @@ public struct AppearanceSheetView: View {
             Button(action: onIncrease) {
                 rightContent()
                     .foregroundStyle(canIncrease ? .primary : .tertiary)
-                    .frame(width: 48, height: 34)
+                    .frame(minWidth: 48, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

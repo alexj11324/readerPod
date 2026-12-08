@@ -15,11 +15,17 @@ struct AddTagsSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var inputText: String = ""
     @State private var committedTags: [String]
+    @State private var isConfirmingDiscard: Bool = false
 
     init(existingTags: [String], onCommit: @escaping ([String]) -> Void) {
         self.existingTags = existingTags
         self.onCommit = onCommit
         self._committedTags = State(initialValue: existingTags)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        Set(committedTags) != Set(existingTags)
+            || !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var sheetBackground: Color {
@@ -31,8 +37,21 @@ struct AddTagsSheetView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
+                Button("Cancel") {
+                    if hasUnsavedChanges {
+                        isConfirmingDiscard = true
+                    } else {
+                        dismiss()
+                    }
+                }
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .frame(minHeight: 44)
+
+                Spacer()
+
                 Text("Add tags")
-                    .font(.title3.weight(.bold))
+                    .font(.headline.weight(.bold))
                     .foregroundStyle(.primary)
 
                 Spacer()
@@ -44,8 +63,9 @@ struct AddTagsSheetView: View {
                 }
                 .font(.body.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
+                .frame(minHeight: 44)
             }
-            .padding(.top, 22)
+            .padding(.top, 14)
 
             TextField("Add tags, separated by commas", text: $inputText)
                 .textInputAutocapitalization(.never)
@@ -66,7 +86,7 @@ struct AddTagsSheetView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(committedTags, id: \.self) { tag in
-                            HStack(spacing: 5) {
+                            HStack(spacing: 2) {
                                 Text(tag)
                                     .font(.subheadline.weight(.medium))
                                 Button {
@@ -75,12 +95,14 @@ struct AddTagsSheetView: View {
                                     Image(systemName: "xmark")
                                         .font(.caption2.weight(.bold))
                                         .foregroundStyle(.secondary)
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(tag)")
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .padding(.leading, 12)
+                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                     }
                 }
@@ -90,6 +112,11 @@ struct AddTagsSheetView: View {
         }
         .padding(.horizontal, 20)
         .background(sheetBackground.ignoresSafeArea())
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .confirmationDialog("Discard tag changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+            Button("Discard Changes", role: .destructive) { dismiss() }
+            Button("Keep Editing", role: .cancel) {}
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(sheetBackground)
@@ -133,15 +160,19 @@ struct SummarySheetView: View {
             : Color.black.opacity(0.045)
     }
 
-    private var summaryProse: String {
-        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
-        let firstTwo = blocks.prefix(2).map(\.plainText).joined(separator: " ")
-        if !firstTwo.isEmpty {
-            return firstTwo
+    private var summaryProse: String? {
+        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSummary.isEmpty {
+            return trimmedSummary
         }
-        return item.summary.isEmpty
-            ? "A long-form essay exploring core principles, clear thinking, and enduring craft."
-            : item.summary
+        let proseBlocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "divider" && $0.blockType != "heading"
+                && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let firstTwo = proseBlocks.prefix(2).map(\.plainText).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return firstTwo.isEmpty ? nil : firstTwo
     }
 
     private var relatedQuestions: [String] {
@@ -179,6 +210,8 @@ struct SummarySheetView: View {
                             .foregroundStyle(.primary)
                             .frame(width: 40, height: 40)
                             .readerPodGlassCircle()
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Close")
@@ -190,20 +223,29 @@ struct SummarySheetView: View {
                             .font(.title2.weight(.bold))
                             .foregroundStyle(.primary)
 
-                        Text(summaryProse)
-                            .font(.system(.body, design: .serif))
-                            .lineSpacing(5)
-                            .foregroundStyle(.primary)
-                            .lineLimit(isExpandedSummary ? nil : 7)
+                        if let prose = summaryProse {
+                            Text(prose)
+                                .font(.system(.body, design: .serif))
+                                .lineSpacing(5)
+                                .foregroundStyle(.primary)
+                                .lineLimit(isExpandedSummary ? nil : 7)
 
-                        Button(isExpandedSummary ? "Show less" : "Show more") {
-                            withAnimation(.snappy) {
-                                isExpandedSummary.toggle()
+                            if prose.count > 320 {
+                                Button(isExpandedSummary ? "Show less" : "Show more") {
+                                    withAnimation(.snappy) {
+                                        isExpandedSummary.toggle()
+                                    }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(minHeight: 44, alignment: .leading)
+                                .buttonStyle(.plain)
                             }
+                        } else {
+                            Text("Summary unavailable")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .buttonStyle(.plain)
                     }
 
                     // Related questions + Entity Chips + Grouped Container
@@ -306,17 +348,38 @@ struct SummarySheetView: View {
             }
 
             // Bottom Liquid Glass "Ask Co-Reader..." Pill
-            HStack(spacing: 10) {
+            let cleanQuickPrompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            HStack(spacing: 8) {
                 TextField("Ask Co-Reader...", text: $quickPrompt)
                     .font(.body)
+                    .submitLabel(.send)
                     .onSubmit {
-                        let clean = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        onAskQuestion(clean)
+                        guard !cleanQuickPrompt.isEmpty else { return }
+                        onAskQuestion(cleanQuickPrompt)
                     }
+
+                Button {
+                    guard !cleanQuickPrompt.isEmpty else { return }
+                    onAskQuestion(cleanQuickPrompt)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(!cleanQuickPrompt.isEmpty ? Color.primary : Color(.tertiarySystemFill))
+                            .frame(width: 32, height: 32)
+                        Image(systemName: "arrow.up")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(!cleanQuickPrompt.isEmpty ? Color(.systemBackground) : Color.secondary)
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(cleanQuickPrompt.isEmpty)
+                .accessibilityLabel("Send question")
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+            .padding(.leading, 18)
+            .padding(.trailing, 4)
+            .padding(.vertical, 4)
             .readerPodGlassCapsule(interactive: true)
             .overlay(
                 Capsule()
@@ -348,6 +411,7 @@ struct SummarySheetView: View {
 struct BlockAnnotationEditorSheet: View {
     let item: LibraryItemViewModel
     let block: ContentBlock
+    let quotedText: String?
     let existing: ReaderAnnotation?
     let viewLanguage: String
     let onSave: (HighlightColor, String) -> Void
@@ -356,10 +420,12 @@ struct BlockAnnotationEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedColor: HighlightColor
     @State private var noteText: String
+    @State private var isConfirmingDiscard: Bool = false
 
     init(
         item: LibraryItemViewModel,
         block: ContentBlock,
+        quotedText: String? = nil,
         existing: ReaderAnnotation?,
         viewLanguage: String,
         onSave: @escaping (HighlightColor, String) -> Void,
@@ -367,12 +433,25 @@ struct BlockAnnotationEditorSheet: View {
     ) {
         self.item = item
         self.block = block
+        self.quotedText = quotedText
         self.existing = existing
         self.viewLanguage = viewLanguage
         self.onSave = onSave
         self.onDelete = onDelete
         self._selectedColor = State(initialValue: existing?.color ?? .yellow)
         self._noteText = State(initialValue: existing?.noteBody ?? "")
+    }
+
+    private var previewText: String {
+        let custom = quotedText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let custom, !custom.isEmpty { return custom }
+        return block.plainText
+    }
+
+    private var hasUnsavedChanges: Bool {
+        let initialColor = existing?.color ?? .yellow
+        let initialNote = (existing?.noteBody ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return selectedColor != initialColor || noteText.trimmingCharacters(in: .whitespacesAndNewlines) != initialNote
     }
 
     var body: some View {
@@ -383,7 +462,7 @@ struct BlockAnnotationEditorSheet: View {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
                             .fill(selectedColor.tintColor)
                             .frame(width: 3.5)
-                        Text(block.plainText)
+                        Text(previewText)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(4)
@@ -446,7 +525,13 @@ struct BlockAnnotationEditorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            isConfirmingDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
@@ -456,7 +541,12 @@ struct BlockAnnotationEditorSheet: View {
                     .fontWeight(.semibold)
                 }
             }
+            .confirmationDialog("Discard changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
+            }
         }
+        .interactiveDismissDisabled(hasUnsavedChanges)
         .presentationDetents([.medium, .large])
     }
 }

@@ -20,6 +20,8 @@ public struct MatterOverflowMenu: View {
     @Binding var filter: LibraryFilterCriteria
     @Binding var sort: LibrarySortOption
     public let showSortOptions: Bool
+    public let showReadStatusFilters: Bool
+    public let canSelectItems: Bool
     public let onOpenFromPhone: () -> Void
     public let onOpenFromComputer: () -> Void
     public let onOpenTags: () -> Void
@@ -33,6 +35,8 @@ public struct MatterOverflowMenu: View {
         filter: Binding<LibraryFilterCriteria>,
         sort: Binding<LibrarySortOption>,
         showSortOptions: Bool,
+        showReadStatusFilters: Bool = true,
+        canSelectItems: Bool = true,
         onOpenFromPhone: @escaping () -> Void = {},
         onOpenFromComputer: @escaping () -> Void = {},
         onOpenTags: @escaping () -> Void = {},
@@ -45,6 +49,8 @@ public struct MatterOverflowMenu: View {
         self._filter = filter
         self._sort = sort
         self.showSortOptions = showSortOptions
+        self.showReadStatusFilters = showReadStatusFilters
+        self.canSelectItems = canSelectItems
         self.onOpenFromPhone = onOpenFromPhone
         self.onOpenFromComputer = onOpenFromComputer
         self.onOpenTags = onOpenTags
@@ -139,23 +145,25 @@ public struct MatterOverflowMenu: View {
                         }
                     }
 
-                    Button {
-                        filter.readStatus = filter.readStatus == .unread ? .all : .unread
-                    } label: {
-                        if filter.readStatus == .unread {
-                            Label("Unread", systemImage: "checkmark")
-                        } else {
-                            Text("Unread")
+                    if showReadStatusFilters {
+                        Button {
+                            filter.readStatus = filter.readStatus == .unread ? .all : .unread
+                        } label: {
+                            if filter.readStatus == .unread {
+                                Label("Unread", systemImage: "checkmark")
+                            } else {
+                                Text("Unread")
+                            }
                         }
-                    }
 
-                    Button {
-                        filter.readStatus = filter.readStatus == .read ? .all : .read
-                    } label: {
-                        if filter.readStatus == .read {
-                            Label("Read", systemImage: "checkmark")
-                        } else {
-                            Text("Read")
+                        Button {
+                            filter.readStatus = filter.readStatus == .read ? .all : .read
+                        } label: {
+                            if filter.readStatus == .read {
+                                Label("Read", systemImage: "checkmark")
+                            } else {
+                                Text("Read")
+                            }
                         }
                     }
                 } label: {
@@ -181,6 +189,7 @@ public struct MatterOverflowMenu: View {
                 Button(action: onStartSelect) {
                     Label("Select", systemImage: "checkmark.circle")
                 }
+                .disabled(!canSelectItems)
             }
         } label: {
             Label("More", systemImage: "ellipsis")

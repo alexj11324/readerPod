@@ -20,6 +20,8 @@ public struct AuthorDetailView: View {
     @Environment(\.openURL) private var openURL
     @State private var notificationsEnabled: Bool = false
     @State private var toastMessage: String? = nil
+    @State private var toastSystemImage: String? = "checkmark.circle.fill"
+    @State private var toastUndoAction: (() -> Void)? = nil
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var isPresentingNotificationDeniedAlert: Bool = false
     @State private var isPresentingMailFallbackAlert: Bool = false
@@ -51,7 +53,8 @@ public struct AuthorDetailView: View {
             }) {
                 return true
             }
-            if !normalizedDomain.isEmpty,
+            if !isMultiAuthorHost,
+               !normalizedDomain.isEmpty,
                Self.cleanDomain(card.sourceDomain) == normalizedDomain {
                 return true
             }
@@ -66,7 +69,7 @@ public struct AuthorDetailView: View {
                 let lower = author.lowercased()
                 return targetNames.contains(lower) || targetNames.contains(where: { lower.contains($0) || $0.contains(lower) })
             }) || targetNames.contains(item.authorsDisplay.lowercased())
-            let domainMatches = !normalizedDomain.isEmpty && Self.cleanDomain(item.sourceDomain) == normalizedDomain
+            let domainMatches = !isMultiAuthorHost && !normalizedDomain.isEmpty && Self.cleanDomain(item.sourceDomain) == normalizedDomain
             guard authorMatches || domainMatches else { return nil }
 
             return DiscoverCardItem(
@@ -148,6 +151,11 @@ public struct AuthorDetailView: View {
         if trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ") {
             return trimmedAuthor
         }
+        if let subDomain = store.subscriptions.first(where: {
+            $0.title.caseInsensitiveCompare(authorName) == .orderedSame
+        })?.siteDomain, !subDomain.isEmpty {
+            return subDomain
+        }
         return ""
     }
 
@@ -167,10 +175,16 @@ public struct AuthorDetailView: View {
     }
 
     private var notificationDefaultsKey: String {
-        let domainKey = normalizedDomain.isEmpty
-            ? displayAuthorName.lowercased().replacingOccurrences(of: " ", with: "-")
-            : normalizedDomain
-        return "readerpod.notifications.feed.\(domainKey)"
+        let authorSlug = displayAuthorName.lowercased().replacingOccurrences(of: " ", with: "-")
+        let key: String
+        if normalizedDomain.isEmpty {
+            key = authorSlug
+        } else if isMultiAuthorHost {
+            key = "\(normalizedDomain)::\(authorSlug)"
+        } else {
+            key = normalizedDomain
+        }
+        return "readerpod.notifications.feed.\(key)"
     }
 
     private static let multiAuthorDomains: Set<String> = [
@@ -211,6 +225,18 @@ public struct AuthorDetailView: View {
         return nil
     }
 
+    private var isMultiAuthorHost: Bool {
+        if Self.multiAuthorDomains.contains(normalizedDomain) {
+            return true
+        }
+        if let profileFeed = resolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !profileFeed.isEmpty,
+           Self.isMultiAuthorFeedURL(profileFeed) {
+            return true
+        }
+        return false
+    }
+
     private var existingSubscription: FeedSubscriptionItem? {
         if let feedURL = resolvedFeedURL {
             let normalizedTargetFeed = Self.normalizeFeedURL(feedURL)
@@ -219,9 +245,6 @@ public struct AuthorDetailView: View {
                 return byFeed
             }
         }
-
-        let isMultiAuthorHost = Self.multiAuthorDomains.contains(normalizedDomain)
-            || (resolvedFeedURL.map(Self.isMultiAuthorFeedURL) ?? false)
 
         return store.subscriptions.first { sub in
             if !isMultiAuthorHost,
@@ -263,10 +286,23 @@ public struct AuthorDetailView: View {
 
             let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
             if let toastMessage {
-                DiscoverDarkToastBar(message: toastMessage)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, toastBottomClearance)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                DiscoverDarkToastBar(
+                    systemImage: toastSystemImage,
+                    message: toastMessage,
+                    undoTitle: toastUndoAction != nil ? "Undo" : nil,
+                    onUndo: toastUndoAction.map { action in
+                        {
+                            action()
+                            withAnimation(.snappy) {
+                                self.toastMessage = nil
+                                self.toastUndoAction = nil
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, toastBottomClearance)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -486,7 +522,46 @@ public struct AuthorDetailView: View {
                 .padding(.vertical, 32)
         } else {
             LazyVStack(alignment: .leading, spacing: 20) {
+                if isLoadingFeed {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Checking for latest articles…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else if let feedErrorMessage {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                        Text(feedErrorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            Task {
+                                await loadAuthorProfileAndFeed()
+                            }
+                        } label: {
+                            Text("Retry")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 36)
+                                .readerPodGlassCapsule(prominent: false)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(12)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
                 ForEach(combinedEssays) { essay in
+                    let isSaved = store.isDiscoverCardSaved(essay)
                     Button {
                         pushedArticle = store.saveDiscoverCard(essay)
                     } label: {
@@ -499,11 +574,21 @@ public struct AuthorDetailView: View {
                             )
 
                             VStack(alignment: .leading, spacing: 5) {
-                                Text(essay.title)
-                                    .font(.headline.weight(.bold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text(essay.title)
+                                        .font(.headline.weight(.bold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+
+                                    if isSaved {
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .accessibilityLabel("Saved in Queue")
+                                    }
+                                }
 
                                 if !essay.summary.isEmpty {
                                     Text(essay.summary)
@@ -525,6 +610,18 @@ public struct AuthorDetailView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            let alreadySaved = store.isDiscoverCardSaved(essay)
+                            _ = store.saveDiscoverCard(essay)
+                            showToast(alreadySaved ? "Already in your Queue" : "Saved to your Queue")
+                        } label: {
+                            Label(
+                                isSaved ? "In Queue" : "Save to Queue",
+                                systemImage: isSaved ? "checkmark.circle" : "bookmark"
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -534,6 +631,10 @@ public struct AuthorDetailView: View {
 
     @MainActor
     private func loadAuthorProfileAndFeed() async {
+        isLoadingFeed = true
+        feedErrorMessage = nil
+        defer { isLoadingFeed = false }
+
         var profile = AuthorDirectory.profile(forAuthorName: authorName)
             ?? (primaryDomain.isEmpty ? nil : AuthorDirectory.profile(forDomain: primaryDomain))
         resolvedProfile = profile
@@ -565,10 +666,6 @@ public struct AuthorDetailView: View {
             return
         }
 
-        isLoadingFeed = true
-        feedErrorMessage = nil
-        defer { isLoadingFeed = false }
-
         let targetAuthor = profile?.displayName ?? authorName
         let fallbackDomain = Self.cleanDomain(profile?.domain ?? primaryDomain)
         var lastError: Error? = nil
@@ -576,15 +673,20 @@ public struct AuthorDetailView: View {
         for feedURL in feedURLs {
             if Task.isCancelled { return }
             if feedURL.pathExtension.lowercased() == "html" {
-                let htmlCards = await Self.fetchHTMLEssayIndex(
-                    url: feedURL,
-                    fallbackAuthor: targetAuthor,
-                    fallbackDomain: fallbackDomain
-                )
-                if !htmlCards.isEmpty {
-                    liveEssays = htmlCards
-                    feedErrorMessage = nil
-                    return
+                do {
+                    let htmlCards = try await Self.fetchHTMLEssayIndex(
+                        url: feedURL,
+                        fallbackAuthor: targetAuthor,
+                        fallbackDomain: fallbackDomain
+                    )
+                    if !htmlCards.isEmpty {
+                        liveEssays = htmlCards
+                        feedErrorMessage = nil
+                        return
+                    }
+                } catch {
+                    lastError = error
+                    Self.logger.debug("HTML essay index fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
                 continue
             }
@@ -618,14 +720,18 @@ public struct AuthorDetailView: View {
         url: URL,
         fallbackAuthor: String,
         fallbackDomain: String
-    ) async -> [DiscoverCardItem] {
+    ) async throws -> [DiscoverCardItem] {
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("ReaderPod/1.0 (+https://getreaderpod.app)", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: req),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-            return []
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw RSSFeedFetcherError.parseFailed("Invalid HTTP response")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw RSSFeedFetcherError.httpError(http.statusCode)
+        }
+        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw RSSFeedFetcherError.parseFailed("Unable to decode HTML")
         }
 
         let pattern = #"<a\s+href="([a-zA-Z0-9_-]+\.html)"[^>]*>([^<]{4,120})</a>"#
@@ -767,15 +873,26 @@ public struct AuthorDetailView: View {
     private func toggleFollow() {
         withAnimation(.snappy) {
             if let existing = existingSubscription {
+                let priorNotifications = notificationsEnabled
+                let priorFeedURL = existing.feedURL
+                let priorTitle = existing.title
                 store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
                 notificationsEnabled = false
                 UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
-                showToast("Unfollowed \(displayAuthorName)")
+                showToast("Unfollowed \(displayAuthorName)", undoAction: {
+                    if store.subscribeFeed(urlString: priorFeedURL, title: priorTitle) {
+                        notificationsEnabled = priorNotifications
+                        UserDefaults.standard.set(priorNotifications, forKey: notificationDefaultsKey)
+                    }
+                })
             } else if let feedURL = resolvedFeedURL,
                       store.subscribeFeed(urlString: feedURL, title: displayAuthorName) {
                 showToast("Following \(displayAuthorName)")
             } else {
-                showToast("No feed URL available for \(displayAuthorName)")
+                showToast(
+                    "No feed URL available for \(displayAuthorName)",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
             }
         }
     }
@@ -788,16 +905,34 @@ public struct AuthorDetailView: View {
             return
         }
 
+        guard isFollowing || resolvedFeedURL != nil else {
+            showToast(
+                "No feed URL available for \(displayAuthorName)",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            return
+        }
+
         Task { @MainActor in
             do {
                 let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
                 if granted {
+                    var didAutoFollow = false
                     if !isFollowing, let feedURL = resolvedFeedURL {
-                        _ = store.subscribeFeed(urlString: feedURL, title: displayAuthorName)
+                        didAutoFollow = store.subscribeFeed(urlString: feedURL, title: displayAuthorName)
+                    }
+                    if !isFollowing && !didAutoFollow {
+                        notificationsEnabled = false
+                        UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
+                        showToast(
+                            "Couldn't follow \(displayAuthorName) to enable notifications",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        return
                     }
                     notificationsEnabled = true
                     UserDefaults.standard.set(true, forKey: notificationDefaultsKey)
-                    showToast("Notifications turned on")
+                    showToast(didAutoFollow ? "Following & notifications turned on" : "Notifications turned on")
                 } else {
                     notificationsEnabled = false
                     UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
@@ -830,15 +965,22 @@ public struct AuthorDetailView: View {
         }
     }
 
-    private func showToast(_ message: String) {
+    private func showToast(
+        _ message: String,
+        systemImage: String? = "checkmark.circle.fill",
+        undoAction: (() -> Void)? = nil
+    ) {
         withAnimation(.snappy) {
             toastMessage = message
+            toastSystemImage = systemImage
+            toastUndoAction = undoAction
         }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2500))
+            try? await Task.sleep(for: .milliseconds(undoAction != nil ? 3500 : 2500))
             if toastMessage == message {
                 withAnimation(.snappy) {
                     toastMessage = nil
+                    toastUndoAction = nil
                 }
             }
         }

@@ -18,6 +18,7 @@ public final class ReaderPodAppStore {
     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
     private static let subscriptionsDefaultsKey = "readerpod.persisted.subscriptions.v1"
     private static let annotationsDefaultsKey = "readerpod.persisted.annotations.v1"
+    private static let languagePreferencesDefaultsKey = "readerpod.persisted.languagePreferences.v1"
     private static let currentSeedVersion = 5
 
     private var isHydratingPersistedState: Bool = true
@@ -41,7 +42,10 @@ public final class ReaderPodAppStore {
         }
     }
     public var hasEnabledSaveFromComputer: Bool = false
-    public var isAddingArticleToastVisible: Bool = false
+    private var activeSaveCount: Int = 0
+    public var isAddingArticleToastVisible: Bool {
+        activeSaveCount > 0
+    }
     public var kindleDeliveryEmail: String = "kindle_delivery_uySGUnlw@getreaderpod.app"
     public var userKindleEmail: String = UserDefaults.standard.string(forKey: "readerpod.connections.kindleEmail") ?? "" {
         didSet {
@@ -67,6 +71,7 @@ public final class ReaderPodAppStore {
     public var isPresentingSubscriptions: Bool = false
     public var isPresentingProfileSheet: Bool = false
     public var isPresentingOnboardingReplay: Bool = false
+    public var isPresentingRootAudioSheet: Bool = false
     public var searchQuery: String = ""
 
     public var items: [LibraryItemViewModel]
@@ -78,6 +83,7 @@ public final class ReaderPodAppStore {
     }
     public var isRefreshingFeeds: Bool = false
     public var undoSnapshot: LibraryUndoSnapshot?
+    private var undoPreviousAnnotations: [ReaderAnnotation]?
     public var bannerMessage: String?
 
     // MARK: - 002–007 Feature State (100% Cloud-Driven — Zero Local Pre-Baked Content)
@@ -89,7 +95,12 @@ public final class ReaderPodAppStore {
     public var lastDismissedTarget: NotInterestedTarget? = nil
 
     public var appearance = ReaderAppearanceSettings()
-    public var languagePreferences = LanguageAudioPreferences()
+    public var languagePreferences = LanguageAudioPreferences() {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            persistLanguagePreferences()
+        }
+    }
     public var annotations: [ReaderAnnotation] = [] {
         didSet {
             guard !isHydratingPersistedState else { return }
@@ -136,6 +147,9 @@ public final class ReaderPodAppStore {
             ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
         self.subscriptions = subscriptions.isEmpty ? Self.loadPersistedSubscriptions() : subscriptions
         self.annotations = Self.loadPersistedAnnotations()
+        if let savedLanguagePrefs = Self.loadPersistedLanguagePreferences() {
+            self.languagePreferences = savedLanguagePrefs
+        }
         self.items = []
         if let savedStartTab = UserDefaults.standard.string(forKey: Self.startTabDefaultsKey),
            let destination = PrimaryDestination(rawValue: savedStartTab) {
@@ -440,11 +454,21 @@ public final class ReaderPodAppStore {
                 savedVia: .shareExtension,
                 silentDuplicateBanner: true
             ) {
-                if record.isFavorite && !saved.isFavorite {
-                    toggleFavorite(saved.id)
-                }
-                if record.isArchived {
-                    bulkArchive([saved.id])
+                if let idx = items.firstIndex(where: { $0.id == saved.id }) {
+                    var updated = items[idx]
+                    var needsPersist = false
+                    if record.isFavorite && !updated.isFavorite {
+                        updated.isFavorite = true
+                        needsPersist = true
+                    }
+                    if record.isArchived && updated.state != .archive {
+                        updated.state = .archive
+                        needsPersist = true
+                    }
+                    if needsPersist {
+                        items[idx] = updated
+                        persist(updated, includeContent: false)
+                    }
                 }
                 try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
                 ingestedCount += 1
@@ -560,13 +584,10 @@ public final class ReaderPodAppStore {
         savedVia: SavedVia = .manual,
         silentDuplicateBanner: Bool = false
     ) -> (item: LibraryItemViewModel, deduplicated: Bool)? {
-        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = URL(string: trimmed),
-              let scheme = parsed.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
+        guard let parsed = normalizedWebURL(from: rawURL),
               let host = parsed.host?.lowercased(),
               !host.isEmpty else {
-            bannerMessage = "Enter a valid http:// or https:// URL."
+            bannerMessage = "Enter a valid web URL (e.g. https://example.com/article)."
             return nil
         }
 
@@ -580,6 +601,7 @@ public final class ReaderPodAppStore {
 
         if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
+            let wasInQueue = updated.state == .queue
             var changed = false
             // If a previously archived/inbox article is re-saved, surface it back at the top of Queue.
             if updated.state != .queue {
@@ -601,7 +623,7 @@ public final class ReaderPodAppStore {
                 persist(updated, includeContent: false)
             }
             if let safariExtracted {
-                applyExtractedWebArticle(safariExtracted, targetID: updated.id, fallbackLocalID: updated.id)
+                applyExtractedWebArticle(safariExtracted, targetID: updated.id, fallbackLocalID: updated.id, showSavedBanner: false)
                 let refreshed = items.first(where: { $0.id == updated.id }) ?? updated
                 bannerMessage = "Updated from Safari: \(refreshed.title)"
                 return (refreshed, true)
@@ -614,15 +636,22 @@ public final class ReaderPodAppStore {
                 let targetID = updated.id
                 Task { [weak self] in
                     guard let self else { return }
-                    if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
-                        self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID)
+                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    case .success(let extracted):
+                        self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID, showSavedBanner: true)
+                    case .failure(let error):
+                        self.markExtractionFailed(targetID: targetID, fallbackLocalID: targetID, error: error, showBanner: true)
                     }
                 }
             }
             if !silentDuplicateBanner {
-                bannerMessage = needsReExtract
-                    ? "Re-extracting article in Queue…"
-                    : "Already in your library — moved to Queue."
+                if needsReExtract {
+                    bannerMessage = "Re-extracting article in Queue…"
+                } else if wasInQueue {
+                    bannerMessage = "Already in your Queue."
+                } else {
+                    bannerMessage = "Already in your library — moved back to Queue."
+                }
             }
             return (updated, true)
         }
@@ -672,16 +701,16 @@ public final class ReaderPodAppStore {
         persist(newItem, includeContent: true)
         let localID = newItem.id
         if let safariExtracted {
-            applyExtractedWebArticle(safariExtracted, targetID: localID, fallbackLocalID: localID)
+            applyExtractedWebArticle(safariExtracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: false)
         }
-        isAddingArticleToastVisible = true
+        activeSaveCount += 1
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
             ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
         }
         if let apiClient {
             Task { [weak self] in
                 guard let self else { return }
-                defer { self.isAddingArticleToastVisible = false }
+                defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
                 do {
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
@@ -699,24 +728,42 @@ public final class ReaderPodAppStore {
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
                     let safariTextCount = safariExtracted?.blocks.filter { $0.blockType != "image" }.count ?? 0
                     let useSafariCapture = safariExtracted != nil && safariTextCount >= backendTextCount
-                    let synced = self.makeViewModel(
+                    var synced = self.makeViewModel(
                         from: dto,
                         blocks: backendBlocks.isEmpty ? newItem.blocks : backendBlocks,
                         fallbackSummary: newItem.summary
                     )
                     if let idx = self.items.firstIndex(where: { $0.id == localID || $0.id == synced.id }) {
+                        let existing = self.items[idx]
+                        synced.isFavorite = synced.isFavorite || existing.isFavorite
+                        synced.isPinned = synced.isPinned || existing.isPinned
+                        synced.state = existing.state == .archive ? .archive : synced.state
+                        var seenTags = Set<String>()
+                        synced.tags = (synced.tags + existing.tags).filter { seenTags.insert($0).inserted }
+                        if !existing.note.isEmpty {
+                            synced.note = existing.note
+                        }
                         self.items[idx] = synced
                     } else {
                         self.items.insert(synced, at: 0)
+                    }
+                    if synced.id != localID {
+                        try? self.libraryStore?.deleteItem(id: localID)
                     }
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
 
                     if useSafariCapture, let safariExtracted {
-                        self.applyExtractedWebArticle(safariExtracted, targetID: synced.id, fallbackLocalID: localID)
-                    } else if backendTextCount < 2 || synced.accessState != .publicFull,
-                              let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
-                        self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID)
+                        self.applyExtractedWebArticle(safariExtracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: false)
+                    } else if backendTextCount < 2 || synced.accessState != .publicFull {
+                        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                        case .success(let extracted):
+                            self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
+                        case .failure(let error):
+                            if backendTextCount == 0 {
+                                self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
+                            }
+                        }
                     }
                 } catch {
                     if let syncEngine = self.syncEngine {
@@ -729,9 +776,13 @@ public final class ReaderPodAppStore {
                         )
                     }
                     // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast on-device.
-                    if safariExtracted == nil,
-                       let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
-                        self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID)
+                    if safariExtracted == nil {
+                        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                        case .success(let extracted):
+                            self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
+                        case .failure(let error):
+                            self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
+                        }
                     }
                 }
             }
@@ -747,10 +798,14 @@ public final class ReaderPodAppStore {
             }
             Task { [weak self] in
                 guard let self else { return }
-                defer { self.isAddingArticleToastVisible = false }
-                if safariExtracted == nil,
-                   let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
-                    self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID)
+                defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
+                if safariExtracted == nil {
+                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    case .success(let extracted):
+                        self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
+                    case .failure(let error):
+                        self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
+                    }
                 }
             }
         }
@@ -784,7 +839,7 @@ public final class ReaderPodAppStore {
             return normalized.hasSuffix("/") ? String(normalized.dropLast()) : normalized
         }
 
-        func normalizeTitleKey(_ raw: String) -> String? {
+        func normalizeTitleKey(_ raw: String, domain: String, sourceType: SourceType) -> String? {
             let collapsed = raw
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -795,7 +850,12 @@ public final class ReaderPodAppStore {
             if collapsed.hasPrefix("id"), collapsed.dropFirst(2).allSatisfy(\.isNumber) {
                 return nil
             }
-            return collapsed
+            if sourceType == .podcast {
+                return "podcast::\(collapsed)"
+            }
+            let normDomain = AuthorDirectory.normalizedDomain(from: domain)
+            guard !normDomain.isEmpty else { return nil }
+            return "\(normDomain)::\(collapsed)"
         }
 
         func richnessScore(_ item: LibraryItemViewModel) -> (Int, Int, Int, Int, Int, TimeInterval) {
@@ -821,7 +881,11 @@ public final class ReaderPodAppStore {
 
         for candidate in items {
             let urlKey = normalizeURLKey(candidate.canonicalURL)
-            let titleKey = normalizeTitleKey(candidate.title)
+            let titleKey = normalizeTitleKey(
+                candidate.title,
+                domain: candidate.sourceDomain,
+                sourceType: candidate.sourceType
+            )
             let existingIdx = urlIndex[urlKey] ?? (titleKey.flatMap { titleIndex[$0] })
 
             if let idx = existingIdx {
@@ -849,13 +913,22 @@ public final class ReaderPodAppStore {
                 if let art = ArticleEditorialMetadata.heroImageURL(for: loser) {
                     PodcastArtworkCache.store(url: art, itemID: merged.id, canonicalURL: merged.canonicalURL, title: merged.title)
                 }
+                if selectedArticleID == loser.id {
+                    selectedArticleID = merged.id
+                }
                 kept[idx] = merged
                 modifiedWinnerIDs.insert(merged.id)
                 deletedIDs.append(loser.id)
                 urlIndex[urlKey] = idx
                 urlIndex[normalizeURLKey(merged.canonicalURL)] = idx
                 if let t = titleKey { titleIndex[t] = idx }
-                if let mt = normalizeTitleKey(merged.title) { titleIndex[mt] = idx }
+                if let mt = normalizeTitleKey(
+                    merged.title,
+                    domain: merged.sourceDomain,
+                    sourceType: merged.sourceType
+                ) {
+                    titleIndex[mt] = idx
+                }
             } else {
                 let newIdx = kept.count
                 kept.append(candidate)
@@ -971,9 +1044,13 @@ public final class ReaderPodAppStore {
            let url = URL(string: item.canonicalURL),
            let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
-            if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
-               !extracted.blocks.isEmpty {
-                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID)
+            switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
+            case .success(let extracted) where !extracted.blocks.isEmpty:
+                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
+            case .success:
+                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+            case .failure(let error):
+                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
             }
         }
 
@@ -1024,10 +1101,51 @@ public final class ReaderPodAppStore {
         }
     }
 
+    private func markExtractionFailed(
+        targetID: String,
+        fallbackLocalID: String,
+        error: ExtractionError,
+        showBanner: Bool
+    ) {
+        guard let idx = items.firstIndex(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
+            return
+        }
+        var updated = items[idx]
+        let reason = error.localizedDescription
+        let hasOnlyPlaceholder = updated.blocks.isEmpty
+            || (updated.blocks.count <= 1 && (updated.blocks.first?.plainText.hasPrefix("Queued for extraction") == true || updated.blocks.first?.plainText.hasPrefix("Extraction failed") == true))
+        guard hasOnlyPlaceholder || updated.importStatus != "ready" else {
+            if showBanner {
+                bannerMessage = "Couldn't extract article: \(reason)"
+            }
+            return
+        }
+        updated.importStatus = "failed"
+        updated.fallbackReason = reason
+        if hasOnlyPlaceholder {
+            let message = "Extraction failed: \(reason) Open the original link in Safari or retry later."
+            updated.summary = message
+            updated.blocks = [
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: 0, plainText: message),
+                    position: 0,
+                    blockType: "paragraph",
+                    plainText: message
+                )
+            ]
+        }
+        items[idx] = updated
+        persist(updated, includeContent: true)
+        if showBanner {
+            bannerMessage = "Couldn't extract article: \(reason)"
+        }
+    }
+
     private func applyExtractedWebArticle(
         _ extracted: ExtractedWebArticle,
         targetID: String,
-        fallbackLocalID: String
+        fallbackLocalID: String,
+        showSavedBanner: Bool = false
     ) {
         guard let idx = items.firstIndex(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
             return
@@ -1051,8 +1169,13 @@ public final class ReaderPodAppStore {
         if !extracted.summary.isEmpty {
             updated.summary = extracted.summary
         }
+        let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         if !extracted.blocks.isEmpty {
             updated.blocks = extracted.blocks
+            if previousTextCount <= 2 && updated.progressRatio >= 0.95 {
+                updated.progressRatio = 0
+                updated.progressLocatorID = nil
+            }
         }
         updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
         if let publishedAt = extracted.publishedAt {
@@ -1064,7 +1187,7 @@ public final class ReaderPodAppStore {
             updated.accessState = .publicFull
             updated.fallbackReason = nil
         }
-        if let audioStreamURL = extracted.audioStreamURL {
+        if extracted.isPodcast, let audioStreamURL = extracted.audioStreamURL {
             updated.sourceType = .podcast
             updated.canonicalURL = audioStreamURL.absoluteString
             if updated.transcriptMetadata == nil {
@@ -1096,7 +1219,9 @@ public final class ReaderPodAppStore {
         items[idx] = updated
         persist(updated, includeContent: true)
         deduplicateLibraryItems()
-        bannerMessage = "Saved: \(updated.title)"
+        if showSavedBanner {
+            bannerMessage = "Saved: \(updated.title)"
+        }
     }
 
     // MARK: - Single-Item Triage & Reader Progress
@@ -1154,6 +1279,21 @@ public final class ReaderPodAppStore {
         items[index].progressLocatorID = locatorID
         items[index].progressRatio = clamped
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
+    }
+
+    public func setReadStatus(itemID: String, isRead: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        recordUndo(actionLabel: isRead ? "Marked as read" : "Marked as unread")
+        let newRatio = isRead ? 1.0 : 0.0
+        let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
+        items[index].progressRatio = newRatio
+        items[index].progressLocatorID = newLocator
+        _ = try? libraryStore?.updateProgress(
+            itemID: itemID,
+            locatorID: newLocator ?? "",
+            ratio: newRatio
+        )
+        persist(items[index], includeContent: false)
     }
 
     public func setTags(_ tags: [String], for itemID: String) {
@@ -1225,34 +1365,38 @@ public final class ReaderPodAppStore {
             try? libraryStore?.deleteItem(id: id)
         }
         items = snapshot.previousItems
+        if let previousAnnotations = undoPreviousAnnotations {
+            annotations = previousAnnotations
+        }
         undoSnapshot = nil
+        undoPreviousAnnotations = nil
         persistAllToLocalDatabase(includeContent: true)
     }
 
     public func dismissUndo() {
         undoSnapshot = nil
+        undoPreviousAnnotations = nil
     }
 
     // MARK: - RSS Subscriptions & Live Feed Fetching
 
     public func subscribeFeed(urlString: String, title: String? = nil) -> Bool {
-        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
+        guard let url = normalizedWebURL(from: urlString),
               let host = url.host?.lowercased() else {
+            bannerMessage = "Enter a valid feed URL."
             return false
         }
+        let normalizedFeedURL = url.absoluteString
         let cleanHost = host.replacingOccurrences(of: "www.", with: "")
         let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? cleanHost
 
         let subscriptionID: String
-        if let existing = subscriptions.first(where: { $0.feedURL.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+        if let existing = subscriptions.first(where: { $0.feedURL.caseInsensitiveCompare(normalizedFeedURL) == .orderedSame }) {
             subscriptionID = existing.id
         } else {
             let newSub = FeedSubscriptionItem(
-                feedURL: trimmed,
+                feedURL: normalizedFeedURL,
                 title: resolvedTitle,
                 siteDomain: cleanHost,
                 status: .active
@@ -1267,13 +1411,13 @@ public final class ReaderPodAppStore {
             guard let self else { return }
             await self.fetchAndIngestFeed(
                 subscriptionID: subscriptionID,
-                feedURL: trimmed,
+                feedURL: normalizedFeedURL,
                 fallbackDomain: cleanHost,
                 fallbackTitle: resolvedTitle,
                 allowTitleUpdate: usedHostAsTitle
             )
             if let apiClient = self.apiClient {
-                _ = try? await apiClient.subscribeFeed(feedURL: trimmed)
+                _ = try? await apiClient.subscribeFeed(feedURL: normalizedFeedURL)
             }
         }
         return true
@@ -1360,6 +1504,7 @@ public final class ReaderPodAppStore {
                 subscriptions[idx].consecutiveFailures += 1
                 subscriptions[idx].lastErrorCode = error.localizedDescription
             }
+            bannerMessage = "Couldn't fetch feed: \(error.localizedDescription)"
         }
     }
 
@@ -1555,6 +1700,7 @@ public final class ReaderPodAppStore {
 
     private func recordUndo(actionLabel: String) {
         undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
+        undoPreviousAnnotations = annotations
     }
 
     internal func persistImportedItem(_ item: LibraryItemViewModel, includeContent: Bool = true) {
@@ -1621,9 +1767,54 @@ public final class ReaderPodAppStore {
         }
     }
 
+    private func persistLanguagePreferences() {
+        let dto = PersistedLanguagePreferencesDTO(from: languagePreferences)
+        if let data = try? JSONEncoder().encode(dto) {
+            UserDefaults.standard.set(data, forKey: Self.languagePreferencesDefaultsKey)
+        }
+    }
+
+    private static func loadPersistedLanguagePreferences() -> LanguageAudioPreferences? {
+        guard let data = UserDefaults.standard.data(forKey: languagePreferencesDefaultsKey),
+              let dto = try? JSONDecoder().decode(PersistedLanguagePreferencesDTO.self, from: data) else {
+            return nil
+        }
+        return dto.toModel()
+    }
+
+    private func normalizedWebURL(from rawURL: String) -> URL? {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return nil }
+        let candidate: String
+        if trimmed.contains("://") {
+            candidate = trimmed
+        } else {
+            candidate = "https://\(trimmed)"
+        }
+        guard let parsed = URL(string: candidate),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = parsed.host?.lowercased(),
+              !host.isEmpty,
+              host.contains("."),
+              !host.hasPrefix("."),
+              !host.hasSuffix(".") else {
+            return nil
+        }
+        return parsed
+    }
+
     private func canonicalizeURLString(_ url: URL) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
+        }
+        components.scheme = components.scheme?.lowercased()
+        components.host = components.host?.lowercased()
+        while components.path.count > 1 && components.path.hasSuffix("/") {
+            components.path.removeLast()
+        }
+        if components.path == "/" {
+            components.path = ""
         }
         let trackingKeys: Set<String> = ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "ref", "fbclid", "gclid"]
         if let queryItems = components.queryItems {
@@ -1779,5 +1970,31 @@ private struct PersistedAnnotationDTO: Codable {
             createdAt: createdAt,
             updatedAt: updatedAt
         )
+    }
+}
+
+private struct PersistedLanguagePreferencesDTO: Codable {
+    let preferredReadLanguageRaw: String
+    let autoTranslateArticles: Bool
+    let translateDiscoverCards: Bool
+    let ttsFollowsReadingLanguage: Bool
+    let preferredAudioLanguageRaw: String
+
+    init(from prefs: LanguageAudioPreferences) {
+        self.preferredReadLanguageRaw = prefs.preferredReadLanguage.rawValue
+        self.autoTranslateArticles = prefs.autoTranslateArticles
+        self.translateDiscoverCards = prefs.translateDiscoverCards
+        self.ttsFollowsReadingLanguage = prefs.ttsFollowsReadingLanguage
+        self.preferredAudioLanguageRaw = prefs.preferredAudioLanguage.rawValue
+    }
+
+    func toModel() -> LanguageAudioPreferences {
+        var prefs = LanguageAudioPreferences()
+        prefs.preferredReadLanguage = SupportedLanguage(rawValue: preferredReadLanguageRaw) ?? .zhHans
+        prefs.autoTranslateArticles = autoTranslateArticles
+        prefs.translateDiscoverCards = translateDiscoverCards
+        prefs.ttsFollowsReadingLanguage = ttsFollowsReadingLanguage
+        prefs.preferredAudioLanguage = SupportedLanguage(rawValue: preferredAudioLanguageRaw) ?? .zhHans
+        return prefs
     }
 }

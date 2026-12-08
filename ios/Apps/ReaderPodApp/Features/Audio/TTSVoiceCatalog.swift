@@ -707,6 +707,7 @@ public final class RemoteVoiceCatalog {
 
     public private(set) var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
     public private(set) var loadingLanguages: Set<String> = []
+    public private(set) var failedLanguages: Set<String> = []
     private var allFetchedByID: [String: TTSVoiceOption] = [:]
     private var allFetchedByName: [String: TTSVoiceOption] = [:]
 
@@ -731,11 +732,19 @@ public final class RemoteVoiceCatalog {
         allFetchedByID[name] ?? allFetchedByName[name]
     }
 
+    public func reload(forLanguageCode langCode: String) async {
+        let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
+        voicesByLanguage.removeValue(forKey: normalized)
+        failedLanguages.remove(normalized)
+        await loadIfNeeded(forLanguageCode: normalized)
+    }
+
     public func loadIfNeeded(forLanguageCode langCode: String) async {
         let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
         if voicesByLanguage[normalized] != nil || loadingLanguages.contains(normalized) {
             return
         }
+        failedLanguages.remove(normalized)
         loadingLanguages.insert(normalized)
         defer { loadingLanguages.remove(normalized) }
 
@@ -744,28 +753,36 @@ public final class RemoteVoiceCatalog {
             resolvingAgainstBaseURL: false
         )
         components?.queryItems = [URLQueryItem(name: "lang", value: normalized)]
-        guard let url = components?.url else { return }
+        guard let url = components?.url else {
+            failedLanguages.insert(normalized)
+            return
+        }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                failedLanguages.insert(normalized)
                 return
             }
             let decoded = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
             let mapped = decoded.voices.compactMap { $0.toOption() }
             if !mapped.isEmpty {
                 voicesByLanguage[normalized] = mapped
+                failedLanguages.remove(normalized)
                 for v in mapped {
                     allFetchedByID[v.id] = v
                     if allFetchedByName[v.displayName] == nil {
                         allFetchedByName[v.displayName] = v
                     }
                 }
+            } else {
+                failedLanguages.insert(normalized)
             }
         } catch {
-            // Gracefully stay on local offline catalog
+            // Gracefully stay on local offline catalog and record failure for Retry UI
+            failedLanguages.insert(normalized)
         }
     }
 
@@ -815,15 +832,13 @@ public struct VoicePickerSheet: View {
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selectedProviderFilter: TTSProviderKind? = nil
-    @State private var loadingPreviewVoiceID: String? = nil
-    @State private var lastPreviewedVoiceName: String? = nil
-    @State private var previewStartedAt: Date? = nil
-    @State private var didUserStopPreview: Bool = false
-    @State private var previewErrorMessage: String? = nil
-    @State private var previewLoadingTask: Task<Void, Never>? = nil
 
     private var activeLanguageCode: String {
         controller.activeSpokenLanguageCode
+    }
+
+    private var normalizedActiveLanguageCode: String {
+        TTSVoiceCatalog.normalizedLanguageCode(activeLanguageCode)
     }
 
     private var availableProviders: [TTSProviderKind] {
@@ -833,6 +848,13 @@ public struct VoicePickerSheet: View {
     private var filteredVoices: [TTSVoiceOption] {
         let effectiveFilter = selectedProviderFilter.flatMap { availableProviders.contains($0) ? $0 : nil }
         return remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: effectiveFilter)
+    }
+
+    private var previewErrorMessage: String? {
+        if case .failed(_, let message) = controller.previewState {
+            return message
+        }
+        return nil
     }
 
     public init(controller: AudioPlayerController) {
@@ -856,89 +878,136 @@ public struct VoicePickerSheet: View {
                     }
                 }
 
-                List {
-                    Section {
-                        ForEach(filteredVoices) { voice in
-                            let isSelected = controller.selectedVoiceName == voice.displayName
-                            let isPreviewing = controller.previewingVoiceID == voice.id
-                            let isLoadingPreview = loadingPreviewVoiceID == voice.id && isPreviewing
+                if filteredVoices.isEmpty {
+                    let isLoadingVoices = remoteCatalog.loadingLanguages.contains(normalizedActiveLanguageCode)
+                    let didFailLoadingVoices = remoteCatalog.failedLanguages.contains(normalizedActiveLanguageCode)
+                    if isLoadingVoices {
+                        VStack(spacing: 12) {
+                            ProgressView("Loading voices…")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ContentUnavailableView {
+                            Label(
+                                didFailLoadingVoices ? "Couldn't Load Voices" : "No Voices Available",
+                                systemImage: didFailLoadingVoices ? "wifi.exclamationmark" : "waveform.slash"
+                            )
+                        } description: {
+                            Text(
+                                didFailLoadingVoices
+                                    ? "Check your internet connection and try loading voices again."
+                                    : "No voices are available for this language right now."
+                            )
+                        } actions: {
+                            Button {
+                                selectedProviderFilter = nil
+                                Task {
+                                    await remoteCatalog.reload(forLanguageCode: activeLanguageCode)
+                                }
+                            } label: {
+                                Text("Retry")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(Color.primary, in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    List {
+                        Section {
+                            ForEach(filteredVoices) { voice in
+                                let isSelected = controller.selectedVoiceName == voice.displayName
+                                let isLoadingPreview = controller.previewState == .loading(voice.id)
+                                let isPlayingPreview = controller.previewState == .playing(voice.id)
 
-                            HStack(spacing: 12) {
-                                Button {
-                                    controller.selectVoice(voice)
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: 14) {
-                                        VoiceOrbView(
-                                            voiceID: voice.id,
-                                            primaryColor: voice.primaryColor,
-                                            secondaryColor: voice.secondaryColor,
-                                            accentColor: voice.accentColor,
-                                            size: 44,
-                                            seed: voice.orbSeed,
-                                            isAnimating: isSelected && controller.isPlaying
-                                        )
+                                HStack(spacing: 12) {
+                                    Button {
+                                        controller.selectVoice(voice)
+                                        dismiss()
+                                    } label: {
+                                        HStack(spacing: 14) {
+                                            VoiceOrbView(
+                                                voiceID: voice.id,
+                                                primaryColor: voice.primaryColor,
+                                                secondaryColor: voice.secondaryColor,
+                                                accentColor: voice.accentColor,
+                                                size: 44,
+                                                seed: voice.orbSeed,
+                                                isAnimating: isSelected && controller.isPlaying
+                                            )
 
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            HStack(spacing: 6) {
-                                                Text(voice.displayName)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(1)
-                                                Text(voice.provider.badgeLabel)
-                                                    .font(.caption2.weight(.medium))
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(voice.displayName)
+                                                        .font(.subheadline.weight(.semibold))
+                                                        .foregroundStyle(.primary)
+                                                        .lineLimit(1)
+                                                    Text(voice.provider.badgeLabel)
+                                                        .font(.caption2.weight(.medium))
+                                                        .foregroundStyle(.secondary)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                                        .lineLimit(1)
+                                                }
+
+                                                Text("\(voice.languageTag) · \(voice.subtitle)")
+                                                    .font(.caption)
                                                     .foregroundStyle(.secondary)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.primary.opacity(0.06), in: Capsule())
                                                     .lineLimit(1)
                                             }
 
-                                            Text("\(voice.languageTag) · \(voice.subtitle)")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
+                                            Spacer(minLength: 6)
                                         }
-
-                                        Spacer(minLength: 6)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .contentShape(Rectangle())
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+                                    .buttonStyle(.plain)
+                                    .accessibilityAddTraits(isSelected ? .isSelected : [])
 
-                                Button {
-                                    handlePreviewTap(for: voice)
-                                } label: {
-                                    Group {
-                                        if isLoadingPreview {
-                                            ProgressView()
-                                                .controlSize(.small)
-                                        } else {
-                                            Image(systemName: isPreviewing ? "stop.circle.fill" : "play.circle")
-                                                .font(.title3)
-                                                .foregroundStyle(isPreviewing ? Color.accentColor : Color.secondary)
+                                    Button {
+                                        controller.previewVoice(voice)
+                                    } label: {
+                                        Group {
+                                            if isLoadingPreview {
+                                                ProgressView()
+                                                    .controlSize(.small)
+                                            } else {
+                                                Image(systemName: isPlayingPreview ? "stop.circle.fill" : "play.circle")
+                                                    .font(.title3)
+                                                    .foregroundStyle(isPlayingPreview ? Color.accentColor : Color.secondary)
+                                            }
                                         }
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
                                     }
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(isPreviewing ? "Stop preview of \(voice.displayName)" : "Preview \(voice.displayName)")
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(
+                                        isLoadingPreview
+                                            ? "Loading preview of \(voice.displayName)"
+                                            : (isPlayingPreview ? "Stop preview of \(voice.displayName)" : "Preview \(voice.displayName)")
+                                    )
 
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.title3)
-                                        .foregroundStyle(Color.accentColor)
-                                        .accessibilityHidden(true)
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.title3)
+                                            .foregroundStyle(Color.accentColor)
+                                            .accessibilityHidden(true)
+                                    }
                                 }
+                                .padding(.vertical, 4)
                             }
-                            .padding(.vertical, 4)
                         }
                     }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("\(TTSVoiceCatalog.languageDisplayName(for: activeLanguageCode)) Voices")
@@ -949,34 +1018,22 @@ public struct VoicePickerSheet: View {
                         .fontWeight(.semibold)
                 }
             }
-            .onChange(of: controller.previewingVoiceID) { oldValue, newValue in
-                if newValue == nil {
-                    previewLoadingTask?.cancel()
-                    let wasLoading = loadingPreviewVoiceID != nil && loadingPreviewVoiceID == oldValue
-                    let elapsed = previewStartedAt.map { Date().timeIntervalSince($0) } ?? .infinity
-                    loadingPreviewVoiceID = nil
-                    previewStartedAt = nil
-                    if !didUserStopPreview && (wasLoading || elapsed < 1.2), let voiceName = lastPreviewedVoiceName {
-                        previewErrorMessage = "Unable to play preview for \(voiceName). Check your connection and try again."
-                    }
-                    didUserStopPreview = false
-                }
-            }
             .task(id: activeLanguageCode) {
                 await remoteCatalog.loadIfNeeded(forLanguageCode: activeLanguageCode)
             }
             .onDisappear {
-                previewLoadingTask?.cancel()
                 controller.stopVoicePreview()
             }
             .alert(
                 "Voice Preview Unavailable",
                 isPresented: Binding(
                     get: { previewErrorMessage != nil },
-                    set: { if !$0 { previewErrorMessage = nil } }
+                    set: { if !$0 { controller.stopVoicePreview() } }
                 )
             ) {
-                Button("OK", role: .cancel) {}
+                Button("OK", role: .cancel) {
+                    controller.stopVoicePreview()
+                }
             } message: {
                 Text(previewErrorMessage ?? "")
             }
@@ -984,31 +1041,6 @@ public struct VoicePickerSheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
-    }
-
-    private func handlePreviewTap(for voice: TTSVoiceOption) {
-        previewLoadingTask?.cancel()
-        if controller.previewingVoiceID == voice.id {
-            didUserStopPreview = true
-            loadingPreviewVoiceID = nil
-            previewStartedAt = nil
-            controller.previewVoice(voice)
-            return
-        }
-
-        didUserStopPreview = false
-        loadingPreviewVoiceID = voice.id
-        lastPreviewedVoiceName = voice.displayName
-        previewStartedAt = Date()
-        controller.previewVoice(voice)
-
-        let targetID = voice.id
-        previewLoadingTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(650))
-            if !Task.isCancelled && loadingPreviewVoiceID == targetID {
-                loadingPreviewVoiceID = nil
-            }
-        }
     }
 
     private func providerChip(title: String, provider: TTSProviderKind?) -> some View {
@@ -1029,5 +1061,6 @@ public struct VoicePickerSheet: View {
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

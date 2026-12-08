@@ -45,6 +45,36 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     }
 }
 
+// MARK: - Extraction Error
+
+public enum ExtractionError: LocalizedError, Sendable, Equatable {
+    case invalidURL
+    case networkFailure(String)
+    case httpStatus(Int)
+    case emptyResponse
+    case unreadableContent
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "This link is not a valid web address."
+        case .networkFailure(let detail):
+            return "Couldn't reach the page (\(detail))."
+        case .httpStatus(let code):
+            if code == 404 {
+                return "Page not found (HTTP 404)."
+            } else if code == 401 || code == 403 {
+                return "This page requires sign-in or blocked access (HTTP \(code))."
+            }
+            return "Server returned HTTP \(code)."
+        case .emptyResponse:
+            return "The page returned an empty response."
+        case .unreadableContent:
+            return "Couldn't extract readable article text from this page."
+        }
+    }
+}
+
 // MARK: - On-Device Live Web Article & Podcast Extractor
 
 public enum LiveWebArticleExtractor {
@@ -55,27 +85,33 @@ public enum LiveWebArticleExtractor {
 
     /// Fetches and extracts a real webpage article, RSS/Atom podcast episode, or direct audio stream on-device.
     public static func fetchAndExtract(url: URL) async -> ExtractedWebArticle? {
+        try? await fetchAndExtractResult(url: url).get()
+    }
+
+    /// Typed extraction entrypoint returning `Result<ExtractedWebArticle, ExtractionError>` so callers can
+    /// mark unreachable/404/unreadable items as `"failed"` instead of leaving them stuck in `"queued"`.
+    public static func fetchAndExtractResult(url: URL) async -> Result<ExtractedWebArticle, ExtractionError> {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            return nil
+            return .failure(.invalidURL)
         }
 
         // 1. Direct audio file URLs (.mp3, .m4a, .wav, .aac) — avoid downloading full media payload.
         if isDirectAudioURL(url) {
-            return makeDirectAudioArticle(url: url)
+            return .success(makeDirectAudioArticle(url: url))
         }
 
         // 1b. Apple Podcasts URLs (podcasts.apple.com/.../id123456?i=...) — resolve real show/episode
         // title, author, artwork, duration, direct MP3/M4A episodeUrl, and show notes via iTunes Lookup API.
         if let host = url.host?.lowercased(), host.contains("podcasts.apple.com"),
            let applePodcast = await extractApplePodcast(url: url) {
-            return applePodcast
+            return .success(applePodcast)
         }
 
         // 1c. YouTube URLs (youtube.com / youtu.be) — extract video metadata and captionTracks.
         if let host = url.host?.lowercased(),
            (host.contains("youtube.com") || host == "youtu.be" || host.hasSuffix(".youtu.be")),
            let ytArticle = await extractYouTube(url: url) {
-            return ytArticle
+            return .success(ytArticle)
         }
 
         // 1d. X / Twitter Posts & X Articles (x.com / twitter.com) — resolve clean title, real author,
@@ -83,7 +119,7 @@ public enum LiveWebArticleExtractor {
         if let host = url.host?.lowercased(),
            (host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com")),
            let xArticle = await extractXPostOrArticle(url: url) {
-            return xArticle
+            return .success(xArticle)
         }
 
         // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
@@ -91,7 +127,7 @@ public enum LiveWebArticleExtractor {
         if let capturedHTML = consumeCapturedSafariHTML(for: url),
            let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
            fromCapture.blocks.count >= 2 {
-            return fromCapture
+            return .success(fromCapture)
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
@@ -110,7 +146,7 @@ public enum LiveWebArticleExtractor {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
             logger.warning("Failed to fetch \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return nil
+            return .failure(.networkFailure(error.localizedDescription))
         }
 
         let effectiveURL = response.url ?? url
@@ -118,28 +154,33 @@ public enum LiveWebArticleExtractor {
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             logger.warning("HTTP \(http.statusCode) fetching \(effectiveURL.absoluteString, privacy: .public)")
-            return nil
+            return .failure(.httpStatus(http.statusCode))
         }
 
         // 3. Server responded directly with an audio MIME type (e.g. redirect to MP3/M4A).
         if contentType.hasPrefix("audio/") || isDirectAudioURL(effectiveURL) {
-            return makeDirectAudioArticle(url: effectiveURL)
+            return .success(makeDirectAudioArticle(url: effectiveURL))
         }
 
-        guard !data.isEmpty else { return nil }
+        guard !data.isEmpty else { return .failure(.emptyResponse) }
 
         let text = decodeText(from: data)
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(.emptyResponse)
+        }
 
         // 4. RSS / Atom XML feed (including podcast feeds with <enclosure>).
         if isRSSOrAtomXML(text: text, contentType: contentType) {
             if let extractedFeed = extractRSSOrAtom(data: data, baseURL: effectiveURL) {
-                return extractedFeed
+                return .success(extractedFeed)
             }
         }
 
         // 5. Standard HTML webpage extraction.
-        return extractHTML(html: text, baseURL: effectiveURL)
+        if let extracted = extractHTML(html: text, baseURL: effectiveURL) {
+            return .success(extracted)
+        }
+        return .failure(.unreadableContent)
     }
 
     /// Produces a clean optimistic title from a URL path before network extraction finishes.
@@ -1523,6 +1564,13 @@ public enum LiveWebArticleExtractor {
         }()
 
         let metaDescription = extractMetaContent(in: html, keys: ["og:description", "description", "twitter:description"])
+        let articleAudioURL: URL? = {
+            guard let rawAudio = extractMetaContent(in: html, keys: ["readerpod:audio-url", "og:audio", "og:audio:secure_url"]),
+                  let resolved = resolveHTTPURL(rawAudio, relativeTo: baseURL) else {
+                return nil
+            }
+            return resolved
+        }()
 
         // Strip scripts, styles, nav, footer, header, comments, aside, forms
         let cleanedHTML = stripNoiseElements(from: html)
@@ -1580,7 +1628,7 @@ public enum LiveWebArticleExtractor {
             heroImageURL: heroImageURL,
             blocks: blocks,
             estimatedReadingMinutes: estimatedMinutes,
-            audioStreamURL: nil,
+            audioStreamURL: articleAudioURL,
             isPodcast: false,
             discoveredFeedURL: discoveredFeedURL,
             authorAvatarURL: authorAvatarURL

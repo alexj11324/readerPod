@@ -69,6 +69,8 @@ public enum FileImportError: LocalizedError, Sendable {
     case emptyFile(String)
     case unsupportedFileType(String)
     case invalidPDF(String)
+    case lockedPDF(String)
+    case invalidEPUB(String)
 
     public var errorDescription: String? {
         switch self {
@@ -80,6 +82,10 @@ public enum FileImportError: LocalizedError, Sendable {
             return "Unsupported file format (\(ext)). Choose a Kindle My Clippings.txt, CSV, HTML bookmarks, PDF, EPUB, TXT, or Markdown file."
         case .invalidPDF(let name):
             return "Could not open \"\(name)\" as a PDF document."
+        case .lockedPDF(let name):
+            return "\"\(name)\" is password-protected and cannot be imported until unlocked."
+        case .invalidEPUB(let name):
+            return "\"\(name)\" is not a valid EPUB archive."
         }
     }
 }
@@ -702,6 +708,9 @@ public enum LocalDocumentParser {
         guard let document = PDFDocument(url: url) else {
             throw FileImportError.invalidPDF(url.lastPathComponent)
         }
+        guard !document.isLocked else {
+            throw FileImportError.lockedPDF(url.lastPathComponent)
+        }
 
         let attrs = document.documentAttributes
         let metaTitle = (attrs?[PDFDocumentAttribute.titleAttribute] as? String)?
@@ -1034,9 +1043,10 @@ public enum LocalDocumentParser {
             let headerData = try? handle.read(upToCount: 4)
             return headerData == Data([0x50, 0x4B, 0x03, 0x04])
         }()
-        let formatNote = isValidZip
-            ? "Verified EPUB archive (\(formattedSize))."
-            : "Imported EPUB file (\(formattedSize))."
+        guard isValidZip else {
+            throw FileImportError.invalidEPUB(url.lastPathComponent)
+        }
+        let formatNote = "Verified EPUB archive (\(formattedSize))."
 
         let summaryText = "\(formatNote) \"\(title)\" has been added to your Queue. Full multi-chapter EPUB reflow rendering is part of ReaderPod's upcoming EPUB reader milestone."
 
@@ -1128,8 +1138,12 @@ public enum FileImportService {
             if KindleClippingsParser.isKindleClippings(text) {
                 entries = KindleClippingsParser.parse(text)
             } else {
+                let nonEmptyLineCount = text
+                    .components(separatedBy: .newlines)
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .count
                 let csvCandidate = BookmarkCSVParser.parseCSV(text)
-                if !csvCandidate.isEmpty {
+                if csvCandidate.count >= 2 && nonEmptyLineCount > 0 && (csvCandidate.count * 2 >= nonEmptyLineCount) {
                     entries = csvCandidate
                 } else {
                     let doc = LocalDocumentParser.parsePlainText(text, fallbackTitle: fallbackTitle)
@@ -1179,7 +1193,12 @@ public extension ReaderPodAppStore {
             let isRemoteBookmark = entry.blocks.isEmpty && isHTTPURL(entry.sourceURL)
 
             if isRemoteBookmark {
-                if let result = saveURL(entry.sourceURL, tags: entry.tags, note: entry.note) {
+                if let result = saveURL(
+                    entry.sourceURL,
+                    tags: entry.tags,
+                    note: entry.note,
+                    silentDuplicateBanner: true
+                ) {
                     var targetItem = result.item
                     if !result.deduplicated {
                         itemsAdded += 1
@@ -1273,8 +1292,14 @@ public extension ReaderPodAppStore {
             }
         }
 
-        if itemsAdded > 0 || highlightsAdded > 0 {
+        if itemsAdded > 0 && highlightsAdded > 0 {
             bannerMessage = "Imported \(itemsAdded) item\(itemsAdded == 1 ? "" : "s") and \(highlightsAdded) highlight\(highlightsAdded == 1 ? "" : "s") into your Queue."
+        } else if itemsAdded > 0 {
+            bannerMessage = "Imported \(itemsAdded) item\(itemsAdded == 1 ? "" : "s") into your Queue."
+        } else if highlightsAdded > 0 {
+            bannerMessage = "Imported \(highlightsAdded) highlight\(highlightsAdded == 1 ? "" : "s") into your Queue."
+        } else if !entries.isEmpty {
+            bannerMessage = "All \(entries.count) item\(entries.count == 1 ? "" : "s") \(entries.count == 1 ? "is" : "are") already in your library."
         }
         return (itemsAdded, highlightsAdded)
     }

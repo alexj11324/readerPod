@@ -299,7 +299,7 @@ struct ForwardNewslettersView: View {
                 } label: {
                     Text("View instructions")
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
                         .readerPodGlassCapsule(prominent: true)

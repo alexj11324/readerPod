@@ -9,6 +9,7 @@ import SwiftUI
 /// with soft-blue `Follow` pills, and pushed `FeedDetailView`.
 public struct SubscriptionsView: View {
     @Bindable var store: ReaderPodAppStore
+    public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -22,8 +23,9 @@ public struct SubscriptionsView: View {
     @State private var toastUndoAction: (() -> Void)?
     @State private var feedErrorAlertMessage: String?
 
-    public init(store: ReaderPodAppStore) {
+    public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
+        self.usesSplitDetailSelection = usesSplitDetailSelection
     }
 
     private enum FeedKindFilter: String, CaseIterable, Identifiable {
@@ -120,17 +122,46 @@ public struct SubscriptionsView: View {
                                 .font(.system(size: 16))
                                 .foregroundStyle(.secondary)
 
-                            if activeFilter != nil {
+                            if !searchText.isEmpty && activeFilter != nil {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        searchText = ""
+                                        activeFilter = nil
+                                    }
+                                } label: {
+                                    Text("Clear filters")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color(uiColor: .systemBackground))
+                                        .padding(.horizontal, 18)
+                                        .frame(height: 44)
+                                        .readerPodGlassCapsule(prominent: true)
+                                }
+                                .buttonStyle(.plain)
+                            } else if !searchText.isEmpty {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        searchText = ""
+                                    }
+                                } label: {
+                                    Text("Clear search")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color(uiColor: .systemBackground))
+                                        .padding(.horizontal, 18)
+                                        .frame(height: 44)
+                                        .readerPodGlassCapsule(prominent: true)
+                                }
+                                .buttonStyle(.plain)
+                            } else if activeFilter != nil {
                                 Button {
                                     withAnimation(.easeInOut(duration: 0.18)) {
                                         activeFilter = nil
                                     }
                                 } label: {
-                                    Text("Show all feeds")
+                                    Text("Clear filters")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                                        .foregroundStyle(Color(uiColor: .systemBackground))
                                         .padding(.horizontal, 18)
-                                        .frame(height: 40)
+                                        .frame(height: 44)
                                         .readerPodGlassCapsule(prominent: true)
                                 }
                                 .buttonStyle(.plain)
@@ -140,9 +171,9 @@ public struct SubscriptionsView: View {
                                 } label: {
                                     Text("Discover Writers")
                                         .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                                        .foregroundStyle(Color(uiColor: .systemBackground))
                                         .padding(.horizontal, 18)
-                                        .frame(height: 40)
+                                        .frame(height: 44)
                                         .readerPodGlassCapsule(prominent: true)
                                 }
                                 .buttonStyle(.plain)
@@ -158,6 +189,7 @@ public struct SubscriptionsView: View {
                                         FeedDetailView(
                                             store: store,
                                             target: .subscription(subscription),
+                                            usesSplitDetailSelection: usesSplitDetailSelection,
                                             onToast: { showToast($0) }
                                         )
                                     } label: {
@@ -187,6 +219,8 @@ public struct SubscriptionsView: View {
                                             .padding(.horizontal, 16)
                                             .frame(height: 36)
                                             .readerPodGlassCapsule(prominent: false)
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityLabel("Unfollow \(subscription.title)")
@@ -201,6 +235,10 @@ public struct SubscriptionsView: View {
                 .padding(.bottom, 72)
             }
             .refreshable {
+                if store.isRefreshingFeeds {
+                    showToast("Already refreshing feeds…")
+                    return
+                }
                 let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
                 let added = await store.refreshAllRSSFeeds()
                 let newlyFailed = store.subscriptions.filter { sub in
@@ -208,14 +246,15 @@ public struct SubscriptionsView: View {
                 }
                 if added > 0 {
                     showToast("Fetched \(added) new \(added == 1 ? "article" : "articles") to Inbox")
-                } else if let firstFailed = newlyFailed.first {
+                }
+                if let firstFailed = newlyFailed.first {
                     let detail = firstFailed.lastErrorCode ?? "The feed could not be reached."
                     if newlyFailed.count == 1 {
                         feedErrorAlertMessage = "Couldn't refresh \(firstFailed.title): \(detail)"
                     } else {
                         feedErrorAlertMessage = "Couldn't refresh \(newlyFailed.count) feeds. Last error (\(firstFailed.title)): \(detail)"
                     }
-                } else {
+                } else if added == 0 {
                     showToast("All feeds are up to date")
                 }
             }
@@ -232,7 +271,7 @@ public struct SubscriptionsView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.secondary)
-                            .frame(minWidth: 32, minHeight: 32)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -246,15 +285,19 @@ public struct SubscriptionsView: View {
                     Spacer(minLength: 0)
 
                     if let undoAction = toastUndoAction {
-                        Button("Undo") {
+                        Button {
                             undoAction()
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 self.toastMessage = nil
                                 self.toastUndoAction = nil
                             }
+                        } label: {
+                            Text("Undo")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.blue)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.blue)
                         .buttonStyle(.plain)
                     }
                 }
@@ -305,7 +348,11 @@ public struct SubscriptionsView: View {
             }
         }
         .navigationDestination(isPresented: $isPushingDiscoverWriters) {
-            DiscoverWritersView(store: store, onToast: { showToast($0) })
+            DiscoverWritersView(
+                store: store,
+                usesSplitDetailSelection: usesSplitDetailSelection,
+                onToast: { showToast($0) }
+            )
         }
         .sheet(isPresented: $isShowingForwardNewsletters) {
             ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
@@ -362,10 +409,12 @@ public struct SubscriptionsView: View {
                     } label: {
                         Text(selected.title)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.black)
+                            .foregroundStyle(Color(uiColor: .systemBackground))
                             .padding(.horizontal, 16)
                             .frame(height: 36)
                             .readerPodGlassCapsule(prominent: true)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 } else {
@@ -381,6 +430,8 @@ public struct SubscriptionsView: View {
                                 .padding(.horizontal, 16)
                                 .frame(height: 36)
                                 .readerPodGlassCapsule(prominent: false)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -420,6 +471,11 @@ public struct SubscriptionsView: View {
 
     private func rowSubtitle(for subscription: FeedSubscriptionItem) -> String {
         let kindLabel = inferKind(for: subscription).singularSubtitle
+        if (subscription.status == .error || subscription.consecutiveFailures > 0),
+           let errorCode = subscription.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !errorCode.isEmpty {
+            return "\(kindLabel) · \(errorCode)"
+        }
         guard let latestDate = latestItemDate(for: subscription) else {
             return kindLabel
         }
@@ -549,7 +605,7 @@ enum DiscoverWritersCatalog {
         SuggestedWriter(id: "pop-2", name: "Stephen Wolfram", domain: "writings.stephenwolfram.com", feedURL: "https://writings.stephenwolfram.com/feed/", category: .popular),
         SuggestedWriter(id: "pop-3", name: "Morgan Housel", domain: "collabfund.com", feedURL: "https://collabfund.com/blog/rss/", category: .popular),
         SuggestedWriter(id: "pop-4", name: "Agnes Callard", domain: "thepointmag.com", feedURL: "https://thepointmag.com/feed/", category: .popular),
-        SuggestedWriter(id: "pop-5", name: "Paul Graham", domain: "paulgraham.com", feedURL: "https://paulgraham.com/rss.html", category: .popular),
+        SuggestedWriter(id: "pop-5", name: "Paul Graham", domain: "paulgraham.com", feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss", category: .popular),
         SuggestedWriter(id: "pop-6", name: "Zeynep Tufekci", domain: "insight.substack.com", feedURL: "https://www.theinsight.org/feed", category: .popular),
         SuggestedWriter(id: "pop-7", name: "Tyler Cowen", domain: "marginalrevolution.com", feedURL: "https://marginalrevolution.com/feed", category: .popular),
         SuggestedWriter(id: "pop-8", name: "Scott Alexander", domain: "astralcodexten.com", feedURL: "https://www.astralcodexten.com/feed", category: .popular),

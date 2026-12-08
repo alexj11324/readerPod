@@ -151,12 +151,16 @@ public final class ShareViewController: UIViewController {
             if isInitialSave {
                 model.state = .needsAppHandoff
                 announceVoiceOver("Not saved yet. Tap Read Now and Save to open in ReaderPod.")
+            } else {
+                model.statusFeedback = "Couldn't save changes offline — tap Read Now to sync."
             }
         } catch {
             Self.logger.error("Share enqueue failed: \(error.localizedDescription, privacy: .public)")
             if isInitialSave {
                 model.state = .failed("Unable to save offline right now. You can retry or tap Read Now & Save.")
                 announceVoiceOver("Couldn't save offline. Retry or tap Read Now and Save.")
+            } else {
+                model.statusFeedback = "Couldn't save changes — tap Read Now to sync."
             }
         }
     }
@@ -175,11 +179,17 @@ public final class ShareViewController: UIViewController {
         let inFlight = pendingWriteTask
         Task { @MainActor [weak self] in
             await inFlight?.value
-            _ = try? await Task.detached(priority: .userInitiated) {
-                try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
-            }.value
-            self?.announceVoiceOver("Removed from queue.")
-            self?.extensionContext?.completeRequest(returningItems: nil)
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
+                }.value
+                self?.announceVoiceOver(self?.model.alreadyInLibrary == true ? "Update canceled." : "Removed from queue.")
+                self?.extensionContext?.completeRequest(returningItems: nil)
+            } catch {
+                Self.logger.error("Share delete failed: \(error.localizedDescription, privacy: .public)")
+                self?.model.statusFeedback = "Couldn't remove from queue. Try again."
+                self?.announceVoiceOver("Couldn't remove from queue.")
+            }
         }
     }
 
@@ -523,7 +533,10 @@ private struct InstantShareSheetView: View {
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    if canTapBackgroundToDismiss {
+                    if isConfirmingDelete {
+                        isConfirmingDelete = false
+                        model.statusFeedback = nil
+                    } else if canTapBackgroundToDismiss {
                         onDismiss()
                     }
                 }
@@ -642,15 +655,18 @@ private struct InstantShareSheetView: View {
                         if model.state == .saved {
                             actionCircle(
                                 icon: isConfirmingDelete ? "checkmark" : "trash",
-                                label: isConfirmingDelete ? "Confirm" : "Remove",
+                                label: isConfirmingDelete ? "Confirm" : (model.alreadyInLibrary ? "Cancel Update" : "Remove"),
                                 active: isConfirmingDelete,
                                 destructive: true
                             ) {
                                 if isConfirmingDelete {
+                                    isConfirmingDelete = false
                                     onDelete()
                                 } else {
                                     isConfirmingDelete = true
-                                    model.statusFeedback = "Tap Confirm to remove"
+                                    model.statusFeedback = model.alreadyInLibrary
+                                        ? "Tap Confirm to cancel update"
+                                        : "Tap Confirm to remove"
                                 }
                             }
                         }
@@ -726,7 +742,9 @@ private struct InstantShareSheetView: View {
                 ShareNoteEditorSheet(
                     note: $model.note,
                     onCommit: {
-                        model.statusFeedback = model.note.isEmpty ? "Note cleared" : "Note saved"
+                        model.statusFeedback = model.note.isEmpty
+                            ? "Note cleared"
+                            : (model.state == .saved ? "Note saved" : "Will save note on Read Now")
                         onUpdateMetadata()
                     }
                 )
@@ -985,6 +1003,10 @@ private struct ShareTagPickerSheet: View {
         !normalizedQuery.isEmpty && !allVisibleTags.contains(normalizedQuery)
     }
 
+    private var hasUnsavedChanges: Bool {
+        draftTags != selectedTags || !normalizedQuery.isEmpty
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
@@ -1107,6 +1129,7 @@ private struct ShareTagPickerSheet: View {
                 isSearchFocused = true
             }
         }
+        .interactiveDismissDisabled(hasUnsavedChanges)
     }
 
     private func addFromQuery() {

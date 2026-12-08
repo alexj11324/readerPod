@@ -11,15 +11,18 @@ public struct AccessStateBannerView: View {
     public let accessState: AccessState
     public let fallbackReason: String?
     public let onOpenOriginal: () -> Void
+    public let onRetry: (() -> Void)?
 
     public init(
         accessState: AccessState,
         fallbackReason: String? = nil,
-        onOpenOriginal: @escaping () -> Void
+        onOpenOriginal: @escaping () -> Void,
+        onRetry: (() -> Void)? = nil
     ) {
         self.accessState = accessState
         self.fallbackReason = fallbackReason
         self.onOpenOriginal = onOpenOriginal
+        self.onRetry = onRetry
     }
 
     public var body: some View {
@@ -39,13 +42,33 @@ public struct AccessStateBannerView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Button {
-                onOpenOriginal()
-            } label: {
-                Label("Open Original in Safari", systemImage: "safari")
-                    .font(.footnote.weight(.semibold))
+            if let reason = fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !reason.isEmpty {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .buttonStyle(.bordered)
+
+            HStack(spacing: 10) {
+                Button {
+                    onOpenOriginal()
+                } label: {
+                    Label("Open Original in Safari", systemImage: "safari")
+                        .font(.footnote.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+
+                if let onRetry {
+                    Button {
+                        onRetry()
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.footnote.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -95,6 +118,114 @@ public struct AccessStateBannerView: View {
             return "View this file directly in Safari."
         case .publicFull, .authorizedFull:
             return ""
+        }
+    }
+}
+
+// MARK: - Article Reader Header & Hero Artwork
+
+struct ArticleReaderHeaderView: View {
+    let item: LibraryItemViewModel
+    let languageMode: ReaderLanguageMode
+    let targetLanguage: SupportedLanguage
+    let appearance: ReaderAppearanceSettings
+    let authorDisplayName: String
+    let authorProfile: AuthorEntityProfile?
+    let formattedPublishDate: String
+    let onTapAuthor: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    private var theme: ReaderTheme { appearance.theme }
+
+    private var publicationEyebrow: String {
+        let cleaned = item.sourceDomain
+            .replacingOccurrences(of: "www.", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(publicationEyebrow)
+                .font(.caption.weight(.semibold))
+                .tracking(1.1)
+                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+
+            Text(
+                languageMode == .fullTranslation
+                    ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                    : item.title
+            )
+            .font(appearance.fontFamily.titleFont(size: 28))
+            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+
+            if languageMode == .bilingual && targetLanguage != .en {
+                Text(ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage))
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button(action: onTapAuthor) {
+                HStack(spacing: 8) {
+                    let resolvedAvatarURL = AuthorAvatarCache.url(
+                        itemID: item.id,
+                        authorName: authorDisplayName
+                    ) ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
+                    if let avatarURL = resolvedAvatarURL {
+                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 12, placeholder: {
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 12)
+                        }, failure: {
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 12)
+                        })
+                        .frame(width: 24, height: 24)
+                    } else {
+                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 6)
+                    }
+
+                    Text("\(authorDisplayName) · \(formattedPublishDate) · \(item.estimatedMinutes) min")
+                        .font(.subheadline)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Author: \(authorDisplayName)")
+
+            Divider()
+                .padding(.vertical, 4)
+
+            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
+                VStack(alignment: .leading, spacing: 10) {
+                    FixedAspectImage(
+                        url: heroURL,
+                        height: 220,
+                        cornerRadius: 10,
+                        contentMode: .fill,
+                        placeholder: {
+                            ZStack {
+                                theme.secondarySurfaceColor(for: systemColorScheme)
+                                ProgressView()
+                            }
+                        },
+                        failure: {
+                            EmptyView()
+                        }
+                    )
+
+                    if let caption = ArticleEditorialMetadata.heroCaption(for: item) {
+                        Text(caption)
+                            .font(.system(size: 14, weight: .regular, design: .serif).italic())
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.bottom, 6)
+            }
         }
     }
 }

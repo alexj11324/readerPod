@@ -79,13 +79,116 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     let primaryColor: UIColor
     let dimmedColor: UIColor
     let searchQuery: String
+    var isCurrentSearchMatch: Bool = false
     let noteUnderlineColor: UIColor?
+    var highlightedQuote: String? = nil
+    var highlightFillColor: UIColor? = nil
     let isAudioPlayingBlock: Bool
     let audioTickState: AudioPlaybackTickState?
+    var onHighlightSelection: ((String, HighlightColor) -> Void)? = nil
+    var onNoteSelection: ((String) -> Void)? = nil
+    var onAskCoReaderSelection: ((String) -> Void)? = nil
+    var onListenFromHere: (() -> Void)? = nil
+    var onTap: (() -> Void)? = nil
 
-    final class Coordinator {
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var lastBaseSignature: Int = 0
         var lastSpokenRange: NSRange?
+        var onHighlightSelection: ((String, HighlightColor) -> Void)?
+        var onNoteSelection: ((String) -> Void)?
+        var onAskCoReaderSelection: ((String) -> Void)?
+        var onListenFromHere: (() -> Void)?
+        var onTap: (() -> Void)?
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended,
+                  let textView = recognizer.view as? UITextView,
+                  textView.selectedRange.length == 0 else {
+                return
+            }
+            onTap?()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        func textView(
+            _ textView: UITextView,
+            editMenuForTextIn range: NSRange,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            guard range.length > 0,
+                  let text = textView.text,
+                  let swiftRange = Range(range, in: text) else {
+                return UIMenu(children: suggestedActions)
+            }
+            let selected = String(text[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !selected.isEmpty else {
+                return UIMenu(children: suggestedActions)
+            }
+
+            var customActions: [UIMenuElement] = []
+            if let onHighlight = onHighlightSelection {
+                let quickHighlight = UIAction(
+                    title: "Highlight",
+                    image: UIImage(systemName: "highlighter")
+                ) { [weak textView] _ in
+                    onHighlight(selected, .yellow)
+                    textView?.selectedTextRange = nil
+                }
+                let colorMenu = UIMenu(
+                    title: "Color",
+                    image: UIImage(systemName: "paintpalette"),
+                    children: HighlightColor.allCases.map { color in
+                        UIAction(title: color.label) { [weak textView] _ in
+                            onHighlight(selected, color)
+                            textView?.selectedTextRange = nil
+                        }
+                    }
+                )
+                customActions.append(quickHighlight)
+                customActions.append(colorMenu)
+            }
+            if let onNote = onNoteSelection {
+                customActions.append(
+                    UIAction(
+                        title: "Note",
+                        image: UIImage(systemName: "square.and.pencil")
+                    ) { [weak textView] _ in
+                        onNote(selected)
+                        textView?.selectedTextRange = nil
+                    }
+                )
+            }
+            if let onAsk = onAskCoReaderSelection {
+                customActions.append(
+                    UIAction(
+                        title: "Co-Reader",
+                        image: UIImage(systemName: "sparkles")
+                    ) { [weak textView] _ in
+                        onAsk(selected)
+                        textView?.selectedTextRange = nil
+                    }
+                )
+            }
+            if let onListen = onListenFromHere {
+                customActions.append(
+                    UIAction(
+                        title: "Play from here",
+                        image: UIImage(systemName: "play.fill")
+                    ) { [weak textView] _ in
+                        onListen()
+                        textView?.selectedTextRange = nil
+                    }
+                )
+            }
+            return UIMenu(children: customActions + suggestedActions)
+        }
     }
 
     func makeCoordinator() -> Coordinator {
@@ -95,6 +198,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextView {
         // Explicit TextKit 2 opt-in — never touch `.layoutManager` to prevent TextKit 1 fallback.
         let textView = UITextView(usingTextLayoutManager: true)
+        textView.delegate = context.coordinator
         textView.isEditable = false
         textView.isScrollEnabled = false
         textView.isSelectable = true
@@ -104,10 +208,23 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.adjustsFontForContentSizeCategory = true
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
+        let tapGesture = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        tapGesture.cancelsTouchesInView = false
+        tapGesture.delegate = context.coordinator
+        textView.addGestureRecognizer(tapGesture)
         return textView
     }
 
     func updateUIView(_ textView: UITextView, context: Context) {
+        context.coordinator.onHighlightSelection = onHighlightSelection
+        context.coordinator.onNoteSelection = onNoteSelection
+        context.coordinator.onAskCoReaderSelection = onAskCoReaderSelection
+        context.coordinator.onListenFromHere = onListenFromHere
+        context.coordinator.onTap = onTap
+
         let spokenRange: NSRange? = isAudioPlayingBlock ? audioTickState?.activeSpokenRange : nil
 
         var hasher = Hasher()
@@ -116,28 +233,32 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         hasher.combine(font.pointSize)
         hasher.combine(lineSpacing)
         hasher.combine(primaryColor)
+        hasher.combine(dimmedColor)
         hasher.combine(searchQuery)
+        hasher.combine(isCurrentSearchMatch)
         hasher.combine(noteUnderlineColor)
+        hasher.combine(highlightedQuote)
+        hasher.combine(highlightFillColor)
         hasher.combine(isAudioPlayingBlock)
         let baseSignature = hasher.finalize()
 
         if context.coordinator.lastBaseSignature != baseSignature {
+            let savedSelection: NSRange? = (textView.text == text && textView.selectedRange.location != NSNotFound)
+                ? textView.selectedRange
+                : nil
+
             let paragraphStyle = NSMutableParagraphStyle()
             paragraphStyle.lineSpacing = lineSpacing
             paragraphStyle.lineBreakMode = .byWordWrapping
 
-            var attributes: [NSAttributedString.Key: Any] = [
+            let attributes: [NSAttributedString.Key: Any] = [
                 .font: font,
                 .foregroundColor: isAudioPlayingBlock ? dimmedColor : primaryColor,
                 .paragraphStyle: paragraphStyle
             ]
-            if let noteUnderlineColor {
-                attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
-                attributes[.underlineColor] = noteUnderlineColor
-            }
 
             let attributed = NSMutableAttributedString(string: text, attributes: attributes)
-            applySearchHighlights(to: attributed, query: searchQuery)
+            applyInlineHighlight(to: attributed)
             if isAudioPlayingBlock {
                 applySpokenColors(
                     to: attributed,
@@ -146,7 +267,14 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     dimmedColor: dimmedColor
                 )
             }
+            applySearchHighlights(to: attributed, query: searchQuery)
             textView.attributedText = attributed
+            if let savedSelection {
+                let maxLength = attributed.length
+                let clampedLoc = min(savedSelection.location, maxLength)
+                let clampedLen = min(savedSelection.length, max(0, maxLength - clampedLoc))
+                textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+            }
             context.coordinator.lastBaseSignature = baseSignature
             context.coordinator.lastSpokenRange = spokenRange
             return
@@ -154,7 +282,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
 
         // Fast path: Only the spoken word range changed -> mutate foregroundColor in-place
         // on NSTextStorage without touching font/paragraph metrics (0 layout reflow).
-        if isAudioPlayingBlock && context.coordinator.lastSpokenRange != spokenRange {
+        // Skip while the user has an active text selection so handles are not dismissed.
+        if isAudioPlayingBlock && context.coordinator.lastSpokenRange != spokenRange && textView.selectedRange.length == 0 {
             let storage = textView.textStorage
             storage.beginEditing()
             applySpokenColors(
@@ -163,6 +292,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 primaryColor: primaryColor,
                 dimmedColor: dimmedColor
             )
+            applySearchHighlights(to: storage, query: searchQuery)
             storage.endEditing()
             context.coordinator.lastSpokenRange = spokenRange
         }
@@ -187,16 +317,49 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         return CGSize(width: targetWidth, height: ceil(fitted.height))
     }
 
+    private func applyInlineHighlight(to attributed: NSMutableAttributedString) {
+        let fullText = attributed.string
+        let totalRange = NSRange(location: 0, length: attributed.length)
+        guard totalRange.length > 0 else { return }
+
+        let targetRange: NSRange
+        if let quote = highlightedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !quote.isEmpty,
+           let swiftRange = fullText.range(of: quote, options: [.caseInsensitive]) {
+            targetRange = NSRange(swiftRange, in: fullText)
+        } else if highlightFillColor != nil || noteUnderlineColor != nil {
+            targetRange = totalRange
+        } else {
+            return
+        }
+
+        if let highlightFillColor {
+            attributed.addAttribute(.backgroundColor, value: highlightFillColor, range: targetRange)
+        }
+        if let noteUnderlineColor {
+            attributed.addAttributes(
+                [
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .underlineColor: noteUnderlineColor
+                ],
+                range: targetRange
+            )
+        }
+    }
+
     private func applySearchHighlights(to attributed: NSMutableAttributedString, query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let highlightBG = isCurrentSearchMatch
+            ? UIColor(red: 1.0, green: 0.62, blue: 0.14, alpha: 1.0)
+            : UIColor(red: 0.96, green: 0.82, blue: 0.24, alpha: 1.0)
         let text = attributed.string
         var searchStart = text.startIndex
         while searchStart < text.endIndex,
               let range = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
             attributed.addAttributes(
                 [
-                    .backgroundColor: UIColor(red: 0.96, green: 0.82, blue: 0.24, alpha: 1.0),
+                    .backgroundColor: highlightBG,
                     .foregroundColor: UIColor.black
                 ],
                 range: NSRange(range, in: text)

@@ -177,10 +177,59 @@ public enum CoReaderGroundingGate {
     }
 }
 
+public enum CoReaderError: Error, Equatable, Sendable {
+    case networkUnavailable
+    case timedOut
+    case rateLimited
+    case serverError(Int)
+    case emptyArticle
+    case cancelled
+
+    public var userFacingMessage: String {
+        switch self {
+        case .networkUnavailable:
+            return "You appear to be offline. Check your connection and try again."
+        case .timedOut:
+            return "Co-Reader timed out waiting for a response. Please try again."
+        case .rateLimited:
+            return "Co-Reader is temporarily busy. Please wait a moment and try again."
+        case .serverError(let code):
+            if code > 0 {
+                return "Co-Reader couldn't complete that request (HTTP \(code)). Please try again."
+            }
+            return "Co-Reader couldn't complete that request. Please try again."
+        case .emptyArticle:
+            return "This article has no extracted text for Co-Reader to analyze."
+        case .cancelled:
+            return "Request cancelled."
+        }
+    }
+}
+
 public enum CoReaderLiveClient {
     public struct LiveResponse: Sendable {
         public let message: CoReaderMessage
         public let threadID: String
+    }
+
+    private static func mapError(_ error: Error) -> CoReaderError {
+        if error is CancellationError {
+            return .cancelled
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled:
+                return .cancelled
+            case .timedOut:
+                return .timedOut
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return .networkUnavailable
+            default:
+                return .networkUnavailable
+            }
+        }
+        return .serverError(0)
     }
 
     private struct ThreadDetailResponse: Decodable {
@@ -226,28 +275,40 @@ public enum CoReaderLiveClient {
         responseLanguage: SupportedLanguage,
         existingThreadID: String?,
         history: [CoReaderMessage] = []
-    ) async -> LiveResponse? {
-        // Direct Cloudflare Edge -> Vertex AI gemini-3.8-flash grounded Co-Reader (works for ANY local or synced article)
-        if let edgeResponse = await sendEdgeAsk(
+    ) async -> Result<LiveResponse, CoReaderError> {
+        // Direct Cloudflare Edge -> Vertex AI grounded Co-Reader (works for ANY local or synced article)
+        let edgeResult = await sendEdgeAsk(
             prompt: prompt,
             item: item,
             selectedBlock: selectedBlock,
             responseLanguage: responseLanguage,
             history: history
-        ) {
-            return edgeResponse
+        )
+        let edgeError: CoReaderError
+        switch edgeResult {
+        case .success(let edgeResponse):
+            return .success(edgeResponse)
+        case .failure(let error):
+            switch error {
+            case .timedOut, .networkUnavailable, .cancelled, .emptyArticle:
+                return .failure(error)
+            case .rateLimited, .serverError:
+                edgeError = error
+            }
         }
+
+        if Task.isCancelled { return .failure(.cancelled) }
         guard UUID(uuidString: item.id) != nil else {
-            return nil
+            return .failure(edgeError)
         }
         guard let token = try? await ClerkAuthTokenProvider().bearerToken(),
               !token.isEmpty else {
-            return nil
+            return .failure(edgeError)
         }
 
         let baseURL = LiveServicesManager.apiBaseURL
         let threadID: String
-        if let existingThreadID, !existingThreadID.isEmpty {
+        if let existingThreadID, !existingThreadID.isEmpty, !existingThreadID.hasPrefix("edge-") {
             threadID = existingThreadID
         } else if let createdID = await createThread(
             baseURL: baseURL,
@@ -258,7 +319,7 @@ public enum CoReaderLiveClient {
         ) {
             threadID = createdID
         } else {
-            return nil
+            return .failure(Task.isCancelled ? .cancelled : edgeError)
         }
 
         let messagesURL = baseURL
@@ -284,14 +345,20 @@ public enum CoReaderLiveClient {
             "allow_external_context": allowExternalContext
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
-            return nil
+            return .failure(.serverError(0))
         }
         request.httpBody = bodyData
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return nil
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.serverError(0))
+            }
+            if http.statusCode == 429 {
+                return .failure(.rateLimited)
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return .failure(.serverError(http.statusCode))
             }
             let decoded = try JSONDecoder().decode(MessageTurnResponse.self, from: data)
             let assistant = decoded.assistant_message
@@ -342,9 +409,9 @@ public enum CoReaderLiveClient {
                 strippedCitationCount: (assistant.stripped_citation_count ?? 0) + localStripped,
                 isOnDeviceFallback: false
             )
-            return LiveResponse(message: message, threadID: threadID)
+            return .success(LiveResponse(message: message, threadID: threadID))
         } catch {
-            return nil
+            return .failure(mapError(error))
         }
     }
 
@@ -365,9 +432,9 @@ public enum CoReaderLiveClient {
         selectedBlock: ContentBlock?,
         responseLanguage: SupportedLanguage,
         history: [CoReaderMessage]
-    ) async -> LiveResponse? {
+    ) async -> Result<LiveResponse, CoReaderError> {
         let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
-        guard !blocks.isEmpty else { return nil }
+        guard !blocks.isEmpty else { return .failure(.emptyArticle) }
 
         let url = LiveServicesManager.apiBaseURL
             .appendingPathComponent("co-reader")
@@ -430,19 +497,24 @@ public enum CoReaderLiveClient {
             }
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
-            return nil
+            return .failure(.serverError(0))
         }
         request.httpBody = bodyData
 
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode) else {
-                return nil
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.serverError(0))
+            }
+            if http.statusCode == 429 {
+                return .failure(.rateLimited)
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return .failure(.serverError(http.statusCode))
             }
             let decoded = try JSONDecoder().decode(EdgeAskResponse.self, from: data)
             let trimmedAnswer = decoded.answer_markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedAnswer.isEmpty else { return nil }
+            guard !trimmedAnswer.isEmpty else { return .failure(.serverError(204)) }
 
             let rawCitations: [CoReaderCitation] = (decoded.citations ?? []).enumerated().map { idx, cit in
                 let fallbackText = blocks.first(where: { $0.locatorID == cit.locator_id })?.plainText ?? ""
@@ -467,9 +539,9 @@ public enum CoReaderLiveClient {
                 strippedCitationCount: localStripped,
                 isOnDeviceFallback: false
             )
-            return LiveResponse(message: message, threadID: "edge-\(item.id)")
+            return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
         } catch {
-            return nil
+            return .failure(mapError(error))
         }
     }
 

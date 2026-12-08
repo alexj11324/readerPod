@@ -20,16 +20,18 @@ struct ReaderContentBlockView: View {
     let appearance: ReaderAppearanceSettings
     let annotation: ReaderAnnotation?
     let isAudioPlayingBlock: Bool
+    let isPlayingAudio: Bool
     let audioTickState: AudioPlaybackTickState?
     let isCenteredAudioPreview: Bool
     let searchQuery: String
+    let isCurrentSearchMatch: Bool
     let isCitationFlash: Bool
     let isHighlightPopoverVisible: Bool
     let onToggleHighlightPopover: () -> Void
-    let onQuickHighlight: (HighlightColor) -> Void
-    let onEditNote: () -> Void
+    let onQuickHighlight: (HighlightColor, String?) -> Void
+    let onEditNote: (String?) -> Void
     let onCopyText: () -> Void
-    let onAskCoReader: () -> Void
+    let onAskCoReader: (String?) -> Void
     let onRemoveHighlight: () -> Void
     let onListenFromHere: () -> Void
 
@@ -45,28 +47,39 @@ struct ReaderContentBlockView: View {
         return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
     }
 
+    private var showCenteredAudioPreview: Bool {
+        isCenteredAudioPreview && isPlayingAudio
+    }
+
+    private var isInlineTextKitBlock: Bool {
+        block.blockType == "paragraph" || block.blockType == "blockquote" || block.blockType == "list_item"
+    }
+
     private var blockBackgroundColor: Color {
         if isCitationFlash {
             return Color.accentColor.opacity(0.18)
         }
+        if isCurrentSearchMatch {
+            return Color.orange.opacity(0.12)
+        }
         if isAudioPlayingBlock {
             return Color.accentColor.opacity(0.10)
         }
-        if isCenteredAudioPreview {
+        if showCenteredAudioPreview {
             return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
         }
-        if let annotation {
+        if let annotation, !isInlineTextKitBlock {
             return annotation.color.fillColor
         }
         return Color.clear
     }
 
     private var backgroundHorizontalOutset: CGFloat {
-        isCenteredAudioPreview ? -12 : -6
+        showCenteredAudioPreview ? -12 : -6
     }
 
     private var backgroundVerticalOutset: CGFloat {
-        isCenteredAudioPreview ? -10 : -4
+        showCenteredAudioPreview ? -10 : -4
     }
 
     var body: some View {
@@ -91,19 +104,23 @@ struct ReaderContentBlockView: View {
                             .fill(Color.accentColor.opacity(0.45))
                             .frame(width: 2)
                     }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onToggleHighlightPopover()
+                    }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             if blockBackgroundColor != .clear {
-                RoundedRectangle(cornerRadius: isCenteredAudioPreview ? 12 : 6, style: .continuous)
+                RoundedRectangle(cornerRadius: showCenteredAudioPreview ? 12 : 6, style: .continuous)
                     .fill(blockBackgroundColor)
                     .padding(.horizontal, backgroundHorizontalOutset)
                     .padding(.vertical, backgroundVerticalOutset)
             }
         }
-        .overlay {
-            if isCenteredAudioPreview {
+        .overlay(alignment: .topTrailing) {
+            if showCenteredAudioPreview {
                 Button {
                     onListenFromHere()
                 } label: {
@@ -114,29 +131,34 @@ struct ReaderContentBlockView: View {
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundStyle(.primary)
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 14)
                     .frame(minHeight: 44)
                     .readerPodGlassCapsule()
                 }
                 .buttonStyle(.plain)
+                .offset(y: -26)
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
                 .accessibilityLabel("Play from here")
             }
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            if annotation != nil {
+            #if canImport(UIKit)
+            if !isInlineTextKitBlock {
                 onToggleHighlightPopover()
             }
+            #else
+            onToggleHighlightPopover()
+            #endif
         }
         .overlay(alignment: .top) {
             if isHighlightPopoverVisible {
                 highlightActionPopover
-                    .offset(y: -48)
+                    .offset(y: -52)
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
             }
         }
-        .zIndex(isHighlightPopoverVisible ? 10 : 0)
+        .zIndex(isHighlightPopoverVisible ? 10 : (showCenteredAudioPreview ? 5 : 0))
         .overlay(alignment: .leading) {
             if isAudioPlayingBlock {
                 RoundedRectangle(cornerRadius: 2)
@@ -145,66 +167,19 @@ struct ReaderContentBlockView: View {
                     .offset(x: -8)
             }
         }
-        .contextMenu {
-            Menu {
-                ForEach(HighlightColor.allCases) { color in
-                    Button {
-                        onQuickHighlight(color)
-                    } label: {
-                        Label("Highlight \(color.label)", systemImage: "highlighter")
-                    }
-                }
-            } label: {
-                Label("Highlight Passage", systemImage: "highlighter")
-            }
-
-            Button {
-                onEditNote()
-            } label: {
-                Label(annotation == nil ? "Add Note" : "Open Note", systemImage: "square.and.pencil")
-            }
-
-            Button {
-                onCopyText()
-            } label: {
-                Label("Copy", systemImage: "doc.on.doc")
-            }
-
-            Button {
-                onAskCoReader()
-            } label: {
-                Label("Co-Reader", systemImage: "sparkles")
-            }
-
-            Button {
-                onListenFromHere()
-            } label: {
-                Label("Play from here", systemImage: "play")
-            }
-
-            if annotation != nil {
-                Divider()
-                Button(role: .destructive) {
-                    onRemoveHighlight()
-                } label: {
-                    Label("Remove Highlight", systemImage: "trash")
-                }
-            }
-        }
     }
 
     private var highlightActionPopover: some View {
         HStack(spacing: 0) {
-            popoverActionButton(title: "Note", systemImage: "square.and.pencil", action: onEditNote)
+            popoverActionButton(title: "Note", systemImage: "square.and.pencil") { onEditNote(annotation?.quotedText) }
             popoverDivider
             popoverActionButton(title: "Copy", systemImage: "doc.on.doc", action: onCopyText)
             popoverDivider
-            popoverActionButton(title: "Co-Reader", systemImage: "sparkles", action: onAskCoReader)
+            popoverActionButton(title: "Co-Reader", systemImage: "sparkles") { onAskCoReader(annotation?.quotedText) }
             popoverDivider
             popoverActionButton(title: "Remove", systemImage: "trash", isDestructive: true, action: onRemoveHighlight)
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 6)
         .readerPodGlassCapsule()
         .padding(.bottom, 2)
     }
@@ -223,8 +198,9 @@ struct ReaderContentBlockView: View {
                     .font(.caption.weight(.semibold))
             }
             .foregroundStyle(isDestructive ? Color.red : theme.primaryTextColor(for: systemColorScheme))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -249,9 +225,12 @@ struct ReaderContentBlockView: View {
         }
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
+            let matchBG = isCurrentSearchMatch
+                ? Color(red: 1.0, green: 0.62, blue: 0.14)
+                : Color(red: 0.96, green: 0.82, blue: 0.24)
             var searchRange = attr.startIndex..<attr.endIndex
             while let range = attr[searchRange].range(of: trimmed, options: [.caseInsensitive]) {
-                attr[range].backgroundColor = Color(red: 0.96, green: 0.82, blue: 0.24)
+                attr[range].backgroundColor = matchBG
                 attr[range].foregroundColor = .black
                 searchRange = range.upperBound..<attr.endIndex
             }
@@ -292,9 +271,17 @@ struct ReaderContentBlockView: View {
                     primaryColor: UIColor(theme.secondaryTextColor(for: systemColorScheme)),
                     dimmedColor: UIColor(theme.secondaryTextColor(for: systemColorScheme).opacity(0.36)),
                     searchQuery: searchQuery,
+                    isCurrentSearchMatch: isCurrentSearchMatch,
                     noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                    highlightedQuote: annotation?.quotedText,
+                    highlightFillColor: annotation.map { UIColor($0.color.fillColor) },
                     isAudioPlayingBlock: isAudioPlayingBlock,
-                    audioTickState: audioTickState
+                    audioTickState: audioTickState,
+                    onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
+                    onNoteSelection: { selected in onEditNote(selected) },
+                    onAskCoReaderSelection: { selected in onAskCoReader(selected) },
+                    onListenFromHere: onListenFromHere,
+                    onTap: onToggleHighlightPopover
                 )
                 #else
                 Text(highlightedAttributedString(displayText))
@@ -321,11 +308,33 @@ struct ReaderContentBlockView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .accessibilityHidden(true)
+                #if canImport(UIKit)
+                TextKit2ParagraphView(
+                    text: displayText,
+                    font: appearance.fontFamily.bodyUIFont(size: fontSize),
+                    lineSpacing: CGFloat(appearance.lineSpacing),
+                    primaryColor: UIColor(theme.primaryTextColor(for: systemColorScheme)),
+                    dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
+                    searchQuery: searchQuery,
+                    isCurrentSearchMatch: isCurrentSearchMatch,
+                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                    highlightedQuote: annotation?.quotedText,
+                    highlightFillColor: annotation.map { UIColor($0.color.fillColor) },
+                    isAudioPlayingBlock: isAudioPlayingBlock,
+                    audioTickState: audioTickState,
+                    onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
+                    onNoteSelection: { selected in onEditNote(selected) },
+                    onAskCoReaderSelection: { selected in onAskCoReader(selected) },
+                    onListenFromHere: onListenFromHere,
+                    onTap: onToggleHighlightPopover
+                )
+                #else
                 Text(highlightedAttributedString(displayText))
                     .font(appearance.fontFamily.bodyFont(size: fontSize))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineSpacing(CGFloat(appearance.lineSpacing))
                     .fixedSize(horizontal: false, vertical: true)
+                #endif
             }
 
         case "divider":
@@ -381,9 +390,17 @@ struct ReaderContentBlockView: View {
                 primaryColor: UIColor(theme.primaryTextColor(for: systemColorScheme)),
                 dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
                 searchQuery: searchQuery,
+                isCurrentSearchMatch: isCurrentSearchMatch,
                 noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                highlightedQuote: annotation?.quotedText,
+                highlightFillColor: annotation.map { UIColor($0.color.fillColor) },
                 isAudioPlayingBlock: isAudioPlayingBlock,
-                audioTickState: audioTickState
+                audioTickState: audioTickState,
+                onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
+                onNoteSelection: { selected in onEditNote(selected) },
+                onAskCoReaderSelection: { selected in onAskCoReader(selected) },
+                onListenFromHere: onListenFromHere,
+                onTap: onToggleHighlightPopover
             )
             #else
             Text(highlightedAttributedString(displayText))

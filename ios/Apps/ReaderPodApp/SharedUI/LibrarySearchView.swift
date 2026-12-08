@@ -15,6 +15,7 @@ public struct LibrarySearchView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .fullLibrary
+    @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -170,6 +171,25 @@ public struct LibrarySearchView: View {
             }
         }
         .searchable(text: $store.searchQuery, placement: .automatic, prompt: "Search")
+        .navigationDestination(item: $activeReaderItem) { item in
+            if item.isTranscriptItem {
+                TranscriptReaderView(item: item, store: store)
+            } else {
+                ArticleReaderView(item: item, store: store)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let undo = store.undoSnapshot {
+                UndoToastBar(
+                    message: undo.actionLabel,
+                    onUndo: { store.performUndo() },
+                    onDismiss: { store.dismissUndo() }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
+            }
+        }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -469,16 +489,90 @@ public struct LibrarySearchView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        ForEach(scopedResults) { item in
-                            searchResultRowContainer(for: item)
-                        }
+                List {
+                    ForEach(scopedResults) { item in
+                        let isRead = item.progressRatio >= 0.95
+                        searchResultRowContainer(for: item)
+                            .listRowBackground(surfaceBackground)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
+                            .contextMenu {
+                                if item.state != .queue {
+                                    Button {
+                                        store.moveItem(item.id, to: .queue)
+                                    } label: {
+                                        Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                    }
+                                }
+                                if item.state != .archive {
+                                    Button {
+                                        store.moveItem(item.id, to: .archive)
+                                    } label: {
+                                        Label("Archive", systemImage: "archivebox")
+                                    }
+                                }
+                                Button {
+                                    store.setReadStatus(itemID: item.id, isRead: !isRead)
+                                } label: {
+                                    Label(
+                                        isRead ? "Mark as Unread" : "Mark as Read",
+                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    )
+                                }
+                                Button {
+                                    store.toggleFavorite(item.id)
+                                } label: {
+                                    Label(
+                                        item.isFavorite ? "Unfavorite" : "Favorite",
+                                        systemImage: item.isFavorite ? "star.slash" : "star"
+                                    )
+                                }
+                                Button(role: .destructive) {
+                                    store.deleteItem(item.id)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                if item.state != .queue {
+                                    Button {
+                                        store.moveItem(item.id, to: .queue)
+                                    } label: {
+                                        Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                    }
+                                    .tint(.blue)
+                                } else {
+                                    Button {
+                                        store.setReadStatus(itemID: item.id, isRead: !isRead)
+                                    } label: {
+                                        Label(
+                                            isRead ? "Unread" : "Read",
+                                            systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                        )
+                                    }
+                                    .tint(.blue)
+                                }
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if item.state != .archive {
+                                    Button {
+                                        store.moveItem(item.id, to: .archive)
+                                    } label: {
+                                        Label("Archive", systemImage: "archivebox")
+                                    }
+                                    .tint(.indigo)
+                                }
+                                Button(role: .destructive) {
+                                    store.deleteItem(item.id)
+                                } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-                    .padding(.bottom, 24)
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(surfaceBackground)
             }
         }
     }
@@ -493,10 +587,11 @@ public struct LibrarySearchView: View {
             }
             .buttonStyle(.plain)
         } else {
-            NavigationLink {
-                ArticleReaderView(item: item, store: store)
+            Button {
+                activeReaderItem = item
             } label: {
                 SearchResultRowView(item: item, query: trimmedQuery)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -555,13 +650,39 @@ private struct SearchResultRowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Text(highlightedText(item.authorsDisplay, matching: query))
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                HStack(spacing: 5) {
+                    if item.progressRatio >= 0.95 {
+                        Image(systemName: "checkmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("Read")
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
+                    if !trimmedAuthors.isEmpty {
+                        Text(highlightedText(trimmedAuthors, matching: query))
+                            .lineLimit(1)
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
+                    Text(locationLabel(for: item.state))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                }
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
 
-                if !item.tags.isEmpty {
+                if item.isFavorite || !item.tags.isEmpty {
                     HStack(spacing: 6) {
+                        if item.isFavorite {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 20, height: 20)
+                                .background(Color(red: 0.90, green: 0.72, blue: 0.14), in: Circle())
+                                .accessibilityLabel("Favorited")
+                        }
                         ForEach(item.tags.prefix(3), id: \.self) { tag in
                             ColoredTagPill(tag: tag)
                         }
@@ -601,6 +722,14 @@ private struct SearchResultRowView: View {
             searchStart = range.upperBound
         }
         return attributed
+    }
+
+    private func locationLabel(for state: LibraryState) -> String {
+        switch state {
+        case .queue: return "Queue"
+        case .inbox: return "Inbox"
+        case .archive: return "Archive"
+        }
     }
 }
 
@@ -699,14 +828,65 @@ private struct SearchCollectionListView: View {
             surfaceBackground.ignoresSafeArea()
 
             if displayedItems.isEmpty {
-                // Minimal empty state matching Figma 33:3051
-                Text("Nothing here yet.")
-                    .font(.system(size: 17))
-                    .foregroundStyle(.secondary)
+                if favoritesOnly {
+                    VStack(spacing: 14) {
+                        Text("No favorite items in \(title).")
+                            .font(.system(size: 17))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+
+                        Button {
+                            favoritesOnly = false
+                        } label: {
+                            Text("Show All")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .padding(.horizontal, 20)
+                                .frame(height: 44)
+                                .readerPodGlassCapsule(prominent: true)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } else {
+                    // Minimal empty state matching Figma 33:3051
+                    Text("Nothing here yet.")
+                        .font(.system(size: 17))
+                        .foregroundStyle(.secondary)
+                }
             } else {
                 List {
+                    if favoritesOnly {
+                        HStack {
+                            Button {
+                                favoritesOnly = false
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text("Favorites")
+                                        .font(.system(size: 13, weight: .medium))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 14)
+                                .frame(height: 36)
+                                .readerPodGlassCapsule(prominent: false)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove Favorites filter")
+
+                            Spacer()
+                        }
+                        .listRowBackground(surfaceBackground)
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 4, trailing: 16))
+                    }
+
                     ForEach(displayedItems) { item in
                         let highlightCount = store.annotations(for: item.id).count
+                        let isRead = item.progressRatio >= 0.95
                         Group {
                             if usesSplitDetailSelection {
                                 Button {
@@ -728,6 +908,78 @@ private struct SearchCollectionListView: View {
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                        .contextMenu {
+                            if item.state != .queue {
+                                Button {
+                                    store.moveItem(item.id, to: .queue)
+                                } label: {
+                                    Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                }
+                            }
+                            if item.state != .archive {
+                                Button {
+                                    store.moveItem(item.id, to: .archive)
+                                } label: {
+                                    Label("Archive", systemImage: "archivebox")
+                                }
+                            }
+                            Button {
+                                store.setReadStatus(itemID: item.id, isRead: !isRead)
+                            } label: {
+                                Label(
+                                    isRead ? "Mark as Unread" : "Mark as Read",
+                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                )
+                            }
+                            Button {
+                                store.toggleFavorite(item.id)
+                            } label: {
+                                Label(
+                                    item.isFavorite ? "Unfavorite" : "Favorite",
+                                    systemImage: item.isFavorite ? "star.slash" : "star"
+                                )
+                            }
+                            Button(role: .destructive) {
+                                store.deleteItem(item.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            if item.state != .queue {
+                                Button {
+                                    store.moveItem(item.id, to: .queue)
+                                } label: {
+                                    Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                }
+                                .tint(.blue)
+                            } else {
+                                Button {
+                                    store.setReadStatus(itemID: item.id, isRead: !isRead)
+                                } label: {
+                                    Label(
+                                        isRead ? "Unread" : "Read",
+                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    )
+                                }
+                                .tint(.blue)
+                            }
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if item.state != .archive {
+                                Button {
+                                    store.moveItem(item.id, to: .archive)
+                                } label: {
+                                    Label("Archive", systemImage: "archivebox")
+                                }
+                                .tint(.indigo)
+                            }
+                            Button(role: .destructive) {
+                                store.deleteItem(item.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
                     }
                 }
                 .listStyle(.plain)
@@ -735,10 +987,26 @@ private struct SearchCollectionListView: View {
                 .background(surfaceBackground)
             }
         }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let undo = store.undoSnapshot {
+                UndoToastBar(
+                    message: undo.actionLabel,
+                    onUndo: { store.performUndo() },
+                    onDismiss: { store.dismissUndo() }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
+            }
+        }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(item: $activeReaderItem) { item in
-            ArticleReaderView(item: item, store: store)
+            if item.isTranscriptItem {
+                TranscriptReaderView(item: item, store: store)
+            } else {
+                ArticleReaderView(item: item, store: store)
+            }
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -784,7 +1052,7 @@ private struct CollectionArticleRowView: View {
     }
 
     private var isCompleted: Bool {
-        item.state == .archive || item.progressRatio >= 0.92
+        item.progressRatio >= 0.95
     }
 
     private var formattedReadingTime: String {

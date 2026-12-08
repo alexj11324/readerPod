@@ -133,7 +133,11 @@ struct ConnectionsSettingsView: View {
             Section("Sync Highlights Out") {
                 ForEach(highlightProviders) { provider in
                     NavigationLink {
-                        HighlightSyncProviderView(providerName: provider.name, brandAsset: provider.brandAsset)
+                        HighlightSyncProviderView(
+                            store: store,
+                            providerName: provider.name,
+                            brandAsset: provider.brandAsset
+                        )
                     } label: {
                         HStack(spacing: 12) {
                             ConnectionBrandIcon(
@@ -432,9 +436,10 @@ struct SendToKindleDetailView: View {
 }
 
 struct HighlightSyncProviderView: View {
+    @Bindable var store: ReaderPodAppStore
     let providerName: String
     let brandAsset: String?
-    @State private var isPresentingInfoAlert: Bool = false
+    @State private var isPresentingExportSheet: Bool = false
 
     var body: some View {
         List {
@@ -449,20 +454,18 @@ struct HighlightSyncProviderView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Button("Connect \(providerName)") {
-                    isPresentingInfoAlert = true
+                Button("Export Highlights (Markdown / JSON)") {
+                    isPresentingExportSheet = true
                 }
             } footer: {
-                Text("Automatic cloud sync to \(providerName) is not yet enabled on this build. Use Account → Export data to export your highlights as Markdown or JSON.")
+                Text("Automatic cloud sync to \(providerName) is rolling out soon. Export your highlights now as Markdown or JSON to import directly into \(providerName).")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle(providerName)
         .navigationBarTitleDisplayMode(.inline)
-        .alert("\(providerName) Sync", isPresented: $isPresentingInfoAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Automatic \(providerName) integration is coming soon. Meanwhile, you can export all highlights and notes as Markdown or JSON from Profile → Account → Export data.")
+        .sheet(isPresented: $isPresentingExportSheet) {
+            PersonalDataExportSheet(store: store)
         }
     }
 }
@@ -647,16 +650,18 @@ struct ImportStepCardHeader: View {
 // MARK: - 06C · API and CLI (`33:956`, `33:1016`, `33:1090`, `33:1163`)
 
 struct APIAndCLISettingsView: View {
-    @State private var isPresentingTokenNotice: Bool = false
-
     var body: some View {
         List {
             // Section 1: API Token
             Section {
-                Button("Generate Token") {
-                    isPresentingTokenNotice = true
+                HStack {
+                    Text("Generate Token")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("Coming Soon")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-                .foregroundStyle(Color.accentColor)
             } header: {
                 Text("API Token")
             } footer: {
@@ -682,11 +687,6 @@ struct APIAndCLISettingsView: View {
         .listSectionSpacing(12)
         .navigationTitle("API and CLI")
         .navigationBarTitleDisplayMode(.inline)
-        .alert("API Tokens Unavailable", isPresented: $isPresentingTokenNotice) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Server-issued Personal API tokens are not yet enabled in this preview build.")
-        }
     }
 }
 

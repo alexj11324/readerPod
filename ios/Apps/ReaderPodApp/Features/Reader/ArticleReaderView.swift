@@ -32,8 +32,10 @@ public struct ArticleReaderView: View {
     @State private var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var coReaderSelectedBlock: ContentBlock? = nil
+    @State private var coReaderSelectedQuote: String? = nil
     @State private var coReaderInitialPrompt: String? = nil
     @State private var editingAnnotationBlock: ContentBlock? = nil
+    @State private var editingAnnotationSelectedQuote: String? = nil
     @State private var activeHighlightPopoverLocatorID: String? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
@@ -73,8 +75,12 @@ public struct ArticleReaderView: View {
     private var isAudioActiveOnThisArticle: Bool { store.audioPlayer.hasActiveSession && store.audioPlayer.activeItem?.id == liveItem.id }
     private var activeAudioLocatorID: String? { isAudioActiveOnThisArticle ? store.audioPlayer.activeLocatorID : nil }
     private var isScrolledAwayFromAudio: Bool {
-        guard isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID, let centeredID = centeredBlockLocatorID else { return false }
-        return centeredID != activeID
+        guard isAudioActiveOnThisArticle,
+              let activeID = activeAudioLocatorID,
+              scrollMetrics.viewportHeight > 0,
+              displayBlocks.contains(where: { $0.locatorID == activeID }) else { return false }
+        guard let midY = scrollMetrics.blockMidYs[activeID] else { return true }
+        return !(0..<scrollMetrics.viewportHeight).contains(midY)
     }
     private var isActiveAudioAboveViewportCenter: Bool {
         guard let activeID = activeAudioLocatorID, let centeredID = centeredBlockLocatorID,
@@ -83,31 +89,32 @@ public struct ArticleReaderView: View {
         return activeIdx < centeredIdx
     }
 
-    private func updateCenteredBlock(locatorID: String, midY: CGFloat) {
-        scrollMetrics.blockMidYs[locatorID] = midY
+    private func updateCenteredBlock(block: ContentBlock, midY: CGFloat) {
+        guard block.blockType != "image", block.blockType != "video",
+              !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        scrollMetrics.blockMidYs[block.locatorID] = midY
+        recomputeCenteredBlock()
+    }
+
+    private func recomputeCenteredBlock() {
         let viewportHeight = scrollMetrics.viewportHeight
-        guard viewportHeight > 0 else { return }
+        guard viewportHeight > 0, !scrollMetrics.blockMidYs.isEmpty else { return }
         let targetY = viewportHeight * 0.45
-        var bestID: String?
-        var bestDistance = CGFloat.greatestFiniteMagnitude
-        for (id, y) in scrollMetrics.blockMidYs where y > 0 && y < viewportHeight {
-            let dist = abs(y - targetY)
-            if dist < bestDistance {
-                bestDistance = dist
-                bestID = id
-            }
-        }
+        let inViewport = scrollMetrics.blockMidYs.filter { $0.value > 0 && $0.value < viewportHeight }
+        let candidates = inViewport.isEmpty ? scrollMetrics.blockMidYs : inViewport
+        let bestID = candidates.min(by: { abs($0.value - targetY) < abs($1.value - targetY) })?.key
         if let bestID, bestID != centeredBlockLocatorID {
-            withAnimation(.snappy(duration: 0.2)) {
-                centeredBlockLocatorID = bestID
-            }
+            withAnimation(.snappy(duration: 0.18)) { centeredBlockLocatorID = bestID }
         }
     }
 
     private struct SafariSheetTarget: Identifiable { let id = UUID(); let url: URL }
     private struct ReaderToastState: Equatable {
         let icon: String; let message: String; let undoActionTitle: String?; let undoKind: UndoKind?
-        enum UndoKind: Equatable { case restoreState }
+        enum UndoKind: Equatable { case restoreState; case restoreAnnotation(ReaderAnnotation) }
+    }
+    private var appearanceLayoutKey: String {
+        "\(store.appearance.fontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
     }
     private var liveItem: LibraryItemViewModel { store.items.first(where: { $0.id == item.id }) ?? item }
     private var isBookmarked: Bool { store.items.contains(where: { $0.id == liveItem.id && $0.state == .queue }) }
@@ -134,14 +141,25 @@ public struct ArticleReaderView: View {
     }
 
     private var targetLanguage: SupportedLanguage { store.languagePreferences.preferredReadLanguage }
+    private func activeDisplayText(for block: ContentBlock) -> String {
+        let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
+            ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+        switch languageMode {
+        case .original: return block.plainText
+        case .fullTranslation: return targetLanguage == .en ? block.plainText : translated
+        case .bilingual:
+            guard targetLanguage != .en, translated != block.plainText else { return block.plainText }
+            return "\(block.plainText)\n\(translated)"
+        }
+    }
     private var searchMatchingBlocks: [ContentBlock] {
         let needle = inArticleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return [] }
-        return displayBlocks.filter { block in
-            let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
-                ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
-            return block.plainText.lowercased().contains(needle) || translated.lowercased().contains(needle)
-        }
+        return displayBlocks.filter { activeDisplayText(for: $0).lowercased().contains(needle) }
+    }
+    private var currentSearchMatchLocatorID: String? {
+        guard isShowingSearchBar, !searchMatchingBlocks.isEmpty else { return nil }
+        return searchMatchingBlocks[min(max(0, currentSearchMatchIndex), searchMatchingBlocks.count - 1)].locatorID
     }
     private var similarCandidates: [DiscoverCardItem] {
         let filtered = DiscoverCuratedCatalog.allCards.filter { $0.title.caseInsensitiveCompare(liveItem.title) != .orderedSame }
@@ -163,14 +181,14 @@ public struct ArticleReaderView: View {
                         }
 
                         let hasSubstantialBody = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count >= 5
-                        if !liveItem.isTranscriptItem
-                            && !hasSubstantialBody
-                            && liveItem.accessState != .publicFull
-                            && liveItem.accessState != .authorizedFull {
+                        let showsAccessBanner = !liveItem.isTranscriptItem && !hasSubstantialBody
+                            && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull
+                        if showsAccessBanner {
                             AccessStateBannerView(
                                 accessState: liveItem.accessState,
                                 fallbackReason: liveItem.fallbackReason,
-                                onOpenOriginal: { presentWebView() }
+                                onOpenOriginal: { presentWebView() },
+                                onRetry: { retryExtraction() }
                             )
                         }
 
@@ -182,23 +200,27 @@ public struct ArticleReaderView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 60)
-                        } else if displayBlocks.isEmpty {
+                        } else if displayBlocks.isEmpty && !showsAccessBanner {
                             ContentUnavailableView {
                                 Label("Original Page Available", systemImage: "safari")
                             } description: {
                                 Text("Structured text blocks could not be extracted for this page.")
                             } actions: {
-                                Button { presentWebView() } label: {
-                                    Text("Open in Safari").font(.subheadline.weight(.semibold)).foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 22).frame(minHeight: 44).background(Color.primary, in: Capsule()).contentShape(Capsule())
-                                }.buttonStyle(.plain)
+                                HStack(spacing: 10) {
+                                    Button { presentWebView() } label: {
+                                        Text("Open in Safari").font(.subheadline.weight(.semibold)).foregroundStyle(Color(uiColor: .systemBackground))
+                                            .padding(.horizontal, 18).frame(minHeight: 44).background(Color.primary, in: Capsule()).contentShape(Capsule())
+                                    }.buttonStyle(.plain)
+                                    Button { retryExtraction() } label: {
+                                        Text("Retry").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                                            .padding(.horizontal, 18).frame(minHeight: 44).background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule()).contentShape(Capsule())
+                                    }.buttonStyle(.plain)
+                                }
                             }
                             .padding(.vertical, 24)
-                        } else {
+                        } else if !displayBlocks.isEmpty {
                             ForEach(displayBlocks) { block in
                                 let annotation = store.annotation(for: liveItem.id, locatorID: block.locatorID)
-                                // Keep active paragraph highlight + progressive word highlight even when paused
-                                // so the reader always sees their exact listening position until dismissed.
                                 let isAudioActive = store.audioPlayer.activeItem?.id == liveItem.id
                                     && store.audioPlayer.activeLocatorID == block.locatorID
                                 let isCenteredAudioPreview = isScrolledAwayFromAudio
@@ -214,61 +236,58 @@ public struct ArticleReaderView: View {
                                     appearance: store.appearance,
                                     annotation: annotation,
                                     isAudioPlayingBlock: isAudioActive,
+                                    isPlayingAudio: isAudioActiveOnThisArticle && store.audioPlayer.isPlaying,
                                     audioTickState: isAudioActive ? store.audioPlayer.tickState : nil,
                                     isCenteredAudioPreview: isCenteredAudioPreview,
                                     searchQuery: isShowingSearchBar ? inArticleSearchQuery : "",
+                                    isCurrentSearchMatch: currentSearchMatchLocatorID == block.locatorID,
                                     isCitationFlash: isCitationFlash,
                                     isHighlightPopoverVisible: isHighlightPopoverVisible,
                                     onToggleHighlightPopover: {
+                                        scrollMetrics.lastPopoverToggleTime = ProcessInfo.processInfo.systemUptime
                                         withAnimation(.snappy(duration: 0.2)) {
-                                            if annotation != nil {
-                                                activeHighlightPopoverLocatorID = (activeHighlightPopoverLocatorID == block.locatorID)
-                                                    ? nil
-                                                    : block.locatorID
-                                            } else {
-                                                activeHighlightPopoverLocatorID = nil
-                                            }
+                                            activeHighlightPopoverLocatorID = (annotation != nil && activeHighlightPopoverLocatorID != block.locatorID) ? block.locatorID : nil
                                         }
                                     },
-                                    onQuickHighlight: { color in
+                                    onQuickHighlight: { color, selectedQuote in
+                                        let quote = (selectedQuote?.isEmpty == false) ? selectedQuote! : activeDisplayText(for: block)
                                         _ = store.upsertAnnotation(
                                             item: liveItem,
                                             locatorID: block.locatorID,
-                                            quotedText: block.plainText,
+                                            quotedText: quote,
                                             noteBody: annotation?.noteBody ?? "",
                                             color: color,
                                             viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue
                                         )
-                                        withAnimation(.snappy(duration: 0.2)) {
-                                            activeHighlightPopoverLocatorID = block.locatorID
-                                        }
+                                        withAnimation(.snappy(duration: 0.2)) { activeHighlightPopoverLocatorID = block.locatorID }
                                     },
-                                    onEditNote: {
+                                    onEditNote: { selectedQuote in
                                         activeHighlightPopoverLocatorID = nil
+                                        editingAnnotationSelectedQuote = selectedQuote
                                         editingAnnotationBlock = block
                                     },
                                     onCopyText: {
                                         #if canImport(UIKit)
-                                        UIPasteboard.general.string = block.plainText
+                                        let quoted = annotation?.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                        UIPasteboard.general.string = quoted.isEmpty ? activeDisplayText(for: block) : quoted
                                         #endif
-                                        withAnimation(.snappy(duration: 0.2)) {
-                                            activeHighlightPopoverLocatorID = nil
-                                        }
+                                        withAnimation(.snappy(duration: 0.2)) { activeHighlightPopoverLocatorID = nil }
                                         showToast(icon: "doc.on.doc", message: "Copied passage")
                                     },
-                                    onAskCoReader: {
+                                    onAskCoReader: { selectedQuote in
                                         activeHighlightPopoverLocatorID = nil
+                                        coReaderSelectedQuote = selectedQuote
                                         coReaderSelectedBlock = block
                                         coReaderInitialPrompt = nil
                                         isPresentingCoReader = true
                                     },
                                     onRemoveHighlight: {
                                         if let annotation {
+                                            let removed = annotation
                                             store.deleteAnnotation(id: annotation.id)
+                                            showToast(icon: "trash", message: "Highlight removed", undoActionTitle: "Undo", undoKind: .restoreAnnotation(removed))
                                         }
-                                        withAnimation(.snappy(duration: 0.2)) {
-                                            activeHighlightPopoverLocatorID = nil
-                                        }
+                                        withAnimation(.snappy(duration: 0.2)) { activeHighlightPopoverLocatorID = nil }
                                     },
                                     onListenFromHere: {
                                         startAudio(startingAt: block.locatorID, expandPlayer: false)
@@ -278,10 +297,11 @@ public struct ArticleReaderView: View {
                                 .onGeometryChange(for: CGFloat.self) { geo in
                                     geo.frame(in: .named("readerScroll")).midY
                                 } action: { midY in
-                                    updateCenteredBlock(locatorID: block.locatorID, midY: midY)
+                                    updateCenteredBlock(block: block, midY: midY)
                                 }
-                                .onAppear {
-                                    updateProgress(for: block)
+                                .onDisappear {
+                                    scrollMetrics.blockMidYs.removeValue(forKey: block.locatorID)
+                                    recomputeCenteredBlock()
                                 }
                             }
                         }
@@ -326,6 +346,7 @@ public struct ArticleReaderView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    guard ProcessInfo.processInfo.systemUptime - scrollMetrics.lastPopoverToggleTime > 0.15 else { return }
                     if activeHighlightPopoverLocatorID != nil {
                         withAnimation(.snappy(duration: 0.2)) {
                             activeHighlightPopoverLocatorID = nil
@@ -340,12 +361,18 @@ public struct ArticleReaderView: View {
                             systemImage: toast.icon,
                             message: toast.message,
                             undoTitle: toast.undoActionTitle,
-                            onUndo: toast.undoKind == .restoreState ? {
-                                store.performUndo()
-                                withAnimation(.snappy) {
-                                    toastState = nil
+                            onUndo: toast.undoKind.map { kind in
+                                {
+                                    switch kind {
+                                    case .restoreState: store.performUndo()
+                                    case .restoreAnnotation(let ann):
+                                        if !store.annotations.contains(where: { $0.id == ann.id }) {
+                                            store.annotations.insert(ann, at: 0)
+                                        }
+                                    }
+                                    withAnimation(.snappy) { toastState = nil }
                                 }
-                            } : nil
+                            }
                         )
                         .padding(.horizontal, 16)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -435,18 +462,28 @@ public struct ArticleReaderView: View {
                     jumpAndFlash(locatorID: newTarget, proxy: proxy)
                 }
             }
+            .onChange(of: centeredBlockLocatorID) { _, newLocatorID in
+                if let newLocatorID, let block = displayBlocks.first(where: { $0.locatorID == newLocatorID }) {
+                    updateProgress(for: block)
+                }
+            }
             .onChange(of: languageMode) { _, newMode in
+                if isShowingSearchBar { currentSearchMatchIndex = 0 }
                 if newMode == .bilingual || newMode == .fullTranslation {
                     if store.languagePreferences.preferredReadLanguage == .en {
                         store.languagePreferences.preferredReadLanguage = .zhHans
                     }
                     Task { await requestLiveTranslationsIfNeeded() }
                 }
+                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                    store.audioPlayer.syncReadingLanguage(isTranslated: newMode != .original, targetLanguage: targetLanguage)
+                }
                 if let preserved = activeLocatorID {
                     Task { @MainActor in await Task.yield(); proxy.scrollTo(preserved, anchor: .top) }
                 }
             }
             .onChange(of: targetLanguage) { _, newLang in
+                if isShowingSearchBar { currentSearchMatchIndex = 0 }
                 if languageMode == .bilingual || languageMode == .fullTranslation {
                     Task { await requestLiveTranslationsIfNeeded() }
                 }
@@ -454,22 +491,19 @@ public struct ArticleReaderView: View {
                     store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
                 }
             }
-            .onChange(of: languageMode) { _, newMode in
-                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
-                    store.audioPlayer.syncReadingLanguage(isTranslated: newMode != .original, targetLanguage: targetLanguage)
-                }
-            }
-            .onChange(of: store.appearance) { _, _ in
+            .onChange(of: appearanceLayoutKey) { _, _ in
                 if let preserved = activeLocatorID {
                     Task { @MainActor in await Task.yield(); proxy.scrollTo(preserved, anchor: .top) }
                 }
             }
-            .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
-                guard !isScrolledAwayFromAudio else { return }
-                if let newAudioLocator, store.audioPlayer.activeItem?.id == liveItem.id {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        proxy.scrollTo(newAudioLocator, anchor: .center)
-                    }
+            .onChange(of: store.audioPlayer.activeLocatorID) { oldID, newAudioLocator in
+                guard let newAudioLocator, store.audioPlayer.activeItem?.id == liveItem.id else { return }
+                let oldInViewport = oldID.flatMap { scrollMetrics.blockMidYs[$0] }.map {
+                    scrollMetrics.viewportHeight > 0 && (0..<scrollMetrics.viewportHeight).contains($0)
+                } ?? false
+                guard centeredBlockLocatorID == oldID || oldInViewport || !isScrolledAwayFromAudio else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(newAudioLocator, anchor: .center)
                 }
             }
             .toolbar {
@@ -487,10 +521,15 @@ public struct ArticleReaderView: View {
                 ArticleReaderView(item: article, store: store)
             }
             .sheet(isPresented: $isPresentingCoReader) {
+                let effectiveCoReaderBlock = coReaderSelectedBlock.map { block in
+                    (coReaderSelectedQuote?.isEmpty == false)
+                        ? ContentBlock(locatorID: block.locatorID, position: block.position, blockType: block.blockType, plainText: coReaderSelectedQuote!, mediaRef: block.mediaRef)
+                        : block
+                }
                 CoReaderSheetView(
                     item: liveItem,
                     store: store,
-                    selectedBlock: coReaderSelectedBlock,
+                    selectedBlock: effectiveCoReaderBlock,
                     initialPrompt: coReaderInitialPrompt,
                     onJumpToLocator: { locatorID in
                         jumpAndFlash(locatorID: locatorID, proxy: proxy)
@@ -575,16 +614,21 @@ public struct ArticleReaderView: View {
             )
         }
         .sheet(item: $editingAnnotationBlock) { block in
+            let existingAnnotation = store.annotation(for: liveItem.id, locatorID: block.locatorID)
+            let activeText = (editingAnnotationSelectedQuote?.isEmpty == false)
+                ? editingAnnotationSelectedQuote!
+                : ((existingAnnotation?.quotedText.isEmpty == false) ? existingAnnotation!.quotedText : activeDisplayText(for: block))
             BlockAnnotationEditorSheet(
                 item: liveItem,
                 block: block,
-                existing: store.annotation(for: liveItem.id, locatorID: block.locatorID),
+                quotedText: activeText,
+                existing: existingAnnotation,
                 viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue,
                 onSave: { color, note in
                     _ = store.upsertAnnotation(
                         item: liveItem,
                         locatorID: block.locatorID,
-                        quotedText: block.plainText,
+                        quotedText: activeText,
                         noteBody: note,
                         color: color,
                         viewLanguage: languageMode == .original ? "en" : targetLanguage.rawValue
@@ -593,6 +637,7 @@ public struct ArticleReaderView: View {
                 onDelete: {
                     if let existing = store.annotation(for: liveItem.id, locatorID: block.locatorID) {
                         store.deleteAnnotation(id: existing.id)
+                        showToast(icon: "trash", message: "Highlight removed", undoActionTitle: "Undo", undoKind: .restoreAnnotation(existing))
                     }
                 }
             )
@@ -822,13 +867,17 @@ public struct ArticleReaderView: View {
 
                     ForEach(SupportedLanguage.allCases) { lang in
                         Button {
-                            store.languagePreferences.preferredReadLanguage = lang
-                            if lang != .en && languageMode == .original {
-                                languageMode = .bilingual
+                            withAnimation(.snappy(duration: 0.2)) {
+                                store.languagePreferences.preferredReadLanguage = lang
+                                if lang == .en {
+                                    languageMode = .original
+                                } else if languageMode == .original {
+                                    languageMode = .bilingual
+                                }
                             }
                         } label: {
                             HStack {
-                                Text(lang.displayName)
+                                Text(lang.humanName)
                                 if lang == targetLanguage {
                                     Image(systemName: "checkmark")
                                 }
@@ -873,21 +922,24 @@ public struct ArticleReaderView: View {
                 }
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 11)
+                .frame(minHeight: 44)
                 .readerPodGlassCapsule()
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
 
             Spacer()
 
             // Bottom-right: [Trash | Archive] glass pill
-            HStack(spacing: 18) {
+            HStack(spacing: 4) {
                 Button {
                     isConfirmingDelete = true
                 } label: {
                     Image(systemName: "trash")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Delete article")
@@ -895,28 +947,22 @@ public struct ArticleReaderView: View {
                 Button {
                     archiveCurrentArticle()
                 } label: {
-                    Image(systemName: "archivebox")
+                    Image(systemName: liveItem.state == .archive ? "archivebox.fill" : "archivebox")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Archive article")
+                .accessibilityLabel(liveItem.state == .archive ? "Move to Queue" : "Archive article")
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 6)
             .readerPodGlassCapsule()
         }
         .padding(.horizontal, 16)
     }
 
     // MARK: - Article Header & Hero Editorial Artwork (Figma `03A_reader_top`)
-
-    private var publicationEyebrow: String {
-        let cleaned = liveItem.sourceDomain
-            .replacingOccurrences(of: "www.", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
-    }
 
     private var resolvedAuthorProfile: AuthorEntityProfile? {
         AuthorDirectory.profile(forDomain: liveItem.sourceDomain) ?? AuthorDirectory.profile(forAuthorName: liveItem.authorsDisplay)
@@ -927,118 +973,57 @@ public struct ArticleReaderView: View {
         return raw.isEmpty ? liveItem.sourceDomain : raw
     }
     private var articleHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Uppercase publication eyebrow
-            Text(publicationEyebrow)
-                .font(.caption.weight(.semibold))
-                .tracking(1.1)
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-
-            // Editorial Title matching the reader's selected typeface
-            Text(
-                languageMode == .fullTranslation
-                    ? ArticleTranslationHelper.translatedTitle(liveItem.title, targetLanguage: targetLanguage)
-                    : liveItem.title
-            )
-            .font(store.appearance.fontFamily.titleFont(size: 28))
-            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(.isHeader)
-
-            if languageMode == .bilingual && targetLanguage != .en {
-                Text(ArticleTranslationHelper.translatedTitle(liveItem.title, targetLanguage: targetLanguage))
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Clickable Author Row (Portrait/Favicon + Real Author Name · Date · Read Time -> AuthorDetailView)
-            Button {
-                isShowingAuthorDetail = true
-            } label: {
-                HStack(spacing: 8) {
-                    let resolvedAvatarURL = AuthorAvatarCache.url(
-                        itemID: liveItem.id,
-                        authorName: resolvedAuthorDisplayName
-                    ) ?? resolvedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
-                    if let avatarURL = resolvedAvatarURL {
-                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 12, placeholder: {
-                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 12)
-                        }, failure: {
-                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 12)
-                        })
-                        .frame(width: 24, height: 24)
-                    } else {
-                        SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 6)
-                    }
-
-                    Text("\(resolvedAuthorDisplayName) · \(formattedPublishDate) · \(liveItem.estimatedMinutes) min")
-                        .font(.subheadline)
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .lineLimit(1)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Author: \(resolvedAuthorDisplayName)")
-
-            Divider()
-                .padding(.vertical, 4)
-
-            // Render hero image ONLY when the article actually has a real extracted image
-            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: liveItem) {
-                VStack(alignment: .leading, spacing: 10) {
-                    FixedAspectImage(
-                        url: heroURL,
-                        height: 220,
-                        cornerRadius: 10,
-                        contentMode: .fill,
-                        placeholder: {
-                            ZStack {
-                                theme.secondarySurfaceColor(for: systemColorScheme)
-                                ProgressView()
-                            }
-                        },
-                        failure: {
-                            EmptyView()
-                        }
-                    )
-
-                    if let caption = ArticleEditorialMetadata.heroCaption(for: liveItem) {
-                        Text(caption)
-                            .font(.system(size: 14, weight: .regular, design: .serif).italic())
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                .padding(.bottom, 6)
-            }
-        }
+        ArticleReaderHeaderView(
+            item: liveItem,
+            languageMode: languageMode,
+            targetLanguage: targetLanguage,
+            appearance: store.appearance,
+            authorDisplayName: resolvedAuthorDisplayName,
+            authorProfile: resolvedAuthorProfile,
+            formattedPublishDate: formattedPublishDate,
+            onTapAuthor: { isShowingAuthorDetail = true }
+        )
     }
 
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {
         let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage)
+        let isUnavailable = !isTranslating && (LiveTranslationCache.shared.hasFailed(articleID: liveItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
         return HStack(spacing: 8) {
             if isTranslating {
                 ProgressView().controlSize(.mini)
+            } else if isUnavailable {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
             } else {
                 Image(systemName: "globe")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
             }
-            Text(isTranslating ? "Translating to \(targetLanguage.humanName)…" : "Translated to \(targetLanguage.humanName)")
+            Text(isTranslating ? "Translating to \(targetLanguage.humanName)…" : (isUnavailable ? "Translation unavailable" : "Translated to \(targetLanguage.humanName)"))
                 .font(.caption.weight(.medium))
                 .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                 .lineLimit(1)
             Spacer()
+            if isUnavailable {
+                Button("Retry") { Task { await requestLiveTranslationsIfNeeded() } }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                    .disabled(store.isOfflineMode)
+            }
             Button("Original") {
                 languageMode = .original
                 if let activeLocatorID { proxy.scrollTo(activeLocatorID, anchor: .top) }
             }
             .font(.caption.weight(.semibold))
+            .padding(.horizontal, 8)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
@@ -1158,9 +1143,9 @@ public struct ArticleReaderView: View {
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
         suppressAutoExpandAudio = !expandPlayer
+        if liveItem.progressRatio >= 0.95 { store.setReadStatus(itemID: liveItem.id, isRead: false) }
         let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage
-            ? (languageMode == .original ? .original : .translated)
-            : store.audioPlayer.audioMode
+            ? (languageMode == .original ? .original : .translated) : store.audioPlayer.audioMode
         store.audioPlayer.startListening(item: liveItem, mode: mode, targetLanguage: targetLanguage, startingAtLocatorID: locatorID)
         if expandPlayer { store.audioPlayer.isExpandedPlayerPresented = true }
     }
@@ -1168,20 +1153,31 @@ public struct ArticleReaderView: View {
     private func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {
         activeLocatorID = locatorID
         citationFlashLocatorID = locatorID
-        withAnimation(.easeInOut(duration: 0.3)) {
-            proxy.scrollTo(locatorID, anchor: .center)
-        }
+        withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(locatorID, anchor: .center) }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(2000))
             if citationFlashLocatorID == locatorID { citationFlashLocatorID = nil }
         }
     }
 
+    private func retryExtraction() {
+        guard !isExtractingContent else { return }
+        Task { @MainActor in
+            isExtractingContent = true
+            hasCompletedExtractionCheck = false
+            await store.ensureExtractedIfPlaceholder(for: liveItem.id)
+            isExtractingContent = false
+            hasCompletedExtractionCheck = true
+        }
+    }
+
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
-        let total = max(displayBlocks.count, 1)
-        let ratio = min(1.0, Double(block.position + 1) / Double(total))
-        if ratio > liveItem.progressRatio && (ratio - lastPersistedProgressRatio >= 0.08 || ratio >= 0.99) {
+        guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube,
+              !displayBlocks.isEmpty, !hasQueuedPlaceholderBlock,
+              let idx = displayBlocks.firstIndex(where: { $0.id == block.id }) else { return }
+        let ratio = min(1.0, Double(idx + 1) / Double(displayBlocks.count))
+        if ratio > liveItem.progressRatio && (ratio - lastPersistedProgressRatio >= 0.08 || idx == displayBlocks.count - 1) {
             lastPersistedProgressRatio = ratio
             store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
         }
@@ -1193,5 +1189,6 @@ public struct ArticleReaderView: View {
 private final class ReaderScrollMetrics {
     var viewportHeight: CGFloat = 0
     var blockMidYs: [String: CGFloat] = [:]
+    var lastPopoverToggleTime: TimeInterval = 0
 }
 

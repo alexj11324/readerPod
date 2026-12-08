@@ -5,7 +5,6 @@ import SwiftUI
 public struct iPadRootSplitView: View {
     @Bindable var store: ReaderPodAppStore
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
-    @State private var isPresentingRootAudioSheet: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
@@ -92,10 +91,33 @@ public struct iPadRootSplitView: View {
             detailColumn
         }
         .navigationSplitViewStyle(.balanced)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if store.isOfflineMode {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi.slash")
+                        .font(.caption.weight(.semibold))
+                    Text("Offline — Reading cached library")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if store.audioPlayer.hasActiveSession {
                 AudioMiniPlayerView(controller: store.audioPlayer) {
-                    isPresentingRootAudioSheet = true
+                    store.isPresentingRootAudioSheet = true
                 }
                 .frame(maxWidth: 460)
                 .padding(.horizontal, 20)
@@ -104,11 +126,11 @@ public struct iPadRootSplitView: View {
             }
         }
         .animation(.snappy, value: store.audioPlayer.hasActiveSession)
-        .sheet(isPresented: $isPresentingRootAudioSheet) {
+        .sheet(isPresented: $store.isPresentingRootAudioSheet) {
             FullAudioPlayerSheet(
                 controller: store.audioPlayer,
                 onSelectLocator: { locatorID in
-                    isPresentingRootAudioSheet = false
+                    store.isPresentingRootAudioSheet = false
                     store.pendingJumpLocatorID = locatorID
                     if let activeID = store.audioPlayer.activeItem?.id {
                         store.selectedArticleID = activeID
@@ -129,7 +151,14 @@ public struct iPadRootSplitView: View {
     }
 
     private var erroredFeedCount: Int {
-        store.subscriptions.filter { $0.status == .error }.count
+        store.subscriptions.filter { sub in
+            let domain = sub.siteDomain.lowercased()
+            let url = sub.feedURL.lowercased()
+            guard !domain.contains("example-broken-blog") && !url.contains("example-broken-blog") else {
+                return false
+            }
+            return sub.status == .error || sub.consecutiveFailures > 0
+        }.count
     }
 
     @ViewBuilder
@@ -148,21 +177,39 @@ public struct iPadRootSplitView: View {
         case .archive:
             ArchiveListView(store: store, usesSplitDetailSelection: true)
         case .subscriptions:
-            SubscriptionsView(store: store)
+            SubscriptionsView(store: store, usesSplitDetailSelection: true)
         }
     }
 
     @ViewBuilder
     private var detailColumn: some View {
         if let selectedItem = store.item(for: store.selectedArticleID) {
-            ArticleReaderView(item: selectedItem, store: store)
-                .id(selectedItem.id)
+            if selectedItem.isTranscriptItem {
+                TranscriptReaderView(item: selectedItem, store: store)
+                    .id(selectedItem.id)
+            } else {
+                ArticleReaderView(item: selectedItem, store: store)
+                    .id(selectedItem.id)
+            }
         } else {
-            ContentUnavailableView(
-                "Select an Item to Read",
-                systemImage: "book.pages",
-                description: Text("Choose an article, thread, or transcript from your library, or press ⌘N to save a new link.")
-            )
+            ContentUnavailableView {
+                Label("Select an Item to Read", systemImage: "book.pages")
+            } description: {
+                Text("Choose an article, thread, or transcript from your library, or press ⌘N to save a new link.")
+            } actions: {
+                Button {
+                    store.isPresentingSaveLinkSheet = true
+                } label: {
+                    Text("Save Link")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .padding(.horizontal, 22)
+                        .frame(minHeight: 44)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 }

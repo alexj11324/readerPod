@@ -9,7 +9,6 @@ import UIKit
 public struct MainTabView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isPresentingRootAudioSheet: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
@@ -21,12 +20,35 @@ public struct MainTabView: View {
 
     public var body: some View {
         tabViewContent
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if store.isOfflineMode {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wifi.slash")
+                            .font(.caption.weight(.semibold))
+                        Text("Offline — Reading cached library")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                    )
+                    .padding(.top, 4)
+                    .padding(.bottom, 2)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if store.activeReaderDepth == 0 {
                     VStack(spacing: 8) {
                         if store.audioPlayer.hasActiveSession {
                             AudioMiniPlayerView(controller: store.audioPlayer) {
-                                isPresentingRootAudioSheet = true
+                                store.isPresentingRootAudioSheet = true
                             }
                             .padding(.horizontal, 14)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -38,30 +60,15 @@ public struct MainTabView: View {
                         ReaderPodPalette.surfaceBackground(for: colorScheme)
                             .ignoresSafeArea(edges: .bottom)
                     )
-                    .overlay(alignment: .top) {
-                        let bg = ReaderPodPalette.surfaceBackground(for: colorScheme)
-                        LinearGradient(
-                            stops: [
-                                .init(color: bg.opacity(0), location: 0.0),
-                                .init(color: bg.opacity(0.55), location: 0.55),
-                                .init(color: bg, location: 1.0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 28)
-                        .offset(y: -28)
-                        .allowsHitTesting(false)
-                    }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
             .animation(.smooth(duration: 0.25), value: store.activeReaderDepth == 0)
-            .sheet(isPresented: $isPresentingRootAudioSheet) {
+            .sheet(isPresented: $store.isPresentingRootAudioSheet) {
                 FullAudioPlayerSheet(
                     controller: store.audioPlayer,
                     onSelectLocator: { locatorID in
-                        isPresentingRootAudioSheet = false
+                        store.isPresentingRootAudioSheet = false
                         store.pendingJumpLocatorID = locatorID
                         if let activeID = store.audioPlayer.activeItem?.id {
                             store.selectedPrimaryTab = .queue
@@ -96,7 +103,30 @@ public struct MainTabView: View {
                         .toolbarVisibility(.hidden, for: .tabBar)
                         .navigationDestination(item: $store.selectedArticleID) { articleID in
                             if let item = store.item(for: articleID) {
-                                ArticleReaderView(item: item, store: store)
+                                if item.isTranscriptItem {
+                                    TranscriptReaderView(item: item, store: store)
+                                } else {
+                                    ArticleReaderView(item: item, store: store)
+                                }
+                            } else {
+                                ContentUnavailableView {
+                                    Label("Article Unavailable", systemImage: "doc.questionmark")
+                                } description: {
+                                    Text("This article may have been removed or merged.")
+                                } actions: {
+                                    Button {
+                                        store.selectedArticleID = nil
+                                    } label: {
+                                        Text("Back to Queue")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(Color(uiColor: .systemBackground))
+                                            .padding(.horizontal, 20)
+                                            .frame(minHeight: 44)
+                                            .background(Color.primary, in: Capsule())
+                                            .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
                         }
                 }

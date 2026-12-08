@@ -14,7 +14,10 @@ public struct TranscriptReaderView: View {
     @State private var transcribedSegments: [TranscriptSegment] = []
     @State private var transcribedMetadata: TranscriptMetadata? = nil
     @State private var isTranscribing: Bool = false
+    @State private var transcriptionTask: Task<Void, Never>? = nil
+    @State private var isConfirmingRetranscribe: Bool = false
     @State private var transcriptionErrorMessage: String? = nil
+    @State private var invalidURLAlertMessage: String? = nil
 
     private static let transcribeEndpointURL = URL(
         string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/reader-audio/audio/transcribe"
@@ -167,6 +170,7 @@ public struct TranscriptReaderView: View {
             }
             .onDisappear {
                 store.activeReaderDepth = max(0, store.activeReaderDepth - 1)
+                cancelTranscription()
             }
             .task(id: liveItem.id) {
                 await store.ensureExtractedIfPlaceholder(for: liveItem.id)
@@ -174,6 +178,11 @@ public struct TranscriptReaderView: View {
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newLocator in
                 guard store.audioPlayer.activeItem?.id == liveItem.id, let newLocator else { return }
                 activeLocatorID = newLocator
+                if store.audioPlayer.isPlaying {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo(newLocator, anchor: .center)
+                    }
+                }
             }
         }
         .background(Color(.systemBackground))
@@ -224,12 +233,38 @@ public struct TranscriptReaderView: View {
         } message: {
             Text(transcriptionErrorMessage ?? "Unable to transcribe this audio stream.")
         }
+        .alert(
+            "Unable to Open Page",
+            isPresented: Binding(
+                get: { invalidURLAlertMessage != nil },
+                set: { if !$0 { invalidURLAlertMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                invalidURLAlertMessage = nil
+            }
+        } message: {
+            Text(invalidURLAlertMessage ?? "This item does not have a valid web URL.")
+        }
+        .confirmationDialog(
+            "Re-transcribe with AI?",
+            isPresented: $isConfirmingRetranscribe,
+            titleVisibility: .visible
+        ) {
+            Button("Re-transcribe") {
+                startTranscription()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This replaces the current transcript segments with a new AI speech-to-text transcription.")
+        }
     }
 
     private func openOriginalInSafari() {
         guard let url = URL(string: liveItem.canonicalURL),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
+            invalidURLAlertMessage = "This item does not have a valid HTTP(S) URL to open in Safari."
             return
         }
         safariSheetTarget = TranscriptSafariTarget(url: url)
@@ -291,7 +326,7 @@ public struct TranscriptReaderView: View {
                     }
 
                     if !displayedSegments.isEmpty {
-                        transcribeButton(title: "Re-transcribe with AI (STT)", prominent: true)
+                        transcribeButton(title: "Re-transcribe with AI (STT)", prominent: false, requiresConfirmation: true)
                     }
                 }
                 .padding(.top, 4)
@@ -303,29 +338,64 @@ public struct TranscriptReaderView: View {
     }
 
     @ViewBuilder
-    private func transcribeButton(title: String, prominent: Bool) -> some View {
-        Button {
-            Task {
-                await transcribeWithCloudSTT()
-            }
-        } label: {
-            HStack(spacing: 8) {
-                if isTranscribing {
-                    ProgressView()
-                        .controlSize(.small)
+    private func transcribeButton(title: String, prominent: Bool, requiresConfirmation: Bool = false) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                if requiresConfirmation {
+                    isConfirmingRetranscribe = true
                 } else {
-                    Image(systemName: "waveform.and.magnifyingglass")
+                    startTranscription()
                 }
-                Text(isTranscribing ? "Transcribing..." : title)
-                    .font(.subheadline.weight(.semibold))
+            } label: {
+                HStack(spacing: 8) {
+                    if isTranscribing {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "waveform.and.magnifyingglass")
+                    }
+                    Text(isTranscribing ? "Transcribing..." : title)
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(prominent ? Color(uiColor: .systemBackground) : Color.primary)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .readerPodGlassCapsule(prominent: prominent)
             }
-            .foregroundStyle(prominent ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.primary)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .buttonStyle(.plain)
+            .disabled(isTranscribing)
+
+            if isTranscribing {
+                Button {
+                    cancelTranscription()
+                } label: {
+                    Text("Cancel")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(Color(.secondarySystemBackground), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel transcription")
+            }
         }
-        .buttonStyle(.plain)
-        .readerPodGlassCapsule(prominent: prominent)
-        .disabled(isTranscribing)
+    }
+
+    private func startTranscription() {
+        guard !isTranscribing else { return }
+        transcriptionTask?.cancel()
+        transcriptionTask = Task { @MainActor in
+            await transcribeWithCloudSTT()
+            transcriptionTask = nil
+        }
+    }
+
+    private func cancelTranscription() {
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        isTranscribing = false
     }
 
     private func toggleAudioPlayback() {
@@ -386,9 +456,13 @@ public struct TranscriptReaderView: View {
         do {
             (data, response) = try await URLSession.shared.data(for: request)
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                return
+            }
             transcriptionErrorMessage = "Transcription request failed: \(error.localizedDescription)"
             return
         }
+        if Task.isCancelled { return }
 
         guard let http = response as? HTTPURLResponse else {
             transcriptionErrorMessage = "Received an invalid response from the transcription service."
@@ -500,10 +574,10 @@ public struct TranscriptReaderView: View {
     }
 
     private func recordScrollProgress(for segment: TranscriptSegment) {
+        guard !isPlayingThisAudioItem else { return }
         if let index = displayedSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
             let ratio = Double(index + 1) / Double(max(displayedSegments.count, 1))
             if ratio > liveItem.progressRatio {
-                activeLocatorID = segment.locatorID
                 store.updateReadingProgress(itemID: liveItem.id, locatorID: segment.locatorID, ratio: ratio)
             }
         }
@@ -549,7 +623,15 @@ private struct TranscriptSegmentRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(formatTimestamp(ms: segment.startMS)), \(segment.speaker ?? "Speaker"), \(segment.text)")
+        .accessibilityLabel(voiceOverLabel)
+    }
+
+    private var voiceOverLabel: String {
+        let timestamp = formatTimestamp(ms: segment.startMS)
+        if let speaker = segment.speaker?.trimmingCharacters(in: .whitespacesAndNewlines), !speaker.isEmpty {
+            return "\(timestamp), \(speaker), \(segment.text)"
+        }
+        return "\(timestamp), \(segment.text)"
     }
 
     private func formatTimestamp(ms: Int) -> String {

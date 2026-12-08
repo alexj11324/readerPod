@@ -26,13 +26,17 @@ struct ReaderFindBarView: View {
                         .focused(isFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit {
+                            onNextMatch()
+                        }
                         .font(.body)
                         .onChange(of: query) { _, _ in
                             onQueryChanged()
                         }
 
                     if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(matchCount == 0 ? "0/0" : "\(currentMatchIndex + 1)/\(matchCount)")
+                        Text(matchCount == 0 ? "No matches" : "\(min(max(0, currentMatchIndex), matchCount - 1) + 1)/\(matchCount)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .layoutPriority(1)
@@ -46,13 +50,16 @@ struct ReaderFindBarView: View {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Clear search")
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.leading, 12)
+                .padding(.trailing, query.isEmpty ? 12 : 2)
+                .frame(minHeight: 44)
                 .readerPodGlassCapsule(interactive: true)
 
                 Button(action: onPreviousMatch) {

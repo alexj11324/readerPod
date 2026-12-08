@@ -31,7 +31,8 @@ struct OnboardingPostCarouselFlow: View {
     @State private var selectedUseCases: Set<String> = []
     @State private var isPresentingImportPicker: Bool = false
     @State private var importedFileCount: Int = 0
-    @State private var isShowingGmailNotice: Bool = false
+    @State private var hasOpenedShareMenu: Bool = false
+    @State private var copiedForwardingAddress: Bool = false
     @FocusState private var isEmailFocused: Bool
     @FocusState private var isOTPFocused: Bool
 
@@ -63,8 +64,10 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     private var isEmailValid: Bool {
-        cleanEmail.contains("@") && cleanEmail.contains(".")
+        isValidEmailAddress(cleanEmail)
     }
+
+    private let onboardingForwardingAddress: String = "reader-a7f2@subs.getreaderpod.app"
 
     private var sanitizedOTP: String {
         String(otpCode.filter(\.isNumber).prefix(6))
@@ -110,14 +113,6 @@ struct OnboardingPostCarouselFlow: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(alertMessage)
-        }
-        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailNotice) {
-            Button("Continue") {
-                step = .proIntro
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Direct Gmail OAuth sync is rolling out soon. You can forward newsletters to your ReaderPod address anytime in Settings → Connections.")
         }
         .fileImporter(
             isPresented: $isPresentingImportPicker,
@@ -310,12 +305,19 @@ struct OnboardingPostCarouselFlow: View {
                         guard resendSeconds == 0 else { return }
                         submitEmail()
                     } label: {
-                        Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.68) : .white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 50)
-                            .readerPodGlassCapsule()
+                        Group {
+                            if isLoading {
+                                ProgressView()
+                                    .tint(.white)
+                            } else {
+                                Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.68) : .white)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 50)
+                        .readerPodGlassCapsule()
                     }
                     .buttonStyle(.plain)
                     .disabled(resendSeconds > 0 || isLoading)
@@ -351,7 +353,18 @@ struct OnboardingPostCarouselFlow: View {
 
     private var useCaseSurveyScreen: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 48)
+            HStack {
+                circularBackButton {
+                    if emailFlow != nil {
+                        step = .email
+                    } else {
+                        onDismissToCarousel()
+                    }
+                }
+                Spacer()
+            }
+
+            Spacer(minLength: 20)
 
             Text("What will you use\nReaderPod for?")
                 .font(.system(size: 26, weight: .bold))
@@ -432,6 +445,13 @@ struct OnboardingPostCarouselFlow: View {
 
     private var importLibraryScreen: some View {
         VStack(spacing: 0) {
+            HStack {
+                circularBackButton {
+                    step = .survey
+                }
+                Spacer()
+            }
+
             // Tilted article preview hero with real bundled publication icons
             VStack(alignment: .leading, spacing: 10) {
                 ForEach([
@@ -533,7 +553,14 @@ struct OnboardingPostCarouselFlow: View {
 
     private var linkSavingScreen: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 24)
+            HStack {
+                circularBackButton {
+                    step = .importLibrary
+                }
+                Spacer()
+            }
+
+            Spacer(minLength: 16)
 
             // Clean iOS-styled grouped Share Sheet illustration card
             VStack(alignment: .leading, spacing: 0) {
@@ -647,12 +674,17 @@ struct OnboardingPostCarouselFlow: View {
                             .frame(height: 52)
                             .readerPodGlassCapsule(prominent: true)
                     }
+                    .simultaneousGesture(
+                        TapGesture().onEnded {
+                            hasOpenedShareMenu = true
+                        }
+                    )
                 }
 
                 Button {
                     step = .syncNewsletters
                 } label: {
-                    Text("Skip")
+                    Text(hasOpenedShareMenu ? "Continue" : "Skip")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 96)
@@ -672,6 +704,13 @@ struct OnboardingPostCarouselFlow: View {
 
     private var syncNewslettersScreen: some View {
         VStack(spacing: 0) {
+            HStack {
+                circularBackButton {
+                    step = .linkSaving
+                }
+                Spacer()
+            }
+
             Spacer()
 
             VStack(spacing: 14) {
@@ -697,7 +736,7 @@ struct OnboardingPostCarouselFlow: View {
                 .font(.system(size: 26, weight: .bold))
                 .foregroundStyle(.white)
 
-            Text("Import your newsletters with our\nsecure Gmail connection")
+            Text("Forward newsletters to your ReaderPod\naddress to read them in your Inbox")
                 .font(.system(size: 14))
                 .foregroundStyle(Color.white.opacity(0.70))
                 .multilineTextAlignment(.center)
@@ -705,21 +744,34 @@ struct OnboardingPostCarouselFlow: View {
 
             glassButtonRow {
                 Button {
-                    isShowingGmailNotice = true
+                    if copiedForwardingAddress {
+                        step = .proIntro
+                    } else {
+                        #if canImport(UIKit)
+                        UIPasteboard.general.string = onboardingForwardingAddress
+                        #endif
+                        copiedForwardingAddress = true
+                    }
                 } label: {
-                    Text("Connect Gmail")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
+                    Group {
+                        if copiedForwardingAddress {
+                            Label("Copied · Continue", systemImage: "checkmark")
+                        } else {
+                            Label("Copy Forwarding Address", systemImage: "doc.on.doc")
+                        }
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .readerPodGlassCapsule(prominent: true)
                 }
                 .buttonStyle(.plain)
 
                 Button {
                     step = .proIntro
                 } label: {
-                    Text("Skip")
+                    Text(copiedForwardingAddress ? "Next" : "Skip")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 96)
@@ -742,6 +794,13 @@ struct OnboardingPostCarouselFlow: View {
             proTopGlow
 
             VStack(spacing: 16) {
+                HStack {
+                    circularBackButton {
+                        step = .syncNewsletters
+                    }
+                    Spacer()
+                }
+
                 Spacer()
 
                 Text("PRO")

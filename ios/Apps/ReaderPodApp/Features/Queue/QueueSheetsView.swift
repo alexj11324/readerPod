@@ -560,6 +560,7 @@ struct KindleSetupSheet: View {
     @Binding var kindleEmail: String
     let onSaved: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
     @State private var draftEmail: String = ""
@@ -584,120 +585,143 @@ struct KindleSetupSheet: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            ScrollView {
-                VStack(spacing: 26) {
-                    // Step 1
-                    VStack(spacing: 10) {
-                        Text("1. Open Amazon settings")
-                            .font(.system(size: 17, weight: .bold))
-                        Text("Go to your Amazon \"Manage Your Content and Devices Preferences\" page. Expand \"Personal Documents Settings\" section.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+        NavigationStack {
+            ZStack(alignment: .bottom) {
+                ScrollView {
+                    VStack(spacing: 26) {
+                        // Step 1
+                        VStack(spacing: 10) {
+                            Text("1. Open Amazon settings")
+                                .font(.system(size: 17, weight: .bold))
+                            Text("Go to your Amazon \"Manage Your Content and Devices Preferences\" page. Expand \"Personal Documents Settings\" section.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
 
-                        Button {
-                            if let url = URL(string: "https://www.amazon.com/hz/mycd/preferences/myx") {
-                                openURL(url)
+                            Button {
+                                if let url = URL(string: "https://www.amazon.com/hz/mycd/preferences/myx") {
+                                    openURL(url)
+                                }
+                            } label: {
+                                Text("Open Amazon Settings")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 46)
+                                    .background(Color.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
-                        } label: {
-                            Text("Open Amazon Settings")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                                .background(Color.primary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .buttonStyle(.plain)
+                            .padding(.top, 4)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.top, 4)
-                    }
 
-                    // Step 2
-                    VStack(spacing: 10) {
-                        Text("2. Add approved email sender")
-                            .font(.system(size: 17, weight: .bold))
-                        Text("This allows us to deliver articles to Kindle on your behalf.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+                        // Step 2
+                        VStack(spacing: 10) {
+                            Text("2. Add approved email sender")
+                                .font(.system(size: 17, weight: .bold))
+                            Text("This allows us to deliver articles to Kindle on your behalf.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
 
-                        Button {
-                            #if canImport(UIKit)
-                            UIPasteboard.general.string = approvedSender
-                            #endif
-                            showCopiedToast = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(2))
-                                showCopiedToast = false
-                            }
-                        } label: {
-                            Text(approvedSender)
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(accentBlue)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                            Button {
+                                #if canImport(UIKit)
+                                UIPasteboard.general.string = approvedSender
+                                #endif
+                                showCopiedToast = true
+                                Task {
+                                    try? await Task.sleep(for: .seconds(2))
+                                    showCopiedToast = false
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(approvedSender)
+                                        .font(.footnote.weight(.medium))
+                                        .foregroundStyle(accentBlue)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.caption.weight(.semibold))
+                                        Text("Tap to copy")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(accentBlue)
+                                }
                                 .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background(
                                     accentBlue.opacity(colorScheme == .dark ? 0.18 : 0.10),
                                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 )
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // Step 3
-                    VStack(spacing: 10) {
-                        Text("3. Enter your Kindle email")
-                            .font(.system(size: 17, weight: .bold))
-                        Text("Find your personal Kindle email address and paste it here.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-
-                        TextField("Kindle email", text: $draftEmail)
-                            .keyboardType(.emailAddress)
-                            .textContentType(.emailAddress)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.done)
-                            .onSubmit {
-                                attemptSaveEmail()
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
-                            .padding(.horizontal, 14)
-                            .frame(height: 46)
-                            .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                            )
-
-                        Button {
-                            attemptSaveEmail()
-                        } label: {
-                            Text("Save")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                                .background(
-                                    trimmedDraftEmail.isEmpty ? Color.primary.opacity(0.35) : Color.primary,
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Copy approved sender email \(approvedSender)")
                         }
-                        .buttonStyle(.plain)
-                        .disabled(trimmedDraftEmail.isEmpty)
+
+                        // Step 3
+                        VStack(spacing: 10) {
+                            Text("3. Enter your Kindle email")
+                                .font(.system(size: 17, weight: .bold))
+                            Text("Find your personal Kindle email address and paste it here.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+
+                            TextField("Kindle email", text: $draftEmail)
+                                .keyboardType(.emailAddress)
+                                .textContentType(.emailAddress)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .submitLabel(.done)
+                                .onSubmit {
+                                    attemptSaveEmail()
+                                }
+                                .padding(.horizontal, 14)
+                                .frame(height: 46)
+                                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                                )
+
+                            Button {
+                                attemptSaveEmail()
+                            } label: {
+                                Text("Save")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 46)
+                                    .background(
+                                        trimmedDraftEmail.isEmpty ? Color.primary.opacity(0.35) : Color.primary,
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(trimmedDraftEmail.isEmpty)
+                        }
+                    }
+                    .padding(24)
+                }
+
+                if showCopiedToast {
+                    DarkStatusToast(message: "Email address copied!")
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .navigationTitle("Send to Kindle")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        dismiss()
                     }
                 }
-                .padding(24)
-            }
-
-            if showCopiedToast {
-                DarkStatusToast(message: "Email address copied!")
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .alert("Invalid Kindle Email", isPresented: isShowingInvalidEmailAlert) {

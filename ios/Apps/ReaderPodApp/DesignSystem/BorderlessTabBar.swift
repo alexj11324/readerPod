@@ -68,7 +68,7 @@ public struct BorderlessTabBar: View {
     private var restingPillTint: Color {
         colorScheme == .dark
             ? Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 28.0 / 255.0)
-            : Color.black.opacity(0.08)
+            : Color.black.opacity(0.14)
     }
 
     private var selectedIconColor: Color {
@@ -138,6 +138,7 @@ public struct BorderlessTabBar: View {
             }
         }
         .gesture(scrubGesture)
+        .sensoryFeedback(.selection, trigger: activeVisualDestination)
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity)
     }
@@ -244,6 +245,9 @@ public struct BorderlessTabBar: View {
             .accessibilityElement()
             .accessibilityLabel(tab.destination.title)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+            .accessibilityShowsLargeContentViewer {
+                Label(tab.destination.title, systemImage: tab.selectedIcon)
+            }
             .accessibilityAction {
                 withAnimation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.2)) {
                     selection = tab.destination

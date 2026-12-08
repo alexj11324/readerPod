@@ -22,6 +22,8 @@ public struct CoReaderSheetView: View {
     @State private var didDispatchInitialPrompt: Bool = false
     @State private var isConfirmingClearConversation: Bool = false
     @State private var isSending: Bool = false
+    @State private var activeSendTask: Task<Void, Never>? = nil
+    @State private var activeRequestID: UUID? = nil
     @State private var activeBackendThreadID: String? = nil
     @State private var errorMessage: String? = nil
     @State private var failedPrompt: String? = nil
@@ -122,8 +124,8 @@ public struct CoReaderSheetView: View {
                                     .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(store.isOfflineMode)
-                            .opacity(store.isOfflineMode ? 0.45 : 1.0)
+                            .disabled(store.isOfflineMode || isSending)
+                            .opacity((store.isOfflineMode || isSending) ? 0.45 : 1.0)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -196,6 +198,20 @@ public struct CoReaderSheetView: View {
                         }
                     }
                 }
+                .onChange(of: isSending) { _, sending in
+                    if sending {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("coReaderStatusAnchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: errorMessage) { _, newError in
+                    if newError != nil {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("coReaderStatusAnchor", anchor: .bottom)
+                        }
+                    }
+                }
             }
 
             // Glowing Gradient-Bordered Bottom Input Pill ("Ask Co-Reader...")
@@ -212,7 +228,17 @@ public struct CoReaderSheetView: View {
             if let initialPrompt, !initialPrompt.isEmpty, !didDispatchInitialPrompt {
                 didDispatchInitialPrompt = true
                 submit(initialPrompt)
+            } else if !isSending,
+                      errorMessage == nil,
+                      failedPrompt == nil,
+                      let lastMessage = messages.last,
+                      lastMessage.isUser {
+                failedPrompt = lastMessage.text
+                errorMessage = "Your previous question didn't finish. Tap Retry to try again."
             }
+        }
+        .onDisappear {
+            cancelActiveSend()
         }
         .confirmationDialog(
             "Clear conversation?",
@@ -220,6 +246,7 @@ public struct CoReaderSheetView: View {
             titleVisibility: .visible
         ) {
             Button("Clear Conversation", role: .destructive) {
+                cancelActiveSend()
                 store.clearCoReaderThread(for: item.id)
                 activeBackendThreadID = nil
                 errorMessage = nil
@@ -249,8 +276,8 @@ public struct CoReaderSheetView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(store.isOfflineMode)
-                .opacity(store.isOfflineMode ? 0.45 : 1.0)
+                .disabled(store.isOfflineMode || isSending)
+                .opacity((store.isOfflineMode || isSending) ? 0.45 : 1.0)
 
                 if index < suggestedQuestions.count - 1 {
                     Divider()
@@ -271,11 +298,30 @@ public struct CoReaderSheetView: View {
             ForEach(messages) { message in
                 Group {
                     if message.isUser {
-                        Text(message.text)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.top, 4)
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let quote = message.selectedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !quote.isEmpty {
+                                HStack(alignment: .top, spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 1.5)
+                                        .fill(Color.accentColor.opacity(0.75))
+                                        .frame(width: 2.5)
+                                    Text(quote)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+
+                            Text(message.text)
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 4)
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
                             formattedAssistantText(message.text)
@@ -292,19 +338,34 @@ public struct CoReaderSheetView: View {
                                                 dismiss()
                                                 onJumpToLocator(citation.locatorID)
                                             } label: {
-                                                HStack(spacing: 5) {
-                                                    Image(systemName: "text.quote")
-                                                        .font(.caption2.weight(.semibold))
-                                                    Text("Passage \(citation.index)")
-                                                        .font(.caption.weight(.semibold))
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    HStack(spacing: 5) {
+                                                        Image(systemName: "text.quote")
+                                                            .font(.caption2.weight(.semibold))
+                                                        Text("Passage \(citation.index)")
+                                                            .font(.caption.weight(.semibold))
+                                                    }
+                                                    .foregroundStyle(.primary)
+
+                                                    let snippet = citation.quotedSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                                                    if !snippet.isEmpty {
+                                                        Text(snippet)
+                                                            .font(.caption2)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(1)
+                                                    }
                                                 }
-                                                .foregroundStyle(.primary)
-                                                .padding(.horizontal, 11)
+                                                .frame(maxWidth: 220, minHeight: 44, alignment: .leading)
+                                                .padding(.horizontal, 12)
                                                 .padding(.vertical, 6)
-                                                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                                                .background(
+                                                    Color(uiColor: .tertiarySystemFill),
+                                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                )
+                                                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                             }
                                             .buttonStyle(.plain)
-                                            .accessibilityLabel("Jump to Passage \(citation.index)")
+                                            .accessibilityLabel("Jump to Passage \(citation.index): \(citation.quotedSnippet)")
                                         }
                                     }
                                 }
@@ -335,12 +396,30 @@ public struct CoReaderSheetView: View {
             }
 
             if isSending {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
                     Text("Thinking…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    Button {
+                        cancelActiveSend(preserveFailedPrompt: true)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "stop.fill")
+                                .font(.caption2)
+                            Text("Stop")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(groupedCardBackground, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop generating answer")
                 }
                 .padding(.top, 2)
             } else if let errorMessage {
@@ -365,12 +444,18 @@ public struct CoReaderSheetView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        .disabled(store.isOfflineMode)
+                        .opacity(store.isOfflineMode ? 0.45 : 1.0)
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
+
+            Color.clear
+                .frame(height: 1)
+                .id("coReaderStatusAnchor")
 
             HStack {
                 Spacer()
@@ -513,15 +598,31 @@ public struct CoReaderSheetView: View {
         sendToBackend(prompt: prompt, priorHistory: priorHistory)
     }
 
+    private func cancelActiveSend(preserveFailedPrompt: Bool = false) {
+        activeRequestID = nil
+        activeSendTask?.cancel()
+        activeSendTask = nil
+        if isSending {
+            isSending = false
+            if preserveFailedPrompt, let lastUser = messages.last, lastUser.isUser {
+                failedPrompt = lastUser.text
+                errorMessage = "Generation stopped. Tap Retry to ask again."
+            }
+        }
+    }
+
     private func sendToBackend(prompt: String, priorHistory: [CoReaderMessage]) {
+        activeSendTask?.cancel()
+        let requestID = UUID()
+        activeRequestID = requestID
         isSending = true
         let targetItem = item
         let targetBlock = activeSelectedBlock
         let responseLanguage = store.languagePreferences.preferredReadLanguage
         let existingThreadID = activeBackendThreadID
 
-        Task { @MainActor in
-            let liveResult = await CoReaderLiveClient.sendPrompt(
+        activeSendTask = Task { @MainActor in
+            let result = await CoReaderLiveClient.sendPrompt(
                 prompt: prompt,
                 item: targetItem,
                 selectedBlock: targetBlock,
@@ -531,16 +632,30 @@ public struct CoReaderSheetView: View {
                 history: priorHistory
             )
 
-            if let liveResult {
+            guard activeRequestID == requestID else { return }
+
+            guard !Task.isCancelled else {
+                activeRequestID = nil
+                isSending = false
+                activeSendTask = nil
+                return
+            }
+
+            switch result {
+            case .success(let liveResult):
                 activeBackendThreadID = liveResult.threadID
                 var updated = store.coReaderThreads[targetItem.id] ?? []
                 updated.append(liveResult.message)
                 store.coReaderThreads[targetItem.id] = updated
-            } else {
-                errorMessage = "Couldn't reach Co-Reader. Check your connection and try again."
-                failedPrompt = prompt
+            case .failure(let error):
+                if error != .cancelled {
+                    errorMessage = error.userFacingMessage
+                    failedPrompt = prompt
+                }
             }
+            activeRequestID = nil
             isSending = false
+            activeSendTask = nil
         }
     }
 }

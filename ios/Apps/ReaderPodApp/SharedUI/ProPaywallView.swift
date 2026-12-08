@@ -426,7 +426,7 @@ public struct ProPaywallView: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 10)
                         .onChanged { value in
-                            guard plans.count == 2 else { return }
+                            guard purchasingPlan == nil, !isRestoring, plans.count == 2 else { return }
                             let target: PlanOption = value.location.x < (planTrackWidth / 2.0) ? plans[0].option : plans[1].option
                             if selectedPlan != target {
                                 withAnimation(.spring(duration: 0.34, bounce: 0.18)) {
@@ -438,7 +438,7 @@ public struct ProPaywallView: View {
                 .sensoryFeedback(.selection, trigger: selectedPlan)
 
                 if let activePlan = activeLoadedPlan {
-                    let isPurchasing = purchasingPlan == activePlan.option
+                    let isPurchasing = purchasingPlan != nil
                     Button {
                         Task { await purchase(activePlan) }
                     } label: {
@@ -545,6 +545,7 @@ public struct ProPaywallView: View {
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(purchasingPlan != nil || isRestoring)
         .accessibilityLabel("\(plan.option.title), \(plan.headlinePrice) \(plan.periodSuffix)")
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
@@ -572,20 +573,30 @@ public struct ProPaywallView: View {
                     Text(isRestoring ? "Restoring…" : "Restore Purchase")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.white.opacity(0.74))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isRestoring || purchasingPlan != nil)
 
                 if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
-                    Link("Privacy", destination: privacyURL)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.74))
+                    Link(destination: privacyURL) {
+                        Text("Privacy")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.74))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
                 }
 
                 if let termsURL = URL(string: "https://getreaderpod.app/terms") {
-                    Link("Terms", destination: termsURL)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.74))
+                    Link(destination: termsURL) {
+                        Text("Terms")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.74))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
                 }
             }
 

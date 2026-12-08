@@ -1,3 +1,4 @@
+import Network
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -67,11 +68,21 @@ struct ReaderPodApp: App {
                         store.isProEntitled = isPro
                     }
                 }
+                .task {
+                    for await isOffline in Self.networkOfflineStream() {
+                        store.isOfflineMode = isOffline
+                    }
+                }
                 .onOpenURL { url in
-                    guard url.scheme == "readerpod", url.host == "save",
+                    guard url.scheme == "readerpod" else { return }
+                    if url.host == "debug" || url.host == "screen" {
+                        return
+                    }
+                    guard url.host == "save",
                           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                           let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
                           !targetURL.isEmpty else {
+                        store.bannerMessage = "Unsupported ReaderPod link."
                         return
                     }
                     let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
@@ -82,17 +93,14 @@ struct ReaderPodApp: App {
                     let note = components.queryItems?.first(where: { $0.name == "note" })?.value ?? ""
                     let isFavorite = components.queryItems?.first(where: { $0.name == "favorite" })?.value == "1"
                     let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
-
-                    if let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value,
-                       !idempotencyKey.isEmpty,
-                       let sharedDB = try? ReaderPodDatabase.appGroup(identifier: ReaderPodAppStore.appGroupIdentifier) {
-                        try? sharedDB.deletePendingImport(idempotencyKey: idempotencyKey)
-                    }
+                    let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
 
                     store.isPresentingProfileSheet = false
                     store.isPresentingProPaywall = false
                     store.isPresentingSubscriptions = false
                     store.isPresentingSaveLinkSheet = false
+                    store.isPresentingOnboardingReplay = false
+                    store.isPresentingRootAudioSheet = false
                     store.selectedPrimaryTab = .queue
                     store.selectedSidebarDestination = .primary(.queue)
                     if let (saved, _) = store.saveURL(
@@ -102,6 +110,11 @@ struct ReaderPodApp: App {
                         savedVia: .shareExtension,
                         silentDuplicateBanner: true
                     ) {
+                        if let idempotencyKey,
+                           !idempotencyKey.isEmpty,
+                           let sharedDB = try? ReaderPodDatabase.appGroup(identifier: ReaderPodAppStore.appGroupIdentifier) {
+                            try? sharedDB.deletePendingImport(idempotencyKey: idempotencyKey)
+                        }
                         if isFavorite && !saved.isFavorite {
                             store.toggleFavorite(saved.id)
                         }
@@ -124,6 +137,9 @@ struct ReaderPodApp: App {
                         onActivatePro: {
                             store.isProEntitled = true
                             store.isPresentingProPaywall = false
+                            if !store.hasCompletedOnboarding {
+                                store.completeOnboarding()
+                            }
                         },
                         onDismiss: {
                             store.isPresentingProPaywall = false
@@ -175,6 +191,20 @@ struct ReaderPodApp: App {
             ReaderPodCommands(store: store)
         }
     }
+
+    private static func networkOfflineStream() -> AsyncStream<Bool> {
+        AsyncStream { continuation in
+            let monitor = NWPathMonitor()
+            let queue = DispatchQueue(label: "app.readerpod.network.monitor", qos: .utility)
+            monitor.pathUpdateHandler = { path in
+                continuation.yield(path.status != .satisfied)
+            }
+            continuation.onTermination = { _ in
+                monitor.cancel()
+            }
+            monitor.start(queue: queue)
+        }
+    }
 }
 
 private struct AdaptiveRootView: View {
@@ -204,6 +234,49 @@ private struct AdaptiveRootView: View {
             #else
             standardRootView
             #endif
+        }
+        .overlay(alignment: .bottom) {
+            if let banner = store.bannerMessage {
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        store.bannerMessage = nil
+                    }
+                } label: {
+                    Text(banner)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(Color(red: 0.12, green: 0.12, blue: 0.14).opacity(0.95), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.24), radius: 10, y: 4)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 20)
+                .padding(
+                    .bottom,
+                    store.hasCompletedOnboarding && store.isAuthenticated && store.activeReaderDepth == 0 ? 78 : 28
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .accessibilityLabel("Dismiss notification: \(banner)")
+            }
+        }
+        .animation(.smooth(duration: 0.22), value: store.bannerMessage)
+        .task(id: store.bannerMessage) {
+            guard let message = store.bannerMessage else { return }
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            if store.bannerMessage == message {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.bannerMessage = nil
+                }
+            }
         }
         #if DEBUG
         .onAppear {
@@ -436,6 +509,15 @@ private struct ReaderPodCommands: Commands {
         !store.hasCompletedOnboarding || !store.isAuthenticated
     }
 
+    private func dismissModals() {
+        store.isPresentingProfileSheet = false
+        store.isPresentingProPaywall = false
+        store.isPresentingSubscriptions = false
+        store.isPresentingSaveLinkSheet = false
+        store.isPresentingOnboardingReplay = false
+        store.isPresentingRootAudioSheet = false
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("Save Link to Queue") {
@@ -447,6 +529,7 @@ private struct ReaderPodCommands: Commands {
 
         CommandMenu("Navigate") {
             Button("Discover") {
+                dismissModals()
                 store.selectedPrimaryTab = .discover
                 store.selectedSidebarDestination = .primary(.discover)
             }
@@ -454,6 +537,7 @@ private struct ReaderPodCommands: Commands {
             .disabled(commandsDisabled)
 
             Button("Inbox") {
+                dismissModals()
                 store.selectedPrimaryTab = .inbox
                 store.selectedSidebarDestination = .primary(.inbox)
             }
@@ -461,6 +545,7 @@ private struct ReaderPodCommands: Commands {
             .disabled(commandsDisabled)
 
             Button("Queue") {
+                dismissModals()
                 store.selectedPrimaryTab = .queue
                 store.selectedSidebarDestination = .primary(.queue)
             }
@@ -468,6 +553,7 @@ private struct ReaderPodCommands: Commands {
             .disabled(commandsDisabled)
 
             Button("Search") {
+                dismissModals()
                 store.selectedPrimaryTab = .search
                 store.selectedSidebarDestination = .primary(.search)
             }
@@ -477,6 +563,7 @@ private struct ReaderPodCommands: Commands {
             Divider()
 
             Button("Find in Library") {
+                dismissModals()
                 store.selectedPrimaryTab = .search
                 store.selectedSidebarDestination = .primary(.search)
             }

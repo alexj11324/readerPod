@@ -64,7 +64,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Calm Global Reading & AI Narration",
       "iOS & iPadOS",
       "Read across languages, listen anywhere.",
-      `<p>ReaderPod is a native iOS &amp; iPadOS reading companion for long-form essays, newsletters, and podcasts — with faithful paragraph-by-paragraph bilingual translation, grounded AI Co-Reader Q&amp;A, and natural AI narration.</p>
+      `<p>ReaderPod is a native iOS &amp; iPadOS reading companion for articles, newsletters, and podcasts — with faithful paragraph-by-paragraph bilingual translation, grounded AI Co-Reader Q&amp;A, and natural AI narration.</p>
        <h2>Contact</h2>
        <ul>
          <li>General &amp; Founder: <a href="mailto:founder@getreaderpod.app">founder@getreaderpod.app</a></li>

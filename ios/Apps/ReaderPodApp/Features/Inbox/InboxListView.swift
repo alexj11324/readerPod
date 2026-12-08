@@ -105,10 +105,7 @@ public struct InboxListView: View {
                             .containerRelativeFrame(.vertical)
                     }
                     .refreshable {
-                        let added = await store.refreshAllRSSFeeds()
-                        if added > 0 {
-                            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
-                        }
+                        await handlePullToRefresh()
                     }
                 } else {
                     List(selection: $selectedIDs) {
@@ -134,10 +131,36 @@ public struct InboxListView: View {
                             ForEach(groupedBuckets) { bucket in
                                 Section {
                                     ForEach(bucket.items) { item in
+                                        let isRead = item.progressRatio >= 0.95
                                         rowContainer(for: item)
                                             .listRowBackground(surfaceBackground)
                                             .listRowSeparator(.hidden)
                                             .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
+                                            .contextMenu {
+                                                Button {
+                                                    store.moveItem(item.id, to: .queue)
+                                                } label: {
+                                                    Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                                }
+                                                Button {
+                                                    store.setReadStatus(itemID: item.id, isRead: !isRead)
+                                                } label: {
+                                                    Label(
+                                                        isRead ? "Mark as Unread" : "Mark as Read",
+                                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                                    )
+                                                }
+                                                Button {
+                                                    store.moveItem(item.id, to: .archive)
+                                                } label: {
+                                                    Label("Archive", systemImage: "archivebox")
+                                                }
+                                                Button(role: .destructive) {
+                                                    store.deleteItem(item.id)
+                                                } label: {
+                                                    Label("Delete", systemImage: "trash")
+                                                }
+                                            }
                                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                                 Button {
                                                     store.moveItem(item.id, to: .queue)
@@ -173,17 +196,18 @@ public struct InboxListView: View {
                     .background(surfaceBackground)
                     .readerPodSoftScrollEdges()
                     .refreshable {
-                        let added = await store.refreshAllRSSFeeds()
-                        if added > 0 {
-                            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
-                        }
+                        await handlePullToRefresh()
                     }
                     .environment(\.editMode, $editMode)
                 }
             }
         }
         .navigationDestination(item: $activeReaderItem) { item in
-            ArticleReaderView(item: item, store: store)
+            if item.isTranscriptItem {
+                TranscriptReaderView(item: item, store: store)
+            } else {
+                ArticleReaderView(item: item, store: store)
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
@@ -240,22 +264,35 @@ public struct InboxListView: View {
         .toolbar {
             if #available(iOS 26.0, *) {
                 ToolbarItem(placement: .topBarLeading) {
-                    Text("Inbox")
-                        .font(.system(size: 28, weight: .bold))
+                    Text(inboxHeaderTitle)
+                        .font(.system(size: isBulkSelecting ? 24 : 28, weight: .bold))
                         .foregroundStyle(.primary)
                         .fixedSize()
                 }
                 .sharedBackgroundVisibility(.hidden)
             } else {
                 ToolbarItem(placement: .topBarLeading) {
-                    Text("Inbox")
-                        .font(.system(size: 28, weight: .bold))
+                    Text(inboxHeaderTitle)
+                        .font(.system(size: isBulkSelecting ? 24 : 28, weight: .bold))
                         .foregroundStyle(.primary)
                         .fixedSize()
                 }
             }
             if isBulkSelecting {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    let allSelected = !visibleItems.isEmpty && selectedIDs.count == visibleItems.count
+                    Button {
+                        if allSelected {
+                            selectedIDs.removeAll()
+                        } else {
+                            selectedIDs = Set(visibleItems.map(\.id))
+                        }
+                    } label: {
+                        Text(allSelected ? "Deselect" : "All")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(visibleItems.isEmpty)
+
                     Button("Done") {
                         exitBulkSelect()
                     }
@@ -434,7 +471,7 @@ public struct InboxListView: View {
                     }
                 }
                 if let sourceType = store.inboxFilter.sourceType {
-                    removableFilterChip(sourceType.rawValue.capitalized) {
+                    removableFilterChip(sourceTypeChipLabel(for: sourceType)) {
                         store.inboxFilter.sourceType = nil
                     }
                 }
@@ -515,42 +552,44 @@ public struct InboxListView: View {
 
             Spacer()
 
-            Menu {
-                Button {
-                    let ids = Set(bucket.items.map(\.id))
-                    store.bulkMoveToQueue(ids)
-                } label: {
-                    Label("Move All to Queue", systemImage: "square.3.layers.3d.top.filled")
-                }
+            if !isBulkSelecting {
+                Menu {
+                    Button {
+                        let ids = Set(bucket.items.map(\.id))
+                        store.bulkMoveToQueue(ids)
+                    } label: {
+                        Label("Move All to Queue", systemImage: "square.3.layers.3d.top.filled")
+                    }
 
-                Button {
-                    let ids = Set(bucket.items.map(\.id))
-                    store.bulkArchive(ids)
-                } label: {
-                    Label("Archive All", systemImage: "archivebox")
-                }
+                    Button {
+                        let ids = Set(bucket.items.map(\.id))
+                        store.bulkArchive(ids)
+                    } label: {
+                        Label("Archive All", systemImage: "archivebox")
+                    }
 
-                Divider()
+                    Divider()
 
-                Button {
-                    isShowingFilterPopover = true
-                } label: {
-                    Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
-                }
+                    Button {
+                        isShowingFilterPopover = true
+                    } label: {
+                        Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
+                    }
 
-                Button {
-                    editMode = .active
+                    Button {
+                        editMode = .active
+                    } label: {
+                        Label("Select Items", systemImage: "checkmark.circle")
+                    }
                 } label: {
-                    Label("Select Items", systemImage: "checkmark.circle")
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                .accessibilityLabel("\(bucket.title) options")
             }
-            .accessibilityLabel("\(bucket.title) options")
         }
         .padding(.vertical, 4)
         .background(surfaceBackground)
@@ -583,6 +622,51 @@ public struct InboxListView: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
+
+    private var inboxHeaderTitle: String {
+        if isBulkSelecting {
+            return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
+        }
+        return "Inbox"
+    }
+
+    private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
+        switch sourceType {
+        case .web: return "Web Articles"
+        case .xPost: return "X Posts"
+        case .xArticle: return "X Articles"
+        case .wechat: return "WeChat"
+        case .youtube: return "YouTube"
+        case .podcast: return "Podcasts"
+        }
+    }
+
+    @MainActor
+    private func handlePullToRefresh() async {
+        let activeSubs = store.subscriptions.filter { $0.status != .paused }
+        guard !activeSubs.isEmpty else {
+            showStatusToast("Add a feed to receive articles")
+            return
+        }
+        let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
+        let added = await store.refreshAllRSSFeeds()
+        let newlyFailed = store.subscriptions.filter { sub in
+            sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+        }
+        if added > 0 && !newlyFailed.isEmpty {
+            showStatusToast("Fetched \(added) new · \(newlyFailed.count) \(newlyFailed.count == 1 ? "feed" : "feeds") failed")
+        } else if added > 0 {
+            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
+        } else if let firstFailed = newlyFailed.first {
+            if newlyFailed.count == 1 {
+                showStatusToast("Couldn't refresh \(firstFailed.title)")
+            } else {
+                showStatusToast("Couldn't refresh \(newlyFailed.count) feeds")
+            }
+        } else {
+            showStatusToast("Inbox is up to date")
         }
     }
 
@@ -649,6 +733,14 @@ private struct InboxArticleRowView: View {
 
                 let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
                 HStack(spacing: 5) {
+                    if item.progressRatio >= 0.95 {
+                        Image(systemName: "checkmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("Read")
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
                     if !trimmedAuthors.isEmpty {
                         Text(trimmedAuthors)
                             .lineLimit(1)

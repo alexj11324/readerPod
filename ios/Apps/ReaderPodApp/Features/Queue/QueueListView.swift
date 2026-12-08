@@ -154,16 +154,18 @@ public struct QueueListView: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    let allSelected = !visibleItems.isEmpty && selectedIDs.count == visibleItems.count
                     Button {
-                        if selectedIDs.count == visibleItems.count {
+                        if allSelected {
                             selectedIDs.removeAll()
                         } else {
                             selectedIDs = Set(visibleItems.map(\.id))
                         }
                     } label: {
-                        Text("All")
+                        Text(allSelected ? "Deselect" : "All")
                             .font(.subheadline.weight(.semibold))
                     }
+                    .disabled(visibleItems.isEmpty)
 
                     Button {
                         exitBulkSelect()
@@ -200,6 +202,8 @@ public struct QueueListView: View {
                         filter: $store.queueFilter,
                         sort: $store.queueSort,
                         showSortOptions: true,
+                        showReadStatusFilters: false,
+                        canSelectItems: !visibleItems.isEmpty,
                         onOpenFromPhone: { isShowingPhoneSetupSheet = true },
                         onOpenFromComputer: { isShowingDesktopSetupSheet = true },
                         onOpenTags: { isShowingTagsSheet = true },
@@ -344,9 +348,7 @@ public struct QueueListView: View {
             if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
                 GetStartedChecklistCard(
                     phoneCompleted: store.hasEnabledSaveFromPhone,
-                    computerCompleted: store.hasEnabledSaveFromComputer,
                     onEnablePhone: { isShowingPhoneSetupSheet = true },
-                    onEnableComputer: { isShowingDesktopSetupSheet = true },
                     onDismiss: {
                         withAnimation(.easeOut(duration: 0.2)) {
                             store.isGetStartedDismissed = true
@@ -394,12 +396,49 @@ public struct QueueListView: View {
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            let isRead = item.progressRatio >= 0.95
+                            Button {
+                                store.setReadStatus(itemID: item.id, isRead: !isRead)
+                            } label: {
+                                Label(
+                                    isRead ? "Unread" : "Read",
+                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                )
+                            }
+                            .tint(.blue)
+
                             Button {
                                 store.togglePin(item.id)
                             } label: {
                                 Label(item.isPinned ? "Unpin" : "Pin", systemImage: item.isPinned ? "pin.slash" : "pin")
                             }
                             .tint(.orange)
+                        }
+                        .contextMenu {
+                            let isRead = item.progressRatio >= 0.95
+                            Button {
+                                store.setReadStatus(itemID: item.id, isRead: !isRead)
+                            } label: {
+                                Label(
+                                    isRead ? "Mark as Unread" : "Mark as Read",
+                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                )
+                            }
+                            Button {
+                                store.togglePin(item.id)
+                            } label: {
+                                Label(item.isPinned ? "Unpin" : "Pin to Top", systemImage: item.isPinned ? "pin.slash" : "pin")
+                            }
+                            Button {
+                                store.moveItem(item.id, to: .archive)
+                            } label: {
+                                Label("Archive", systemImage: "archivebox")
+                            }
+                            Button(role: .destructive) {
+                                store.deleteItem(item.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
                         }
                         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                             Button {
@@ -696,9 +735,7 @@ private struct KindleExportShareSheet: View {
 
 struct GetStartedChecklistCard: View {
     let phoneCompleted: Bool
-    let computerCompleted: Bool
     let onEnablePhone: () -> Void
-    let onEnableComputer: () -> Void
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -728,14 +765,6 @@ struct GetStartedChecklistCard: View {
                 title: "Save from your phone",
                 isCompleted: phoneCompleted,
                 action: onEnablePhone
-            )
-
-            checklistRow(
-                icon: "desktopcomputer",
-                iconBackground: Color(red: 0.95, green: 0.56, blue: 0.18),
-                title: "Save from your computer",
-                isCompleted: computerCompleted,
-                action: onEnableComputer
             )
         }
         .padding(16)
