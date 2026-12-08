@@ -433,7 +433,10 @@ public enum CoReaderLiveClient {
         responseLanguage: SupportedLanguage,
         history: [CoReaderMessage]
     ) async -> Result<LiveResponse, CoReaderError> {
-        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "divider"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         guard !blocks.isEmpty else { return .failure(.emptyArticle) }
 
         let url = LiveServicesManager.apiBaseURL
@@ -443,7 +446,7 @@ public enum CoReaderLiveClient {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -455,7 +458,7 @@ public enum CoReaderLiveClient {
         }
 
         let contextBlocks: [ContentBlock] = {
-            let maxBlocks = 40
+            let maxBlocks = 28
             guard blocks.count > maxBlocks else {
                 if let selectedBlock, !blocks.contains(where: { $0.locatorID == selectedBlock.locatorID }) {
                     return blocks + [selectedBlock]
@@ -492,7 +495,7 @@ public enum CoReaderLiveClient {
             "blocks": contextBlocks.map { block in
                 [
                     "locator_id": block.locatorID,
-                    "plain_text": String(block.plainText.prefix(1200))
+                    "plain_text": String(block.plainText.prefix(700))
                 ]
             }
         ]

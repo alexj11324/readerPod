@@ -56,6 +56,7 @@ async function callVertexGemini(
   const generationConfig: Record<string, unknown> = {
     temperature: 0.15,
     responseMimeType,
+    thinkingConfig: { thinkingBudget: 0 },
   };
   if (responseSchema) {
     generationConfig.responseSchema = responseSchema;
@@ -296,7 +297,9 @@ async function handleLiveCoReaderAsk(request: Request, env: Env): Promise<Respon
     };
     const question = (body.question || "").trim();
     const responseLanguage = (body.response_language || "").trim();
-    const blocks = (body.blocks || []).slice(0, 40);
+    const blocks = (body.blocks || [])
+      .filter((b) => (b.plain_text || b.text || "").trim().length > 0)
+      .slice(0, 30);
     const history = (body.history || [])
       .slice(-12)
       .map((turn) => ({
@@ -325,7 +328,7 @@ async function handleLiveCoReaderAsk(request: Request, env: Env): Promise<Respon
       ...(responseLanguage ? { response_language: responseLanguage } : {}),
       ...(history.length > 0 ? { conversation_history: history } : {}),
       question,
-      blocks: blocks.map((b) => ({ locator_id: b.locator_id, text: (b.plain_text || b.text || "").slice(0, 1200) })),
+      blocks: blocks.map((b) => ({ locator_id: b.locator_id, text: (b.plain_text || b.text || "").slice(0, 700) })),
     });
 
     const raw = await callVertexGemini(env, systemInstruction, userPrompt, "application/json");
