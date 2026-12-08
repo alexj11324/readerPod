@@ -27,6 +27,7 @@ public struct QueueListView: View {
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
+    @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -63,6 +64,9 @@ public struct QueueListView: View {
             surfaceBackground.ignoresSafeArea()
 
             queueListContent
+        }
+        .navigationDestination(item: $activeReaderItem) { item in
+            ArticleReaderView(item: item, store: store)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
@@ -488,6 +492,7 @@ public struct QueueListView: View {
 
     @ViewBuilder
     private func rowContainer(for item: LibraryItemViewModel) -> some View {
+        let _ = store.artworkRevision
         let count = highlightCount(for: item)
         if usesSplitDetailSelection {
             if isBulkSelecting {
@@ -501,15 +506,16 @@ public struct QueueListView: View {
                 .buttonStyle(.plain)
             }
         } else {
-            ZStack(alignment: .leading) {
-                NavigationLink {
-                    ArticleReaderView(item: item, store: store)
-                } label: {
-                    EmptyView()
-                }
-                .opacity(0)
-
+            if isBulkSelecting {
                 LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+            } else {
+                Button {
+                    activeReaderItem = item
+                } label: {
+                    LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }

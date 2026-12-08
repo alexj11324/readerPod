@@ -20,6 +20,7 @@ public struct InboxListView: View {
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
+    @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     @State private var isShowingGmailComingSoonAlert: Bool = false
     @State private var isShowingForwardNewsletters: Bool = false
@@ -177,6 +178,9 @@ public struct InboxListView: View {
                     .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
                 }
             }
+        }
+        .navigationDestination(item: $activeReaderItem) { item in
+            ArticleReaderView(item: item, store: store)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
@@ -565,15 +569,16 @@ public struct InboxListView: View {
                 .buttonStyle(.plain)
             }
         } else {
-            ZStack(alignment: .leading) {
-                NavigationLink {
-                    ArticleReaderView(item: item, store: store)
-                } label: {
-                    EmptyView()
-                }
-                .opacity(0)
-
+            if isBulkSelecting {
                 InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+            } else {
+                Button {
+                    activeReaderItem = item
+                } label: {
+                    InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -627,6 +632,7 @@ private struct InboxArticleRowView: View {
             SourceFaviconView(
                 domain: item.sourceDomain,
                 fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+                artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
                 size: 40,
                 cornerRadius: 10
             )
@@ -724,7 +730,7 @@ struct GmailSyncCompleteBanner: View {
                 Button(action: onManage) {
                     Text("Manage")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 16)
                         .frame(height: 36)
                         .readerPodGlassCapsule(prominent: true)

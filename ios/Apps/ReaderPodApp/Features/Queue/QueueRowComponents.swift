@@ -189,6 +189,7 @@ public struct PublicationMonogramView: View {
         SourceFaviconView(
             domain: item.sourceDomain,
             fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+            artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
             size: 40,
             cornerRadius: 10
         )
@@ -252,6 +253,7 @@ public struct LibraryRowView: View {
             SourceFaviconView(
                 domain: item.sourceDomain,
                 fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
+                artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
                 size: 40,
                 cornerRadius: 10
             )

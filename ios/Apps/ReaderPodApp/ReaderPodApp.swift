@@ -45,10 +45,15 @@ struct ReaderPodApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         store.ingestSharedPendingImports()
-                        Task { _ = await store.flushPendingImports() }
+                        Task {
+                            _ = await store.flushPendingImports()
+                            await store.healIncompleteQueueItems()
+                        }
                     }
                 }
                 .task {
+                    // Self-heal any legacy placeholder or numeric-ID (e.g. Id1674008350) items automatically
+                    await store.healIncompleteQueueItems()
                     // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
                     // created a fresh anonymous ID on reinstall, silently syncPurchases() without showing a login prompt.
                     let activePro = await LiveServicesManager.refreshProEntitlementWithReinstallRepair()

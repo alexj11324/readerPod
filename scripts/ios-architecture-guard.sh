@@ -354,11 +354,22 @@ for path in swift_files:
     for i, line in enumerate(open(path, encoding="utf-8").readlines()):
         if not line.strip().startswith("//") and "orvilo-preview.workers.dev" in line:
             emit("NO_HARDCODED_PREVIEW_WORKERS_URL", path, i + 1, "Use LiveServicesManager.apiBaseURL instead of hardcoded workers.dev preview URL")
+
+# R35: List Selection White-Flash Guard — forbid hidden NavigationLink { ... } label: { EmptyView() }.opacity(0) inside List
+for path in swift_files:
+    txt = open(path, encoding="utf-8").read()
+    if "NavigationLink" in txt and ".opacity(0)" in txt:
+        lines = txt.splitlines()
+        for i, line in enumerate(lines):
+            if ".opacity(0)" in line:
+                window = "\n".join(lines[max(0, i - 8):i + 1])
+                if "NavigationLink" in window and "EmptyView()" in window:
+                    emit("NO_HIDDEN_NAVLINK_IN_LIST", path, i + 1, "Do not use hidden NavigationLink + EmptyView().opacity(0) in List rows (causes solid white cell highlight in Dark Mode on iOS 26/27); use Button(.plain) + .navigationDestination(item:)")
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (34 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (35 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

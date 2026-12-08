@@ -298,6 +298,83 @@ public enum LiveWebArticleExtractor {
         }
     }
 
+    /// Looks up the real podcast show/episode cover artwork (`artworkUrl600`) from iTunes
+    /// using either the Apple Podcasts collection ID in `canonicalURL` or a title/author search.
+    public static func fetchPodcastArtworkURL(
+        title: String,
+        author: String,
+        canonicalURL: String
+    ) async -> URL? {
+        struct LookupResponse: Decodable {
+            struct Item: Decodable {
+                let trackName: String?
+                let collectionName: String?
+                let artistName: String?
+                let artworkUrl600: String?
+                let artworkUrl100: String?
+            }
+            let results: [Item]
+        }
+
+        // 1. If canonicalURL has an Apple Podcasts collection id (`id1234567890`), look up directly
+        if let regex = try? NSRegularExpression(pattern: #"id(\d{6,})"#),
+           let match = regex.firstMatch(in: canonicalURL, range: NSRange(canonicalURL.startIndex..., in: canonicalURL)),
+           let range = Range(match.range(at: 1), in: canonicalURL) {
+            let collectionID = String(canonicalURL[range])
+            if let lookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(collectionID)&entity=podcast") {
+                var request = URLRequest(url: lookupURL)
+                request.timeoutInterval = 8
+                if let (data, response) = try? await URLSession.shared.data(for: request),
+                   let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   let decoded = try? JSONDecoder().decode(LookupResponse.self, from: data),
+                   let raw = decoded.results.first?.artworkUrl600 ?? decoded.results.first?.artworkUrl100,
+                   let url = URL(string: raw) {
+                    return url
+                }
+            }
+        }
+
+        // 2. Search iTunes by episode title + author (ignoring generic domain authors like podcasts.apple.com)
+        let cleanAuthor = author.contains(".") ? "" : author
+        let episodeQuery = "\(title) \(cleanAuthor)"
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        if !episodeQuery.isEmpty,
+           let searchURL = URL(string: "https://itunes.apple.com/search?term=\(episodeQuery)&entity=podcastEpisode&limit=5") {
+            var request = URLRequest(url: searchURL)
+            request.timeoutInterval = 8
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(LookupResponse.self, from: data) {
+                let lowerTitle = title.lowercased()
+                let best = decoded.results.first(where: {
+                    ($0.trackName?.lowercased().contains(String(lowerTitle.prefix(20))) == true)
+                }) ?? decoded.results.first
+                if let raw = best?.artworkUrl600 ?? best?.artworkUrl100, let url = URL(string: raw) {
+                    return url
+                }
+            }
+        }
+
+        // 3. Fallback: search iTunes by show/author name
+        let showTerm = (!cleanAuthor.isEmpty ? cleanAuthor : title)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        if !showTerm.isEmpty,
+           let showURL = URL(string: "https://itunes.apple.com/search?term=\(showTerm)&entity=podcast&limit=3") {
+            var request = URLRequest(url: showURL)
+            request.timeoutInterval = 8
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(LookupResponse.self, from: data),
+               let raw = decoded.results.first?.artworkUrl600 ?? decoded.results.first?.artworkUrl100,
+               let url = URL(string: raw) {
+                return url
+            }
+        }
+        return nil
+    }
+
     /// Fallback for already-saved podcast items whose URL was replaced by a direct .mp3 enclosure:
     /// searches iTunes by episode title + author to locate `feedUrl` and download the full RSS transcript.
     public static func fetchPodcastTranscriptBySearch(title: String, author: String) async -> [ContentBlock] {

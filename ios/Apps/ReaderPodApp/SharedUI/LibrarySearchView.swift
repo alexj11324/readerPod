@@ -653,6 +653,7 @@ private struct SearchCollectionListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var sortMode: CollectionSortMode = .mostRecent
     @State private var favoritesOnly: Bool = false
+    @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     private enum CollectionSortMode: String, CaseIterable, Identifiable {
         case mostRecent = "Most recent"
@@ -715,16 +716,13 @@ private struct SearchCollectionListView: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                ZStack(alignment: .leading) {
-                                    NavigationLink {
-                                        ArticleReaderView(item: item, store: store)
-                                    } label: {
-                                        EmptyView()
-                                    }
-                                    .opacity(0)
-
+                                Button {
+                                    activeReaderItem = item
+                                } label: {
                                     CollectionArticleRowView(item: item, highlightCount: highlightCount)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                         .listRowBackground(surfaceBackground)
@@ -739,6 +737,9 @@ private struct SearchCollectionListView: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(item: $activeReaderItem) { item in
+            ArticleReaderView(item: item, store: store)
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {

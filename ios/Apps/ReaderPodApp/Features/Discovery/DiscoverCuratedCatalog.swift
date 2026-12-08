@@ -549,6 +549,13 @@ public enum ArticleEditorialMetadata {
            let url = URL(string: mediaRef) {
             return url
         }
+        if let cached = PodcastArtworkCache.url(
+            itemID: item.id,
+            canonicalURL: item.canonicalURL,
+            title: item.title
+        ) {
+            return cached
+        }
         return nil
     }
 

@@ -246,6 +246,7 @@ public struct ArchiveListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -282,16 +283,13 @@ public struct ArchiveListView: View {
                                 }
                                 .buttonStyle(.plain)
                             } else {
-                                ZStack(alignment: .leading) {
-                                    NavigationLink {
-                                        ArticleReaderView(item: item, store: store)
-                                    } label: {
-                                        EmptyView()
-                                    }
-                                    .opacity(0)
-
+                                Button {
+                                    activeReaderItem = item
+                                } label: {
                                     LibraryRowView(item: item, previewStyle: store.previewStyle)
+                                        .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                         .listRowBackground(surfaceBackground)
@@ -332,6 +330,9 @@ public struct ArchiveListView: View {
             }
         }
         .navigationTitle("Archive")
+        .navigationDestination(item: $activeReaderItem) { item in
+            ArticleReaderView(item: item, store: store)
+        }
     }
 }
 

@@ -54,6 +54,8 @@ public final class ReaderPodAppStore {
     public var activeReaderDepth: Int = 0
     public var selectedSidebarDestination: SidebarDestination? = .primary(.queue)
     public var selectedArticleID: String? = nil
+    /// Incremented whenever background artwork backfill updates `PodcastArtworkCache` so rows refresh immediately.
+    public var artworkRevision: Int = 0
 
     public var previewStyle: ListPreviewStyle = .compact
     public var queueSort: LibrarySortOption = .manual
@@ -147,6 +149,7 @@ public final class ReaderPodAppStore {
 
         loadOrSeedFromDatabase(seedItems: seedItems)
         normalizePersistedAuthors()
+        deduplicateLibraryItems()
         self.isHydratingPersistedState = false
         if apiBaseURL != nil {
             Task { [weak self] in
@@ -681,6 +684,162 @@ public final class ReaderPodAppStore {
     /// an empty/stub block list (e.g. tapped from AuthorDetailView index), or a truncated preview snippet,
     /// and resolves raw-domain authors (like `oliverburkeman.com`) via Cloudflare Edge `/v1/entities/resolve`.
     @MainActor
+    /// Removes duplicate items that share the same normalized canonical URL or (when non-empty
+    /// and non-numeric) the same normalized title — keeping the richest version (most blocks,
+    /// real author over generic host domain, longest duration, newest save) and merging flags/tags.
+    public func deduplicateLibraryItems() {
+        guard items.count > 1 else { return }
+
+        func normalizeURLKey(_ raw: String) -> String {
+            guard var components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+            if let queryItems = components.queryItems {
+                let filtered = queryItems.filter {
+                    let name = $0.name.lowercased()
+                    return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
+                }
+                components.queryItems = filtered.isEmpty ? nil : filtered
+            }
+            let normalized = (components.string ?? raw).lowercased()
+            return normalized.hasSuffix("/") ? String(normalized.dropLast()) : normalized
+        }
+
+        func normalizeTitleKey(_ raw: String) -> String? {
+            let collapsed = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            guard collapsed.count >= 10 else { return nil }
+            if collapsed.hasPrefix("id"), collapsed.dropFirst(2).allSatisfy(\.isNumber) {
+                return nil
+            }
+            return collapsed
+        }
+
+        func richnessScore(_ item: LibraryItemViewModel) -> (Int, Int, Int, Int, Int, TimeInterval) {
+            let hasSubstantialBlocks = item.blocks.count > 3 ? 1 : 0
+            let totalChars = item.blocks.reduce(0) { $0 + $1.plainText.count }
+            let authorClean = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasRealAuthor = (!authorClean.isEmpty && !authorClean.contains(".")) ? 1 : 0
+            return (
+                hasSubstantialBlocks,
+                item.blocks.count,
+                hasRealAuthor,
+                totalChars,
+                item.estimatedMinutes,
+                item.savedAt.timeIntervalSince1970
+            )
+        }
+
+        var kept: [LibraryItemViewModel] = []
+        var urlIndex: [String: Int] = [:]
+        var titleIndex: [String: Int] = [:]
+        var deletedIDs: [String] = []
+        var modifiedWinnerIDs: Set<String> = []
+
+        for candidate in items {
+            let urlKey = normalizeURLKey(candidate.canonicalURL)
+            let titleKey = normalizeTitleKey(candidate.title)
+            let existingIdx = urlIndex[urlKey] ?? (titleKey.flatMap { titleIndex[$0] })
+
+            if let idx = existingIdx {
+                let existing = kept[idx]
+                let winner: LibraryItemViewModel
+                let loser: LibraryItemViewModel
+                if richnessScore(candidate) > richnessScore(existing) {
+                    winner = candidate
+                    loser = existing
+                } else {
+                    winner = existing
+                    loser = candidate
+                }
+                var merged = winner
+                merged.isPinned = winner.isPinned || loser.isPinned
+                merged.isFavorite = winner.isFavorite || loser.isFavorite
+                merged.progressRatio = max(winner.progressRatio, loser.progressRatio)
+                if merged.progressLocatorID == nil { merged.progressLocatorID = loser.progressLocatorID }
+                if merged.note.isEmpty && !loser.note.isEmpty { merged.note = loser.note }
+                if !loser.tags.isEmpty {
+                    let combined = Array(NSOrderedSet(array: winner.tags + loser.tags)) as? [String] ?? winner.tags
+                    merged.tags = combined
+                }
+                if let art = ArticleEditorialMetadata.heroImageURL(for: loser) {
+                    PodcastArtworkCache.store(url: art, itemID: merged.id, canonicalURL: merged.canonicalURL, title: merged.title)
+                }
+                kept[idx] = merged
+                modifiedWinnerIDs.insert(merged.id)
+                deletedIDs.append(loser.id)
+                urlIndex[urlKey] = idx
+                urlIndex[normalizeURLKey(merged.canonicalURL)] = idx
+                if let t = titleKey { titleIndex[t] = idx }
+                if let mt = normalizeTitleKey(merged.title) { titleIndex[mt] = idx }
+            } else {
+                let newIdx = kept.count
+                kept.append(candidate)
+                urlIndex[urlKey] = newIdx
+                if let t = titleKey { titleIndex[t] = newIdx }
+            }
+        }
+
+        guard !deletedIDs.isEmpty else { return }
+        items = kept
+        for id in deletedIDs {
+            try? libraryStore?.deleteItem(id: id)
+        }
+        for winner in kept where modifiedWinnerIDs.contains(winner.id) {
+            persist(winner, includeContent: false)
+        }
+    }
+
+    @MainActor
+    /// Automatically self-heals any existing Queue/Inbox items that still have numeric fallback titles
+    /// (e.g. `Id1674008350`), `"Queued for extraction..."` placeholders, duplicates, or missing podcast artwork.
+    public func healIncompleteQueueItems() async {
+        deduplicateLibraryItems()
+
+        let candidates = items.filter { item in
+            let hasNumericTitle = item.title.lowercased().hasPrefix("id")
+                && item.title.count > 2
+                && item.title.dropFirst(2).allSatisfy(\.isNumber)
+            let hasPlaceholder = item.blocks.first?.plainText.hasPrefix("Queued for extraction") == true
+            return hasNumericTitle || hasPlaceholder || item.importStatus == "queued"
+        }
+        for candidate in candidates.prefix(6) {
+            await ensureExtractedIfPlaceholder(for: candidate.id)
+        }
+
+        // Re-run deduplication in case healing a numeric-ID item resolved it to an existing episode
+        deduplicateLibraryItems()
+
+        // Backfill real podcast show artwork (`artworkUrl600`) for existing podcast items missing cover art
+        let podcastsMissingArtwork = items.filter { item in
+            (item.sourceType == .podcast || item.sourceDomain.contains("podcasts.apple.com"))
+                && ArticleEditorialMetadata.heroImageURL(for: item) == nil
+        }
+        var didUpdateArtwork = false
+        for pod in podcastsMissingArtwork.prefix(12) {
+            if let artworkURL = await LiveWebArticleExtractor.fetchPodcastArtworkURL(
+                title: pod.title,
+                author: pod.authorsDisplay,
+                canonicalURL: pod.canonicalURL
+            ) {
+                PodcastArtworkCache.store(
+                    url: artworkURL,
+                    itemID: pod.id,
+                    canonicalURL: pod.canonicalURL,
+                    title: pod.title
+                )
+                didUpdateArtwork = true
+            }
+        }
+        if didUpdateArtwork {
+            artworkRevision &+= 1
+        }
+    }
+
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
@@ -802,8 +961,18 @@ public final class ReaderPodAppStore {
                 )
             }
         }
+        if let heroImageURL = extracted.heroImageURL ?? extracted.authorAvatarURL {
+            PodcastArtworkCache.store(
+                url: heroImageURL,
+                itemID: updated.id,
+                canonicalURL: updated.canonicalURL,
+                title: updated.title
+            )
+            artworkRevision &+= 1
+        }
         items[idx] = updated
         persist(updated, includeContent: true)
+        deduplicateLibraryItems()
         bannerMessage = "Saved: \(updated.title)"
     }
 
