@@ -71,10 +71,11 @@ public final class ShareViewController: UIViewController {
         extractSharedURL { [weak self] url in
             guard let self else { return }
             guard let url else {
-                self.model.state = .failed(ShareQueueError.invalidURL.localizedDescription)
+                self.model.state = .noLink
                 return
             }
             self.model.sharedURL = url.absoluteString
+            self.model.displayHost = Self.cleanHost(from: url)
             Task {
                 await self.writePendingImport(urlString: url.absoluteString)
             }
@@ -98,10 +99,10 @@ public final class ShareViewController: UIViewController {
             }.value
             model.state = .saved
         } catch ShareQueueError.appGroupUnavailable {
-            // App Group container not yet bound in provisioning profile:
-            // keep UX seamless so "Read Now" hands the URL directly to ReaderPod via readerpod://save?url=...
-            Self.logger.info("App Group unavailable; using readerpod://save handoff for \(urlString, privacy: .public)")
-            model.state = .saved
+            // H1/H5/H9: Never falsely claim "Saved" when the shared App Group container is unavailable.
+            // Guide the user transparently to tap Read Now to complete the save via readerpod://save.
+            Self.logger.info("App Group unavailable; prompting Read Now handoff for \(urlString, privacy: .public)")
+            model.state = .needsAppHandoff
         } catch {
             Self.logger.error("Share enqueue failed: \(error.localizedDescription, privacy: .public)")
             model.state = .failed(error.localizedDescription)
@@ -109,7 +110,7 @@ public final class ShareViewController: UIViewController {
     }
 
     private func persistMetadataUpdate() {
-        guard !model.sharedURL.isEmpty else { return }
+        guard !model.sharedURL.isEmpty, model.state == .saved else { return }
         let urlString = model.sharedURL
         Task {
             await writePendingImport(urlString: urlString)
@@ -131,8 +132,24 @@ public final class ShareViewController: UIViewController {
         var components = URLComponents()
         components.scheme = "readerpod"
         components.host = "save"
+        var queryItems: [URLQueryItem] = []
         if !model.sharedURL.isEmpty {
-            components.queryItems = [URLQueryItem(name: "url", value: model.sharedURL)]
+            queryItems.append(URLQueryItem(name: "url", value: model.sharedURL))
+        }
+        if !model.tags.isEmpty {
+            queryItems.append(URLQueryItem(name: "tags", value: model.tags.joined(separator: ",")))
+        }
+        if !model.note.isEmpty {
+            queryItems.append(URLQueryItem(name: "note", value: model.note))
+        }
+        if model.isFavorite {
+            queryItems.append(URLQueryItem(name: "favorite", value: "1"))
+        }
+        if model.isArchived {
+            queryItems.append(URLQueryItem(name: "archive", value: "1"))
+        }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
         }
         guard let targetURL = components.url else {
             extensionContext?.completeRequest(returningItems: nil)
@@ -150,6 +167,11 @@ public final class ShareViewController: UIViewController {
                 }
             }
         }
+    }
+
+    nonisolated private static func cleanHost(from url: URL) -> String {
+        let host = (url.host ?? url.absoluteString).lowercased()
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 
     private func openViaResponderChain(url: URL) {
@@ -268,16 +290,20 @@ final class InstantShareModel {
     enum SaveState: Equatable {
         case saving
         case saved
+        case needsAppHandoff
+        case noLink
         case failed(String)
     }
 
     var state: SaveState = .saving
     var sharedURL: String = ""
+    var displayHost: String = ""
     var idempotencyKey: String = UUID().uuidString.lowercased()
     var tags: [String] = []
     var note: String = ""
     var isFavorite: Bool = false
     var isArchived: Bool = false
+    var statusFeedback: String? = nil
 }
 
 private struct InstantShareSheetView: View {
@@ -291,91 +317,114 @@ private struct InstantShareSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var activeEditor: InlineEditor? = nil
     @State private var draftInput: String = ""
+    @FocusState private var isDraftFocused: Bool
 
     private enum InlineEditor {
         case tag
         case note
     }
 
+    private var canOpenInApp: Bool {
+        !model.sharedURL.isEmpty && model.state != .saving && model.state != .noLink
+    }
+
     var body: some View {
         ZStack {
             Color(uiColor: .systemBackground)
                 .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if activeEditor == nil {
-                        onDismiss()
-                    }
-                }
 
             VStack(spacing: 0) {
-                // Top-right close button
-                HStack {
-                    Spacer()
-                    Button {
-                        onDismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
-                            .background(Color.primary.opacity(0.08), in: Circle())
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
+                // H4: Standard iOS sheet grabber + top-right close button
+                ZStack {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.22))
+                        .frame(width: 36, height: 5)
+
+                    HStack {
+                        Spacer()
+                        Button {
+                            onDismiss()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .background(Color.primary.opacity(0.08), in: Circle())
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss")
                 }
-                .padding(.top, 12)
+                .padding(.top, 8)
                 .padding(.horizontal, 16)
 
-                Spacer()
+                // H3: Full center region is tap-to-dismiss (or closes keyboard first if editing)
+                VStack(spacing: 14) {
+                    Spacer(minLength: 12)
 
-                // Centered App Icon + Status
-                VStack(spacing: 16) {
-                    Image("BrandAppIcon")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 68, height: 68)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+                    if activeEditor == nil {
+                        Image("BrandAppIcon")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 68, height: 68)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+                    }
 
-                    switch model.state {
-                    case .saving:
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Saving to ReaderPod…")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.primary)
-                        }
-                    case .saved:
-                        Text("Saved to ReaderPod")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.primary)
-                    case .failed(let message):
-                        VStack(spacing: 6) {
-                            Text("Couldn't Save")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.primary)
-                            Text(message)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 28)
-                        }
+                    statusHeader
+
+                    // H6: Show recognized domain so user knows what was captured
+                    if !model.displayHost.isEmpty {
+                        Text(model.displayHost)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                    }
+
+                    // H1/H6: Show live feedback & saved tag chips / note preview
+                    if let feedback = model.statusFeedback {
+                        Text(feedback)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .transition(.opacity)
+                    }
+
+                    if !model.tags.isEmpty || !model.note.isEmpty {
+                        metadataPreview
+                    }
+
+                    Spacer(minLength: 12)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if activeEditor != nil {
+                        isDraftFocused = false
+                        activeEditor = nil
+                    } else if model.state == .saved || model.state == .noLink {
+                        onDismiss()
                     }
                 }
 
-                Spacer()
-
-                // Optional inline Tag / Note input (only shown if tapped)
+                // H3/H7: Auto-focused inline Tag / Note editor with keyboard Return submit & Cancel
                 if let editor = activeEditor {
-                    HStack(spacing: 10) {
-                        TextField(editor == .tag ? "Add tag…" : "Add quick note…", text: $draftInput)
-                            .textFieldStyle(.plain)
-                            .padding(.horizontal, 14)
-                            .frame(height: 44)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    HStack(spacing: 8) {
+                        TextField(
+                            editor == .tag ? "Add tags (comma separated)…" : "Add quick note…",
+                            text: $draftInput
+                        )
+                        .textFieldStyle(.plain)
+                        .submitLabel(.done)
+                        .focused($isDraftFocused)
+                        .onSubmit { commitInlineDraft(editor) }
+                        .padding(.horizontal, 14)
+                        .frame(height: 44)
+                        .background(Color.primary.opacity(0.08), in: Capsule())
 
                         Button {
                             commitInlineDraft(editor)
@@ -389,107 +438,291 @@ private struct InstantShareSheetView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            isDraftFocused = false
+                            activeEditor = nil
+                            draftInput = ""
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cancel")
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 16)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 14)
                 }
 
-                // Primary Read Now / Retry pill
+                // Primary CTA pill: Read Now / Retry / Dismiss
                 Button {
-                    if case .failed = model.state {
+                    switch model.state {
+                    case .failed:
                         onRetry()
-                    } else {
+                    case .noLink:
+                        onDismiss()
+                    default:
                         onReadNow()
                     }
                 } label: {
                     Text(primaryButtonTitle)
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(isPrimaryProminent ? Color(uiColor: .systemBackground) : Color.primary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 50)
                         .background(
-                            colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06),
+                            isPrimaryProminent
+                                ? Color.primary
+                                : (colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06)),
                             in: Capsule()
                         )
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(model.state == .saving)
+                .opacity(model.state == .saving ? 0.5 : 1.0)
                 .padding(.horizontal, 24)
 
-                Text("Tap anywhere to dismiss")
+                Text(dismissHint)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .padding(.top, 12)
-                    .padding(.bottom, 22)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 10)
+                    .padding(.bottom, 20)
+                    .padding(.horizontal, 24)
 
-                // Bottom 5 quick action circles (Delete, Tag, Note, Favorite, Archive)
-                HStack(spacing: 18) {
-                    actionCircle(icon: "trash", label: "Delete", active: false) {
-                        onDelete()
-                    }
-                    actionCircle(icon: "tag", label: "Add tag", active: !model.tags.isEmpty) {
-                        draftInput = ""
-                        activeEditor = (activeEditor == .tag) ? nil : .tag
-                    }
-                    actionCircle(icon: "text.bubble", label: "Add note", active: !model.note.isEmpty) {
-                        draftInput = model.note
-                        activeEditor = (activeEditor == .note) ? nil : .note
-                    }
-                    actionCircle(icon: model.isFavorite ? "star.fill" : "star", label: "Favorite", active: model.isFavorite) {
-                        model.isFavorite.toggle()
-                        if model.isFavorite && !model.tags.contains("favorite") {
-                            model.tags.append("favorite")
+                // H4/H10: Bottom 5 quick actions with crisp icons + subtle labels
+                if model.state != .noLink {
+                    HStack(spacing: 14) {
+                        actionCircle(icon: "trash", label: "Delete", active: false, destructive: true) {
+                            onDelete()
                         }
-                        onUpdateMetadata()
-                    }
-                    actionCircle(icon: "archivebox", label: "Archive", active: model.isArchived) {
-                        model.isArchived.toggle()
-                        if model.isArchived && !model.tags.contains("archive") {
-                            model.tags.append("archive")
+                        actionCircle(
+                            icon: model.tags.isEmpty ? "tag" : "tag.fill",
+                            label: "Tag",
+                            active: !model.tags.isEmpty
+                        ) {
+                            draftInput = ""
+                            if activeEditor == .tag {
+                                isDraftFocused = false
+                                activeEditor = nil
+                            } else {
+                                activeEditor = .tag
+                                isDraftFocused = true
+                            }
                         }
-                        onUpdateMetadata()
+                        actionCircle(
+                            icon: model.note.isEmpty ? "text.bubble" : "text.bubble.fill",
+                            label: "Note",
+                            active: !model.note.isEmpty
+                        ) {
+                            draftInput = model.note
+                            if activeEditor == .note {
+                                isDraftFocused = false
+                                activeEditor = nil
+                            } else {
+                                activeEditor = .note
+                                isDraftFocused = true
+                            }
+                        }
+                        actionCircle(
+                            icon: model.isFavorite ? "star.fill" : "star",
+                            label: "Favorite",
+                            active: model.isFavorite
+                        ) {
+                            model.isFavorite.toggle()
+                            model.statusFeedback = model.isFavorite ? "Added to Favorites" : "Removed from Favorites"
+                            onUpdateMetadata()
+                        }
+                        actionCircle(
+                            icon: model.isArchived ? "archivebox.fill" : "archivebox",
+                            label: "Archive",
+                            active: model.isArchived
+                        ) {
+                            model.isArchived.toggle()
+                            model.statusFeedback = model.isArchived ? "Will save to Archive" : "Will save to Queue"
+                            onUpdateMetadata()
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 26)
                 }
-                .padding(.bottom, 28)
             }
         }
     }
 
+    @ViewBuilder
+    private var statusHeader: some View {
+        switch model.state {
+        case .saving:
+            HStack(spacing: 10) {
+                ProgressView()
+                Text("Saving to ReaderPod…")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+            }
+        case .saved:
+            Text("Saved to ReaderPod")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(.primary)
+        case .needsAppHandoff:
+            Text("Ready to Save")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(.primary)
+        case .noLink:
+            VStack(spacing: 6) {
+                Text("No Web Link Found")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text("Share an article or post URL to save it to ReaderPod.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+        case .failed(let message):
+            VStack(spacing: 6) {
+                Text("Couldn't Save")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var metadataPreview: some View {
+        VStack(spacing: 8) {
+            if !model.tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(model.tags, id: \.self) { tag in
+                            Button {
+                                model.tags.removeAll { $0 == tag }
+                                model.statusFeedback = "Removed #\(tag)"
+                                onUpdateMetadata()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("#\(tag)")
+                                        .font(.caption.weight(.medium))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove tag \(tag)")
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                }
+            }
+
+            if !model.note.isEmpty {
+                Text("\"\(model.note)\"")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+            }
+        }
+    }
+
+    private var isPrimaryProminent: Bool {
+        model.state == .needsAppHandoff
+    }
+
     private var primaryButtonTitle: String {
-        if case .failed = model.state { return "Retry" }
-        return "Read Now"
+        switch model.state {
+        case .failed: return "Retry"
+        case .noLink: return "Dismiss"
+        case .needsAppHandoff: return "Read Now & Save"
+        default: return "Read Now"
+        }
+    }
+
+    private var dismissHint: String {
+        switch model.state {
+        case .needsAppHandoff:
+            return "Tap Read Now & Save to open in ReaderPod"
+        case .noLink:
+            return "Tap anywhere to close"
+        default:
+            return "Tap anywhere to dismiss"
+        }
     }
 
     private func commitInlineDraft(_ editor: InlineEditor) {
         let trimmed = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
+            isDraftFocused = false
             activeEditor = nil
             return
         }
         switch editor {
         case .tag:
-            if !model.tags.contains(trimmed) {
-                model.tags.append(trimmed)
+            let parts = trimmed
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for tag in parts {
+                if !model.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                    model.tags.append(tag)
+                }
             }
+            model.statusFeedback = parts.count > 1 ? "Added \(parts.count) tags" : "Tag added"
         case .note:
             model.note = trimmed
+            model.statusFeedback = "Note saved"
         }
+        isDraftFocused = false
         activeEditor = nil
         draftInput = ""
         onUpdateMetadata()
     }
 
-    private func actionCircle(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func actionCircle(
+        icon: String,
+        label: String,
+        active: Bool,
+        destructive: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(active ? Color(uiColor: .systemBackground) : Color.primary)
-                .frame(width: 48, height: 48)
-                .background(
-                    active ? Color.primary : (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)),
-                    in: Circle()
-                )
-                .contentShape(Circle())
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(
+                        active
+                            ? Color(uiColor: .systemBackground)
+                            : (destructive ? Color.red.opacity(0.85) : Color.primary)
+                    )
+                    .frame(width: 48, height: 48)
+                    .background(
+                        active
+                            ? Color.primary
+                            : (colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)),
+                        in: Circle()
+                    )
+
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minWidth: 52, minHeight: 64)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

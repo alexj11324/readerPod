@@ -6,6 +6,7 @@ import UIKit
 
 @main
 struct ReaderPodApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var store: ReaderPodAppStore
     @AppStorage("readerpod.appearance.appTheme") private var appThemeMode: String = "system"
     @State private var shouldPresentProPaywallAfterOnboardingDismiss: Bool = false
@@ -39,6 +40,12 @@ struct ReaderPodApp: App {
                     #if canImport(UIKit)
                     UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "readerpod.customize.keepScreenAwake")
                     #endif
+                    store.ingestSharedPendingImports()
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        store.ingestSharedPendingImports()
+                    }
                 }
                 .task {
                     // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
@@ -58,8 +65,23 @@ struct ReaderPodApp: App {
                           !targetURL.isEmpty else {
                         return
                     }
+                    let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
+                    let tags = tagsRaw
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let note = components.queryItems?.first(where: { $0.name == "note" })?.value ?? ""
+                    let isFavorite = components.queryItems?.first(where: { $0.name == "favorite" })?.value == "1"
+                    let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
+
                     store.selectedPrimaryTab = .queue
-                    if let (saved, _) = store.saveURL(targetURL) {
+                    if let (saved, _) = store.saveURL(targetURL, tags: tags, note: note) {
+                        if isFavorite && !saved.isFavorite {
+                            store.toggleFavorite(id: saved.id)
+                        }
+                        if isArchived {
+                            store.archive(id: saved.id)
+                        }
                         store.selectedArticleID = saved.id
                     }
                 }
