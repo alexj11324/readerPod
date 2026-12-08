@@ -30,7 +30,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         let horizontalSizeClass: UserInterfaceSizeClass
         let uiHorizontalSizeClass: UIUserInterfaceSizeClass
 
-        var readerTheme: ReaderTheme {
+        var readerTheme: ReaderPod.ReaderTheme {
             colorScheme == .dark ? .dark : .paper
         }
     }
