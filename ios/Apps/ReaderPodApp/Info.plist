@@ -42,5 +42,19 @@
 	<string>phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL</string>
 	<key>REVENUECAT_PUBLIC_API_KEY</key>
 	<string>appl_VNnegAOmHeEzbElZkhsihvhtafT</string>
+	<key>UIAppFonts</key>
+	<array>
+		<string>Newsreader-Regular.ttf</string>
+		<string>Literata-Regular.ttf</string>
+		<string>SourceSerif4-Regular.ttf</string>
+		<string>Inter-Regular.ttf</string>
+		<string>AtkinsonHyperlegible-Regular.ttf</string>
+		<string>AtkinsonHyperlegible-Bold.ttf</string>
+		<string>EBGaramond-Regular.ttf</string>
+		<string>Vollkorn-Regular.ttf</string>
+		<string>ShipporiMincho-Regular.ttf</string>
+		<string>GowunBatang-Regular.ttf</string>
+		<string>LXGWWenKaiTC-Regular.ttf</string>
+	</array>
 </dict>
 </plist>

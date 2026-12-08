@@ -401,47 +401,72 @@ public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
+    // Editorial Serifs (Bundled SIL OFL + Apple Native)
+    case newsreader
+    case literata
+    case sourceSerif4 = "source_serif_4"
     case charter
     case newYork = "new_york"
-    case iowanOldStyle = "iowan_old_style"
-    case athelas
-    case palatino
-    case georgia
-    case baskerville
+
+    // Modern Sans & Accessibility
+    case inter
     case sfPro = "sf_pro"
     case avenirNext = "avenir_next"
-    case pingFang = "ping_fang"
-    case songti = "songti_sc"
+    case atkinson
     case mono = "sf_mono"
 
-    public static let serifGroup: [ReaderFontFamily] = [.charter, .newYork, .iowanOldStyle, .athelas, .palatino, .georgia, .baskerville]
-    public static let sansGroup: [ReaderFontFamily] = [.sfPro, .avenirNext, .pingFang, .songti, .mono]
-    public static let accessibilityGroup: [ReaderFontFamily] = []
+    // Global Languages (ZH / JA / KO / FR / DE — 100% SIL OFL / Native)
+    case lxgwWenKai = "lxgw_wenkai"
+    case pingFang = "ping_fang"
+    case shipporiMincho = "shippori_mincho"
+    case gowunBatang = "gowun_batang"
+    case ebGaramond = "eb_garamond"
+    case vollkorn
+
+    public static let serifGroup: [ReaderFontFamily] = [.newsreader, .literata, .sourceSerif4, .charter, .newYork]
+    public static let sansGroup: [ReaderFontFamily] = [.inter, .sfPro, .avenirNext, .atkinson, .mono]
+    public static let globalGroup: [ReaderFontFamily] = [.lxgwWenKai, .pingFang, .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn]
 
     public var id: String { rawValue }
 
     public var label: String {
         switch self {
+        case .newsreader: return "Newsreader"
+        case .literata: return "Literata"
+        case .sourceSerif4: return "Source Serif 4"
         case .charter: return "Charter"
         case .newYork: return "New York"
-        case .iowanOldStyle: return "Iowan Old Style"
-        case .athelas: return "Athelas"
-        case .palatino: return "Palatino"
-        case .georgia: return "Georgia"
-        case .baskerville: return "Baskerville"
+        case .inter: return "Inter"
         case .sfPro: return "San Francisco"
         case .avenirNext: return "Avenir Next"
-        case .pingFang: return "PingFang SC"
-        case .songti: return "Songti SC"
+        case .atkinson: return "Atkinson Hyperlegible"
         case .mono: return "SF Mono"
+        case .lxgwWenKai: return "霞鹜文楷"
+        case .pingFang: return "PingFang SC"
+        case .shipporiMincho: return "しっぽり明朝"
+        case .gowunBatang: return "고운바탕"
+        case .ebGaramond: return "EB Garamond"
+        case .vollkorn: return "Vollkorn"
+        }
+    }
+
+    public var regionBadge: String? {
+        switch self {
+        case .lxgwWenKai, .pingFang: return "中文"
+        case .shipporiMincho: return "日本語"
+        case .gowunBatang: return "한국어"
+        case .ebGaramond: return "Français"
+        case .vollkorn: return "Deutsch"
+        default: return nil
         }
     }
 
     public var design: Font.Design {
         switch self {
-        case .charter, .newYork, .iowanOldStyle, .athelas, .palatino, .georgia, .baskerville, .songti:
+        case .newsreader, .literata, .sourceSerif4, .charter, .newYork,
+             .lxgwWenKai, .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn:
             return .serif
-        case .sfPro, .avenirNext, .pingFang:
+        case .inter, .sfPro, .avenirNext, .atkinson, .pingFang:
             return .default
         case .mono:
             return .monospaced
@@ -450,59 +475,75 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
 
     public func bodyFont(size: CGFloat) -> Font {
         switch self {
+        case .newsreader:
+            return .custom("Newsreader16pt-Regular", size: size, relativeTo: .body)
+        case .literata:
+            return .custom("Literata-Regular", size: size, relativeTo: .body)
+        case .sourceSerif4:
+            return .custom("SourceSerif4Roman-Regular", size: size, relativeTo: .body)
         case .charter:
             return .custom("Charter-Roman", size: size, relativeTo: .body)
         case .newYork:
             return .system(size: size, weight: .regular, design: .serif)
-        case .iowanOldStyle:
-            return .custom("IowanOldStyle-Roman", size: size, relativeTo: .body)
-        case .athelas:
-            return .custom("Athelas-Regular", size: size, relativeTo: .body)
-        case .palatino:
-            return .custom("Palatino-Roman", size: size, relativeTo: .body)
-        case .georgia:
-            return .custom("Georgia", size: size, relativeTo: .body)
-        case .baskerville:
-            return .custom("Baskerville", size: size, relativeTo: .body)
+        case .inter:
+            return .custom("Inter-Regular", size: size, relativeTo: .body)
         case .sfPro:
             return .system(size: size, weight: .regular, design: .default)
         case .avenirNext:
             return .custom("AvenirNext-Regular", size: size, relativeTo: .body)
-        case .pingFang:
-            return .custom("PingFangSC-Regular", size: size, relativeTo: .body)
-        case .songti:
-            return .custom("STSongti-SC-Regular", size: size, relativeTo: .body)
+        case .atkinson:
+            return .custom("AtkinsonHyperlegible-Regular", size: size, relativeTo: .body)
         case .mono:
             return .system(size: size, weight: .regular, design: .monospaced)
+        case .lxgwWenKai:
+            return .custom("LXGWWenKaiTC-Regular", size: size, relativeTo: .body)
+        case .pingFang:
+            return .custom("PingFangSC-Regular", size: size, relativeTo: .body)
+        case .shipporiMincho:
+            return .custom("ShipporiMincho-Regular", size: size, relativeTo: .body)
+        case .gowunBatang:
+            return .custom("GowunBatang-Regular", size: size, relativeTo: .body)
+        case .ebGaramond:
+            return .custom("EBGaramond-Regular", size: size, relativeTo: .body)
+        case .vollkorn:
+            return .custom("Vollkorn-Regular", size: size, relativeTo: .body)
         }
     }
 
     public func titleFont(size: CGFloat) -> Font {
         switch self {
+        case .newsreader:
+            return .custom("NewsreaderRoman-Bold", size: size, relativeTo: .title)
+        case .literata:
+            return .custom("Literata-Regular_Bold", size: size, relativeTo: .title)
+        case .sourceSerif4:
+            return .custom("SourceSerif4Roman-Bold", size: size, relativeTo: .title)
         case .charter:
             return .custom("Charter-Bold", size: size, relativeTo: .title)
         case .newYork:
             return .system(size: size, weight: .bold, design: .serif)
-        case .iowanOldStyle:
-            return .custom("IowanOldStyle-Bold", size: size, relativeTo: .title)
-        case .athelas:
-            return .custom("Athelas-Bold", size: size, relativeTo: .title)
-        case .palatino:
-            return .custom("Palatino-Bold", size: size, relativeTo: .title)
-        case .georgia:
-            return .custom("Georgia-Bold", size: size, relativeTo: .title)
-        case .baskerville:
-            return .custom("Baskerville-Bold", size: size, relativeTo: .title)
+        case .inter:
+            return .custom("Inter-Regular_Bold", size: size, relativeTo: .title)
         case .sfPro:
             return .system(size: size, weight: .bold, design: .default)
         case .avenirNext:
             return .custom("AvenirNext-DemiBold", size: size, relativeTo: .title)
-        case .pingFang:
-            return .custom("PingFangSC-Semibold", size: size, relativeTo: .title)
-        case .songti:
-            return .custom("STSongti-SC-Bold", size: size, relativeTo: .title)
+        case .atkinson:
+            return .custom("AtkinsonHyperlegible-Bold", size: size, relativeTo: .title)
         case .mono:
             return .system(size: size, weight: .bold, design: .monospaced)
+        case .lxgwWenKai:
+            return .custom("LXGWWenKaiTC-Regular", size: size, relativeTo: .title).weight(.bold)
+        case .pingFang:
+            return .custom("PingFangSC-Semibold", size: size, relativeTo: .title)
+        case .shipporiMincho:
+            return .custom("ShipporiMincho-Regular", size: size, relativeTo: .title).weight(.bold)
+        case .gowunBatang:
+            return .custom("GowunBatang-Regular", size: size, relativeTo: .title).weight(.bold)
+        case .ebGaramond:
+            return .custom("EBGaramond-Bold", size: size, relativeTo: .title)
+        case .vollkorn:
+            return .custom("VollkornRoman-Bold", size: size, relativeTo: .title)
         }
     }
 
@@ -544,7 +585,7 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
 public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var theme: ReaderTheme = .matchSystem
     public var brightness: Double = 1.0
-    public var fontFamily: ReaderFontFamily = .charter
+    public var fontFamily: ReaderFontFamily = .newsreader
     public var fontSize: Double = 18
     public var lineSpacing: Double = 7
     public var marginWidth: ReaderMarginWidth = .standard

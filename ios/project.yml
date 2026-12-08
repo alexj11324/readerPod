@@ -62,6 +62,18 @@ targets:
             CFBundleURLSchemes:
               - app.readerpod.ios
               - readerpod
+        UIAppFonts:
+          - Newsreader-Regular.ttf
+          - Literata-Regular.ttf
+          - SourceSerif4-Regular.ttf
+          - Inter-Regular.ttf
+          - AtkinsonHyperlegible-Regular.ttf
+          - AtkinsonHyperlegible-Bold.ttf
+          - EBGaramond-Regular.ttf
+          - Vollkorn-Regular.ttf
+          - ShipporiMincho-Regular.ttf
+          - GowunBatang-Regular.ttf
+          - LXGWWenKaiTC-Regular.ttf
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios

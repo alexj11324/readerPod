@@ -394,16 +394,45 @@ private struct FontPickerListView: View {
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 18) {
+                fontSection(title: "Editorial Serif", fonts: ReaderFontFamily.serifGroup)
+                fontSection(title: "Sans & Accessibility", fonts: ReaderFontFamily.sansGroup)
+                fontSection(title: "Global Languages", fonts: ReaderFontFamily.globalGroup)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 28)
+        }
+        .background(sheetBackground.ignoresSafeArea())
+        .navigationTitle("Font")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func fontSection(title: String, fonts: [ReaderFontFamily]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.leading, 6)
+
             VStack(spacing: 0) {
-                ForEach(Array(ReaderFontFamily.allCases.enumerated()), id: \.element.id) { index, font in
+                ForEach(Array(fonts.enumerated()), id: \.element.id) { index, font in
                     let isSelected = selectedFont == font
                     Button {
                         selectedFont = font
                     } label: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(font.label)
                                 .font(font.bodyFont(size: 18))
                                 .foregroundStyle(.primary)
+                            if let badge = font.regionBadge {
+                                Text(badge)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                            }
                             Spacer()
                             if isSelected {
                                 Image(systemName: "checkmark")
@@ -417,18 +446,12 @@ private struct FontPickerListView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if index < ReaderFontFamily.allCases.count - 1 {
+                    if index < fonts.count - 1 {
                         Divider().padding(.leading, 18)
                     }
                 }
             }
             .background(cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .padding(.bottom, 24)
         }
-        .background(sheetBackground.ignoresSafeArea())
-        .navigationTitle("Font")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }

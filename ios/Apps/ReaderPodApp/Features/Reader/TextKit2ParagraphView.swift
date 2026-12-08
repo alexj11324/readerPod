@@ -7,6 +7,12 @@ extension ReaderFontFamily {
     public func bodyUIFont(size: CGFloat, italic: Bool = false) -> UIFont {
         let base: UIFont
         switch self {
+        case .newsreader:
+            base = UIFont(name: "Newsreader16pt-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .literata:
+            base = UIFont(name: "Literata-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .sourceSerif4:
+            base = UIFont(name: "SourceSerif4Roman-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
         case .charter:
             base = UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
         case .newYork:
@@ -16,26 +22,28 @@ extension ReaderFontFamily {
             } else {
                 base = sys
             }
-        case .iowanOldStyle:
-            base = UIFont(name: "IowanOldStyle-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .athelas:
-            base = UIFont(name: "Athelas-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .palatino:
-            base = UIFont(name: "Palatino-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .georgia:
-            base = UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .baskerville:
-            base = UIFont(name: "Baskerville", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .inter:
+            base = UIFont(name: "Inter-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
         case .sfPro:
             base = UIFont.systemFont(ofSize: size, weight: .regular)
         case .avenirNext:
             base = UIFont(name: "AvenirNext-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .pingFang:
-            base = UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .songti:
-            base = UIFont(name: "STSongti-SC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .atkinson:
+            base = UIFont(name: "AtkinsonHyperlegible-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
         case .mono:
             base = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+        case .lxgwWenKai:
+            base = UIFont(name: "LXGWWenKaiTC-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .pingFang:
+            base = UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .shipporiMincho:
+            base = UIFont(name: "ShipporiMincho-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .gowunBatang:
+            base = UIFont(name: "GowunBatang-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .ebGaramond:
+            base = UIFont(name: "EBGaramond-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .vollkorn:
+            base = UIFont(name: "Vollkorn-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
         }
 
         let styled: UIFont
