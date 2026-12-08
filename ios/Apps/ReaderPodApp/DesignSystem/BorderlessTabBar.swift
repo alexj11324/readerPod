@@ -87,7 +87,7 @@ public struct BorderlessTabBar: View {
         ZStack(alignment: .leading) {
             // Resting flat matte pill behind the active icon (fades out cleanly while lens glides)
             Color.clear
-                .frame(width: 64, height: 40)
+                .frame(width: 64, height: 38)
                 .readerPodTabPillGlass(restingTint: restingPillTint)
                 .offset(x: resolvedPillCenterX - 32)
                 .opacity(isGlassLensActive ? 0 : 1)
@@ -103,21 +103,21 @@ public struct BorderlessTabBar: View {
                     tabSlot(for: tab, index: index)
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52)
+            .frame(maxWidth: .infinity, minHeight: 44, maxHeight: 44)
             .background(Color.black.opacity(0.001))
             .compositingGroup()
             .zIndex(1)
             .readerPodHorizontalGlassLens(
                 centerX: resolvedPillCenterX,
-                centerY: 26,
+                centerY: 22,
                 halfWidth: 42,
-                halfHeight: 24,
+                halfHeight: 22,
                 strength: isGlassLensActive ? 1.0 : 0.0,
                 isDarkMode: colorScheme == .dark
             )
         }
         .frame(maxWidth: 344)
-        .frame(height: 52)
+        .frame(height: 44)
         .contentShape(Rectangle())
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
@@ -240,7 +240,7 @@ public struct BorderlessTabBar: View {
             .animation(reduceMotion ? nil : .smooth(duration: 0.18), value: isSelected)
             .frame(maxWidth: .infinity)
             .frame(minWidth: 44, minHeight: 44)
-            .frame(height: 52)
+            .frame(height: 44)
             .contentShape(Rectangle())
             .accessibilityElement()
             .accessibilityLabel(tab.destination.title)
