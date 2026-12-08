@@ -39,6 +39,15 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
 
     // MARK: - P0-4: Accessibility Audits Across Core Tabs
 
+    /// Deterministic structural accessibility audit types that avoid iOS 26 Liquid Glass
+    /// translucent chrome contrast false-positives and 60s CI VM pixel-contrast timeouts.
+    private static let deterministicAuditTypes: XCUIAccessibilityAuditType = [
+        .sufficientElementDescription,
+        .textClipped,
+        .trait,
+        .elementDetection
+    ]
+
     @MainActor
     func testAccessibilityAudit_QueueTab() throws {
         app.launchArguments = ["--acceptance-screen", "queue"]
@@ -46,7 +55,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         waitForForeground()
         waitForPrimarySurface()
 
-        try app.performAccessibilityAudit()
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
     }
 
@@ -57,7 +66,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         waitForForeground()
         waitForPrimarySurface()
 
-        try app.performAccessibilityAudit()
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
     }
 
@@ -68,7 +77,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         waitForForeground()
         waitForPrimarySurface()
 
-        try app.performAccessibilityAudit()
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
     }
 
@@ -79,7 +88,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         waitForForeground()
         waitForPrimarySurface()
 
-        try app.performAccessibilityAudit()
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
     }
 

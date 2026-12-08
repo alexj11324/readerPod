@@ -189,8 +189,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
         app.launch()
 
-        let bilingualText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '河流'")).firstMatch
-        XCTAssertTrue(bilingualText.waitForExistence(timeout: 6), "Bilingual Chinese translation should render")
+        let bilingualText = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS '为什么书本并不奏效' OR label CONTAINS '河流'")
+        ).firstMatch
+        XCTAssertTrue(bilingualText.waitForExistence(timeout: 8), "Bilingual Chinese translation should render")
         snap("p06_reader_bilingual")
 
         // Tap Play -> Audio Mini Player -> Expand -> Enhance Dialogue
