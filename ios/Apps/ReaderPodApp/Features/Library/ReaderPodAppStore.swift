@@ -623,8 +623,11 @@ public final class ReaderPodAppStore {
         let hasNumericFallbackTitle = item.title.lowercased().hasPrefix("id")
             && item.title.count > 2
             && item.title.dropFirst(2).allSatisfy(\.isNumber)
+        let needsPodcastTranscript = item.sourceType == .podcast
+            && (item.blocks.count <= 3 || totalTextLength < 600)
         let needsExtraction = item.importStatus == "queued"
             || hasNumericFallbackTitle
+            || needsPodcastTranscript
             || item.blocks.isEmpty
             || item.blocks.count <= 1
             || totalTextLength < 180
@@ -635,6 +638,26 @@ public final class ReaderPodAppStore {
             if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
                !extracted.blocks.isEmpty {
                 applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID)
+            }
+        }
+
+        // If a podcast episode still only has a short iTunes summary (e.g. canonicalURL was already .mp3),
+        // resolve its RSS feed & full WebVTT/SRT transcript via iTunes episode search!
+        if let refreshedPod = items.first(where: { $0.id == itemID }),
+           refreshedPod.sourceType == .podcast,
+           refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
+            let transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
+                title: refreshedPod.title,
+                author: refreshedPod.authorsDisplay
+            )
+            if !transcriptBlocks.isEmpty,
+               let idx = items.firstIndex(where: { $0.id == itemID }) {
+                var updated = items[idx]
+                updated.blocks = transcriptBlocks
+                updated.accessState = .publicFull
+                updated.fallbackReason = nil
+                items[idx] = updated
+                persist(updated, includeContent: true)
             }
         }
 
@@ -690,6 +713,10 @@ public final class ReaderPodAppStore {
         }
         updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
         updated.importStatus = "ready"
+        if extracted.isPodcast {
+            updated.accessState = .publicFull
+            updated.fallbackReason = nil
+        }
         if let audioStreamURL = extracted.audioStreamURL {
             updated.sourceType = .podcast
             updated.canonicalURL = audioStreamURL.absoluteString

@@ -214,15 +214,30 @@ public enum LiveWebArticleExtractor {
                 .filter { !$0.isEmpty }
 
             var blocks: [ContentBlock] = []
-            for (idx, para) in paragraphs.prefix(40).enumerated() {
-                blocks.append(
-                    ContentBlock(
-                        locatorID: LocatorBuilder.blockLocator(position: idx, plainText: para),
-                        position: idx,
-                        blockType: "paragraph",
-                        plainText: para
-                    )
+            // 1. Fetch official Podcasting 2.0 <podcast:transcript> (WebVTT / SRT / plain text) from the show's RSS feed!
+            if let feedURL = show?.feedUrl.flatMap(URL.init(string:)) {
+                let transcriptBlocks = await fetchRSSTranscriptBlocks(
+                    feedURL: feedURL,
+                    episodeAudioURL: targetEpisode?.episodeUrl,
+                    episodeTitle: resolvedTitle
                 )
+                if !transcriptBlocks.isEmpty {
+                    blocks = transcriptBlocks
+                }
+            }
+
+            // 2. Fallback to episode description paragraphs if RSS feed has no <podcast:transcript>
+            if blocks.isEmpty {
+                for (idx, para) in paragraphs.prefix(40).enumerated() {
+                    blocks.append(
+                        ContentBlock(
+                            locatorID: LocatorBuilder.blockLocator(position: idx, plainText: para),
+                            position: idx,
+                            blockType: "paragraph",
+                            plainText: para
+                        )
+                    )
+                }
             }
             if blocks.isEmpty {
                 let fallback = "\(resolvedTitle) — \(author)"
@@ -262,6 +277,223 @@ public enum LiveWebArticleExtractor {
             logger.error("Apple Podcasts iTunes lookup failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
+    }
+
+    /// Fallback for already-saved podcast items whose URL was replaced by a direct .mp3 enclosure:
+    /// searches iTunes by episode title + author to locate `feedUrl` and download the full RSS transcript.
+    public static func fetchPodcastTranscriptBySearch(title: String, author: String) async -> [ContentBlock] {
+        let query = "\(title) \(author)"
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+        guard !query.isEmpty,
+              let searchURL = URL(string: "https://itunes.apple.com/search?term=\(query)&entity=podcastEpisode&limit=5") else {
+            return []
+        }
+        struct SearchResp: Decodable {
+            let results: [SearchItem]
+        }
+        struct SearchItem: Decodable {
+            let trackName: String?
+            let episodeUrl: String?
+            let feedUrl: String?
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(from: searchURL)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
+            let decoded = try JSONDecoder().decode(SearchResp.self, from: data)
+            for item in decoded.results {
+                if let feedStr = item.feedUrl, let feedURL = URL(string: feedStr) {
+                    let blocks = await fetchRSSTranscriptBlocks(
+                        feedURL: feedURL,
+                        episodeAudioURL: item.episodeUrl,
+                        episodeTitle: item.trackName ?? title
+                    )
+                    if !blocks.isEmpty {
+                        return blocks
+                    }
+                }
+            }
+        } catch {
+            logger.error("Podcast transcript search failed: \(error.localizedDescription, privacy: .public)")
+        }
+        return []
+    }
+
+    /// Fetches a podcast RSS feed, locates the matching `<item>`, extracts `<podcast:transcript url="..."/>`
+    /// (WebVTT / SRT / plain text), and parses it into clean grouped `ContentBlock` paragraphs.
+    private static func fetchRSSTranscriptBlocks(
+        feedURL: URL,
+        episodeAudioURL: String?,
+        episodeTitle: String
+    ) async -> [ContentBlock] {
+        do {
+            var req = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            req.httpMethod = "GET"
+            let (data, response) = try await URLSession.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+                return []
+            }
+
+            // Split RSS into <item>...</item> chunks and find the best match for this episode
+            let rawItems = xml.components(separatedBy: "<item>").dropFirst()
+            let normalizedTitleWords = Set(
+                episodeTitle.lowercased()
+                    .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { $0.count >= 4 }
+            )
+
+            var bestChunk: String?
+            var bestScore = -1
+            for chunk in rawItems.prefix(80) {
+                let itemXML = chunk.components(separatedBy: "</item>").first ?? chunk
+                if let audio = episodeAudioURL, !audio.isEmpty, itemXML.contains(audio) {
+                    bestChunk = itemXML
+                    break
+                }
+                let lowerXML = itemXML.lowercased()
+                let overlap = normalizedTitleWords.reduce(0) { $0 + (lowerXML.contains($1) ? 1 : 0) }
+                if overlap > bestScore {
+                    bestScore = overlap
+                    bestChunk = itemXML
+                }
+            }
+
+            guard let matchedXML = bestChunk ?? rawItems.first,
+                  let transcriptURL = extractPodcastTranscriptURL(from: matchedXML) else {
+                return []
+            }
+
+            var tReq = URLRequest(url: transcriptURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            tReq.httpMethod = "GET"
+            let (tData, tResp) = try await URLSession.shared.data(for: tReq)
+            guard let tHTTP = tResp as? HTTPURLResponse, (200...299).contains(tHTTP.statusCode),
+                  let vttText = String(data: tData, encoding: .utf8) else {
+                return []
+            }
+
+            return parseWebVTTOrSRTToBlocks(vttText)
+        } catch {
+            logger.error("RSS transcript fetch failed: \(error.localizedDescription, privacy: .public)")
+            return []
+        }
+    }
+
+    private static func extractPodcastTranscriptURL(from itemXML: String) -> URL? {
+        let pattern = #"<podcast:transcript[^>]*url\s*=\s*["']([^"']+)["'][^>]*>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let range = NSRange(itemXML.startIndex..<itemXML.endIndex, in: itemXML)
+        let matches = regex.matches(in: itemXML, options: [], range: range)
+        var fallbackURL: URL?
+        for match in matches {
+            guard match.numberOfRanges >= 2,
+                  let urlRange = Range(match.range(at: 1), in: itemXML),
+                  let tagRange = Range(match.range(at: 0), in: itemXML) else { continue }
+            let rawURL = String(itemXML[urlRange]).replacingOccurrences(of: "&amp;", with: "&")
+            guard let url = URL(string: rawURL) else { continue }
+            let tag = String(itemXML[tagRange]).lowercased()
+            if tag.contains("vtt") || tag.contains("srt") || tag.contains("text/plain") {
+                return url
+            }
+            if fallbackURL == nil { fallbackURL = url }
+        }
+        return fallbackURL
+    }
+
+    /// Parses WebVTT or SRT into readable grouped paragraphs (every ~4 cues or ~420 chars)
+    /// prefixed with crisp `[MM:SS]` timestamps so they read effortlessly in ArticleReaderView.
+    private static func parseWebVTTOrSRTToBlocks(_ raw: String) -> [ContentBlock] {
+        let lines = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        var cues: [(timestamp: String, text: String)] = []
+        var currentTimestamp: String?
+        var currentBuffer: [String] = []
+
+        func flushCue() {
+            let joined = currentBuffer
+                .joined(separator: " ")
+                .replacingOccurrences(of: #"<v\s+([^>]+)>"#, with: "\u{24}1: ", options: .regularExpression)
+                .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                cues.append((currentTimestamp ?? "00:00", joined))
+            }
+            currentBuffer.removeAll()
+        }
+
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty {
+                flushCue()
+                continue
+            }
+            if line == "WEBVTT" || line.hasPrefix("NOTE") || line.hasPrefix("STYLE") {
+                continue
+            }
+            if line.allSatisfy(\.isNumber) && currentBuffer.isEmpty {
+                continue
+            }
+            if line.contains("-->") {
+                flushCue()
+                let startPart = line.components(separatedBy: "-->").first?.trimmingCharacters(in: .whitespaces) ?? "00:00"
+                currentTimestamp = formatShortTimestamp(startPart)
+                continue
+            }
+            currentBuffer.append(line)
+        }
+        flushCue()
+
+        guard !cues.isEmpty else { return [] }
+
+        // Group cues into comfortable reading paragraphs (~3-4 cues / ~450 chars)
+        var blocks: [ContentBlock] = []
+        var groupStart = cues[0].timestamp
+        var groupTexts: [String] = []
+        var groupChars = 0
+
+        func emitParagraph() {
+            let body = groupTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return }
+            let formatted = "[\(groupStart)]  \(body)"
+            let idx = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: idx, plainText: formatted),
+                    position: idx,
+                    blockType: "paragraph",
+                    plainText: formatted
+                )
+            )
+            groupTexts.removeAll()
+            groupChars = 0
+        }
+
+        for cue in cues {
+            if groupTexts.isEmpty {
+                groupStart = cue.timestamp
+            }
+            groupTexts.append(cue.text)
+            groupChars += cue.text.count
+            if groupTexts.count >= 4 || groupChars >= 420 {
+                emitParagraph()
+            }
+        }
+        emitParagraph()
+        return blocks
+    }
+
+    private static func formatShortTimestamp(_ raw: String) -> String {
+        let noMillis = raw.components(separatedBy: ".").first?
+            .components(separatedBy: ",").first ?? raw
+        let parts = noMillis.components(separatedBy: ":")
+        if parts.count == 3, parts[0] == "00" {
+            return "\(parts[1]):\(parts[2])"
+        }
+        return noMillis
     }
 
     public static func isDirectAudioURL(_ url: URL) -> Bool {
