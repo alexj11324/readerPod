@@ -13,7 +13,8 @@ import {
 import { handlePublicSiteRoute } from "./legal-pages";
 import { handleEntityResolve } from "./entity-resolver";
 import { handleAuthorResolve } from "./authors";
-import { handleWebExtract } from "./extract";
+import { handleWebExtract, isBlocklistedDomain } from "./extract";
+import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
 
 export interface Env extends IngestionEnv {
@@ -33,6 +34,10 @@ export interface Env extends IngestionEnv {
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
   AI_GATEWAY_MODEL?: string;
+  APIFY_API_TOKEN?: string;
+  EXA_API_KEY?: string;
+  FIRECRAWL_API_KEY?: string;
+  EXTRACTION_BLOCKLIST_EXTRA?: string;
 }
 
 const VERTEX_MODEL = "gemini-3.8-flash";
@@ -433,6 +438,189 @@ async function handleSendTemplateEmail(request: Request, env: Env): Promise<Resp
   }
 }
 
+async function runExaWebSearch(
+  query: string,
+  apiKey: string,
+  maxResults: number
+): Promise<SearchResultItem[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+
+  try {
+    const resp = await fetch("https://api.exa.ai/search", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "x-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        query,
+        numResults: maxResults,
+        type: "auto",
+        contents: {
+          highlights: {
+            numSentences: 2,
+          },
+        },
+      }),
+    });
+    if (!resp.ok) return [];
+
+    const data = (await resp.json()) as {
+      results?: Array<{
+        title?: string;
+        url?: string;
+        publishedDate?: string;
+        highlights?: string[];
+        text?: string;
+      }>;
+    };
+
+    const items: SearchResultItem[] = [];
+    const seen = new Set<string>();
+    for (const r of data.results || []) {
+      if (items.length >= maxResults) break;
+      const rawUrl = (r.url || "").trim();
+      if (!rawUrl || seen.has(rawUrl)) continue;
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      } catch {
+        continue;
+      }
+      const title = (r.title || "").replace(/\s+/g, " ").trim();
+      if (!title) continue;
+      seen.add(rawUrl);
+
+      const snippetSource =
+        (Array.isArray(r.highlights) && r.highlights.length > 0 ? r.highlights.join(" ") : r.text || "")
+          .replace(/\s+/g, " ")
+          .trim();
+      const snippet = snippetSource.length > 280 ? `${snippetSource.slice(0, 277).trimEnd()}...` : snippetSource;
+
+      let publishedAt: string | null = null;
+      if (r.publishedDate) {
+        const d = new Date(r.publishedDate);
+        if (!Number.isNaN(d.getTime()) && d.getUTCFullYear() >= 1990 && d.getUTCFullYear() <= 2100) {
+          publishedAt = d.toISOString();
+        }
+      }
+
+      items.push({
+        title,
+        url: rawUrl,
+        snippet,
+        published_at: publishedAt,
+        source: "exa_search",
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleDiscoverySearch(request: Request, env: Env): Promise<Response> {
+  try {
+    const body = (await request.json()) as {
+      query?: string;
+      max_results?: number;
+      include_blocklisted?: boolean;
+      language_code?: string;
+      country_code?: string;
+    };
+    const query = (body.query || "").trim();
+    if (!query) {
+      return Response.json({ code: "INVALID_REQUEST", message: "query is required" }, { status: 400 });
+    }
+
+    const maxResults = Math.min(Math.max(Math.floor(Number(body.max_results) || 8), 1), 10);
+    const includeBlocklisted = body.include_blocklisted === true;
+    const skippedProviders: string[] = [];
+    const combined: SearchResultItem[] = [];
+    const seenUrls = new Set<string>();
+    let filteredBlocklistedCount = 0;
+
+    const appendFiltered = (candidates: SearchResultItem[]): void => {
+      for (const item of candidates) {
+        if (combined.length >= maxResults) break;
+        if (seenUrls.has(item.url)) continue;
+        const blocked = isBlocklistedDomain(item.url, env.EXTRACTION_BLOCKLIST_EXTRA);
+        if (blocked && !includeBlocklisted) {
+          filteredBlocklistedCount += 1;
+          continue;
+        }
+        seenUrls.add(item.url);
+        combined.push(blocked ? { ...item, blocklisted: true } : item);
+      }
+    };
+
+    let usedExa = false;
+    let usedApify = false;
+
+    const exaKey = (env.EXA_API_KEY || "").trim();
+    if (!exaKey) {
+      skippedProviders.push("exa_search");
+    } else {
+      const exaResults = await runExaWebSearch(query, exaKey, maxResults);
+      if (exaResults.length > 0) {
+        usedExa = true;
+        appendFiltered(exaResults);
+      }
+    }
+
+    const minSufficient = Math.min(3, maxResults);
+    if (combined.length < minSufficient) {
+      const apifyToken = (env.APIFY_API_TOKEN || "").trim();
+      if (!apifyToken) {
+        skippedProviders.push("apify_google_search");
+      } else {
+        const apifyResults = await runApifyGoogleSearch(query, env, {
+          maxResults,
+          languageCode: body.language_code,
+          countryCode: body.country_code,
+        });
+        if (apifyResults.length > 0) {
+          usedApify = true;
+          appendFiltered(apifyResults);
+        }
+      }
+    }
+
+    const provider =
+      usedExa && usedApify
+        ? "exa_search+apify_google_search"
+        : usedExa
+          ? "exa_search"
+          : usedApify
+            ? "apify_google_search"
+            : "none";
+
+    return Response.json(
+      {
+        query,
+        provider,
+        results: combined,
+        filtered_blocklisted_count: filteredBlocklistedCount,
+        skipped_providers: skippedProviders,
+      },
+      {
+        status: 200,
+        headers: { "Cache-Control": "no-store" },
+      }
+    );
+  } catch (err) {
+    return Response.json(
+      { code: "DISCOVERY_SEARCH_ERROR", message: err instanceof Error ? err.message : String(err) },
+      { status: 502 }
+    );
+  }
+}
+
 export class DjangoBackendContainer extends Container<Env> {
   defaultPort = 8000;
   sleepAfter = "10m";
@@ -528,6 +716,9 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
       return handleWebExtract(request, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
+      return handleDiscoverySearch(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/stt/transcribe") {
       const rewrittenUrl = new URL(request.url);

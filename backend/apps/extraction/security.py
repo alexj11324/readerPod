@@ -1,7 +1,16 @@
 import hashlib
 import ipaddress
+import os
 import socket
+from collections.abc import Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS: frozenset[str] = frozenset(
+    {
+        "washingtonpost.com",
+        "wsj.com",
+    }
+)
 
 TRACKING_PARAMS = {
     "fbclid",
@@ -109,3 +118,52 @@ def detect_source_type(canonical_url: str) -> str:
     if host in {"podcasts.apple.com", "open.spotify.com"} and ("/episode/" in path or "/podcast/" in path):
         return "podcast"
     return "web"
+
+
+def _normalize_domain_or_host(url_or_host: str) -> str:
+    """Extract a normalized lowercase hostname without trailing dot from a URL or bare host."""
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        host = urlsplit(raw).hostname or ""
+    else:
+        host = urlsplit(f"https://{raw.lstrip('.')}").hostname or ""
+    return host.rstrip(".").lower()
+
+
+def get_extraction_blocklist_domains(extra_domains: Iterable[str] | None = None) -> frozenset[str]:
+    """Return the active set of blocklisted apex domains (defaults + EXTRACTION_BLOCKLIST_EXTRA + extra_domains)."""
+    domains = set(DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS)
+
+    env_extra = os.environ.get("EXTRACTION_BLOCKLIST_EXTRA", "")
+    if env_extra:
+        for entry in env_extra.split(","):
+            normalized = _normalize_domain_or_host(entry)
+            if normalized:
+                domains.add(normalized)
+
+    if extra_domains:
+        for entry in extra_domains:
+            normalized = _normalize_domain_or_host(entry)
+            if normalized:
+                domains.add(normalized)
+
+    return frozenset(domains)
+
+
+def is_blocklisted_extraction_domain(
+    url_or_host: str,
+    extra_domains: set[str] | None = None,
+) -> bool:
+    """Return True if url_or_host matches any blocklisted domain (apex or subdomain).
+
+    Matches exact apex (e.g. ``wsj.com``) and subdomains (e.g. ``www.wsj.com``,
+    ``blogs.wsj.com``), while rejecting suffix collisions like ``notwsj.com``.
+    """
+    host = _normalize_domain_or_host(url_or_host)
+    if not host:
+        return False
+
+    blocklist = get_extraction_blocklist_domains(extra_domains=extra_domains)
+    return any(host == domain or host.endswith(f".{domain}") for domain in blocklist)

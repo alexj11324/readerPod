@@ -1,6 +1,67 @@
 import { Readability } from "@mozilla/readability";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import {
+  formatMarkdownToContentBlocks,
+  runApifyWebsiteCrawler,
+  type ApifyEnv,
+} from "./apify";
+
+export type ExtractorProvider =
+  | "dom_readability"
+  | "exa_contents"
+  | "firecrawl"
+  | "apify_crawler";
+
+export interface ExtractEnv extends PostHogEnv, ApifyEnv {
+  EXA_API_KEY?: string;
+  FIRECRAWL_API_KEY?: string;
+  EXTRACTION_BLOCKLIST_EXTRA?: string;
+}
+
+export const EXTRACTION_BLOCKLIST_DOMAINS: readonly string[] = [
+  "washingtonpost.com",
+  "wsj.com",
+];
+
+function extractNormalizedHostname(domainOrUrl: string): string {
+  const trimmed = domainOrUrl.trim().toLowerCase();
+  if (!trimmed) return "";
+  try {
+    const parsed = trimmed.includes("://") ? new URL(trimmed) : new URL(`https://${trimmed}`);
+    return parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  } catch {
+    return trimmed.replace(/^https?:\/\//, "").split(/[/?#]/)[0].replace(/\.+$/, "");
+  }
+}
+
+export function getEffectiveBlocklistDomains(extraCsv?: string): string[] {
+  const domains = new Set<string>(EXTRACTION_BLOCKLIST_DOMAINS);
+  if (extraCsv) {
+    for (const part of extraCsv.split(",")) {
+      const normalized = extractNormalizedHostname(part).replace(/^www\./, "");
+      if (normalized) {
+        domains.add(normalized);
+      }
+    }
+  }
+  return Array.from(domains);
+}
+
+/**
+ * Matches apex domain AND any subdomain (e.g. `wsj.com`, `www.wsj.com`, `cn.wsj.com`).
+ * Accepts either a bare hostname or a full URL.
+ */
+export function isBlocklistedDomain(domainOrUrl: string, extraCsv?: string): boolean {
+  const host = extractNormalizedHostname(domainOrUrl);
+  if (!host) return false;
+  for (const blocked of getEffectiveBlocklistDomains(extraCsv)) {
+    if (host === blocked || host.endsWith(`.${blocked}`)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface ExtractedBlock {
   locator_id: string;
@@ -28,6 +89,8 @@ export interface WebExtractResponse {
   published_at: string | null;
   estimated_reading_minutes: number;
   blocks: ExtractedBlock[];
+  extractor_provider?: ExtractorProvider;
+  skipped_providers?: string[];
 }
 
 interface RawBlock {
@@ -1241,9 +1304,365 @@ class UnsupportedContentTypeError extends Error {
   }
 }
 
+const EXA_CONTENTS_TIMEOUT_MS = 15_000;
+const FIRECRAWL_SCRAPE_TIMEOUT_MS = 20_000;
+const MIN_RICH_TEXT_BLOCKS = 3;
+const MIN_RICH_TOTAL_CHARS = 300;
+
+function measureExtractionRichness(result: WebExtractResponse | null): {
+  textBlockCount: number;
+  totalChars: number;
+} {
+  if (!result) return { textBlockCount: 0, totalChars: 0 };
+  let textBlockCount = 0;
+  let totalChars = 0;
+  for (const b of result.blocks) {
+    if (b.block_type === "image" || b.block_type === "cover" || b.block_type === "divider") {
+      continue;
+    }
+    const len = b.plain_text.trim().length;
+    if (len > 0) {
+      textBlockCount += 1;
+      totalChars += len;
+    }
+  }
+  return { textBlockCount, totalChars };
+}
+
+function isThinExtraction(result: WebExtractResponse | null): boolean {
+  const { textBlockCount, totalChars } = measureExtractionRichness(result);
+  return textBlockCount < MIN_RICH_TEXT_BLOCKS || totalChars < MIN_RICH_TOTAL_CHARS;
+}
+
+function pickRicherExtraction(
+  current: WebExtractResponse | null,
+  candidate: WebExtractResponse | null
+): WebExtractResponse | null {
+  if (!candidate) return current;
+  if (!current) return candidate;
+  const curStats = measureExtractionRichness(current);
+  const candStats = measureExtractionRichness(candidate);
+  if (candStats.totalChars > curStats.totalChars) return candidate;
+  if (candStats.totalChars === curStats.totalChars && candStats.textBlockCount > curStats.textBlockCount) {
+    return candidate;
+  }
+  return current;
+}
+
+async function buildExtractResponseFromMarkdown(params: {
+  markdown: string;
+  effectiveUrl: string;
+  provider: ExtractorProvider;
+  title?: string | null;
+  authors?: string[];
+  description?: string | null;
+  heroImageUrl?: string | null;
+  publishedAt?: string | null;
+}): Promise<WebExtractResponse | null> {
+  const formatted = formatMarkdownToContentBlocks(params.markdown, params.effectiveUrl);
+  if (formatted.length === 0) return null;
+
+  const parsedUrl = new URL(params.effectiveUrl);
+  const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
+
+  const firstHeading = formatted.find((b) => b.block_type === "heading")?.plain_text || null;
+  const resolvedTitle =
+    (params.title ? cleanTextWhitespace(params.title) : null) ||
+    firstHeading ||
+    cleanFallbackTitle(params.effectiveUrl);
+
+  const rawBlocks: RawBlock[] = formatted.map((b) => ({
+    block_type: b.block_type,
+    level: b.level,
+    plain_text: b.plain_text,
+    media_ref: b.media_ref,
+  }));
+
+  // Drop duplicate leading heading matching the article title
+  if (
+    rawBlocks.length > 0 &&
+    rawBlocks[0].block_type === "heading" &&
+    rawBlocks[0].plain_text.toLowerCase() === resolvedTitle.toLowerCase()
+  ) {
+    rawBlocks.shift();
+  }
+
+  const resolvedHero = resolveHttpUrl(params.heroImageUrl, params.effectiveUrl);
+  const blocks: ExtractedBlock[] = await Promise.all(
+    rawBlocks.map(async (raw, idx) => ({
+      locator_id: await computeBlockLocator(idx, raw.plain_text || raw.media_ref || raw.block_type),
+      position: idx,
+      block_type: raw.block_type,
+      level: raw.level,
+      plain_text: raw.plain_text,
+      media_ref: raw.media_ref,
+    }))
+  );
+
+  const firstPara = blocks.find((b) => b.block_type === "paragraph" && b.plain_text.length > 0)?.plain_text;
+  const rawSummary = firstPara || (params.description ? cleanTextWhitespace(params.description) : "") || resolvedTitle;
+  const summary = rawSummary.length > 280 ? `${rawSummary.slice(0, 277).trimEnd()}...` : rawSummary;
+
+  const authors = (params.authors || [])
+    .map((a) => cleanTextWhitespace(a))
+    .filter(Boolean);
+
+  return {
+    title: resolvedTitle,
+    authors: authors.length > 0 ? authors : cleanHost ? [cleanHost] : [],
+    author_avatar_url: null,
+    summary,
+    hero_image_url: resolvedHero,
+    published_at: parseIsoDate(params.publishedAt),
+    estimated_reading_minutes: estimateReadingMinutes(rawBlocks),
+    blocks,
+    extractor_provider: params.provider,
+  };
+}
+
+function mergeFallbackMetadata(
+  base: WebExtractResponse,
+  meta: {
+    title?: string | null;
+    authors?: string[];
+    description?: string | null;
+    heroImageUrl?: string | null;
+    publishedAt?: string | null;
+  },
+  provider: ExtractorProvider
+): WebExtractResponse {
+  return {
+    ...base,
+    title: base.title || (meta.title ? cleanTextWhitespace(meta.title) : base.title),
+    authors: base.authors.length > 0 ? base.authors : meta.authors && meta.authors.length > 0 ? meta.authors : base.authors,
+    hero_image_url: base.hero_image_url || meta.heroImageUrl || null,
+    published_at: base.published_at || parseIsoDate(meta.publishedAt),
+    extractor_provider: provider,
+  };
+}
+
+async function fetchExaContentsFallback(
+  targetUrl: string,
+  apiKey: string
+): Promise<WebExtractResponse | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), EXA_CONTENTS_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch("https://api.exa.ai/contents", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "x-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        urls: [targetUrl],
+        text: true,
+      }),
+    });
+    if (!resp.ok) return null;
+
+    const data = (await resp.json()) as {
+      results?: Array<{
+        url?: string;
+        title?: string;
+        author?: string;
+        publishedDate?: string;
+        image?: string;
+        text?: string;
+      }>;
+    };
+    const item = data.results?.[0];
+    if (!item?.text?.trim()) return null;
+
+    const authors = item.author
+      ? item.author
+          .split(",")
+          .map((s) => cleanTextWhitespace(s))
+          .filter(Boolean)
+      : [];
+
+    return buildExtractResponseFromMarkdown({
+      markdown: item.text,
+      effectiveUrl: item.url || targetUrl,
+      provider: "exa_contents",
+      title: item.title,
+      authors,
+      heroImageUrl: item.image,
+      publishedAt: item.publishedDate,
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchFirecrawlFallback(
+  targetUrl: string,
+  apiKey: string
+): Promise<WebExtractResponse | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FIRECRAWL_SCRAPE_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch("https://api.firecrawl.dev/v1/scrape", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        url: targetUrl,
+        formats: ["markdown", "html"],
+        onlyMainContent: true,
+      }),
+    });
+    if (!resp.ok) return null;
+
+    const payload = (await resp.json()) as {
+      success?: boolean;
+      data?: {
+        markdown?: string;
+        html?: string;
+        metadata?: {
+          title?: string;
+          description?: string;
+          author?: string;
+          ogImage?: string;
+          publishedTime?: string;
+          sourceURL?: string;
+        };
+      };
+    };
+    const data = payload.data;
+    if (!data) return null;
+
+    const effectiveUrl = data.metadata?.sourceURL || targetUrl;
+    const authors = data.metadata?.author
+      ? data.metadata.author
+          .split(",")
+          .map((s) => cleanTextWhitespace(s))
+          .filter(Boolean)
+      : [];
+    const meta = {
+      title: data.metadata?.title,
+      authors,
+      description: data.metadata?.description,
+      heroImageUrl: data.metadata?.ogImage,
+      publishedAt: data.metadata?.publishedTime,
+    };
+
+    let best: WebExtractResponse | null = null;
+    if (data.html?.trim()) {
+      try {
+        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
+        best = mergeFallbackMetadata(fromHtml, meta, "firecrawl");
+      } catch {
+        // Fall through to markdown formatter
+      }
+    }
+    if (isThinExtraction(best) && data.markdown?.trim()) {
+      const fromMd = await buildExtractResponseFromMarkdown({
+        markdown: data.markdown,
+        effectiveUrl,
+        provider: "firecrawl",
+        ...meta,
+      });
+      best = pickRicherExtraction(best, fromMd);
+    }
+    return best;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchApifyCrawlerFallback(
+  targetUrl: string,
+  env: ExtractEnv
+): Promise<WebExtractResponse | null> {
+  const crawled = await runApifyWebsiteCrawler(targetUrl, env);
+  if (!crawled) return null;
+
+  const effectiveUrl = crawled.url || targetUrl;
+  const authors = crawled.author
+    ? crawled.author
+        .split(",")
+        .map((s) => cleanTextWhitespace(s))
+        .filter(Boolean)
+    : [];
+  const meta = {
+    title: crawled.title,
+    authors,
+    description: crawled.description,
+    heroImageUrl: crawled.hero_image_url,
+    publishedAt: crawled.published_at,
+  };
+
+  let best: WebExtractResponse | null = null;
+  if (crawled.html?.trim()) {
+    try {
+      const fromHtml = await extractArticleFromHtml(crawled.html, effectiveUrl);
+      best = mergeFallbackMetadata(fromHtml, meta, "apify_crawler");
+    } catch {
+      // Fall through to markdown formatter
+    }
+  }
+  if (isThinExtraction(best) && crawled.markdown?.trim()) {
+    const fromMd = await buildExtractResponseFromMarkdown({
+      markdown: crawled.markdown,
+      effectiveUrl,
+      provider: "apify_crawler",
+      ...meta,
+    });
+    best = pickRicherExtraction(best, fromMd);
+  }
+  return best;
+}
+
+function buildBlocklistedResponse(
+  domain: string,
+  url: string,
+  env?: ExtractEnv,
+  ctx?: ExecutionContext
+): Response {
+  const cleanDomain = domain.toLowerCase().replace(/^www\./, "");
+  capturePostHogEvent(
+    env,
+    "extraction_blocklisted",
+    {
+      domain: cleanDomain,
+      url,
+      access_state: "paywall_preview",
+    },
+    ctx
+  );
+  return Response.json(
+    {
+      code: "DOMAIN_BLOCKLISTED",
+      access_state: "paywall_preview",
+      domain: cleanDomain,
+      message:
+        "This publication is on the extraction blocklist. Open the original page in Safari to read with your subscription.",
+    },
+    {
+      status: 451,
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
+  );
+}
+
 export async function handleWebExtract(
   request: Request,
-  env?: PostHogEnv,
+  env?: ExtractEnv,
   ctx?: ExecutionContext
 ): Promise<Response> {
   try {
@@ -1264,46 +1683,135 @@ export async function handleWebExtract(
       return Response.json({ code: "INVALID_URL", message: "Only http and https URLs are supported" }, { status: 400 });
     }
 
-    let html = typeof body.html === "string" ? body.html : "";
+    // Check Domain Blocklist FIRST — zero HTTP fetches or scraping attempts!
+    if (isBlocklistedDomain(parsedUrl.hostname, env?.EXTRACTION_BLOCKLIST_EXTRA)) {
+      return buildBlocklistedResponse(parsedUrl.hostname, parsedUrl.toString(), env, ctx);
+    }
+
+    const suppliedHtml = typeof body.html === "string" ? body.html : "";
     let effectiveUrl = parsedUrl.toString();
 
-    if (!html.trim()) {
-      if (isPrivateOrBlockedHost(parsedUrl.hostname)) {
-        return Response.json({ code: "FORBIDDEN_HOST", message: "Private or loopback host is not allowed" }, { status: 400 });
+    if (!suppliedHtml.trim() && isPrivateOrBlockedHost(parsedUrl.hostname)) {
+      return Response.json({ code: "FORBIDDEN_HOST", message: "Private or loopback host is not allowed" }, { status: 400 });
+    }
+
+    // Stage 1: Existing linkedom/worker + @mozilla/readability DOM extractor
+    let stage1Result: WebExtractResponse | null = null;
+    let stage1Error: unknown = null;
+
+    try {
+      let html = suppliedHtml;
+      if (!html.trim()) {
+        const fetched = await fetchHtmlWithTimeout(effectiveUrl);
+        html = fetched.html;
+        effectiveUrl = fetched.effectiveUrl;
+
+        // Also enforce blocklist if a redirect landed on a blocklisted domain
+        const redirectedHost = extractNormalizedHostname(effectiveUrl);
+        if (isBlocklistedDomain(redirectedHost, env?.EXTRACTION_BLOCKLIST_EXTRA)) {
+          return buildBlocklistedResponse(redirectedHost, effectiveUrl, env, ctx);
+        }
       }
-      const fetched = await fetchHtmlWithTimeout(effectiveUrl);
-      html = fetched.html;
-      effectiveUrl = fetched.effectiveUrl;
+
+      // Reject RSS/Atom XML payloads so clients fall back to feed parser
+      const headSnippet = html.slice(0, 600).trim().toLowerCase();
+      if (
+        (headSnippet.startsWith("<?xml") || headSnippet.startsWith("<rss") || headSnippet.startsWith("<feed")) &&
+        (headSnippet.includes("<rss") || headSnippet.includes("<feed") || headSnippet.includes("<channel"))
+      ) {
+        return Response.json(
+          { code: "UNSUPPORTED_CONTENT_TYPE", message: "RSS/Atom feed should be parsed by feed extractor" },
+          { status: 422 }
+        );
+      }
+
+      const domExtracted = await extractArticleFromHtml(html, effectiveUrl);
+      stage1Result = {
+        ...domExtracted,
+        extractor_provider: "dom_readability",
+      };
+    } catch (err) {
+      if (err instanceof UnsupportedContentTypeError) {
+        throw err;
+      }
+      stage1Error = err;
     }
 
-    // Reject RSS/Atom XML payloads so clients fall back to feed parser
-    const headSnippet = html.slice(0, 600).trim().toLowerCase();
-    if (
-      (headSnippet.startsWith("<?xml") || headSnippet.startsWith("<rss") || headSnippet.startsWith("<feed")) &&
-      (headSnippet.includes("<rss") || headSnippet.includes("<feed") || headSnippet.includes("<channel"))
-    ) {
-      return Response.json(
-        { code: "UNSUPPORTED_CONTENT_TYPE", message: "RSS/Atom feed should be parsed by feed extractor" },
-        { status: 422 }
-      );
+    // Lawful Fallback Waterfall when Stage 1 fails or yields thin content on a non-blocklisted URL
+    let bestResult: WebExtractResponse | null = stage1Result;
+    const skippedProviders: string[] = [];
+
+    if (isThinExtraction(bestResult) && !suppliedHtml.trim()) {
+      // Stage 2a: Exa Contents
+      const exaKey = (env?.EXA_API_KEY || "").trim();
+      if (!exaKey) {
+        skippedProviders.push("exa_contents");
+      } else {
+        const exaResult = await fetchExaContentsFallback(effectiveUrl, exaKey);
+        bestResult = pickRicherExtraction(bestResult, exaResult);
+      }
+
+      // Stage 2b: Firecrawl Scrape
+      if (isThinExtraction(bestResult)) {
+        const firecrawlKey = (env?.FIRECRAWL_API_KEY || "").trim();
+        if (!firecrawlKey) {
+          skippedProviders.push("firecrawl");
+        } else {
+          const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, firecrawlKey);
+          bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+        }
+      }
+
+      // Stage 3: Apify Website Content Crawler
+      if (isThinExtraction(bestResult)) {
+        const apifyToken = (env?.APIFY_API_TOKEN || "").trim();
+        if (!apifyToken) {
+          skippedProviders.push("apify_crawler");
+        } else {
+          const apifyResult = await fetchApifyCrawlerFallback(effectiveUrl, env!);
+          bestResult = pickRicherExtraction(bestResult, apifyResult);
+        }
+      }
     }
 
-    const extracted = await extractArticleFromHtml(html, effectiveUrl);
-    const hasCoverBlock = extracted.blocks.some((b) => b.block_type === "cover");
-    if (!extracted.hero_image_url && !hasCoverBlock) {
+    if (!bestResult) {
+      if (stage1Error instanceof HttpStatusError) {
+        return Response.json(
+          {
+            code: "UPSTREAM_HTTP_ERROR",
+            status: stage1Error.status,
+            message: stage1Error.message,
+            skipped_providers: skippedProviders,
+          },
+          { status: 502 }
+        );
+      }
+      throw stage1Error ?? new Error("Extraction failed across all configured providers");
+    }
+
+    const finalPayload: WebExtractResponse = {
+      ...bestResult,
+      extractor_provider: bestResult.extractor_provider || "dom_readability",
+      ...(skippedProviders.length > 0 ? { skipped_providers: skippedProviders } : {}),
+    };
+
+    const hasCoverBlock = finalPayload.blocks.some((b) => b.block_type === "cover");
+    if (!finalPayload.hero_image_url && !hasCoverBlock) {
       capturePostHogEvent(
         env,
         "article_cover_missing",
         {
           domain: parsedUrl.hostname.toLowerCase().replace(/^www\./, ""),
           url: effectiveUrl,
-          has_inline_images: extracted.blocks.some((b) => b.block_type === "image"),
-          block_count: extracted.blocks.length,
+          has_inline_images: finalPayload.blocks.some((b) => b.block_type === "image"),
+          block_count: finalPayload.blocks.length,
+          extractor_provider: finalPayload.extractor_provider,
         },
         ctx
       );
     }
-    return Response.json(extracted, {
+
+    return Response.json(finalPayload, {
       status: 200,
       headers: {
         "Cache-Control": "no-store",

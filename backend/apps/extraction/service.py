@@ -31,6 +31,7 @@ from apps.extraction.security import (
     assert_safe_public_url,
     canonicalize_url,
     detect_source_type,
+    is_blocklisted_extraction_domain,
 )
 from apps.extraction.transcripts import (
     ResolvedTranscript,
@@ -1054,6 +1055,25 @@ class ContentExtractionService:
         canonical_url, _ = canonicalize_url(safe_url)
         source_type = detect_source_type(canonical_url)
         domain = (urlsplit(canonical_url).hostname or "").lower()
+
+        # ADR 0004: Configurable Domain Blocklist — short-circuit BEFORE any HTTP fetch
+        if is_blocklisted_extraction_domain(domain):
+            return ExtractedContent(
+                canonical_url=canonical_url,
+                source_type=source_type,
+                source_domain=domain,
+                title=canonical_url,
+                authors=[],
+                published_at=None,
+                detected_language="und",
+                access_state="paywall_preview",
+                fallback_reason="domain_blocklisted",
+                blocks=[],
+                word_count=0,
+                provider_used="domain_blocklist",
+                latency_ms=0,
+                cost_units=0.0,
+            )
 
         # Optional lawful user-authorized capture (Zone C)
         if authorized_html is not None:
