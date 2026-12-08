@@ -1862,9 +1862,10 @@ public enum LiveWebArticleExtractor {
             let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(innerHTML)))
             guard !text.isEmpty, text != lastText else { continue }
 
-            // Stop at trailing recirculation headings ("Related Content", "More in ...")
-            if (tag == "h2" || tag == "h3") && isTrailingSectionHeading(text) && blocks.count >= 4 {
-                break
+            // Skip recirculation headings ("Related Content", "More in ...") without cutting off
+            // the rest of the article (news sites like NYT often place Related Content boxes mid-article).
+            if (tag == "h2" || tag == "h3") && isTrailingSectionHeading(text) {
+                continue
             }
             if isBoilerplateChromeLine(text) {
                 continue
@@ -1958,31 +1959,42 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func extractBestImageURL(from htmlSnippet: String, baseURL: URL) -> URL? {
-        guard let imgMatch = htmlSnippet.firstMatch(of: #/<img\b[^>]*>/#.ignoresCase()) else {
-            return nil
-        }
-        let imgTag = String(imgMatch.output)
+        var rawCandidate: String?
 
-        // Skip explicit tiny icons/avatars/trackers
-        if let widthStr = extractHTMLAttribute("width", from: imgTag),
-           let width = Int(widthStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-           width > 0 && width < 120 {
-            return nil
-        }
-
-        let rawCandidate: String? = {
+        if let imgMatch = htmlSnippet.firstMatch(of: #/<img\b[^>]*>/#.ignoresCase()) {
+            let imgTag = String(imgMatch.output)
+            // Skip explicit tiny icons/avatars/trackers
+            if let widthStr = extractHTMLAttribute("width", from: imgTag),
+               let width = Int(widthStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+               width > 0 && width < 120 {
+                return nil
+            }
             if let srcset = extractHTMLAttribute("srcset", from: imgTag) ?? extractHTMLAttribute("data-srcset", from: imgTag),
                let bestFromSrcset = largestURLFromSrcset(srcset) {
-                return bestFromSrcset
-            }
-            for attr in ["data-src", "data-original", "src"] {
-                if let val = extractHTMLAttribute(attr, from: imgTag),
-                   !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return val
+                rawCandidate = bestFromSrcset
+            } else {
+                for attr in ["data-src", "data-original", "src"] {
+                    if let val = extractHTMLAttribute(attr, from: imgTag),
+                       !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       !val.hasPrefix("data:") {
+                        rawCandidate = val
+                        break
+                    }
                 }
             }
-            return nil
-        }()
+        }
+
+        // Fallback for <picture><source srcset="..."></picture> where <img> lacks src/srcset
+        if rawCandidate == nil {
+            for sourceMatch in htmlSnippet.matches(of: #/<source\b[^>]*>/#.ignoresCase()) {
+                let sourceTag = String(sourceMatch.output)
+                if let srcset = extractHTMLAttribute("srcset", from: sourceTag) ?? extractHTMLAttribute("data-srcset", from: sourceTag),
+                   let best = largestURLFromSrcset(srcset) {
+                    rawCandidate = best
+                    break
+                }
+            }
+        }
 
         guard let rawCandidate,
               let resolved = resolveHTTPURL(rawCandidate, relativeTo: baseURL) else {

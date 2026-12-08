@@ -11,8 +11,8 @@ var ExtensionPreprocessingJS = {
             url = document.URL || window.location.href || "";
             if (document.documentElement) {
                 var clone = document.documentElement.cloneNode(true);
-                // Strip heavy non-content elements and page chrome (share toolbars, related links, ads)
-                // so large news pages (e.g. NYT, Bloomberg) never truncate or leak UI buttons into body.
+                // Strip only heavy non-content tags and exact leaf ad/recirculation blocks.
+                // Never use broad attribute substring matches that could accidentally match article wrappers.
                 var removableSelectors = [
                     "style",
                     "noscript",
@@ -21,21 +21,11 @@ var ExtensionPreprocessingJS = {
                     "template",
                     "canvas",
                     "script:not([type='application/ld+json'])",
-                    "[role='complementary']",
-                    "[role='navigation']",
-                    "[role='banner']",
-                    "[role='contentinfo']",
-                    "[data-testid*='related' i]",
-                    "[data-testid*='recirculation' i]",
-                    "[data-testid*='share' i]",
-                    "[data-testid*='toolbar' i]",
-                    "[data-testid*='companion' i]",
-                    "[data-testid*='bottom-of-article' i]",
-                    "[data-testid*='ad-' i]",
+                    "[data-testid='recirculation']",
+                    "[data-testid='bottom-of-article']",
                     "[data-testid='StandardAd']",
-                    "[aria-label*='Share' i]",
-                    "[aria-label*='Related Content' i]",
-                    "[aria-label*='Advertisement' i]"
+                    "[data-testid='in-story-ad']",
+                    "[data-testid='companionColumn']"
                 ].join(", ");
                 var removable = clone.querySelectorAll(removableSelectors);
                 for (var i = 0; i < removable.length; i++) {
@@ -43,6 +33,19 @@ var ExtensionPreprocessingJS = {
                         removable[i].parentNode.removeChild(removable[i]);
                     }
                 }
+                // Resolve live <img> currentSrc onto src attributes so lazy-loaded <picture> images survive serialization
+                try {
+                    var liveImgs = document.querySelectorAll("article img, main img");
+                    var cloneImgs = clone.querySelectorAll("article img, main img");
+                    var count = Math.min(liveImgs.length, cloneImgs.length);
+                    for (var j = 0; j < count; j++) {
+                        var liveSrc = liveImgs[j].currentSrc || liveImgs[j].getAttribute("src") || "";
+                        if (liveSrc && liveSrc.indexOf("http") === 0) {
+                            cloneImgs[j].setAttribute("src", liveSrc);
+                        }
+                    }
+                } catch (eImg) {}
+
                 // Preserve any active <audio> URL in a <meta> tag if present on the page
                 try {
                     var audioEl = document.querySelector("audio[src], audio source[src]");

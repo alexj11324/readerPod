@@ -12,6 +12,7 @@ import {
 } from "./email-templates";
 import { handlePublicSiteRoute } from "./legal-pages";
 import { handleEntityResolve } from "./entity-resolver";
+import { handleListDynamicVoices } from "./voices";
 
 export interface Env extends IngestionEnv {
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
@@ -503,6 +504,12 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/co-reader/co-reader/ask") {
       return handleLiveCoReaderAsk(request, env);
+    }
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/v1/reader-audio/audio/voices" || url.pathname === "/v1/reader-audio/voices")
+    ) {
+      return handleListDynamicVoices(request);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       return handleEntityResolve(request, env, callVertexGemini);

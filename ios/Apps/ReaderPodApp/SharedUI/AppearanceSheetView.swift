@@ -262,6 +262,15 @@ public struct AppearanceSheetView: View {
                 )
             }
         }
+        .presentationDetents([.height(448), .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackgroundInteraction(.enabled(upThrough: .height(448)))
+        .presentationBackground(sheetBackground)
+        .sensoryFeedback(.selection, trigger: settings.theme)
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.75), trigger: settings.fontSize)
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.75), trigger: settings.lineSpacing)
+        .sensoryFeedback(.selection, trigger: settings.marginWidth)
+        .sensoryFeedback(.selection, trigger: settings.fontFamily)
         .preferredColorScheme(
             currentModeOption == .matchSystem
                 ? nil

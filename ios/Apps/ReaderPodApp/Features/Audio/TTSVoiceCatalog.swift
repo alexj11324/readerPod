@@ -622,22 +622,26 @@ public enum TTSVoiceCatalog {
 
     public static func normalizedLanguageCode(_ langCode: String) -> String {
         let lower = langCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return "en" }
         if lower.hasPrefix("zh") { return "zh-Hans" }
-        if lower.hasPrefix("ja") { return "ja" }
-        if lower.hasPrefix("ko") { return "ko" }
-        if lower.hasPrefix("es") { return "es" }
-        if lower.hasPrefix("fr") { return "fr" }
-        return "en"
+        let base = lower.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? lower
+        return base.isEmpty ? "en" : base
     }
 
     public static func languageDisplayName(for langCode: String) -> String {
-        switch normalizedLanguageCode(langCode) {
+        let normalized = normalizedLanguageCode(langCode)
+        switch normalized {
         case "zh-Hans": return "中文"
         case "ja": return "日本語"
         case "ko": return "한국어"
         case "es": return "Español"
         case "fr": return "Français"
-        default: return "English"
+        case "en": return "English"
+        default:
+            if let localized = Locale.current.localizedString(forLanguageCode: normalized), !localized.isEmpty {
+                return localized.prefix(1).uppercased() + localized.dropFirst()
+            }
+            return normalized.uppercased()
         }
     }
 
@@ -684,14 +688,131 @@ public enum TTSVoiceCatalog {
         UserDefaults.standard.set(voice.displayName, forKey: "readerpod.audio.defaultVoice.\(normalized)")
     }
 
+    @MainActor
     public static func voice(named name: String) -> TTSVoiceOption {
-        allVoices.first(where: { $0.displayName == name || $0.id == name }) ?? defaultVoice
+        if let remote = RemoteVoiceCatalog.shared.voice(named: name) {
+            return remote
+        }
+        return allVoices.first(where: { $0.displayName == name || $0.id == name }) ?? defaultVoice
+    }
+}
+
+/// Live cloud-served TTS voice catalog (`GET /v1/reader-audio/audio/voices?lang=<bcp47>`).
+/// Fetches official voices for ANY language (75+ languages across Edge Neural, Fish Audio, Xiaomi MiMo)
+/// and falls back to `TTSVoiceCatalog.allVoices` only while offline.
+@MainActor
+@Observable
+public final class RemoteVoiceCatalog {
+    public static let shared = RemoteVoiceCatalog()
+
+    public private(set) var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
+    public private(set) var loadingLanguages: Set<String> = []
+    private var allFetchedByID: [String: TTSVoiceOption] = [:]
+    private var allFetchedByName: [String: TTSVoiceOption] = [:]
+
+    private init() {}
+
+    public func voices(forLanguageCode langCode: String, provider: TTSProviderKind? = nil) -> [TTSVoiceOption] {
+        let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
+        let pool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        guard let provider else { return pool }
+        return pool.filter { $0.provider == provider }
+    }
+
+    public func availableProviders(forLanguageCode langCode: String) -> [TTSProviderKind] {
+        let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
+        let pool = voicesByLanguage[normalized] ?? TTSVoiceCatalog.voices(forLanguageCode: normalized)
+        return TTSProviderKind.allCases.filter { provider in
+            pool.contains { $0.provider == provider }
+        }
+    }
+
+    public func voice(named name: String) -> TTSVoiceOption? {
+        allFetchedByID[name] ?? allFetchedByName[name]
+    }
+
+    public func loadIfNeeded(forLanguageCode langCode: String) async {
+        let normalized = TTSVoiceCatalog.normalizedLanguageCode(langCode)
+        if voicesByLanguage[normalized] != nil || loadingLanguages.contains(normalized) {
+            return
+        }
+        loadingLanguages.insert(normalized)
+        defer { loadingLanguages.remove(normalized) }
+
+        var components = URLComponents(
+            url: LiveServicesManager.apiBaseURL.appendingPathComponent("reader-audio/audio/voices"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [URLQueryItem(name: "lang", value: normalized)]
+        guard let url = components?.url else { return }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(CloudVoicesEnvelope.self, from: data)
+            let mapped = decoded.voices.compactMap { $0.toOption() }
+            if !mapped.isEmpty {
+                voicesByLanguage[normalized] = mapped
+                for v in mapped {
+                    allFetchedByID[v.id] = v
+                    if allFetchedByName[v.displayName] == nil {
+                        allFetchedByName[v.displayName] = v
+                    }
+                }
+            }
+        } catch {
+            // Gracefully stay on local offline catalog
+        }
+    }
+
+    private struct CloudVoicesEnvelope: Decodable {
+        let voices: [CloudVoiceDTO]
+    }
+
+    private struct CloudVoiceDTO: Decodable {
+        let id: String
+        let display_name: String
+        let provider: String
+        let provider_voice_id: String
+        let language_codes: [String]
+        let language_tag: String
+        let subtitle: String
+        let primary_rgb: [Double]
+        let secondary_rgb: [Double]
+        let accent_rgb: [Double]
+
+        func toOption() -> TTSVoiceOption? {
+            guard let kind = TTSProviderKind(rawValue: provider),
+                  primary_rgb.count == 3,
+                  secondary_rgb.count == 3,
+                  accent_rgb.count == 3 else {
+                return nil
+            }
+            let normalizedCodes = Set(language_codes.map { TTSVoiceCatalog.normalizedLanguageCode($0) })
+            return TTSVoiceOption(
+                id: id,
+                displayName: display_name,
+                provider: kind,
+                providerVoiceID: provider_voice_id,
+                languageCodes: normalizedCodes,
+                languageTag: language_tag,
+                subtitle: subtitle,
+                primaryRGB: (primary_rgb[0], primary_rgb[1], primary_rgb[2]),
+                secondaryRGB: (secondary_rgb[0], secondary_rgb[1], secondary_rgb[2]),
+                accentRGB: (accent_rgb[0], accent_rgb[1], accent_rgb[2])
+            )
+        }
     }
 }
 
 /// Interactive Voice Picker Sheet featuring animated `VoiceOrbView` icons per official voice.
 public struct VoicePickerSheet: View {
     @Bindable var controller: AudioPlayerController
+    @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selectedProviderFilter: TTSProviderKind? = nil
     @State private var loadingPreviewVoiceID: String? = nil
@@ -706,12 +827,12 @@ public struct VoicePickerSheet: View {
     }
 
     private var availableProviders: [TTSProviderKind] {
-        TTSVoiceCatalog.availableProviders(forLanguageCode: activeLanguageCode)
+        remoteCatalog.availableProviders(forLanguageCode: activeLanguageCode)
     }
 
     private var filteredVoices: [TTSVoiceOption] {
         let effectiveFilter = selectedProviderFilter.flatMap { availableProviders.contains($0) ? $0 : nil }
-        return TTSVoiceCatalog.voices(forLanguageCode: activeLanguageCode, provider: effectiveFilter)
+        return remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: effectiveFilter)
     }
 
     public init(controller: AudioPlayerController) {
@@ -840,6 +961,9 @@ public struct VoicePickerSheet: View {
                     }
                     didUserStopPreview = false
                 }
+            }
+            .task(id: activeLanguageCode) {
+                await remoteCatalog.loadIfNeeded(forLanguageCode: activeLanguageCode)
             }
             .onDisappear {
                 previewLoadingTask?.cancel()

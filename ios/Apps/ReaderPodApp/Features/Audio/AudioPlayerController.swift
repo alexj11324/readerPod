@@ -1200,23 +1200,11 @@ public final class AudioPlayerController: NSObject {
     private func detectedLanguageCode(for text: String) -> String? {
         guard isTTSAutoDetectEnabled else { return nil }
         let sample = String(text.prefix(400))
-        if let lang = NLLanguageRecognizer.dominantLanguage(for: sample) {
-            switch lang {
-            case .simplifiedChinese, .traditionalChinese:
+        if let lang = NLLanguageRecognizer.dominantLanguage(for: sample), lang != .undetermined {
+            if lang == .simplifiedChinese || lang == .traditionalChinese {
                 return "zh-Hans"
-            case .japanese:
-                return "ja"
-            case .korean:
-                return "ko"
-            case .spanish:
-                return "es"
-            case .french:
-                return "fr"
-            case .english:
-                return "en"
-            default:
-                break
             }
+            return TTSVoiceCatalog.normalizedLanguageCode(lang.rawValue)
         }
         return nil
     }
