@@ -1046,8 +1046,11 @@ public final class ReaderPodAppStore {
                     $0.blockType == "tweet" && (EmbeddedTweetPayload.decode(from: $0.mediaRef)?.schemaVersion ?? 1) < 3
                 })
             )
+        let isLegacyWeChatScrape = item.sourceDomain.lowercased().contains("weixin.qq.com")
+            && (AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
+                || item.blocks.contains(where: { $0.blockType == "paragraph" && $0.plainText.contains(/[\p{Han}]\s+[\p{Han}]/) }))
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
-        let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || (!hasSubstantialContent && (
+        let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || (!hasSubstantialContent && (
             item.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript

@@ -188,9 +188,22 @@ struct SummarySheetView: View {
     }
 
     private var entityChips: [String] {
-        var chips = item.authors
-        let source = item.sourceDomain.replacingOccurrences(of: "www.", with: "")
-        if !source.isEmpty && !chips.contains(source) {
+        let genericHostDomains: Set<String> = [
+            "mp.weixin.qq.com", "weixin.qq.com", "x.com", "twitter.com",
+            "medium.com", "substack.com", "youtube.com", "youtu.be",
+            "github.com", "arxiv.org", "reddit.com", "t.co"
+        ]
+        var chips: [String] = []
+        for author in item.authors {
+            for part in author.components(separatedBy: " · ") {
+                let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty && !chips.contains(clean) {
+                    chips.append(clean)
+                }
+            }
+        }
+        let source = item.sourceDomain.replacingOccurrences(of: "www.", with: "").lowercased()
+        if !source.isEmpty && !genericHostDomains.contains(source) && !chips.contains(source) {
             chips.append(source)
         }
         for tag in item.tags.prefix(3) where !chips.contains(tag) {
@@ -229,29 +242,10 @@ struct SummarySheetView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         } else if let prose = aiSummaryText, !prose.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                formattedSummaryText(prose)
-                                    .font(.body)
-                                    .lineSpacing(5)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(isExpandedSummary ? nil : 12)
-                                    .fixedSize(horizontal: false, vertical: true)
-
-                                if prose.count > 480 {
-                                    Button(isExpandedSummary ? "Show less" : "Show more") {
-                                        withAnimation(.snappy(duration: 0.22)) {
-                                            isExpandedSummary.toggle()
-                                        }
-                                    }
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBlue))
-                                    .frame(minHeight: 44, alignment: .leading)
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            formattedSummaryView(prose)
+                                .padding(16)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         } else if let summaryError {
                             VStack(alignment: .leading, spacing: 10) {
                                 Label(summaryError, systemImage: "exclamationmark.triangle")
@@ -465,6 +459,44 @@ struct SummarySheetView: View {
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
     }
 
+    @ViewBuilder
+    private func formattedSummaryView(_ markdown: String) -> some View {
+        let lines = markdown
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                if let bulletBody = stripBulletPrefix(from: line) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        formattedSummaryText(bulletBody)
+                            .font(.body)
+                            .lineSpacing(4)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    formattedSummaryText(line)
+                        .font(.body)
+                        .lineSpacing(5)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func stripBulletPrefix(from line: String) -> String? {
+        if let match = line.firstMatch(of: /^(?:[-*•]\s+|\d+[\.\)]\s+)(.+)$/) {
+            return String(match.output.1).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
     private func formattedSummaryText(_ markdown: String) -> Text {
         if let attributed = try? AttributedString(
             markdown: markdown,
@@ -536,7 +568,7 @@ struct SummarySheetView: View {
             .components(separatedBy: .newlines)
             .map { line in
                 line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: #"^[-*•\d\.\)\s]+"#, with: "", options: .regularExpression)
+                    .replacingOccurrences(of: #"^(?:[-*•]\s+|\d+[\.\)]\s+)"#, with: "", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
             .filter { $0.count >= 8 }

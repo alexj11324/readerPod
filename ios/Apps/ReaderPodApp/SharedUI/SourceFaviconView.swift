@@ -292,16 +292,10 @@ public struct SourceFaviconView: View {
             AsyncImage(url: faviconURL) { phase in
                 switch phase {
                 case .success(let image):
-                    ZStack {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(remoteFaviconBackground)
-
-                        image
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .padding(max(3, size * 0.14))
-                    }
+                    image
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
                 case .empty:
                     loadingSkeleton
                 case .failure:

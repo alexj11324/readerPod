@@ -1796,7 +1796,58 @@ public enum LiveWebArticleExtractor {
             authors = [cleanHost]
         }
 
-        let authorAvatarURL: URL? = jsonLD.authorAvatarURL
+        if cleanHost.contains("weixin.qq.com") {
+            let wechatNickname: String? = {
+                let patterns: [Regex<(Substring, Substring)>] = [
+                    #/var\s+nickname\s*=\s*htmlDecode\(["']([^"']+)["']\)/#,
+                    #/var\s+nickname\s*=\s*["']([^"']+)["']/#,
+                    #/<a[^>]*id=["']js_name["'][^>]*>([\s\S]*?)</a>/#
+                ]
+                for pattern in patterns {
+                    if let match = html.firstMatch(of: pattern) {
+                        let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(String(match.output.1))))
+                        if !cleaned.isEmpty { return cleaned }
+                    }
+                }
+                return nil
+            }()
+            if let wechatNickname {
+                let existingAuthor = authors.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !existingAuthor.isEmpty,
+                   existingAuthor.caseInsensitiveCompare(wechatNickname) != .orderedSame,
+                   !existingAuthor.lowercased().contains("weixin.qq.com") {
+                    authors = ["\(wechatNickname) · \(existingAuthor)"]
+                } else {
+                    authors = [wechatNickname]
+                }
+            }
+        }
+
+        let wechatHeadImgURL: URL? = {
+            guard cleanHost.contains("weixin.qq.com") else { return nil }
+            let patterns: [Regex<(Substring, Substring)>] = [
+                #/ori_head_img_url\s*=\s*["'](https?:[^"']+)["']/#,
+                #/round_head_img\s*=\s*["'](https?:[^"']+)["']/#,
+                #/hd_head_img\s*=\s*["'](https?:[^"']+)["']/#
+            ]
+            for pattern in patterns {
+                if let match = html.firstMatch(of: pattern) {
+                    var raw = String(match.output.1)
+                        .replacingOccurrences(of: "\\/", with: "/")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if raw.hasPrefix("http:") {
+                        raw = "https:" + raw.dropFirst(5)
+                    }
+                    if let url = URL(string: raw) {
+                        return url
+                    }
+                }
+            }
+            return nil
+        }()
+
+        let authorAvatarURL: URL? = wechatHeadImgURL
+            ?? jsonLD.authorAvatarURL
             ?? curatedSeed?.avatarURL.flatMap { resolveHTTPURL($0, relativeTo: baseURL) }
 
         let heroImageURL: URL? = {
