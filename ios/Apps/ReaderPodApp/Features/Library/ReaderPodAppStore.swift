@@ -309,22 +309,35 @@ public final class ReaderPodAppStore {
         return report
     }
 
-    /// Immediately drains any links saved via Share Extension from the shared App Group SQLite
-    /// `pending_import_queue` into the user's Queue and kicks off live article extraction.
+    /// Immediately drains links saved via Share Extension from the shared App Group SQLite
+    /// `pending_import_queue` into the user's Queue while preserving main-app offline sync records.
     @discardableResult
     public func ingestSharedPendingImports() -> Int {
         guard let database else { return 0 }
-        let pending: [PendingImportRecord]
-        do {
-            pending = try database.fetchPendingImports()
-        } catch {
-            return 0
-        }
-        guard !pending.isEmpty else { return 0 }
+        let pending = (try? database.fetchPendingImports()) ?? []
         var ingestedCount = 0
-        for record in pending {
-            let decodedTags = (try? JSONDecoder().decode([String].self, from: Data(record.tagsJSON.utf8))) ?? []
-            if saveURL(record.submittedURL, tags: decodedTags, note: record.note) != nil {
+        for record in pending where record.savedVia == SavedVia.shareExtension.rawValue {
+            guard let parsed = URL(string: record.submittedURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = parsed.host, !host.isEmpty else {
+                // Purge invalid/poison non-HTTP records so they never loop forever on foreground.
+                try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
+                continue
+            }
+            if let (saved, _) = saveURL(
+                record.submittedURL,
+                tags: record.tags,
+                note: record.note,
+                savedVia: .shareExtension,
+                silentDuplicateBanner: true
+            ) {
+                if record.isFavorite && !saved.isFavorite {
+                    toggleFavorite(saved.id)
+                }
+                if record.isArchived {
+                    bulkArchive([saved.id])
+                }
                 try? database.deletePendingImport(idempotencyKey: record.idempotencyKey)
                 ingestedCount += 1
             }
@@ -430,7 +443,9 @@ public final class ReaderPodAppStore {
         _ rawURL: String,
         tags: [String] = [],
         note: String = "",
-        xSaveMode: XSaveMode? = nil
+        xSaveMode: XSaveMode? = nil,
+        savedVia: SavedVia = .manual,
+        silentDuplicateBanner: Bool = false
     ) -> (item: LibraryItemViewModel, deduplicated: Bool)? {
         let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = URL(string: trimmed),
@@ -444,7 +459,9 @@ public final class ReaderPodAppStore {
 
         let normalizedURL = canonicalizeURLString(parsed)
         if let existing = items.first(where: { $0.canonicalURL == normalizedURL }) {
-            bannerMessage = "Already in your library — existing tags, notes, and progress preserved."
+            if !silentDuplicateBanner {
+                bannerMessage = "Already in your library — existing tags, notes, and progress preserved."
+            }
             return (existing, true)
         }
 
@@ -507,7 +524,7 @@ public final class ReaderPodAppStore {
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
                             url: normalizedURL,
-                            savedVia: .manual,
+                            savedVia: savedVia,
                             tags: cleanTags,
                             note: newItem.note,
                             xSaveMode: coreXSaveMode

@@ -75,14 +75,24 @@ struct ReaderPodApp: App {
                     let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
 
                     store.selectedPrimaryTab = .queue
-                    if let (saved, _) = store.saveURL(targetURL, tags: tags, note: note) {
+                    if let (saved, _) = store.saveURL(
+                        targetURL,
+                        tags: tags,
+                        note: note,
+                        savedVia: .shareExtension,
+                        silentDuplicateBanner: true
+                    ) {
                         if isFavorite && !saved.isFavorite {
                             store.toggleFavorite(saved.id)
                         }
                         if isArchived {
                             store.bulkArchive([saved.id])
                         }
-                        store.selectedArticleID = saved.id
+                        if store.hasCompletedOnboarding && store.isAuthenticated {
+                            store.selectedArticleID = saved.id
+                        } else {
+                            store.bannerMessage = "Saved to your Queue — finish signing in to read."
+                        }
                     }
                 }
                 .sheet(isPresented: $store.isPresentingSaveLinkSheet) {

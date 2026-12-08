@@ -68,6 +68,15 @@ public struct MainTabView: View {
                 NavigationStack {
                     QueueListView(store: store)
                         .toolbar(.hidden, for: .tabBar)
+                        .navigationDestination(item: $store.selectedArticleID) { articleID in
+                            if let item = store.item(for: articleID) {
+                                if item.isTranscriptItem {
+                                    TranscriptReaderView(item: item, store: store)
+                                } else {
+                                    ArticleReaderView(item: item, store: store)
+                                }
+                            }
+                        }
                 }
             }
 

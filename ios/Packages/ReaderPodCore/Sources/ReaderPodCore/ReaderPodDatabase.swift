@@ -330,6 +330,8 @@ public struct PendingImportRecord: Codable, FetchableRecord, PersistableRecord, 
     public var tagsJSON: String
     public var note: String
     public var xSaveMode: String?
+    public var isFavorite: Bool
+    public var isArchived: Bool
     public var createdAt: Date
     public var retryCount: Int
     public var lastError: String?
@@ -341,6 +343,8 @@ public struct PendingImportRecord: Codable, FetchableRecord, PersistableRecord, 
         tags: [String] = [],
         note: String = "",
         xSaveMode: String? = nil,
+        isFavorite: Bool = false,
+        isArchived: Bool = false,
         createdAt: Date = Date(),
         retryCount: Int = 0,
         lastError: String? = nil
@@ -351,6 +355,8 @@ public struct PendingImportRecord: Codable, FetchableRecord, PersistableRecord, 
         self.tagsJSON = LocalLibraryRecord.encodeTagsJSON(LocalLibraryRecord.normalizeTags(tags))
         self.note = note
         self.xSaveMode = xSaveMode
+        self.isFavorite = isFavorite
+        self.isArchived = isArchived
         self.createdAt = createdAt
         self.retryCount = retryCount
         self.lastError = lastError
@@ -585,7 +591,38 @@ public final class ReaderPodDatabase: Sendable {
                 t.column("updatedAt", .datetime).notNull()
             }
         }
+        migrator.registerMigration("v4_pending_import_flags") { db in
+            try db.alter(table: "pending_import_queue") { t in
+                t.add(column: "isFavorite", .boolean).notNull().defaults(to: false)
+                t.add(column: "isArchived", .boolean).notNull().defaults(to: false)
+            }
+        }
         return migrator
+    }
+
+    public func containsLibraryURL(_ rawURL: String) throws -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonical = Self.canonicalizeTrackingFreeURL(trimmed)
+        return try dbWriter.read { db in
+            try Int.fetchOne(
+                db,
+                sql: "SELECT COUNT(*) FROM local_library_items WHERE canonicalURL = ? OR canonicalURL = ?",
+                arguments: [canonical, trimmed]
+            ).map { $0 > 0 } ?? false
+        }
+    }
+
+    private static func canonicalizeTrackingFreeURL(_ raw: String) -> String {
+        guard var components = URLComponents(string: raw) else { return raw }
+        components.fragment = nil
+        if let items = components.queryItems {
+            let filtered = items.filter { item in
+                let lower = item.name.lowercased()
+                return !lower.hasPrefix("utm_") && lower != "fbclid" && lower != "gclid" && lower != "mc_cid" && lower != "mc_eid"
+            }
+            components.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        return components.url?.absoluteString ?? raw
     }
 
     // MARK: - Library Items
