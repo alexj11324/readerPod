@@ -24,6 +24,7 @@ public struct MatterOverflowMenu: View {
     public let onOpenFromComputer: () -> Void
     public let onOpenTags: () -> Void
     public let onOpenImport: () -> Void
+    public let onOpenArchive: (() -> Void)?
     public let onOpenMoreFilters: (() -> Void)?
     public let onStartSelect: () -> Void
 
@@ -36,6 +37,7 @@ public struct MatterOverflowMenu: View {
         onOpenFromComputer: @escaping () -> Void = {},
         onOpenTags: @escaping () -> Void = {},
         onOpenImport: @escaping () -> Void = {},
+        onOpenArchive: (() -> Void)? = nil,
         onOpenMoreFilters: (() -> Void)? = nil,
         onStartSelect: @escaping () -> Void
     ) {
@@ -47,6 +49,7 @@ public struct MatterOverflowMenu: View {
         self.onOpenFromComputer = onOpenFromComputer
         self.onOpenTags = onOpenTags
         self.onOpenImport = onOpenImport
+        self.onOpenArchive = onOpenArchive
         self.onOpenMoreFilters = onOpenMoreFilters
         self.onStartSelect = onStartSelect
     }
@@ -161,6 +164,12 @@ public struct MatterOverflowMenu: View {
 
                 Button(action: onOpenTags) {
                     Label("Tags", systemImage: "tag")
+                }
+
+                if let onOpenArchive {
+                    Button(action: onOpenArchive) {
+                        Label("Archive", systemImage: "archivebox")
+                    }
                 }
             }
 

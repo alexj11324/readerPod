@@ -13,7 +13,16 @@ public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
 
+    private enum QueueSegment: String, CaseIterable, Identifiable {
+        case unread = "Unread"
+        case read = "Read"
+
+        var id: String { rawValue }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedSegment: QueueSegment = .unread
+    @State private var isShowingArchive: Bool = false
     @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
 
@@ -37,7 +46,13 @@ public struct QueueListView: View {
     }
 
     private var visibleItems: [LibraryItemViewModel] {
-        store.filteredItems(for: .queue, filter: store.queueFilter, sort: store.queueSort)
+        let base = store.filteredItems(for: .queue, filter: store.queueFilter, sort: store.queueSort)
+        switch selectedSegment {
+        case .unread:
+            return base.filter { $0.progressRatio < 0.95 }
+        case .read:
+            return base.filter { $0.progressRatio >= 0.95 }
+        }
     }
 
     private var surfaceBackground: Color {
@@ -69,6 +84,9 @@ public struct QueueListView: View {
         }
         .navigationDestination(item: $activeReaderItem) { item in
             ArticleReaderView(item: item, store: store)
+        }
+        .navigationDestination(isPresented: $isShowingArchive) {
+            ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
@@ -117,24 +135,24 @@ public struct QueueListView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(headerTitle)
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(headerTitle)
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-            }
-
             if isBulkSelecting {
+                if #available(iOS 26.0, *) {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Text(headerTitle)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
+                    }
+                    .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Text(headerTitle)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
+                    }
+                }
+
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         if selectedIDs.count == visibleItems.count {
@@ -156,6 +174,26 @@ public struct QueueListView: View {
                     .accessibilityLabel("Done selecting")
                 }
             } else {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person.fill")
+                    }
+                    .accessibilityLabel("Profile and settings")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    Picker("Queue View", selection: $selectedSegment) {
+                        ForEach(QueueSegment.allCases) { segment in
+                            Text(segment.rawValue).tag(segment)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 176)
+                    .accessibilityLabel("Switch between Unread and Read")
+                }
+
                 ToolbarItem(placement: .topBarTrailing) {
                     MatterOverflowMenu(
                         store: store,
@@ -166,21 +204,9 @@ public struct QueueListView: View {
                         onOpenFromComputer: { isShowingDesktopSetupSheet = true },
                         onOpenTags: { isShowingTagsSheet = true },
                         onOpenImport: { isShowingImportSheet = true },
+                        onOpenArchive: { isShowingArchive = true },
                         onStartSelect: { editMode = .active }
                     )
-                }
-
-                if #available(iOS 26.0, *) {
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        store.isPresentingProfileSheet = true
-                    } label: {
-                        Label("Profile", systemImage: "person.fill")
-                    }
-                    .accessibilityLabel("Profile and settings")
                 }
             }
         }
@@ -290,7 +316,17 @@ public struct QueueListView: View {
         if isBulkSelecting {
             return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
         }
-        return "Queue"
+        return selectedSegment.rawValue
+    }
+
+    private var emptyStateTitle: String {
+        if store.queueFilter.isActive {
+            return "No items match your filters"
+        }
+        switch selectedSegment {
+        case .unread: return "You're all caught up"
+        case .read: return "No finished items yet"
+        }
     }
 
     // MARK: - Queue List Content
@@ -305,7 +341,7 @@ public struct QueueListView: View {
                     .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
             }
 
-            if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips {
+            if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
                 GetStartedChecklistCard(
                     phoneCompleted: store.hasEnabledSaveFromPhone,
                     computerCompleted: store.hasEnabledSaveFromComputer,
@@ -324,7 +360,7 @@ public struct QueueListView: View {
 
             if visibleItems.isEmpty {
                 VStack(spacing: 12) {
-                    Text(store.queueFilter.isActive ? "No items match your filters" : "Your Queue is clear")
+                    Text(emptyStateTitle)
                         .font(.headline)
                         .foregroundStyle(.secondary)
                     if store.queueFilter.isActive {
@@ -332,7 +368,7 @@ public struct QueueListView: View {
                             store.queueFilter.reset()
                         }
                         .buttonStyle(.bordered)
-                    } else {
+                    } else if selectedSegment == .unread {
                         Button {
                             store.isPresentingSaveLinkSheet = true
                         } label: {
