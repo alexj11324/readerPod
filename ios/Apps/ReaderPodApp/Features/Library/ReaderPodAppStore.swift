@@ -1066,11 +1066,15 @@ public final class ReaderPodAppStore {
                     $0.blockType == "tweet" && (EmbeddedTweetPayload.decode(from: $0.mediaRef)?.schemaVersion ?? 1) < 3
                 })
             )
+        let hasNoiseAvatarBlock = item.blocks.contains(where: {
+            $0.blockType == "image" && ($0.plainText == "作者头像" || $0.plainText.lowercased() == "avatar")
+        })
         let isLegacyWeChatScrape = item.sourceDomain.lowercased().contains("weixin.qq.com")
             && (AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
+                || hasNoiseAvatarBlock
                 || item.blocks.contains(where: { $0.blockType == "paragraph" && $0.plainText.contains(/[\p{Han}]\s+[\p{Han}]/) }))
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
-        let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || (!hasSubstantialContent && (
+        let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || (!hasSubstantialContent && (
             item.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript

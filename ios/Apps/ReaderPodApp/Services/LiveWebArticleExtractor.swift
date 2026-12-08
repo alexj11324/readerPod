@@ -2263,12 +2263,13 @@ public enum LiveWebArticleExtractor {
             // 2. Standalone <img ...>
             if let imgAttrs = match.output.2 {
                 let imgTag = "<img \(imgAttrs)>"
-                if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL) {
+                let alt = extractHTMLAttribute("alt", from: imgTag)
+                    .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
+                if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL),
+                   !isNoiseInlineImage(imgTag: imgTag, alt: alt, url: imgURL) {
                     let key = normalizedImageDedupKey(imgURL)
                     if !seenImageKeys.contains(key) {
                         seenImageKeys.insert(key)
-                        let alt = extractHTMLAttribute("alt", from: imgTag)
-                            .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
                         blocks.append(("image", nil, alt, imgURL.absoluteString))
                     }
                 }
@@ -2279,6 +2280,25 @@ public enum LiveWebArticleExtractor {
             guard let tagSub = match.output.3, let innerSub = match.output.4 else { continue }
             let tag = tagSub.lowercased()
             let innerHTML = String(innerSub)
+
+            // Many CMSs (WeChat, WordPress, Ghost, Medium) wrap inline article photos inside `<p><img ...></p>`.
+            // Extract any non-noise images nested inside `<p>` before stripping HTML tags.
+            if tag == "p", innerHTML.range(of: "<img", options: [.caseInsensitive]) != nil {
+                for imgMatch in innerHTML.matches(of: #/<img\b([^>]*)>/#.ignoresCase()) {
+                    let imgTag = "<img \(imgMatch.output.1)>"
+                    let alt = extractHTMLAttribute("alt", from: imgTag)
+                        .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
+                    if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL),
+                       !isNoiseInlineImage(imgTag: imgTag, alt: alt, url: imgURL) {
+                        let key = normalizedImageDedupKey(imgURL)
+                        if !seenImageKeys.contains(key) {
+                            seenImageKeys.insert(key)
+                            blocks.append(("image", nil, alt, imgURL.absoluteString))
+                        }
+                    }
+                }
+            }
+
             let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(innerHTML)))
             guard !text.isEmpty, text != lastText else { continue }
 
@@ -2314,6 +2334,27 @@ public enum LiveWebArticleExtractor {
             lastText = text
         }
         return blocks
+    }
+
+    private static func isNoiseInlineImage(imgTag: String, alt: String, url: URL) -> Bool {
+        let lowerAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let noiseAlts: Set<String> = [
+            "作者头像", "头像", "avatar", "author avatar", "profile", "profile picture",
+            "logo", "icon", "qr code", "qrcode", "二维码"
+        ]
+        if noiseAlts.contains(lowerAlt) {
+            return true
+        }
+        let lowerTag = imgTag.lowercased()
+        let noiseTagHints = ["avatar", "headimg", "profile_pic", "qr_code", "qrcode", "emoji", "wx_fmt=svg"]
+        if noiseTagHints.contains(where: { lowerTag.contains($0) }) {
+            return true
+        }
+        let lowerURL = url.absoluteString.lowercased()
+        if lowerURL.contains("headimg") || lowerURL.contains("avatar") || lowerURL.contains("qrcode") || lowerURL.hasSuffix(".svg") {
+            return true
+        }
+        return false
     }
 
     private static func isTrailingSectionHeading(_ text: String) -> Bool {
