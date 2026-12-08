@@ -215,9 +215,11 @@ static float getBayerValue(float2 uv, int size) {
     float2 q = float2(max(abs(p.x) - straightHalf, 0.0), abs(p.y));
     float dist = length(q) - r;
 
-    if (dist >= 0.0) {
+    if (dist >= 0.75) {
         return layer.sample(position);
     }
+
+    float aa = smoothstep(0.75, -0.75, dist);
 
     // Horizontal-only edge bevel factor (0 in flat center, ramps smoothly to 1 at left/right caps)
     float nx = clamp(p.x / max(halfSize.x, 1.0), -1.0, 1.0);
@@ -226,8 +228,8 @@ static float getBayerValue(float2 uv, int size) {
     float dir = (nx >= 0.0) ? 1.0 : -1.0;
 
     // Horizontal-only optical bend + RGB chromatic prism dispersion (Y displacement strictly 0.0)
-    float bendX = -dir * curve * 11.5 * strength;
-    float disp = curve * 4.8 * strength;
+    float bendX = -dir * curve * 11.5 * strength * aa;
+    float disp = curve * 4.8 * strength * aa;
 
     half4 sampleR = layer.sample(float2(position.x + bendX + disp, position.y));
     half4 sampleG = layer.sample(float2(position.x + bendX, position.y));
@@ -237,18 +239,19 @@ static float getBayerValue(float2 uv, int size) {
     half3 rgb = half3(sampleR.r, sampleG.g, sampleB.b);
 
     // Subtle glass rim specular + adaptive dark/light frosted lens interior
-    float rim = smoothstep(-2.2, -0.3, dist);
+    float rim = smoothstep(-2.4, -0.35, dist) * aa;
     half darkFactor = half(clamp(isDarkMode, 0.0, 1.0));
-    half3 darkBody = half3(0.11h, 0.11h, 0.12h) * half(0.45 * strength);
-    half3 lightBody = half3(0.95h, 0.96h, 0.98h) * half(0.55 * strength);
+    half3 darkBody = half3(0.11h, 0.11h, 0.12h) * half(0.42 * strength * aa);
+    half3 lightBody = half3(0.78h, 0.80h, 0.84h) * half(0.22 * strength * aa);
     half3 glassBody = mix(lightBody, darkBody, darkFactor);
 
     half3 darkRim = mix(half3(0.55h, 0.80h, 1.0h), half3(1.0h, 0.84h, 0.55h), half(0.5 + 0.5 * nx));
-    half3 lightRim = mix(half3(0.32h, 0.64h, 0.98h), half3(0.96h, 0.74h, 0.36h), half(0.5 + 0.5 * nx));
+    half3 lightRim = mix(half3(0.28h, 0.56h, 0.94h), half3(0.88h, 0.66h, 0.30h), half(0.5 + 0.5 * nx));
     half3 rimColor = mix(lightRim, darkRim, darkFactor);
-    half rimAlpha = half(rim * mix(0.32, 0.44, clamp(isDarkMode, 0.0, 1.0)) * strength);
+    half rimAlpha = half(rim * mix(0.28, 0.44, clamp(isDarkMode, 0.0, 1.0)) * strength);
 
     half3 outRGB = rgb + glassBody * (1.0h - alpha) + rimColor * rimAlpha;
-    half outAlpha = max(alpha, max(half(mix(0.42, 0.38, clamp(isDarkMode, 0.0, 1.0)) * strength), rimAlpha));
+    half baseGlassAlpha = half(mix(0.18, 0.36, clamp(isDarkMode, 0.0, 1.0)) * strength * aa);
+    half outAlpha = max(alpha, max(baseGlassAlpha, rimAlpha));
     return half4(outRGB, outAlpha);
 }

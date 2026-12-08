@@ -103,6 +103,9 @@ public struct BorderlessTabBar: View {
                     tabSlot(for: tab, index: index)
                 }
             }
+            .frame(maxWidth: .infinity, minHeight: 52, maxHeight: 52)
+            .background(Color.black.opacity(0.001))
+            .compositingGroup()
             .zIndex(1)
             .readerPodHorizontalGlassLens(
                 centerX: resolvedPillCenterX,
