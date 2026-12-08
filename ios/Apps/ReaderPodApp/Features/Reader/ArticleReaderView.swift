@@ -319,6 +319,11 @@ public struct ArticleReaderView: View {
                     }
                 }
                 .ignoresSafeArea(edges: heroBannerURL != nil ? .top : [])
+                .environment(\.openURL, OpenURLAction { url in
+                    guard let s = url.scheme?.lowercased(), s == "http" || s == "https",
+                          let saved = store.saveURL(url.absoluteString, silentDuplicateBanner: true)?.item else { return .systemAction }
+                    pushedSimilarArticle = saved; return .handled
+                })
                 .coordinateSpace(name: "readerScroll")
                 .readerPodSoftScrollEdges()
                 .onGeometryChange(for: CGFloat.self) { geo in
@@ -973,17 +978,7 @@ public struct ArticleReaderView: View {
         return raw.isEmpty ? liveItem.sourceDomain : raw
     }
     private var articleHeader: some View {
-        ArticleReaderHeaderView(
-            item: liveItem,
-            languageMode: languageMode,
-            targetLanguage: targetLanguage,
-            appearance: store.appearance,
-            authorDisplayName: resolvedAuthorDisplayName,
-            authorProfile: resolvedAuthorProfile,
-            formattedPublishDate: formattedPublishDate,
-            onTapAuthor: { isShowingAuthorDetail = true },
-            onTapSummary: { isPresentingSummary = true }
-        )
+        ArticleReaderHeaderView(item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage, appearance: store.appearance, authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile, formattedPublishDate: formattedPublishDate, onTapAuthor: { isShowingAuthorDetail = true }, onTapSummary: { isPresentingSummary = true })
     }
 
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {

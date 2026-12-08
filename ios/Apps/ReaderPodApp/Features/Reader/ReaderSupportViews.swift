@@ -302,6 +302,22 @@ struct EmbeddedTweetCardView: View {
         text.count > 480 || text.filter({ $0 == "\n" }).count >= 9
     }
 
+    private func linkifiedText(_ text: String) -> AttributedString {
+        var attr = AttributedString(text)
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return attr
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in detector.matches(in: text, options: [], range: nsRange) {
+            guard let url = match.url,
+                  let swiftRange = Range(match.range, in: text),
+                  let attrRange = Range(swiftRange, in: attr) else { continue }
+            attr[attrRange].link = url
+            attr[attrRange].foregroundColor = Color(uiColor: .systemBlue)
+        }
+        return attr
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
@@ -337,7 +353,11 @@ struct EmbeddedTweetCardView: View {
 
                 Button {
                     if let url = URL(string: payload.tweetURL) {
+                        #if canImport(UIKit)
+                        UIApplication.shared.open(url)
+                        #else
                         openURL(url)
+                        #endif
                     }
                 } label: {
                     Text("𝕏")
@@ -353,10 +373,11 @@ struct EmbeddedTweetCardView: View {
             let primaryText = (!showBilingual ? translatedText : nil) ?? payload.text
             let canCollapse = isLongTweetText(primaryText)
             if !primaryText.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(primaryText)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(linkifiedText(primaryText))
                         .font(.body)
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .tint(Color(uiColor: .systemBlue))
                         .lineSpacing(4)
                         .lineLimit(canCollapse && !isExpanded ? 10 : nil)
                         .fixedSize(horizontal: false, vertical: true)
@@ -370,7 +391,9 @@ struct EmbeddedTweetCardView: View {
                             Text(isExpanded ? "Show less" : "Show more")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBlue))
-                                .frame(minHeight: 44, alignment: .leading)
+                                .padding(.top, 2)
+                                .padding(.bottom, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -539,9 +562,10 @@ struct EmbeddedTweetCardView: View {
             }
 
             if !quoted.text.isEmpty {
-                Text(quoted.text)
+                Text(linkifiedText(quoted.text))
                     .font(.subheadline)
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .tint(Color(uiColor: .systemBlue))
                     .lineSpacing(3)
                     .lineLimit(8)
                     .fixedSize(horizontal: false, vertical: true)

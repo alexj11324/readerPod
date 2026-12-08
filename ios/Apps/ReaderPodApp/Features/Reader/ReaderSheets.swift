@@ -134,7 +134,27 @@ struct AddTagsSheetView: View {
     }
 }
 
-// MARK: - Summary Sheet (Figma `03E_summary_sheet`)
+// MARK: - Summary Sheet (Live AI Summary + Apple iOS 26 HIG Compliant Surfaces)
+
+@MainActor
+private final class ArticleAISummaryCache {
+    static let shared = ArticleAISummaryCache()
+
+    struct CachedSummary {
+        let text: String
+        let followUps: [String]
+    }
+
+    private var entries: [String: CachedSummary] = [:]
+
+    func get(itemID: String, language: SupportedLanguage) -> CachedSummary? {
+        entries["\(itemID)::\(language.rawValue)"]
+    }
+
+    func set(_ value: CachedSummary, itemID: String, language: SupportedLanguage) {
+        entries["\(itemID)::\(language.rawValue)"] = value
+    }
+}
 
 struct SummarySheetView: View {
     let item: LibraryItemViewModel
@@ -144,44 +164,26 @@ struct SummarySheetView: View {
     let onOpenSimilar: (DiscoverCardItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isExpandedSummary: Bool = false
     @State private var quickPrompt: String = ""
+    @State private var aiSummaryText: String? = nil
+    @State private var aiFollowUps: [String] = []
+    @State private var isGeneratingSummary: Bool = false
+    @State private var summaryError: String? = nil
 
-    private var sheetBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.14, green: 0.14, blue: 0.15)
-            : Color(red: 0.95, green: 0.95, blue: 0.96)
+    private var targetLanguage: SupportedLanguage {
+        store.languagePreferences.preferredReadLanguage
     }
 
-    private var groupedCardBackground: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.07)
-            : Color.black.opacity(0.045)
-    }
-
-    private var summaryProse: String? {
-        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSummary.isEmpty {
-            return trimmedSummary
+    private var displayedQuestions: [String] {
+        if !aiFollowUps.isEmpty {
+            return Array(aiFollowUps.prefix(5))
         }
-        let proseBlocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
-            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "divider" && $0.blockType != "heading"
-                && !$0.plainText.hasPrefix("Queued for extraction")
-                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        let firstTwo = proseBlocks.prefix(2).map(\.plainText).joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return firstTwo.isEmpty ? nil : firstTwo
-    }
-
-    private var relatedQuestions: [String] {
-        [
+        return [
             "What are the main takeaways from \"\(item.title)\"?",
             "How does \(item.authorsDisplay) support this central claim?",
             "Which counterarguments or trade-offs are worth considering?",
-            "How can a reader apply these principles in daily work?",
-            "What related essays expand on this perspective?"
+            "How can a reader apply these principles in daily work?"
         ]
     }
 
@@ -198,57 +200,78 @@ struct SummarySheetView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // Top-left circular Liquid Glass X button
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 40, height: 40)
-                            .readerPodGlassCircle()
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Close")
-                    .padding(.top, 14)
-
-                    // Summary Heading + Serif Prose + Show more
-                    VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Live AI Summary Section
+                    VStack(alignment: .leading, spacing: 12) {
                         Text("Summary")
                             .font(.title2.weight(.bold))
                             .foregroundStyle(.primary)
 
-                        if let prose = summaryProse {
-                            Text(prose)
-                                .font(.system(.body, design: .serif))
-                                .lineSpacing(5)
-                                .foregroundStyle(.primary)
-                                .lineLimit(isExpandedSummary ? nil : 7)
+                        if isGeneratingSummary && aiSummaryText == nil {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 10) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Generating AI summary…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 8) {
+                                    RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(height: 14)
+                                    RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(height: 14)
+                                    RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(width: 220, height: 14)
+                                }
+                                .redacted(reason: .placeholder)
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        } else if let prose = aiSummaryText, !prose.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                formattedSummaryText(prose)
+                                    .font(.body)
+                                    .lineSpacing(5)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(isExpandedSummary ? nil : 12)
+                                    .fixedSize(horizontal: false, vertical: true)
 
-                            if prose.count > 320 {
-                                Button(isExpandedSummary ? "Show less" : "Show more") {
-                                    withAnimation(.snappy) {
-                                        isExpandedSummary.toggle()
+                                if prose.count > 480 {
+                                    Button(isExpandedSummary ? "Show less" : "Show more") {
+                                        withAnimation(.snappy(duration: 0.22)) {
+                                            isExpandedSummary.toggle()
+                                        }
                                     }
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBlue))
+                                    .frame(minHeight: 44, alignment: .leading)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        } else if let summaryError {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Label(summaryError, systemImage: "exclamationmark.triangle")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Button("Try Again") {
+                                    Task { await generateLiveSummary(force: true) }
                                 }
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color(uiColor: .systemBlue))
                                 .frame(minHeight: 44, alignment: .leading)
                                 .buttonStyle(.plain)
                             }
-                        } else {
-                            Text("Summary unavailable")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
                     }
 
-                    // Related questions + Entity Chips + Grouped Container
+                    // Related questions + Solid HIG Content-Layer Entity Chips (Zero Liquid Glass in content!)
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Related questions")
                             .font(.title3.weight(.bold))
@@ -265,7 +288,8 @@ struct SummarySheetView: View {
                                             .foregroundStyle(.primary)
                                             .padding(.horizontal, 14)
                                             .frame(minHeight: 44)
-                                            .readerPodGlassCapsule()
+                                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
                                             .contentShape(Capsule())
                                     }
                                     .buttonStyle(.plain)
@@ -274,27 +298,34 @@ struct SummarySheetView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(relatedQuestions.enumerated()), id: \.offset) { idx, question in
+                            ForEach(Array(displayedQuestions.enumerated()), id: \.offset) { idx, question in
                                 Button {
                                     onAskQuestion(question)
                                 } label: {
-                                    Text(question)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.primary)
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 14)
+                                    HStack(spacing: 10) {
+                                        Text(question)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.primary)
+                                            .multilineTextAlignment(.leading)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 14)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
 
-                                if idx < relatedQuestions.count - 1 {
+                                if idx < displayedQuestions.count - 1 {
                                     Divider()
                                         .padding(.horizontal, 16)
                                 }
                             }
                         }
-                        .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
 
                     // More like this horizontal match cards
@@ -344,66 +375,172 @@ struct SummarySheetView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 18)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
                 .padding(.bottom, 20)
             }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel("Close")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await generateLiveSummary(force: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(isGeneratingSummary || store.isOfflineMode)
+                    .accessibilityLabel("Regenerate summary")
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                let cleanQuickPrompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                HStack(spacing: 8) {
+                    TextField("Ask Co-Reader...", text: $quickPrompt)
+                        .font(.body)
+                        .submitLabel(.send)
+                        .onSubmit {
+                            guard !cleanQuickPrompt.isEmpty else { return }
+                            onAskQuestion(cleanQuickPrompt)
+                        }
 
-            // Bottom Liquid Glass "Ask Co-Reader..." Pill
-            let cleanQuickPrompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            HStack(spacing: 8) {
-                TextField("Ask Co-Reader...", text: $quickPrompt)
-                    .font(.body)
-                    .submitLabel(.send)
-                    .onSubmit {
+                    Button {
                         guard !cleanQuickPrompt.isEmpty else { return }
                         onAskQuestion(cleanQuickPrompt)
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(!cleanQuickPrompt.isEmpty ? Color.primary : Color(.tertiarySystemFill))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: "arrow.up")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(!cleanQuickPrompt.isEmpty ? Color(.systemBackground) : Color.secondary)
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-
-                Button {
-                    guard !cleanQuickPrompt.isEmpty else { return }
-                    onAskQuestion(cleanQuickPrompt)
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(!cleanQuickPrompt.isEmpty ? Color.primary : Color(.tertiarySystemFill))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: "arrow.up")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(!cleanQuickPrompt.isEmpty ? Color(.systemBackground) : Color.secondary)
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .disabled(cleanQuickPrompt.isEmpty)
+                    .accessibilityLabel("Send question")
                 }
-                .buttonStyle(.plain)
-                .disabled(cleanQuickPrompt.isEmpty)
-                .accessibilityLabel("Send question")
+                .padding(.leading, 18)
+                .padding(.trailing, 4)
+                .padding(.vertical, 4)
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.24, green: 0.56, blue: 0.98),
+                                    Color(red: 0.62, green: 0.34, blue: 0.96),
+                                    Color(red: 0.92, green: 0.32, blue: 0.66)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            lineWidth: 1.5
+                        )
+                )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color(uiColor: .systemGroupedBackground))
             }
-            .padding(.leading, 18)
-            .padding(.trailing, 4)
-            .padding(.vertical, 4)
-            .readerPodGlassCapsule(interactive: true)
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.24, green: 0.56, blue: 0.98),
-                                Color(red: 0.62, green: 0.34, blue: 0.96),
-                                Color(red: 0.92, green: 0.32, blue: 0.66)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        ),
-                        lineWidth: 1.75
-                    )
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
-        .background(sheetBackground.ignoresSafeArea())
+        .task(id: "\(item.id)::\(targetLanguage.rawValue)") {
+            await generateLiveSummary(force: false)
+        }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .presentationBackground(sheetBackground)
+        .presentationBackground(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private func formattedSummaryText(_ markdown: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: markdown,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(markdown)
+    }
+
+    @MainActor
+    private func generateLiveSummary(force: Bool) async {
+        if !force, let cached = ArticleAISummaryCache.shared.get(itemID: item.id, language: targetLanguage) {
+            aiSummaryText = cached.text
+            aiFollowUps = cached.followUps
+            summaryError = nil
+            return
+        }
+        if store.isOfflineMode {
+            summaryError = "Connect to the internet to generate an AI summary."
+            return
+        }
+
+        isGeneratingSummary = true
+        summaryError = nil
+        let prompt = """
+        Summarize this article clearly and concisely in 1 short overview paragraph followed by 3 to 5 concise bullet points of the most important takeaways. Then add a heading "### Related Questions" followed by 3 short, specific follow-up questions about this article (one per line starting with "- "). Respond in \(targetLanguage.humanName). Do not add preamble.
+        """
+        let result = await CoReaderLiveClient.sendPrompt(
+            prompt: prompt,
+            item: item,
+            selectedBlock: nil,
+            allowExternalContext: false,
+            responseLanguage: targetLanguage,
+            existingThreadID: nil,
+            history: []
+        )
+        isGeneratingSummary = false
+        switch result {
+        case .success(let live):
+            let raw = live.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                let parsed = parseSummaryAndQuestions(from: raw)
+                aiSummaryText = parsed.summary
+                aiFollowUps = parsed.questions
+                ArticleAISummaryCache.shared.set(
+                    .init(text: parsed.summary, followUps: parsed.questions),
+                    itemID: item.id,
+                    language: targetLanguage
+                )
+            } else {
+                summaryError = "Could not generate summary right now."
+            }
+        case .failure(let error):
+            if error != .cancelled {
+                summaryError = error.userFacingMessage
+            }
+        }
+    }
+
+    private func parseSummaryAndQuestions(from raw: String) -> (summary: String, questions: [String]) {
+        let marker = "### Related Questions"
+        guard let range = raw.range(of: marker, options: [.caseInsensitive]) else {
+            return (raw, [])
+        }
+        let summaryPart = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let questionsPart = String(raw[range.upperBound...])
+        let questions = questionsPart
+            .components(separatedBy: .newlines)
+            .map { line in
+                line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: #"^[-*•\d\.\)\s]+"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { $0.count >= 8 }
+        return (summaryPart.isEmpty ? raw : summaryPart, Array(questions.prefix(4)))
     }
 }
 
