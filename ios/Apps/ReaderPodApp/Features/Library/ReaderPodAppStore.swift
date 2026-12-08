@@ -1002,20 +1002,38 @@ public final class ReaderPodAppStore {
                 didUpdateArtwork = true
             }
         }
-        let socialMissingAvatar = items.filter { item in
-            (item.sourceDomain.contains("x.com")
-                || item.sourceDomain.contains("twitter.com")
-                || item.sourceDomain.contains("weixin.qq.com"))
+        // Universal avatar hydration (zero domain whitelists): works for ANY independent site,
+        // newsroom, blog, or multi-author platform whose author/publication avatar isn't cached yet.
+        let itemsMissingAvatar = items.filter { item in
+            item.sourceType != .podcast
+                && !item.canonicalURL.isEmpty
                 && AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
+                && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
-        for socialItem in socialMissingAvatar.prefix(8) {
-            if let url = URL(string: socialItem.canonicalURL),
-               let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
-               let avatarURL = extracted.authorAvatarURL {
+        for candidate in itemsMissingAvatar.prefix(8) {
+            var resolvedAvatar: URL?
+            var resolvedAuthor = candidate.authorsDisplay
+            if let remoteProfile = await AuthorDirectory.resolveRemote(
+                domain: candidate.sourceDomain,
+                sampleTitle: candidate.authorsDisplay
+            ), let rawAvatar = remoteProfile.avatarURL, let url = URL(string: rawAvatar) {
+                resolvedAvatar = url
+                if !remoteProfile.displayName.isEmpty {
+                    resolvedAuthor = remoteProfile.displayName
+                }
+            } else if let url = URL(string: candidate.canonicalURL),
+                      let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
+                      let avatarURL = extracted.authorAvatarURL {
+                resolvedAvatar = avatarURL
+                if let firstAuthor = extracted.authors.first, !firstAuthor.isEmpty {
+                    resolvedAuthor = firstAuthor
+                }
+            }
+            if let resolvedAvatar {
                 AuthorAvatarCache.store(
-                    url: avatarURL,
-                    itemID: socialItem.id,
-                    authorName: extracted.authors.first ?? socialItem.authorsDisplay
+                    url: resolvedAvatar,
+                    itemID: candidate.id,
+                    authorName: resolvedAuthor
                 )
                 didUpdateArtwork = true
             }
