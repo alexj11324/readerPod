@@ -226,3 +226,50 @@ public struct LiquidMetalProBadge: View {
         }
     }
 }
+
+/// Static ElevenLabs-style marbled fluid orb rendered once on GPU with a deterministic per-voice seed.
+/// Zero `TimelineView` / continuous animation — crisp, unique per voice, zero idle GPU churn.
+public struct ElevenLabsStaticOrbView: View {
+    public let primaryColor: Color
+    public let secondaryColor: Color
+    public let accentColor: Color
+    public let seed: Float
+    public let size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        primaryColor: Color,
+        secondaryColor: Color,
+        accentColor: Color,
+        seed: Float,
+        size: CGFloat = 40
+    ) {
+        self.primaryColor = primaryColor
+        self.secondaryColor = secondaryColor
+        self.accentColor = accentColor
+        self.seed = seed
+        self.size = size
+    }
+
+    public var body: some View {
+        Rectangle()
+            .fill(.white)
+            .colorEffect(
+                ShaderLibrary.bundle(.module).elevenLabsOrb(
+                    .float2(Float(max(size, 1)), Float(max(size, 1))),
+                    .float(seed),
+                    .float(colorScheme == .dark ? 1.0 : 0.0),
+                    .color(primaryColor),
+                    .color(secondaryColor)
+                )
+            )
+            .frame(width: size, height: size)
+            .clipShape(Circle())
+            .overlay(
+                Circle()
+                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5)
+            )
+            .shadow(color: primaryColor.opacity(0.24), radius: size * 0.12, y: size * 0.04)
+            .drawingGroup()
+    }
+}

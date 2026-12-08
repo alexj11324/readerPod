@@ -343,3 +343,196 @@ static float liquidMetalColorChanges(
     float3 chrome = mix(float3(0.32, 0.34, 0.38), float3(r, g, b), 0.88);
     return half4(half3(chrome), 1.0h);
 }
+
+// ============================================================================
+// 1:1 Native Metal port of official ElevenLabs UI Orb fragmentShader
+// Source: github.com/elevenlabs/ui — apps/www/registry/elevenlabs-ui/ui/orb.tsx
+// Rendered statically at a deterministic per-voice seed (zero animation churn).
+// ============================================================================
+
+constant float ORB_PI = 3.14159265358979323846;
+
+static float2 orbHash2(float2 p) {
+    return fract(sin(float2(dot(p, float2(127.1, 311.7)), dot(p, float2(269.5, 183.3)))) * 43758.5453);
+}
+
+static float orbNoise2D(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float n = mix(
+        mix(dot(orbHash2(i + float2(0.0, 0.0)), f - float2(0.0, 0.0)),
+            dot(orbHash2(i + float2(1.0, 0.0)), f - float2(1.0, 0.0)), u.x),
+        mix(dot(orbHash2(i + float2(0.0, 1.0)), f - float2(0.0, 1.0)),
+            dot(orbHash2(i + float2(1.0, 1.0)), f - float2(1.0, 1.0)), u.x),
+        u.y
+    );
+    return 0.5 + 0.5 * n;
+}
+
+// Tileable FBM Perlin substitute for ElevenLabs' perlin-noise.png texture
+static float orbPerlinTex(float2 uv) {
+    float2 p = fract(uv) * 4.0;
+    float v = 0.0;
+    float amp = 0.5;
+    for (int i = 0; i < 3; i++) {
+        v += orbNoise2D(p) * amp;
+        p *= 2.0;
+        amp *= 0.5;
+    }
+    return clamp(v / 0.875, 0.0, 1.0);
+}
+
+static bool orbDrawOval(
+    float2 polarUv,
+    float2 polarCenter,
+    float a,
+    float b,
+    bool reverseGradient,
+    float softness,
+    thread float4 &outColor
+) {
+    float2 p = polarUv - polarCenter;
+    float oval = (p.x * p.x) / max(a * a, 0.0001) + (p.y * p.y) / max(b * b, 0.0001);
+    float edge = smoothstep(1.0, 1.0 - softness, oval);
+    if (edge > 0.0) {
+        float gradient = reverseGradient ? (1.0 - (p.x / a + 1.0) / 2.0) : ((p.x / a + 1.0) / 2.0);
+        gradient = mix(0.5, gradient, 0.1);
+        outColor = float4(float3(gradient), 0.85 * edge);
+        return true;
+    }
+    return false;
+}
+
+static float3 orbColorRamp(float grayscale, float3 c1, float3 c2, float3 c3, float3 c4) {
+    if (grayscale < 0.33) {
+        return mix(c1, c2, grayscale * 3.0);
+    } else if (grayscale < 0.66) {
+        return mix(c2, c3, (grayscale - 0.33) * 3.0);
+    } else {
+        return mix(c3, c4, (grayscale - 0.66) * 3.0);
+    }
+}
+
+static float orbSharpRing(float3 decomposed, float time) {
+    float ringStart = 1.0;
+    float ringWidth = 0.3;
+    float noiseScale = 5.0;
+    float n = mix(
+        orbNoise2D(float2(decomposed.x, time) * noiseScale),
+        orbNoise2D(float2(decomposed.y, time) * noiseScale),
+        decomposed.z
+    );
+    n = (n - 0.5) * 2.5;
+    return ringStart + n * ringWidth * 1.5;
+}
+
+static float orbSmoothRing(float3 decomposed, float time) {
+    float ringStart = 0.9;
+    float ringWidth = 0.2;
+    float noiseScale = 6.0;
+    float n = mix(
+        orbNoise2D(float2(decomposed.x, time) * noiseScale),
+        orbNoise2D(float2(decomposed.y, time) * noiseScale),
+        decomposed.z
+    );
+    n = (n - 0.5) * 5.0;
+    return ringStart + n * ringWidth;
+}
+
+static float orbFlow(float3 decomposed, float time) {
+    return mix(
+        orbPerlinTex(float2(time, decomposed.x * 0.5)),
+        orbPerlinTex(float2(time, decomposed.y * 0.5)),
+        decomposed.z
+    );
+}
+
+[[ stitchable ]] half4 elevenLabsOrb(
+    float2 position,
+    half4 color,
+    float2 resolution,
+    float seed,
+    float isDark,
+    half4 primaryColor,
+    half4 secondaryColor
+) {
+    float2 vUv = position / max(resolution, float2(1.0, 1.0));
+    float2 uv = vUv * 2.0 - 1.0;
+
+    float radius = length(uv);
+    if (radius > 1.0) {
+        return half4(0.0h, 0.0h, 0.0h, 0.0h);
+    }
+
+    float theta = atan2(uv.y, uv.x);
+    if (theta < 0.0) theta += 2.0 * ORB_PI;
+
+    float3 decomposed = float3(
+        theta / (2.0 * ORB_PI),
+        fmod(theta / (2.0 * ORB_PI) + 0.5, 1.0) + 1.0,
+        abs(theta / ORB_PI - 1.0)
+    );
+
+    // Deterministic static phase from per-voice seed (matches ElevenLabs idle/talking frame)
+    float uTime = seed * 14.3;
+    float uAnimation = seed * 3.1;
+    float uInputVolume = 0.35;
+    float uOutputVolume = 0.45;
+
+    float flowNoise = orbFlow(decomposed, radius * 0.03 - uAnimation * 0.2) - 0.5;
+    theta += flowNoise * mix(0.08, 0.25, uOutputVolume);
+
+    float4 accum = float4(1.0, 1.0, 1.0, 1.0);
+    float originalCenters[7] = {
+        0.0, 0.5 * ORB_PI, 1.0 * ORB_PI, 1.5 * ORB_PI,
+        2.0 * ORB_PI, 2.5 * ORB_PI, 3.0 * ORB_PI
+    };
+
+    for (int i = 0; i < 7; i++) {
+        float fi = float(i);
+        float offset = fract(sin(seed * 91.7 + fi * 17.3) * 43758.5453) * 2.0 * ORB_PI;
+        float center = originalCenters[i] + 0.5 * sin(uTime / 20.0 + offset);
+        float n = orbPerlinTex(float2(fract(center + uTime * 0.05), 0.5));
+        float a = 0.5 + n * 0.3;
+        float b = n * mix(3.5, 2.5, uInputVolume);
+        bool reverseGradient = (i % 2 == 1);
+
+        float distTheta = min(
+            abs(theta - center),
+            min(
+                abs(theta + 2.0 * ORB_PI - center),
+                abs(theta - 2.0 * ORB_PI - center)
+            )
+        );
+        float4 ovalColor = float4(0.0);
+        if (orbDrawOval(float2(distTheta, radius), float2(0.0, 0.0), a, b, reverseGradient, 0.6, ovalColor)) {
+            accum.rgb = mix(accum.rgb, ovalColor.rgb, ovalColor.a);
+            accum.a = max(accum.a, ovalColor.a);
+        }
+    }
+
+    float ringRadius1 = orbSharpRing(decomposed, uTime * 0.1);
+    float ringRadius2 = orbSmoothRing(decomposed, uTime * 0.1);
+    float inputRadius1 = radius + uInputVolume * 0.2;
+    float inputRadius2 = radius + uInputVolume * 0.15;
+    float opacity1 = mix(0.2, 0.6, uInputVolume);
+    float opacity2 = mix(0.15, 0.45, uInputVolume);
+
+    float ringAlpha1 = (inputRadius2 >= ringRadius1) ? opacity1 : 0.0;
+    float ringAlpha2 = smoothstep(ringRadius2 - 0.05, ringRadius2 + 0.05, inputRadius1) * opacity2;
+    float totalRingAlpha = max(ringAlpha1, ringAlpha2);
+
+    accum.rgb = 1.0 - (1.0 - accum.rgb) * (1.0 - float3(1.0) * totalRingAlpha);
+
+    float3 c1 = float3(0.0, 0.0, 0.0);
+    float3 c2 = float3(primaryColor.rgb);
+    float3 c3 = float3(secondaryColor.rgb);
+    float3 c4 = float3(1.0, 1.0, 1.0);
+
+    float luminance = mix(accum.r, 1.0 - accum.r, clamp(isDark, 0.0, 1.0));
+    float3 finalRGB = orbColorRamp(luminance, c1, c2, c3, c4);
+
+    float edgeAlpha = 1.0 - smoothstep(0.96, 1.0, radius);
+    return half4(half3(clamp(finalRGB, 0.0, 1.0)), half(edgeAlpha));
+}

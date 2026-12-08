@@ -446,9 +446,17 @@ public struct ArticleReaderView: View {
                     Task { @MainActor in await Task.yield(); proxy.scrollTo(preserved, anchor: .top) }
                 }
             }
-            .onChange(of: targetLanguage) { _, _ in
+            .onChange(of: targetLanguage) { _, newLang in
                 if languageMode == .bilingual || languageMode == .fullTranslation {
                     Task { await requestLiveTranslationsIfNeeded() }
+                }
+                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                    store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
+                }
+            }
+            .onChange(of: languageMode) { _, newMode in
+                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                    store.audioPlayer.syncReadingLanguage(isTranslated: newMode != .original, targetLanguage: targetLanguage)
                 }
             }
             .onChange(of: store.appearance) { _, _ in

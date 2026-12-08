@@ -406,10 +406,42 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    /// Active language code for TTS narration & Voice Picker filtering.
+    /// Returns the translated target language when in translated mode, otherwise detects the original article language.
+    public var activeSpokenLanguageCode: String {
+        if audioMode == .translated {
+            return TTSVoiceCatalog.normalizedLanguageCode(targetLanguage.rawValue)
+        }
+        if let item = activeItem {
+            let firstText = item.blocks
+                .first(where: { $0.blockType != "image" && $0.blockType != "video" && !$0.plainText.isEmpty })?
+                .plainText ?? ""
+            let sample = "\(item.title) \(firstText)"
+            if let detected = detectedLanguageCode(for: sample) {
+                return TTSVoiceCatalog.normalizedLanguageCode(detected)
+            }
+        }
+        return "en"
+    }
+
+    public func syncReadingLanguage(isTranslated: Bool, targetLanguage newTargetLanguage: SupportedLanguage) {
+        self.targetLanguage = newTargetLanguage
+        let desiredMode: AudioTrackMode = isTranslated ? .translated : .original
+        if audioMode != desiredMode {
+            switchAudioMode(to: desiredMode)
+        } else {
+            let lang = activeSpokenLanguageCode
+            let currentVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
+            if !currentVoice.supports(languageCode: lang) {
+                selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: lang).displayName
+            }
+        }
+    }
+
     public func selectVoice(_ name: String) {
         selectedVoiceName = name
         let chosen = TTSVoiceCatalog.voice(named: name)
-        let activeLang = audioMode == .translated ? targetLanguage.rawValue : "en"
+        let activeLang = activeSpokenLanguageCode
         TTSVoiceCatalog.setDefaultVoice(chosen, forLanguageCode: activeLang)
         UserDefaults.standard.set(chosen.displayName, forKey: Self.voicePreferenceDefaultsKey)
         lastAppliedVoicePreference = chosen.displayName
@@ -431,9 +463,24 @@ public final class AudioPlayerController: NSObject {
         previewAudioPlayer = nil
         previewingVoiceID = voice.id
 
-        let sampleText = voice.languageTag.contains("中文")
-            ? "你好，这是 ReaderPod 官方音色试听。"
-            : "Hello, this is a ReaderPod official voice preview."
+        let previewLang = voice.supports(languageCode: activeSpokenLanguageCode)
+            ? activeSpokenLanguageCode
+            : (voice.languageCodes.first ?? "en")
+        let sampleText: String
+        switch TTSVoiceCatalog.normalizedLanguageCode(previewLang) {
+        case "zh-Hans":
+            sampleText = "你好，这是 ReaderPod 官方音色试听。"
+        case "ja":
+            sampleText = "こんにちは。ReaderPodの公式音声プレビューです。"
+        case "ko":
+            sampleText = "안녕하세요. ReaderPod 공식 음성 미리듣기입니다."
+        case "es":
+            sampleText = "Hola, esta es una vista previa de la voz oficial de ReaderPod."
+        case "fr":
+            sampleText = "Bonjour, ceci est un aperçu de la voix officielle ReaderPod."
+        default:
+            sampleText = "Hello, this is a ReaderPod official voice preview."
+        }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -473,7 +520,7 @@ public final class AudioPlayerController: NSObject {
         stopLocalAndCloudTTS()
         audioMode = newMode
         // Automatically switch to the user's saved default voice for the active language (Issue #6)
-        let targetLangCode = newMode == .translated ? targetLanguage.rawValue : "en"
+        let targetLangCode = activeSpokenLanguageCode
         selectedVoiceName = TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLangCode).displayName
         recalculateDurations()
         if let preservedLocator,
@@ -1119,12 +1166,8 @@ public final class AudioPlayerController: NSObject {
         guard let detected = detectedLanguageCode(for: text) else {
             return baseVoice
         }
-        let isBaseChinese = baseVoice.languageTag.contains("中文")
-        if detected == "zh-Hans" && !isBaseChinese {
-            return TTSVoiceCatalog.defaultVoice(forLanguageCode: "zh-Hans")
-        }
-        if detected == "en" && isBaseChinese {
-            return TTSVoiceCatalog.defaultVoice(forLanguageCode: "en")
+        if !baseVoice.supports(languageCode: detected) {
+            return TTSVoiceCatalog.defaultVoice(forLanguageCode: detected)
         }
         return baseVoice
     }
