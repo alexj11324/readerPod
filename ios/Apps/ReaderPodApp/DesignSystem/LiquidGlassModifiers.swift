@@ -4,40 +4,27 @@ import SwiftUI
 public extension View {
     @ViewBuilder
     func readerPodGlassCapsule(prominent: Bool = false, interactive: Bool = true) -> some View {
-        let darkInk = Color(red: 0.08, green: 0.08, blue: 0.09)
-        if #available(iOS 26, *) {
-            if prominent {
-                if interactive {
-                    self
-                        .foregroundStyle(darkInk)
-                        .glassEffect(.regular.tint(.white).interactive(), in: .capsule)
-                } else {
-                    self
-                        .foregroundStyle(darkInk)
-                        .glassEffect(.regular.tint(.white), in: .capsule)
-                }
+        if prominent {
+            // Solid high-contrast primary pill (white/black in Dark Mode, black/white in Light Mode):
+            // never dims to dark-on-dark in iOS 26/27 App Switcher and guarantees WCAG AAA contrast.
+            self
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .background(Color.primary, in: Capsule())
+        } else if #available(iOS 26, *) {
+            if interactive {
+                self
+                    .glassEffect(.regular.interactive(), in: .capsule)
             } else {
-                if interactive {
-                    self
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                } else {
-                    self
-                        .glassEffect(.regular, in: .capsule)
-                }
+                self
+                    .glassEffect(.regular, in: .capsule)
             }
         } else {
-            if prominent {
-                self
-                    .foregroundStyle(darkInk)
-                    .background(Color.white, in: Capsule())
-            } else {
-                self
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
-                    )
-            }
+            self
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.20), lineWidth: 1)
+                )
         }
     }
 
