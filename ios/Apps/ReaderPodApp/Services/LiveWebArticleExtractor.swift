@@ -60,6 +60,13 @@ public enum LiveWebArticleExtractor {
             return makeDirectAudioArticle(url: url)
         }
 
+        // 1b. Apple Podcasts URLs (podcasts.apple.com/.../id123456?i=...) — resolve real show/episode
+        // title, author, artwork, duration, direct MP3/M4A episodeUrl, and show notes via iTunes Lookup API.
+        if let host = url.host?.lowercased(), host.contains("podcasts.apple.com"),
+           let applePodcast = await extractApplePodcast(url: url) {
+            return applePodcast
+        }
+
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
@@ -111,14 +118,24 @@ public enum LiveWebArticleExtractor {
     /// Produces a clean optimistic title from a URL path before network extraction finishes.
     public static func cleanFallbackTitle(for url: URL) -> String {
         let cleanHost = (url.host?.lowercased() ?? "Article").replacingOccurrences(of: "www.", with: "")
-        let rawComponent = url.lastPathComponent
-            .removingPercentEncoding ?? url.lastPathComponent
+        let components = url.pathComponents
+            .map { $0.removingPercentEncoding ?? $0 }
+            .filter { !$0.isEmpty && $0 != "/" }
+        guard !components.isEmpty else { return cleanHost }
+
+        // For Apple Podcasts URLs like /us/podcast/show-name/id1674008350, skip trailing numeric id\d+
+        var rawComponent = components.last ?? ""
+        if rawComponent.lowercased().hasPrefix("id"),
+           rawComponent.dropFirst(2).allSatisfy(\.isNumber),
+           components.count >= 2 {
+            rawComponent = components[components.count - 2]
+        }
         guard !rawComponent.isEmpty, rawComponent != "/" else {
             return cleanHost
         }
         let strippedExtension = stripCommonWebExtensions(from: rawComponent)
         let lower = strippedExtension.lowercased()
-        if lower.isEmpty || lower == "index" || lower == "default" || lower == "home" {
+        if lower.isEmpty || lower == "index" || lower == "default" || lower == "home" || lower == "podcast" {
             return cleanHost
         }
         let spaced = strippedExtension
@@ -129,6 +146,122 @@ public enum LiveWebArticleExtractor {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spaced.isEmpty else { return cleanHost }
         return spaced.capitalized
+    }
+
+    /// Resolves an Apple Podcasts URL (`podcasts.apple.com/.../id<showID>?i=<episodeID>`) via Apple's
+    /// official public iTunes Lookup API so we get the real episode title, show/artist name, artwork,
+    /// direct playable MP3/M4A `episodeUrl`, duration, and episode show notes.
+    private static func extractApplePodcast(url: URL) async -> ExtractedWebArticle? {
+        guard let showID = url.pathComponents.reversed().first(where: {
+            $0.lowercased().hasPrefix("id") && $0.dropFirst(2).allSatisfy(\.isNumber) && $0.count > 2
+        }).map({ String($0.dropFirst(2)) }) else {
+            return nil
+        }
+        let requestedEpisodeID = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "i" })?
+            .value
+
+        guard let lookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(showID)&entity=podcastEpisode&limit=50") else {
+            return nil
+        }
+
+        struct ITunesLookupResponse: Decodable {
+            let results: [ITunesItem]
+        }
+        struct ITunesItem: Decodable {
+            let wrapperType: String?
+            let kind: String?
+            let trackId: Int?
+            let collectionName: String?
+            let trackName: String?
+            let artistName: String?
+            let description: String?
+            let shortDescription: String?
+            let episodeUrl: String?
+            let feedUrl: String?
+            let artworkUrl600: String?
+            let trackTimeMillis: Int?
+        }
+
+        do {
+            var request = URLRequest(url: lookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            request.httpMethod = "GET"
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(ITunesLookupResponse.self, from: data)
+            let show = decoded.results.first(where: { $0.wrapperType == "track" || $0.kind == "podcast" })
+            let episodes = decoded.results.filter { $0.wrapperType == "podcastEpisode" }
+            let targetEpisode: ITunesItem? = {
+                if let reqID = requestedEpisodeID.flatMap(Int.init),
+                   let exact = episodes.first(where: { $0.trackId == reqID }) {
+                    return exact
+                }
+                return episodes.first
+            }()
+
+            let resolvedTitle = targetEpisode?.trackName
+                ?? show?.collectionName
+                ?? cleanFallbackTitle(for: url)
+            let author = show?.artistName ?? show?.collectionName ?? "Apple Podcasts"
+            let rawDescription = (targetEpisode?.description ?? targetEpisode?.shortDescription ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let paragraphs = rawDescription
+                .components(separatedBy: CharacterSet.newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+
+            var blocks: [ContentBlock] = []
+            for (idx, para) in paragraphs.prefix(40).enumerated() {
+                blocks.append(
+                    ContentBlock(
+                        locatorID: LocatorBuilder.blockLocator(position: idx, plainText: para),
+                        position: idx,
+                        blockType: "paragraph",
+                        plainText: para
+                    )
+                )
+            }
+            if blocks.isEmpty {
+                let fallback = "\(resolvedTitle) — \(author)"
+                blocks = [
+                    ContentBlock(
+                        locatorID: LocatorBuilder.blockLocator(position: 0, plainText: fallback),
+                        position: 0,
+                        blockType: "paragraph",
+                        plainText: fallback
+                    )
+                ]
+            }
+
+            let durationMinutes: Int = {
+                if let ms = targetEpisode?.trackTimeMillis, ms > 0 {
+                    return max(1, ms / 60_000)
+                }
+                return 25
+            }()
+            let audioURL = targetEpisode?.episodeUrl.flatMap(URL.init(string:))
+            let artworkURL = (targetEpisode?.artworkUrl600 ?? show?.artworkUrl600).flatMap(URL.init(string:))
+            let feedURL = show?.feedUrl.flatMap(URL.init(string:))
+
+            return ExtractedWebArticle(
+                title: resolvedTitle,
+                authors: [author],
+                summary: paragraphs.first ?? "\(resolvedTitle) — \(author)",
+                heroImageURL: artworkURL,
+                blocks: blocks,
+                estimatedReadingMinutes: durationMinutes,
+                audioStreamURL: audioURL,
+                isPodcast: true,
+                discoveredFeedURL: feedURL,
+                authorAvatarURL: artworkURL
+            )
+        } catch {
+            logger.error("Apple Podcasts iTunes lookup failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
     }
 
     public static func isDirectAudioURL(_ url: URL) -> Bool {

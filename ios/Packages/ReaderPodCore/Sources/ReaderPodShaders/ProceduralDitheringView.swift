@@ -106,3 +106,22 @@ public struct ProceduralDitheringBackground: View {
         .ignoresSafeArea()
     }
 }
+
+public extension View {
+    /// Applies a GPU-native horizontal-only Liquid Glass refraction + RGB chromatic dispersion lens
+    /// (mathematically zero top/bottom refraction; crisp blue/gold prism dispersion on left/right caps).
+    func readerPodHorizontalGlassLens(
+        centerX: CGFloat,
+        centerY: CGFloat,
+        halfWidth: CGFloat = 42,
+        halfHeight: CGFloat = 24,
+        strength: CGFloat
+    ) -> some View {
+        let shader = ShaderLibrary.bundle(.module).horizontalGlassLens(
+            .float2(Float(centerX), Float(centerY)),
+            .float2(Float(halfWidth), Float(halfHeight)),
+            .float(Float(strength))
+        )
+        return self.layerEffect(shader, maxSampleOffset: CGSize(width: 22, height: 2))
+    }
+}

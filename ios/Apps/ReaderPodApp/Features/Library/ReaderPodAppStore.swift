@@ -620,7 +620,11 @@ public final class ReaderPodAppStore {
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
+        let hasNumericFallbackTitle = item.title.lowercased().hasPrefix("id")
+            && item.title.count > 2
+            && item.title.dropFirst(2).allSatisfy(\.isNumber)
         let needsExtraction = item.importStatus == "queued"
+            || hasNumericFallbackTitle
             || item.blocks.isEmpty
             || item.blocks.count <= 1
             || totalTextLength < 180

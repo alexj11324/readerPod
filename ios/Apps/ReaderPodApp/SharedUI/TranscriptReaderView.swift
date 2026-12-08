@@ -101,10 +101,31 @@ public struct TranscriptReaderView: View {
                     }
 
                     if displayedSegments.isEmpty {
+                        let realNotes = liveItem.blocks.filter {
+                            !$0.plainText.hasPrefix("Queued for extraction")
+                                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        }
+                        if !realNotes.isEmpty {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Episode Notes")
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                ForEach(realNotes) { block in
+                                    Text(block.plainText)
+                                        .font(.body)
+                                        .foregroundStyle(.secondary)
+                                        .lineSpacing(4)
+                                }
+                            }
+                            .padding(.vertical, 8)
+
+                            Divider()
+                        }
+
                         ContentUnavailableView {
-                            Label("Transcript Unavailable", systemImage: "captions.bubble")
+                            Label("Transcript Not Generated Yet", systemImage: "captions.bubble")
                         } description: {
-                            Text("No lawful captions or transcript segments are cached yet for this media item. Run Cloud AI Speech-to-Text to transcribe it on demand.")
+                            Text("Generate a timestamped transcript for this episode using Cloud AI Speech-to-Text.")
                         } actions: {
                             VStack(spacing: 12) {
                                 transcribeButton(title: "Transcribe with AI (STT)", prominent: true)
@@ -115,7 +136,7 @@ public struct TranscriptReaderView: View {
                                 .buttonStyle(.bordered)
                             }
                         }
-                        .padding(.vertical, 24)
+                        .padding(.vertical, 16)
                     } else {
                         ForEach(displayedSegments) { segment in
                             TranscriptSegmentRow(
@@ -138,10 +159,17 @@ public struct TranscriptReaderView: View {
                 .frame(maxWidth: .infinity)
             }
             .onAppear {
+                store.activeReaderDepth += 1
                 if let savedLocator = liveItem.progressLocatorID {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
                 }
+            }
+            .onDisappear {
+                store.activeReaderDepth = max(0, store.activeReaderDepth - 1)
+            }
+            .task(id: liveItem.id) {
+                await store.ensureExtractedIfPlaceholder(for: liveItem.id)
             }
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newLocator in
                 guard store.audioPlayer.activeItem?.id == liveItem.id, let newLocator else { return }
@@ -291,6 +319,7 @@ public struct TranscriptReaderView: View {
                 Text(isTranscribing ? "Transcribing..." : title)
                     .font(.subheadline.weight(.semibold))
             }
+            .foregroundStyle(prominent ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.primary)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
         }

@@ -4,13 +4,16 @@ import SwiftUI
 public extension View {
     @ViewBuilder
     func readerPodGlassCapsule(prominent: Bool = false, interactive: Bool = true) -> some View {
+        let darkInk = Color(red: 0.08, green: 0.08, blue: 0.09)
         if #available(iOS 26, *) {
             if prominent {
                 if interactive {
                     self
+                        .foregroundStyle(darkInk)
                         .glassEffect(.regular.tint(.white).interactive(), in: .capsule)
                 } else {
                     self
+                        .foregroundStyle(darkInk)
                         .glassEffect(.regular.tint(.white), in: .capsule)
                 }
             } else {
@@ -24,7 +27,9 @@ public extension View {
             }
         } else {
             if prominent {
-                self.background(Color.white, in: Capsule())
+                self
+                    .foregroundStyle(darkInk)
+                    .background(Color.white, in: Capsule())
             } else {
                 self
                     .background(.ultraThinMaterial, in: Capsule())
