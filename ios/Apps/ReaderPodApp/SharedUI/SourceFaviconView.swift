@@ -1,34 +1,49 @@
+import os
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Persists real podcast/video/article cover artwork URLs (e.g. iTunes `artworkUrl600`)
 /// keyed by item ID, normalized canonical URL, and normalized episode title so Queue/Inbox/Reader
 /// rows immediately render real show cover art instead of a generic platform icon.
 public enum PodcastArtworkCache {
     private static let storageKey = "readerpod.podcast_artwork_cache.v1"
-    private static let lock = NSLock()
+    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
 
     private static func normalizedKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    private static func loadLocked(_ state: inout [String: String]?) -> [String: String] {
+        if let cached = state {
+            return cached
+        }
+        let loaded = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
+        state = loaded
+        return loaded
+    }
+
     public static func store(url: URL, itemID: String, canonicalURL: String, title: String) {
         let value = url.absoluteString
         guard !value.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        if !itemID.isEmpty { dict["id:\(itemID)"] = value }
-        let normURL = normalizedKey(canonicalURL)
-        if !normURL.isEmpty { dict["url:\(normURL)"] = value }
-        let normTitle = normalizedKey(title)
-        if normTitle.count >= 6 { dict["title:\(normTitle)"] = value }
-        UserDefaults.standard.set(dict, forKey: storageKey)
+        let updated = cacheLock.withLock { state -> [String: String] in
+            var dict = loadLocked(&state)
+            if !itemID.isEmpty { dict["id:\(itemID)"] = value }
+            let normURL = normalizedKey(canonicalURL)
+            if !normURL.isEmpty { dict["url:\(normURL)"] = value }
+            let normTitle = normalizedKey(title)
+            if normTitle.count >= 6 { dict["title:\(normTitle)"] = value }
+            state = dict
+            return dict
+        }
+        UserDefaults.standard.set(updated, forKey: storageKey)
     }
 
     public static func url(itemID: String, canonicalURL: String, title: String) -> URL? {
-        lock.lock()
-        let dict = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        lock.unlock()
+        let dict = cacheLock.withLock { state in
+            loadLocked(&state)
+        }
         let candidates = [
             "id:\(itemID)",
             "url:\(normalizedKey(canonicalURL))",
@@ -47,30 +62,41 @@ public enum PodcastArtworkCache {
 /// across shared-hosting domains like `x.com`, `substack.com`, or `youtube.com`.
 public enum AuthorAvatarCache {
     private static let storageKey = "readerpod.author_avatar_cache.v1"
-    private static let lock = NSLock()
+    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
 
     private static func normalizedKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    private static func loadLocked(_ state: inout [String: String]?) -> [String: String] {
+        if let cached = state {
+            return cached
+        }
+        let loaded = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
+        state = loaded
+        return loaded
+    }
+
     public static func store(url: URL, itemID: String, authorName: String) {
         let value = url.absoluteString
         guard !value.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        if !itemID.isEmpty { dict["id:\(itemID)"] = value }
-        let normAuthor = normalizedKey(authorName)
-        if !normAuthor.isEmpty && !normAuthor.contains(".") {
-            dict["author:\(normAuthor)"] = value
+        let updated = cacheLock.withLock { state -> [String: String] in
+            var dict = loadLocked(&state)
+            if !itemID.isEmpty { dict["id:\(itemID)"] = value }
+            let normAuthor = normalizedKey(authorName)
+            if !normAuthor.isEmpty && !normAuthor.contains(".") {
+                dict["author:\(normAuthor)"] = value
+            }
+            state = dict
+            return dict
         }
-        UserDefaults.standard.set(dict, forKey: storageKey)
+        UserDefaults.standard.set(updated, forKey: storageKey)
     }
 
     public static func url(itemID: String, authorName: String) -> URL? {
-        lock.lock()
-        let dict = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        lock.unlock()
+        let dict = cacheLock.withLock { state in
+            loadLocked(&state)
+        }
         for key in ["id:\(itemID)", "author:\(normalizedKey(authorName))"] {
             if let raw = dict[key], let url = URL(string: raw) {
                 return url
@@ -174,6 +200,7 @@ public struct SourceFaviconView: View {
 
     private var resolvedPersonalPortraitURL: URL? {
         guard artworkURL == nil else { return nil }
+        guard bundledBrandAssetName == nil else { return nil }
         if !cleanDomain.isEmpty,
            let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
            seed.isPersonalSite,
@@ -204,39 +231,59 @@ public struct SourceFaviconView: View {
         isCircular || resolvedPersonalPortraitURL != nil
     }
 
+    private var badgeShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
     private var containerShape: AnyShape {
         effectiveIsCircular
             ? AnyShape(Circle())
-            : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            : AnyShape(badgeShape)
+    }
+
+    private var strokeColor: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08)
     }
 
     public var body: some View {
-        ZStack {
+        Group {
             if let effectiveArtworkURL {
-                AsyncImage(url: effectiveArtworkURL) { phase in
-                    switch phase {
-                    case .success(let image):
+                CachedRemoteImage(
+                    url: effectiveArtworkURL,
+                    content: { image in
                         image
                             .resizable()
                             .interpolation(.high)
                             .scaledToFill()
-                    case .empty, .failure:
-                        defaultBadgeContent
-                    @unknown default:
-                        defaultBadgeContent
+                            .frame(width: size, height: size)
+                            .clipShape(containerShape)
+                            .overlay(containerShape.stroke(strokeColor, lineWidth: 0.5))
+                    },
+                    placeholder: {
+                        loadingSkeleton
+                            .frame(width: size, height: size)
+                            .clipShape(containerShape)
+                    },
+                    failure: {
+                        styledDefaultBadge
                     }
-                }
+                )
             } else {
-                defaultBadgeContent
+                styledDefaultBadge
             }
         }
         .frame(width: size, height: size)
-        .clipShape(containerShape)
-        .overlay(
-            containerShape
-                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
-        )
         .accessibilityHidden(true)
+    }
+
+    private var styledDefaultBadge: some View {
+        defaultBadgeContent
+            .frame(width: size, height: size)
+            .clipShape(badgeShape)
+            .overlay(
+                badgeShape
+                    .stroke(strokeColor, lineWidth: 0.5)
+            )
     }
 
     @ViewBuilder
@@ -247,27 +294,17 @@ public struct SourceFaviconView: View {
                 .interpolation(.high)
                 .scaledToFill()
         } else if let faviconURL {
-            AsyncImage(url: faviconURL) { phase in
-                switch phase {
-                case .success(let image):
-                    ZStack {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(remoteFaviconBackground)
-
-                        image
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                            .padding(max(3, size * 0.14))
-                    }
-                case .empty:
-                    loadingSkeleton
-                case .failure:
-                    fallbackGlobe
-                @unknown default:
-                    fallbackGlobe
-                }
-            }
+            CachedRemoteImage(
+                url: faviconURL,
+                content: { image in
+                    image
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                },
+                placeholder: { loadingSkeleton },
+                failure: { fallbackGlobe }
+            )
         } else {
             fallbackGlobe
         }
@@ -298,8 +335,44 @@ public struct SourceFaviconView: View {
 
 /// Concise, Matter-style relative and editorial date formatter for Queue, Inbox, and Discovery rows.
 public enum EditorialDateFormatter {
+    public static func calendarDateLabel(for date: Date, now: Date = Date()) -> String {
+        let calendar = Calendar.current
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+
+    public static func inboxBucketLabel(for date: Date, now: Date = Date()) -> String {
+        let calendar = Calendar.current
+        if date > now {
+            return calendarDateLabel(for: date, now: now)
+        }
+        if calendar.isDate(date, inSameDayAs: now) {
+            let seconds = now.timeIntervalSince(date)
+            if seconds < 3600 {
+                return "\(max(1, Int(seconds / 60)))m ago"
+            }
+            return "\(max(1, Int(seconds / 3600)))h ago"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Yesterday"
+        }
+        let startOfDate = calendar.startOfDay(for: date)
+        let startOfNow = calendar.startOfDay(for: now)
+        let calendarDays = calendar.dateComponents([.day], from: startOfDate, to: startOfNow).day ?? 0
+        if calendarDays >= 2 && calendarDays < 7 {
+            return "\(calendarDays)d ago"
+        }
+        return calendarDateLabel(for: date, now: now)
+    }
+
     public static func shortLabel(for date: Date, now: Date = Date()) -> String {
-        let seconds = max(0, now.timeIntervalSince(date))
+        if date > now {
+            return calendarDateLabel(for: date, now: now)
+        }
+        let seconds = now.timeIntervalSince(date)
         if seconds < 3600 {
             return "\(max(1, Int(seconds / 60)))m ago"
         }
@@ -309,10 +382,6 @@ public enum EditorialDateFormatter {
         if seconds < 7 * 86_400 {
             return "\(Int(seconds / 86_400))d ago"
         }
-        let calendar = Calendar.current
-        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
-            return date.formatted(.dateTime.month(.abbreviated).day())
-        }
-        return date.formatted(.dateTime.month(.abbreviated).day().year())
+        return calendarDateLabel(for: date, now: now)
     }
 }

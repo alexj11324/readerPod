@@ -88,23 +88,26 @@ public struct QueueListView: View {
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !isBulkSelecting {
+                ClipboardLinkPromptBanner(store: store)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
                 VStack(spacing: 8) {
-                    if store.isAddingArticleToastVisible {
-                        DarkStatusToast(message: "Adding article to your queue...")
-                    } else if let statusToastMessage {
-                        DarkStatusToast(message: statusToastMessage)
-                    } else if let bannerMessage = store.bannerMessage {
-                        DarkStatusToast(message: bannerMessage)
-                    }
-
                     if let undo = store.undoSnapshot {
                         UndoToastBar(
                             message: undo.actionLabel,
                             onUndo: { store.performUndo() },
                             onDismiss: { store.dismissUndo() }
                         )
+                    } else if store.isAddingArticleToastVisible {
+                        DarkStatusToast(message: "Adding article to your queue...")
+                    } else if let statusToastMessage {
+                        DarkStatusToast(message: statusToastMessage)
+                    } else if let bannerMessage = store.bannerMessage {
+                        DarkStatusToast(message: bannerMessage)
                     }
 
                     if isBulkSelecting {
@@ -500,9 +503,9 @@ public struct QueueListView: View {
                         store.queueFilter.tag = nil
                     }
                 }
-                if let sourceType = store.queueFilter.sourceType {
-                    removableChip(sourceTypeChipLabel(for: sourceType)) {
-                        store.queueFilter.sourceType = nil
+                if let category = store.queueFilter.contentCategory {
+                    removableChip(category.label) {
+                        store.queueFilter.contentCategory = nil
                     }
                 }
                 if store.queueFilter.favoritesOnly {
@@ -559,6 +562,8 @@ public struct QueueListView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .readerPodGlassCapsule(prominent: false)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

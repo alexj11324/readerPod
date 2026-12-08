@@ -33,6 +33,29 @@ Related Issue: `#`
 
 ---
 
+## Regression Guard Added
+
+<!-- Mandatory for bugfix, incident, or reliability PRs. Every production incident must permanently eliminate its bug class. -->
+
+- [ ] **Unit / Contract / TSan Test**: `...` (link test file & test name)
+- [ ] **Golden Extraction / AI Eval Fixture**: `...` (link fixture or eval item, if applicable)
+- [ ] **Static Architecture / CI Guard Rule**: `...` (e.g., `scripts/ios-architecture-guard.sh` rule or workflow check)
+- [ ] **N/A** (pure docs / initial greenfield scaffolding with no defect class)
+
+---
+
+## Independent Visual Critique (HIG & Anti-AI-Slop)
+
+<!-- Mandatory for any PR touching iOS UI (`ios/Apps/ReaderPodApp/` or `ios/Apps/ShareExtension/`). Never self-approve visual craft. -->
+
+- [ ] **Figma 1:1 Parity Checked**: Side-by-side live Simulator PNGs vs. Figma (`JS5EViwJvH8J0uUVNWff23`) across all touched screens.
+- [ ] **Apple iOS 26 HIG & Liquid Glass**: Liquid Glass strictly limited to floating navigation/control chrome (zero content-layer glass cards); `Reduce Transparency` & Dynamic Type `AX3` verified.
+- [ ] **Cognitive Load (Cowan <= 4) & Anti-AI-Slop**: No raw hex/color literals outside `DesignTokens`, no redundant inline `Copy`/`Retry` pill clusters, no clunky inline status banners, crisp 4pt/8pt spatial rhythm.
+- [ ] **Independent Reviewer Sign-Off**: Reviewed by someone other than the PR author (`@reviewer`).
+- [ ] **N/A** (non-UI PR)
+
+---
+
 ## Local Real-Environment Verification Evidence (Required Before CI)
 
 <!-- Attach or summarize real test runs, iPhone & iPad screenshots/recordings, real English long-form article checks, and failure-path evidence. Compile-only or mocked screenshots do not count as real acceptance. -->

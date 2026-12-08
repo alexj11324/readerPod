@@ -1,71 +1,25 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Shared iOS 26+ Liquid Glass helpers used consistently across ReaderPodApp & ShareExtension.
+///
+/// Apple iOS 26 HIG Compliance:
+/// - Strictly reserved for floating navigation, toolbar, and control chrome (never scrolling content cards).
+/// - Every glass modifier honors `@Environment(\.accessibilityReduceTransparency)` and
+///   `@Environment(\.colorSchemeContrast)`, degrading cleanly to crisp opaque system surfaces.
 public extension View {
-    @ViewBuilder
     func readerPodGlassCapsule(prominent: Bool = false, interactive: Bool = true) -> some View {
-        if prominent {
-            // Solid high-contrast primary pill (white/black in Dark Mode, black/white in Light Mode):
-            // never dims to dark-on-dark in iOS 26/27 App Switcher and guarantees WCAG AAA contrast.
-            self
-                .foregroundStyle(Color(uiColor: .systemBackground))
-                .background(Color.primary, in: Capsule())
-        } else if #available(iOS 26, *) {
-            if interactive {
-                self
-                    .glassEffect(.regular.interactive(), in: .capsule)
-            } else {
-                self
-                    .glassEffect(.regular, in: .capsule)
-            }
-        } else {
-            self
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                )
-        }
+        modifier(ReaderPodGlassCapsuleModifier(prominent: prominent, interactive: interactive))
     }
 
-    @ViewBuilder
     func readerPodGlassCircle(interactive: Bool = true) -> some View {
-        if #available(iOS 26, *) {
-            if interactive {
-                self
-                    .glassEffect(.regular.interactive(), in: .circle)
-            } else {
-                self
-                    .glassEffect(.regular, in: .circle)
-            }
-        } else {
-            self
-                .background(.ultraThinMaterial, in: Circle())
-                .overlay(
-                    Circle()
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                )
-        }
+        modifier(ReaderPodGlassCircleModifier(interactive: interactive))
     }
 
-    @ViewBuilder
     func readerPodGlassRoundedRect(cornerRadius: CGFloat = 16, interactive: Bool = false) -> some View {
-        if #available(iOS 26, *) {
-            if interactive {
-                self
-                    .glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
-            } else {
-                self
-                    .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-            }
-        } else {
-            self
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                )
-        }
+        modifier(ReaderPodGlassRoundedRectModifier(cornerRadius: cornerRadius, interactive: interactive))
     }
 
     /// Applies iOS 26's native soft progressive scroll-edge dissolution under floating toolbars
@@ -80,9 +34,213 @@ public extension View {
     }
 
     /// Flat matte capsule for the borderless tab bar's floating resting selection pill
-    /// (`#1C1C1C` in dark mode, no glass rim — matches ChatGPT & native resting tab pill).
+    /// (`#1C1C1C` in dark mode, no glass rim — matches ChatGPT & native resting tab pill),
+    /// with high-contrast border reinforcement when Increased Contrast or Reduce Transparency is active.
     func readerPodTabPillGlass(restingTint: Color) -> some View {
-        self
-            .background(restingTint, in: Capsule())
+        modifier(ReaderPodTabPillModifier(restingTint: restingTint))
+    }
+}
+
+// MARK: - Accessibility-Aware Liquid Glass Modifiers
+
+private enum GlassFallbackSurface {
+    static var opaqueFill: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .secondarySystemGroupedBackground)
+        #else
+        Color.primary.opacity(0.10)
+        #endif
+    }
+
+    static var systemBackground: Color {
+        #if canImport(UIKit)
+        Color(uiColor: .systemBackground)
+        #else
+        Color.white
+        #endif
+    }
+
+    static func borderColor(for contrast: ColorSchemeContrast, opaque: Bool) -> Color {
+        if contrast == .increased {
+            return Color.primary.opacity(0.45)
+        }
+        return Color.primary.opacity(opaque ? 0.16 : 0.12)
+    }
+
+    static func borderWidth(for contrast: ColorSchemeContrast, opaque: Bool) -> CGFloat {
+        if contrast == .increased {
+            return 1.25
+        }
+        return opaque ? 0.5 : 1.0
+    }
+}
+
+private struct ReaderPodGlassCapsuleModifier: ViewModifier {
+    let prominent: Bool
+    let interactive: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if prominent {
+            // Solid high-contrast primary pill (white/black in Dark Mode, black/white in Light Mode):
+            // never dims to dark-on-dark in iOS 26/27 App Switcher and guarantees WCAG AAA contrast.
+            content
+                .foregroundStyle(GlassFallbackSurface.systemBackground)
+                .background(Color.primary, in: Capsule())
+                .overlay {
+                    if contrast == .increased {
+                        Capsule()
+                            .strokeBorder(GlassFallbackSurface.systemBackground.opacity(0.35), lineWidth: 1)
+                    }
+                }
+        } else if reduceTransparency {
+            content
+                .background(GlassFallbackSurface.opaqueFill, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: true),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: true)
+                    )
+                )
+        } else if #available(iOS 26, *) {
+            Group {
+                if interactive {
+                    content
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                } else {
+                    content
+                        .glassEffect(.regular, in: .capsule)
+                }
+            }
+            .overlay {
+                if contrast == .increased {
+                    Capsule()
+                        .strokeBorder(GlassFallbackSurface.borderColor(for: contrast, opaque: false), lineWidth: 1)
+                }
+            }
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: false)
+                    )
+                )
+        }
+    }
+}
+
+private struct ReaderPodGlassCircleModifier: ViewModifier {
+    let interactive: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(GlassFallbackSurface.opaqueFill, in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: true),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: true)
+                    )
+                )
+        } else if #available(iOS 26, *) {
+            Group {
+                if interactive {
+                    content
+                        .glassEffect(.regular.interactive(), in: .circle)
+                } else {
+                    content
+                        .glassEffect(.regular, in: .circle)
+                }
+            }
+            .overlay {
+                if contrast == .increased {
+                    Circle()
+                        .strokeBorder(GlassFallbackSurface.borderColor(for: contrast, opaque: false), lineWidth: 1)
+                }
+            }
+        } else {
+            content
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(
+                    Circle().strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: false)
+                    )
+                )
+        }
+    }
+}
+
+private struct ReaderPodGlassRoundedRectModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let interactive: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content
+                .background(GlassFallbackSurface.opaqueFill, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: true),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: true)
+                    )
+                )
+        } else if #available(iOS 26, *) {
+            Group {
+                if interactive {
+                    content
+                        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+                } else {
+                    content
+                        .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+                }
+            }
+            .overlay {
+                if contrast == .increased {
+                    shape
+                        .strokeBorder(GlassFallbackSurface.borderColor(for: contrast, opaque: false), lineWidth: 1)
+                }
+            }
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: false)
+                    )
+                )
+        }
+    }
+}
+
+private struct ReaderPodTabPillModifier: ViewModifier {
+    let restingTint: Color
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        content
+            .background(reduceTransparency ? GlassFallbackSurface.opaqueFill : restingTint, in: Capsule())
+            .overlay {
+                if reduceTransparency || contrast == .increased {
+                    Capsule().strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: reduceTransparency),
+                        lineWidth: contrast == .increased ? 1.0 : 0.5
+                    )
+                }
+            }
     }
 }

@@ -1,7 +1,38 @@
 import Foundation
 import OSLog
+import ReaderPodCore
 
 // MARK: - Author Entity Profile
+
+public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
+    public let title: String
+    public let url: String
+    public let publishedAt: String?
+    public let summary: String?
+    public let sourceName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case url
+        case publishedAt = "published_at"
+        case summary
+        case sourceName = "source_name"
+    }
+
+    public init(
+        title: String,
+        url: String,
+        publishedAt: String? = nil,
+        summary: String? = nil,
+        sourceName: String? = nil
+    ) {
+        self.title = title
+        self.url = url
+        self.publishedAt = publishedAt
+        self.summary = summary
+        self.sourceName = sourceName
+    }
+}
 
 public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let domain: String
@@ -9,19 +40,41 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let isPersonalSite: Bool
     public let avatarURL: String?
     public let feedURL: String?
+    public let articles: [AuthorResolvedArticle]
 
     public init(
         domain: String,
         displayName: String,
         isPersonalSite: Bool,
         avatarURL: String? = nil,
-        feedURL: String? = nil
+        feedURL: String? = nil,
+        articles: [AuthorResolvedArticle] = []
     ) {
         self.domain = domain
         self.displayName = displayName
         self.isPersonalSite = isPersonalSite
         self.avatarURL = avatarURL
         self.feedURL = feedURL
+        self.articles = articles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case domain
+        case displayName
+        case isPersonalSite
+        case avatarURL
+        case feedURL
+        case articles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        domain = try container.decode(String.self, forKey: .domain)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        isPersonalSite = try container.decode(Bool.self, forKey: .isPersonalSite)
+        avatarURL = try container.decodeIfPresent(String.self, forKey: .avatarURL)
+        feedURL = try container.decodeIfPresent(String.self, forKey: .feedURL)
+        articles = try container.decodeIfPresent([AuthorResolvedArticle].self, forKey: .articles) ?? []
     }
 }
 
@@ -29,10 +82,23 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
 
 @MainActor
 public enum AuthorDirectory {
-    private static let cacheDefaultsKey = "readerpod.authorDirectory.cache.v1"
+    private static let legacyCacheDefaultsKey = "readerpod.authorDirectory.cache.v2"
+    private static let cacheTTLSeconds: TimeInterval = 24 * 60 * 60
+    private static let maxCachedEntries = 200
     private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "AuthorDirectory")
 
-    private static var memoryCache: [String: AuthorEntityProfile]?
+    private struct CachedAuthorEntry: Codable, Equatable {
+        var profile: AuthorEntityProfile
+        var cachedAt: Date
+        var lastAccessedAt: Date
+    }
+
+    private struct DiskCacheEnvelope: Codable {
+        var schemaVersion: Int
+        var entries: [String: CachedAuthorEntry]
+    }
+
+    private static var memoryCache: [String: CachedAuthorEntry]?
 
     public nonisolated static let sharedHostingDomains: Set<String> = [
         "podcasts.apple.com",
@@ -60,7 +126,7 @@ public enum AuthorDirectory {
                 displayName: "Paul Graham",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/paulg",
-                feedURL: "https://paulgraham.com/articles.html"
+                feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss"
             ),
             AuthorEntityProfile(
                 domain: "andymatuschak.org",
@@ -200,7 +266,7 @@ public enum AuthorDirectory {
                 displayName: "Craig Mod",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/craigmod",
-                feedURL: nil
+                feedURL: "https://craigmod.com/index.xml"
             ),
             AuthorEntityProfile(
                 domain: "platformer.news",
@@ -235,21 +301,28 @@ public enum AuthorDirectory {
                 displayName: "Morgan Housel",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/morganhousel",
-                feedURL: nil
+                feedURL: "https://collabfund.com/blog/rss/"
             ),
             AuthorEntityProfile(
                 domain: "avc.com",
                 displayName: "Fred Wilson",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/fredwilson",
-                feedURL: nil
+                feedURL: "https://avc.com/feed/"
             ),
             AuthorEntityProfile(
                 domain: "eladgil.com",
                 displayName: "Elad Gil",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/eladgil",
-                feedURL: nil
+                feedURL: "https://blog.eladgil.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "blog.eladgil.com",
+                displayName: "Elad Gil",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/eladgil",
+                feedURL: "https://blog.eladgil.com/feed"
             )
         ]
         var dict: [String: AuthorEntityProfile] = [:]
@@ -312,7 +385,8 @@ public enum AuthorDirectory {
                     displayName: cached.displayName.isEmpty ? seed.displayName : cached.displayName,
                     isPersonalSite: seed.isPersonalSite,
                     avatarURL: cached.avatarURL ?? seed.avatarURL,
-                    feedURL: cached.feedURL ?? seed.feedURL
+                    feedURL: cached.feedURL ?? seed.feedURL,
+                    articles: cached.articles
                 )
             }
             return cached
@@ -347,14 +421,15 @@ public enum AuthorDirectory {
         displayName: String?,
         avatarURL: String?,
         feedURL: String?,
-        isPersonalSite: Bool
+        isPersonalSite: Bool,
+        articles: [AuthorResolvedArticle]? = nil
     ) {
         let normalized = normalizedDomain(from: domain)
         guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return }
 
-        var cache = loadCacheIfNeeded()
+        var entries = loadCacheEntriesIfNeeded()
         let curated = curatedSeeds[normalized]
-        let existing = cache[normalized] ?? curated
+        let existing = entries[normalized]?.profile ?? curated
 
         let cleanedDisplayName: String? = {
             guard let raw = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -370,13 +445,18 @@ public enum AuthorDirectory {
 
         let cleanedAvatarURL = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let cleanedFeedURL = feedURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let cleanedArticles = (articles ?? []).filter {
+            !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
 
         let resolvedDisplayName = curated?.displayName ?? cleanedDisplayName ?? existing?.displayName
         let resolvedAvatarURL = cleanedAvatarURL ?? existing?.avatarURL
         let resolvedFeedURL = cleanedFeedURL ?? existing?.feedURL
         let resolvedIsPersonal = curated?.isPersonalSite ?? isPersonalSite
+        let resolvedArticles = cleanedArticles.isEmpty ? (existing?.articles ?? []) : cleanedArticles
 
-        guard resolvedDisplayName != nil || resolvedAvatarURL != nil || resolvedFeedURL != nil else {
+        guard resolvedDisplayName != nil || resolvedAvatarURL != nil || resolvedFeedURL != nil || !resolvedArticles.isEmpty else {
             return
         }
 
@@ -385,89 +465,210 @@ public enum AuthorDirectory {
             displayName: resolvedDisplayName ?? normalized,
             isPersonalSite: resolvedIsPersonal,
             avatarURL: resolvedAvatarURL,
-            feedURL: resolvedFeedURL
+            feedURL: resolvedFeedURL,
+            articles: resolvedArticles
         )
 
-        guard cache[normalized] != merged else { return }
-        cache[normalized] = merged
-        memoryCache = cache
-        saveCache(cache)
+        guard entries[normalized]?.profile != merged else { return }
+        let now = Date()
+        entries[normalized] = CachedAuthorEntry(
+            profile: merged,
+            cachedAt: now,
+            lastAccessedAt: now
+        )
+        let bounded = Self.pruneEntries(entries, now: now)
+        memoryCache = bounded
+        saveCache(bounded)
     }
 
     public static func resolveRemote(
         domain rawDomain: String,
-        sampleTitle: String? = nil
+        sampleTitle: String? = nil,
+        refresh: Bool = false
     ) async -> AuthorEntityProfile? {
         let normalized = normalizedDomain(from: rawDomain)
         guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return nil }
 
-        let endpoint = LiveServicesManager.apiBaseURL
-            .appendingPathComponent("entities")
-            .appendingPathComponent("resolve")
+        let cleanedAuthorHint = sampleTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorLabel = (cleanedAuthorHint?.isEmpty == false) ? cleanedAuthorHint! : normalized
+
+        var components = URLComponents(
+            url: LiveServicesManager.apiBaseURL
+                .appendingPathComponent("authors")
+                .appendingPathComponent("resolve"),
+            resolvingAgainstBaseURL: false
+        )
+        var queryItems = [URLQueryItem(name: "domain", value: normalized)]
+        if let cleanedAuthorHint, !cleanedAuthorHint.isEmpty {
+            queryItems.append(URLQueryItem(name: "author", value: cleanedAuthorHint))
+        }
+        if refresh {
+            queryItems.append(URLQueryItem(name: "refresh", value: "1"))
+        }
+        components?.queryItems = queryItems
+        guard let endpoint = components?.url else {
+            return profile(forDomain: normalized)
+        }
 
         var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 10
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpMethod = "GET"
+        request.timeoutInterval = 18
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let payload = ResolveEntityRequest(
-            domain: normalized,
-            sample_title: sampleTitle ?? ""
-        )
-
         do {
-            request.httpBody = try JSONEncoder().encode(payload)
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                logger.warning("Remote entity resolve returned HTTP \(status) for \(normalized, privacy: .public)")
+                logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .public)")
+                LiveServicesManager.trackAuthorFeedLoadFailed(
+                    domain: normalized,
+                    author: authorLabel,
+                    reason: "author_resolve_http_error",
+                    httpStatus: status >= 0 ? status : nil
+                )
                 return profile(forDomain: normalized)
             }
 
             let decoded = try JSONDecoder().decode(ResolveEntityResponse.self, from: data)
+            let decodedArticles = decoded.articles ?? []
             recordDiscovered(
                 domain: normalized,
                 displayName: decoded.display_name,
                 avatarURL: decoded.avatar_url,
                 feedURL: decoded.feed_url,
-                isPersonalSite: decoded.is_personal_site ?? false
+                isPersonalSite: decoded.is_personal_site ?? false,
+                articles: decodedArticles
+            )
+            if decoded.is_personal_site == true,
+               let rawAvatar = decoded.avatar_url,
+               let avatarURL = URL(string: rawAvatar),
+               let name = decoded.display_name, !name.isEmpty {
+                AuthorAvatarCache.store(url: avatarURL, itemID: "", authorName: name)
+            }
+            return profile(forDomain: normalized)
+        } catch {
+            logger.warning("Remote author resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            LiveServicesManager.trackAuthorFeedLoadFailed(
+                domain: normalized,
+                author: authorLabel,
+                reason: "author_resolve_network_error:\(error.localizedDescription)"
             )
             return profile(forDomain: normalized)
-        } catch {
-            logger.warning("Remote entity resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return profile(forDomain: normalized)
         }
     }
 
-    // MARK: - Cache Storage
+    // MARK: - Bounded Disk Cache Storage (24h TTL, Max 200 Entries)
+
+    private static var cacheFileURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent("author_directory_v2.json", isDirectory: false)
+    }
 
     private static func loadCacheIfNeeded() -> [String: AuthorEntityProfile] {
-        if let memoryCache {
-            return memoryCache
+        let entries = loadCacheEntriesIfNeeded()
+        var profiles: [String: AuthorEntityProfile] = [:]
+        profiles.reserveCapacity(entries.count)
+        for (domain, entry) in entries {
+            profiles[domain] = entry.profile
         }
-        guard let data = UserDefaults.standard.data(forKey: cacheDefaultsKey) else {
-            memoryCache = [:]
-            return [:]
-        }
-        do {
-            let decoded = try JSONDecoder().decode([String: AuthorEntityProfile].self, from: data)
-            let sanitized = decoded.filter { !sharedHostingDomains.contains($0.key) }
-            memoryCache = sanitized
-            return sanitized
-        } catch {
-            logger.error("Failed to decode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
-            memoryCache = [:]
-            return [:]
-        }
+        return profiles
     }
 
-    private static func saveCache(_ cache: [String: AuthorEntityProfile]) {
+    private static func loadCacheEntriesIfNeeded() -> [String: CachedAuthorEntry] {
+        let now = Date()
+        if let memoryCache {
+            let pruned = pruneEntries(memoryCache, now: now)
+            if pruned.count != memoryCache.count {
+                self.memoryCache = pruned
+                saveCache(pruned)
+            }
+            return pruned
+        }
+
+        let fileURL = cacheFileURL
+        if let data = try? Data(contentsOf: fileURL) {
+            do {
+                let envelope = try JSONDecoder().decode(DiskCacheEnvelope.self, from: data)
+                let pruned = pruneEntries(envelope.entries, now: now)
+                memoryCache = pruned
+                if pruned.count != envelope.entries.count {
+                    saveCache(pruned)
+                }
+                return pruned
+            } catch {
+                logger.error("Failed to decode AuthorDirectory disk cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        // One-time migration from legacy UserDefaults.standard storage
+        if let legacyData = UserDefaults.standard.data(forKey: legacyCacheDefaultsKey) {
+            defer { UserDefaults.standard.removeObject(forKey: legacyCacheDefaultsKey) }
+            do {
+                let decoded = try JSONDecoder().decode([String: AuthorEntityProfile].self, from: legacyData)
+                var migrated: [String: CachedAuthorEntry] = [:]
+                migrated.reserveCapacity(min(decoded.count, maxCachedEntries))
+                for (domain, profile) in decoded where !sharedHostingDomains.contains(domain) {
+                    migrated[domain] = CachedAuthorEntry(
+                        profile: profile,
+                        cachedAt: now,
+                        lastAccessedAt: now
+                    )
+                }
+                let bounded = pruneEntries(migrated, now: now)
+                memoryCache = bounded
+                saveCache(bounded)
+                return bounded
+            } catch {
+                logger.error("Failed to migrate legacy AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        memoryCache = [:]
+        return [:]
+    }
+
+    private static func pruneEntries(
+        _ entries: [String: CachedAuthorEntry],
+        now: Date
+    ) -> [String: CachedAuthorEntry] {
+        let live = entries.filter { domain, entry in
+            !sharedHostingDomains.contains(domain)
+                && now.timeIntervalSince(entry.cachedAt) <= cacheTTLSeconds
+        }
+        guard live.count > maxCachedEntries else {
+            return live
+        }
+        let sortedKeys = live
+            .sorted { lhs, rhs in
+                if lhs.value.lastAccessedAt != rhs.value.lastAccessedAt {
+                    return lhs.value.lastAccessedAt > rhs.value.lastAccessedAt
+                }
+                return lhs.value.cachedAt > rhs.value.cachedAt
+            }
+            .prefix(maxCachedEntries)
+        var bounded: [String: CachedAuthorEntry] = [:]
+        bounded.reserveCapacity(maxCachedEntries)
+        for (key, value) in sortedKeys {
+            bounded[key] = value
+        }
+        return bounded
+    }
+
+    private static func saveCache(_ entries: [String: CachedAuthorEntry]) {
+        let fileURL = cacheFileURL
         do {
-            let data = try JSONEncoder().encode(cache)
-            UserDefaults.standard.set(data, forKey: cacheDefaultsKey)
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let envelope = DiskCacheEnvelope(schemaVersion: 2, entries: entries)
+            let data = try JSONEncoder().encode(envelope)
+            try data.write(to: fileURL, options: .atomic)
         } catch {
-            logger.error("Failed to encode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to save AuthorDirectory disk cache: \(error.localizedDescription, privacy: .public)")
         }
     }
 }
@@ -484,6 +685,7 @@ private struct ResolveEntityResponse: Decodable {
     let is_personal_site: Bool?
     let avatar_url: String?
     let feed_url: String?
+    let articles: [AuthorResolvedArticle]?
 }
 
 private extension String {

@@ -13,33 +13,19 @@ public struct DiscoverView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-
-    private var shouldTranslate: Bool {
-        store.languagePreferences.translateDiscoverCards
-            && store.languagePreferences.preferredReadLanguage != .en
-    }
-
-    private func displayedTitle(for card: DiscoverCardItem) -> String {
-        let targetLanguage = store.languagePreferences.preferredReadLanguage
-        let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-        guard shouldTranslate && hasTranslation else { return card.title }
-        if targetLanguage == .zhHans, let zh = card.translatedTitle {
-            return zh
-        }
-        return ArticleTranslationHelper.translatedTitle(card.title, targetLanguage: targetLanguage)
-    }
-
-    private func displayedSummary(for card: DiscoverCardItem) -> String {
-        let targetLanguage = store.languagePreferences.preferredReadLanguage
-        let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-        if shouldTranslate && hasTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            return zh
-        }
-        return card.summary
-    }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    fileprivate static func nonDuplicatedSummary(_ summary: String, title: String) -> String {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSummary.isEmpty else { return "" }
+        let lowerSummary = trimmedSummary.lowercased()
+        let lowerTitle = trimmedTitle.lowercased()
+        if lowerSummary == lowerTitle || lowerTitle.hasPrefix(lowerSummary) {
+            return ""
+        }
+        return trimmedSummary
+    }
     @State private var revealedOriginalCardIDs: Set<String> = []
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
@@ -50,45 +36,27 @@ public struct DiscoverView: View {
         self.usesSplitDetailSelection = usesSplitDetailSelection
     }
 
-    private var surfaceBackground: Color {
-        ReaderPodPalette.surfaceBackground(for: colorScheme)
-    }
-
+    private var surfaceBackground: Color { ReaderPodPalette.surfaceBackground(for: colorScheme) }
     private var shouldShowTranslatedCards: Bool {
-        store.languagePreferences.translateDiscoverCards
-            && store.languagePreferences.preferredReadLanguage != .en
+        store.languagePreferences.translateDiscoverCards && store.languagePreferences.preferredReadLanguage != .en
     }
-
-    private var visibleSections: [DiscoverSectionModel] {
-        store.visibleDiscoverSections
-    }
-
+    private var visibleSections: [DiscoverSectionModel] { store.visibleDiscoverSections }
     private var cloudAllCards: [DiscoverCardItem] {
         var seen: Set<String> = []
-        return store.discoverCatalog
-            .flatMap(\.items)
-            .filter { seen.insert($0.id).inserted }
+        return store.discoverCatalog.flatMap(\.items).filter { seen.insert($0.id).inserted }
     }
-
     private var allVisibleCards: [DiscoverCardItem] {
         var seen: Set<String> = []
-        return visibleSections
-            .flatMap(\.items)
-            .filter { seen.insert($0.id).inserted }
+        return visibleSections.flatMap(\.items).filter { seen.insert($0.id).inserted }
     }
-
     private var rawTopPicks: [DiscoverCardItem] {
         visibleSections.first(where: { $0.key == .topPicks })?.items ?? allVisibleCards
     }
-
     private var visibleStaffPick: DiscoverCardItem? {
         rawTopPicks.first(where: { $0.coverImageURL != nil }) ?? rawTopPicks.first
     }
-
     private var visibleTopPicks: [DiscoverCardItem] {
-        guard let staffPickID = visibleStaffPick?.id else {
-            return rawTopPicks
-        }
+        guard let staffPickID = visibleStaffPick?.id else { return rawTopPicks }
         return rawTopPicks.filter { $0.id != staffPickID }
     }
 
@@ -119,34 +87,16 @@ public struct DiscoverView: View {
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 28) {
                     if store.isLoadingDiscover && allVisibleCards.isEmpty {
-                        VStack(spacing: 12) {
-                            ProgressView()
-                            Text("Loading Discover…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 96)
+                        discoverLoadingSkeleton
                     } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
                         ContentUnavailableView {
                             Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
                         } description: {
                             Text(errorMessage)
                         } actions: {
-                            Button {
-                                Task {
-                                    await store.fetchDiscoverFromCloud()
-                                }
-                            } label: {
-                                Text("Try Again")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBackground))
-                                    .padding(.horizontal, 22)
-                                    .frame(minHeight: 44)
-                                    .background(Color.primary, in: Capsule())
-                                    .contentShape(Capsule())
+                            primaryCapsuleButton("Try Again") {
+                                Task { await store.fetchDiscoverFromCloud() }
                             }
-                            .buttonStyle(.plain)
                         }
                         .padding(.top, 48)
                     } else if allVisibleCards.isEmpty {
@@ -160,46 +110,20 @@ public struct DiscoverView: View {
                             )
                         } actions: {
                             if store.discoverCatalog.isEmpty {
-                                Button {
-                                    Task {
-                                        await store.fetchDiscoverFromCloud()
-                                    }
-                                } label: {
-                                    Text("Try Again")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 22)
-                                        .frame(minHeight: 44)
-                                        .background(Color.primary, in: Capsule())
-                                        .contentShape(Capsule())
+                                primaryCapsuleButton("Try Again") {
+                                    Task { await store.fetchDiscoverFromCloud() }
                                 }
-                                .buttonStyle(.plain)
                             } else {
-                                Button {
+                                primaryCapsuleButton("Reset Feed") {
                                     store.resetPersonalization()
-                                } label: {
-                                    Text("Reset Feed")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 22)
-                                        .frame(minHeight: 44)
-                                        .background(Color.primary, in: Capsule())
-                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.top, 48)
                     } else {
                         // 1. Top Picks Carousel
                         if !visibleTopPicks.isEmpty {
-                            carouselSectionView(
-                                title: "Top Picks",
-                                cards: visibleTopPicks,
-                                kickerForCard: { card in
-                                    card.reasonLabel
-                                }
-                            )
+                            carouselSectionView(title: "Top Picks", cards: visibleTopPicks, kickerForCard: \.reasonLabel)
                         }
 
                         // 2. Staff Pick (Figma 2-part Split Card)
@@ -209,13 +133,7 @@ public struct DiscoverView: View {
 
                         // 3. "Because you read ..." / "Timeless Classics" Horizontal Recommendation Row
                         if !visibleBecauseYouRead.isEmpty {
-                            carouselSectionView(
-                                title: becauseYouReadTitle,
-                                cards: visibleBecauseYouRead,
-                                kickerForCard: { card in
-                                    card.reasonLabel
-                                }
-                            )
+                            carouselSectionView(title: becauseYouReadTitle, cards: visibleBecauseYouRead, kickerForCard: \.reasonLabel)
                         }
 
                         // 4. Daily Cap Footer (Figma 03A)
@@ -269,21 +187,15 @@ public struct DiscoverView: View {
             .presentationDragIndicator(.visible)
         }
         .toolbar {
+            let discoverTitle = Text("Discover")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(.primary)
+                .fixedSize()
             if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Discover")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-                .sharedBackgroundVisibility(.hidden)
+                ToolbarItem(placement: .topBarLeading) { discoverTitle }
+                    .sharedBackgroundVisibility(.hidden)
             } else {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Discover")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
+                ToolbarItem(placement: .topBarLeading) { discoverTitle }
             }
 
             ToolbarItem(placement: .topBarTrailing) {
@@ -295,6 +207,60 @@ public struct DiscoverView: View {
                 .accessibilityLabel("Profile and settings")
             }
         }
+    }
+
+    // MARK: - Loading Skeleton (Layout-Matched Redacted Placeholders)
+
+    private var discoverLoadingSkeleton: some View {
+        let cardWidth: CGFloat = horizontalSizeClass == .regular ? 245 : 225
+        let surface = colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color.white
+        return VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Top Picks")
+                    .font(.title2.weight(.bold))
+                    .padding(.horizontal, 20)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(0..<2, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: cardWidth, height: 325)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+                .scrollDisabled(true)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Staff Pick")
+                    .font(.title2.weight(.bold))
+                    .padding(.horizontal, 20)
+                VStack(alignment: .leading, spacing: 0) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 196)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Editorial Author · 8 min")
+                            .font(.caption)
+                        Text("Featured long-form essay title placeholder")
+                            .font(.title3.weight(.bold))
+                            .lineLimit(2)
+                        Text("Brief editorial summary placeholder copy for the staff pick card.")
+                            .font(.subheadline)
+                            .lineLimit(2)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(surface)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .padding(.horizontal, 20)
+            }
+        }
+        .redacted(reason: .placeholder)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading Discover")
     }
 
     // MARK: - Section Carousel (~225×325 Portrait Cards)
@@ -364,10 +330,13 @@ public struct DiscoverView: View {
             return card.title
         }()
         let staffDisplayedSummary: String = {
+            let raw: String
             if showStaffTranslation && hasStaffTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-                return zh
+                raw = zh
+            } else {
+                raw = card.summary
             }
-            return card.summary
+            return Self.nonDuplicatedSummary(raw, title: staffDisplayedTitle)
         }()
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -514,12 +483,14 @@ public struct DiscoverView: View {
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text(staffDisplayedSummary)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if !staffDisplayedSummary.isEmpty {
+                            Text(staffDisplayedSummary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 16)
@@ -568,17 +539,13 @@ public struct DiscoverView: View {
 
     // MARK: - Helpers & Actions
 
-    private static func feedbackPreferenceKey(for cardID: String) -> String {
-        "readerpod.discover.feedback.\(cardID)"
-    }
+    private static func feedbackPreferenceKey(for cardID: String) -> String { "readerpod.discover.feedback.\(cardID)" }
 
     private func recordPositiveFeedback(for card: DiscoverCardItem, level: String) {
         UserDefaults.standard.set(level, forKey: Self.feedbackPreferenceKey(for: card.id))
         let saved = store.saveDiscoverCard(card)
         if level == "love" {
-            if !saved.isFavorite {
-                store.toggleFavorite(saved.id)
-            }
+            if !saved.isFavorite { store.toggleFavorite(saved.id) }
             showFeedbackToast("Saved & favorited in your Queue")
         } else {
             showFeedbackToast("Saved to your Queue")
@@ -586,16 +553,10 @@ public struct DiscoverView: View {
     }
 
     private func showFeedbackToast(_ message: String) {
-        withAnimation(.snappy) {
-            feedbackToastMessage = message
-        }
+        withAnimation(.snappy) { feedbackToastMessage = message }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.5))
-            if feedbackToastMessage == message {
-                withAnimation(.snappy) {
-                    feedbackToastMessage = nil
-                }
-            }
+            if feedbackToastMessage == message { withAnimation(.snappy) { feedbackToastMessage = nil } }
         }
     }
 
@@ -603,28 +564,32 @@ public struct DiscoverView: View {
         let seedTopics = Set(seed.topics.map { $0.lowercased() })
         return cloudAllCards
             .filter { $0.id != seed.id && !store.isCardDismissed($0) }
-            .sorted { lhs, rhs in
-                let lhsOverlap = Set(lhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
-                let rhsOverlap = Set(rhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
-                return lhsOverlap > rhsOverlap
+            .sorted {
+                Set($0.topics.map { $0.lowercased() }).intersection(seedTopics).count
+                    > Set($1.topics.map { $0.lowercased() }).intersection(seedTopics).count
             }
     }
 
     private func toggleOriginalReveal(for cardID: String) {
-        if revealedOriginalCardIDs.contains(cardID) {
-            revealedOriginalCardIDs.remove(cardID)
-        } else {
-            revealedOriginalCardIDs.insert(cardID)
+        if revealedOriginalCardIDs.remove(cardID) == nil { revealedOriginalCardIDs.insert(cardID) }
+    }
+
+    private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .padding(.horizontal, 22)
+                .frame(minHeight: 44)
+                .background(Color.primary, in: Capsule())
+                .contentShape(Capsule())
         }
+        .buttonStyle(.plain)
     }
 
     private func openCard(_ card: DiscoverCardItem) {
         let item = store.saveDiscoverCard(card)
-        if usesSplitDetailSelection {
-            store.selectedArticleID = item.id
-        } else {
-            pushedArticle = item
-        }
+        if usesSplitDetailSelection { store.selectedArticleID = item.id } else { pushedArticle = item }
     }
 }
 
@@ -685,10 +650,13 @@ public struct DiscoverEditorialCardView: View {
     }
 
     private var displayedSummary: String {
+        let raw: String
         if showTranslation && hasTranslationAvailable, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            return zh
+            raw = zh
+        } else {
+            raw = card.summary
         }
-        return card.summary
+        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
     }
 
     public var body: some View {
@@ -727,10 +695,24 @@ public struct DiscoverEditorialCardView: View {
                         )
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("\(card.primaryAuthor) · \(EditorialDateFormatter.shortLabel(for: card.publishedAt)) · \(card.readingTimeMinutes) min")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(Color.white.opacity(0.86))
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(card.primaryAuthor)
+                                    .lineLimit(1)
+                                Text("·")
+                                    .accessibilityHidden(true)
+                                Text(EditorialDateFormatter.shortLabel(for: card.publishedAt))
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+                                    .fixedSize()
+                                Text("·")
+                                    .accessibilityHidden(true)
+                                Text("\(max(1, card.readingTimeMinutes)) min")
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+                                    .fixedSize()
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Color.white.opacity(0.86))
 
                             Text(displayedTitle)
                                 .font(.system(size: 19, weight: .bold))
@@ -739,13 +721,15 @@ public struct DiscoverEditorialCardView: View {
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            Text(displayedSummary)
-                                .font(.footnote)
-                                .foregroundStyle(Color.white.opacity(0.84))
-                                .lineLimit(3)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, 1)
+                            if !displayedSummary.isEmpty {
+                                Text(displayedSummary)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color.white.opacity(0.84))
+                                    .lineLimit(3)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.top, 1)
+                            }
                         }
                         .padding(16)
                     }
@@ -763,7 +747,7 @@ public struct DiscoverEditorialCardView: View {
                     cardMenuItems
                 }
 
-                HStack(spacing: 0) {
+                HStack(spacing: 6) {
                     Spacer(minLength: 0)
 
                     Button(action: onSave) {
@@ -771,7 +755,8 @@ public struct DiscoverEditorialCardView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
-                            .background(Color.black.opacity(0.42), in: Circle())
+                            .background(Color.black.opacity(0.62), in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -785,7 +770,8 @@ public struct DiscoverEditorialCardView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
-                            .background(Color.black.opacity(0.42), in: Circle())
+                            .background(Color.black.opacity(0.62), in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -1009,10 +995,13 @@ public struct SimilarArticlesSheet: View {
         let targetLanguage = store.languagePreferences.preferredReadLanguage
         let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
             && (card.translatedTitle != nil || targetLanguage != .en)
+        let raw: String
         if shouldTranslate && hasTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            return zh
+            raw = zh
+        } else {
+            raw = card.summary
         }
-        return card.summary
+        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle(for: card))
     }
 
     public init(
@@ -1102,7 +1091,8 @@ public struct SimilarArticlesSheet: View {
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
 
-                                        Text("\(card.readingTimeMinutes) min · \(displayedSummary(for: card))")
+                                        let summary = displayedSummary(for: card)
+                                        Text(summary.isEmpty ? "\(max(1, card.readingTimeMinutes)) min" : "\(max(1, card.readingTimeMinutes)) min · \(summary)")
                                             .font(.caption)
                                             .foregroundStyle(Color.white.opacity(0.82))
                                             .lineLimit(3)
@@ -1172,12 +1162,15 @@ public struct DiscoverDarkToastBar: View {
             Spacer(minLength: 8)
 
             if let undoTitle, let onUndo {
-                Button(undoTitle) {
-                    onUndo()
+                Button(action: onUndo) {
+                    Text(undoTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
                 .buttonStyle(.plain)
+                .padding(.vertical, -10)
             }
         }
         .padding(.horizontal, 16)

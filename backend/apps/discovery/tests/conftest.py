@@ -2,11 +2,13 @@ import pytest
 from django.db import connection
 
 from apps.discovery.models import (
+    AuthorProfile,
     CatalogItem,
     DiscoverySource,
     EditorialPick,
     ExternalTrendSignal,
     PlatformEngagementSignal,
+    PublisherProfile,
     UserDiscoveryFeedback,
     UserPreference,
     UserSignal,
@@ -21,6 +23,8 @@ DISCOVERY_MODELS = [
     UserSignal,
     UserPreference,
     UserDiscoveryFeedback,
+    AuthorProfile,
+    PublisherProfile,
 ]
 
 

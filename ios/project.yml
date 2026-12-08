@@ -6,6 +6,16 @@ options:
   xcodeVersion: "27.0"
   generateEmptyDirectories: true
 
+configs:
+  Debug: debug
+  Staging: release
+  Release: release
+
+configFiles:
+  Debug: Config/Debug.xcconfig
+  Staging: Config/Staging.xcconfig
+  Release: Config/Release.xcconfig
+
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -27,6 +37,9 @@ packages:
   PostHog:
     url: https://github.com/PostHog/posthog-ios
     from: 3.0.0
+  MarkdownUI:
+    url: https://github.com/gonzalezreal/swift-markdown-ui
+    from: 2.4.0
 
 targets:
   ReaderPodApp:
@@ -46,17 +59,19 @@ targets:
         product: RevenueCat
       - package: PostHog
         product: PostHog
+      - package: MarkdownUI
+        product: MarkdownUI
       - target: ShareExtension
         embed: true
     info:
       path: Apps/ReaderPodApp/Info.plist
       properties:
         ITSAppUsesNonExemptEncryption: false
-        CLERK_PUBLISHABLE_KEY: "pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk"
-        REVENUECAT_PUBLIC_API_KEY: "appl_VNnegAOmHeEzbElZkhsihvhtafT"
-        POSTHOG_PROJECT_TOKEN: "phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL"
-        POSTHOG_HOST: "https://us.i.posthog.com"
-        API_BASE_URL: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"
+        CLERK_PUBLISHABLE_KEY: "$(CLERK_PUBLISHABLE_KEY)"
+        REVENUECAT_PUBLIC_API_KEY: "$(REVENUECAT_PUBLIC_API_KEY)"
+        POSTHOG_PROJECT_TOKEN: "$(POSTHOG_PROJECT_TOKEN)"
+        POSTHOG_HOST: "$(POSTHOG_HOST)"
+        API_BASE_URL: "$(API_BASE_URL)"
         CFBundleURLTypes:
           - CFBundleURLName: app.readerpod.ios
             CFBundleURLSchemes:
@@ -87,11 +102,11 @@ targets:
         SWIFT_VERSION: "6.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY: "pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk"
-        INFOPLIST_KEY_REVENUECAT_PUBLIC_API_KEY: "appl_VNnegAOmHeEzbElZkhsihvhtafT"
-        INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN: "phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL"
-        INFOPLIST_KEY_POSTHOG_HOST: "https://us.i.posthog.com"
-        INFOPLIST_KEY_API_BASE_URL: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"
+        INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY: "$(CLERK_PUBLISHABLE_KEY)"
+        INFOPLIST_KEY_REVENUECAT_PUBLIC_API_KEY: "$(REVENUECAT_PUBLIC_API_KEY)"
+        INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN: "$(POSTHOG_PROJECT_TOKEN)"
+        INFOPLIST_KEY_POSTHOG_HOST: "$(POSTHOG_HOST)"
+        INFOPLIST_KEY_API_BASE_URL: "$(API_BASE_URL)"
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -141,6 +156,29 @@ targets:
         CODE_SIGNING_ALLOWED: YES
         APPLICATION_EXTENSION_API_ONLY: YES
 
+  ReaderPodAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: ReaderPodApp
+      - package: ReaderPodCore
+        product: ReaderPodCore
+      - package: MarkdownUI
+        product: MarkdownUI
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.tests
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/ReaderPod.app/ReaderPod"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_ALLOWED: YES
+
   ReaderPodUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -165,10 +203,12 @@ schemes:
       targets:
         ReaderPodApp: all
         ShareExtension: all
+        ReaderPodAppTests: [test]
         ReaderPodUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
+        - ReaderPodAppTests
         - ReaderPodUITests

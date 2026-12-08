@@ -227,22 +227,22 @@ public struct AppearanceSheetView: View {
                             }
                             Spacer()
                             pairedCapsuleStepper(
-                                canDecrease: settings.marginWidth != .compact,
-                                canIncrease: settings.marginWidth != .wide,
-                                decreaseLabel: "Narrower margins",
-                                increaseLabel: "Wider margins",
+                                canDecrease: settings.marginWidth != .wide,
+                                canIncrease: settings.marginWidth != .compact,
+                                decreaseLabel: "Narrower text column",
+                                increaseLabel: "Wider text column",
                                 onDecrease: {
-                                    if settings.marginWidth == .wide {
-                                        settings.marginWidth = .standard
-                                    } else if settings.marginWidth == .standard {
-                                        settings.marginWidth = .compact
-                                    }
-                                },
-                                onIncrease: {
                                     if settings.marginWidth == .compact {
                                         settings.marginWidth = .standard
                                     } else if settings.marginWidth == .standard {
                                         settings.marginWidth = .wide
+                                    }
+                                },
+                                onIncrease: {
+                                    if settings.marginWidth == .wide {
+                                        settings.marginWidth = .standard
+                                    } else if settings.marginWidth == .standard {
+                                        settings.marginWidth = .compact
                                     }
                                 },
                                 leftContent: {

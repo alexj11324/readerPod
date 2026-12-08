@@ -1,5 +1,5 @@
 {
-  "originHash" : "27945b49abb99943e394d4ffa4cd5c1a5af4c5a68cf8c9d724e2828b8c5ab584",
+  "originHash" : "d8d53d720d552ac7a6b897bfc41846106e081306dec136b6cc80015414de6ca5",
   "pins" : [
     {
       "identity" : "clerk-ios",
@@ -17,6 +17,15 @@
       "state" : {
         "revision" : "ba709ef3c4976c5bde0eea7e997d6a7e31ac1c8d",
         "version" : "7.12.1"
+      }
+    },
+    {
+      "identity" : "networkimage",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/gonzalezreal/NetworkImage",
+      "state" : {
+        "revision" : "2849f5323265386e200484b0d0f896e73c3411b9",
+        "version" : "6.0.1"
       }
     },
     {
@@ -53,6 +62,24 @@
       "state" : {
         "revision" : "66ea5896c43ba7faf282eaf42a3ebd8216d3e96a",
         "version" : "5.107.0"
+      }
+    },
+    {
+      "identity" : "swift-cmark",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-cmark",
+      "state" : {
+        "revision" : "08ddb528923cc1a6527e02b7a1aee9e516ca749a",
+        "version" : "0.9.0"
+      }
+    },
+    {
+      "identity" : "swift-markdown-ui",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/gonzalezreal/swift-markdown-ui",
+      "state" : {
+        "revision" : "5f613358148239d0292c0cef674a3c2314737f9e",
+        "version" : "2.4.1"
       }
     }
   ],

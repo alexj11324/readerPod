@@ -24,7 +24,6 @@ public struct ArticleReaderView: View {
     @State private var safariSheetTarget: SafariSheetTarget? = nil
     @State private var isPresentingAppearance: Bool = false
     @State private var isPresentingCoReader: Bool = false
-    @State private var isPresentingSummary: Bool = false
     @State private var isPresentingAddTags: Bool = false
     @State private var isPresentingNotebook: Bool = false
     @State private var isPresentingSimilar: Bool = false
@@ -47,7 +46,6 @@ public struct ArticleReaderView: View {
     @State private var currentSearchMatchIndex: Int = 0
     @FocusState private var isSearchFieldFocused: Bool
 
-    @State private var suppressAutoExpandAudio: Bool = false
     @State private var toastState: ReaderToastState? = nil
     @State private var scrollMetrics = ReaderScrollMetrics()
     @State private var centeredBlockLocatorID: String? = nil
@@ -132,8 +130,8 @@ public struct ArticleReaderView: View {
             .caseInsensitiveCompare(liveItem.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
             enriched.removeFirst()
         }
-        // Avoid rendering the cover/hero image twice (already displayed in `articleHeader`)
-        if let heroURL = ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
+        // Avoid rendering the cover/hero image twice (only deduplicate against the actually rendered hero banner)
+        if let heroURL = ArticleEditorialMetadata.heroBannerURL(for: liveItem)?.absoluteString,
            let dupIndex = enriched.firstIndex(where: { $0.blockType == "image" && $0.mediaRef == heroURL }) {
             enriched.remove(at: dupIndex)
         }
@@ -172,35 +170,58 @@ public struct ArticleReaderView: View {
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
+                let previewTextBlocks = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }
+                let isPaywallHandoff = !liveItem.isTranscriptItem && liveItem.accessState == .paywallPreview
+                let isDirectPaywallHandoff = isPaywallHandoff && previewTextBlocks.isEmpty
+                let isAwaitingExtraction = displayBlocks.isEmpty && !isPaywallHandoff && (isExtractingContent || liveItem.importStatus == "queued" || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock))
+                let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff) ? nil : ArticleEditorialMetadata.heroBannerURL(for: liveItem)
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        articleHeader
-
-                        if languageMode != .original && targetLanguage != .en {
-                            mtDisclosureBanner(proxy: proxy)
+                    VStack(spacing: 0) {
+                        if let heroBannerURL {
+                            ArticleHeroBannerView(url: heroBannerURL, caption: ArticleEditorialMetadata.heroCaption(for: liveItem), theme: theme, horizontalPadding: store.appearance.marginWidth.horizontalPadding)
                         }
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            if isAwaitingExtraction {
+                                ArticleLoadingSkeletonView(theme: theme)
+                            } else if isDirectPaywallHandoff {
+                                PaywallDirectHandoffView(
+                                    item: liveItem,
+                                    theme: theme,
+                                    onOpenOriginal: { presentWebView() },
+                                    onKeepInQueue: { dismiss() }
+                                )
+                            } else if isPaywallHandoff {
+                                articleHeader
+                                PaywallPreviewHandoffSection(
+                                    item: liveItem,
+                                    previewBlocks: previewTextBlocks,
+                                    appearance: store.appearance,
+                                    theme: theme,
+                                    onOpenOriginal: { presentWebView() },
+                                    onArchive: { archiveCurrentArticle() },
+                                    onRemoveFromQueue: { deleteCurrentArticle() }
+                                )
+                            } else {
+                                articleHeader
 
-                        let hasSubstantialBody = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count >= 5
-                        let showsAccessBanner = !liveItem.isTranscriptItem && !hasSubstantialBody
-                            && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull
-                        if showsAccessBanner {
-                            AccessStateBannerView(
-                                accessState: liveItem.accessState,
-                                fallbackReason: liveItem.fallbackReason,
-                                onOpenOriginal: { presentWebView() },
-                                onRetry: { retryExtraction() }
-                            )
-                        }
+                                if languageMode != .original && targetLanguage != .en {
+                                    mtDisclosureBanner(proxy: proxy)
+                                }
 
-                        if displayBlocks.isEmpty && (isExtractingContent || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock)) {
-                            VStack(spacing: 12) {
-                                ProgressView("Loading content…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 60)
-                        } else if displayBlocks.isEmpty && !showsAccessBanner {
+                                let hasSubstantialBody = previewTextBlocks.count >= 5
+                                let showsAccessBanner = !liveItem.isTranscriptItem && !hasSubstantialBody
+                                    && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull
+                                if showsAccessBanner {
+                                    AccessStateBannerView(
+                                        accessState: liveItem.accessState,
+                                        fallbackReason: liveItem.fallbackReason,
+                                        surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                                        onOpenOriginal: { presentWebView() },
+                                        onRetry: { retryExtraction() }
+                                    )
+                                }
+
+                                if displayBlocks.isEmpty && !showsAccessBanner {
                             ContentUnavailableView {
                                 Label("Original Page Available", systemImage: "safari")
                             } description: {
@@ -304,14 +325,22 @@ public struct ArticleReaderView: View {
                                     recomputeCenteredBlock()
                                 }
                             }
+                            }
                         }
+                        }
+                        .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
+                        .padding(.top, heroBannerURL != nil ? 16 : 12)
+                        .padding(.bottom, 120)
+                        .frame(maxWidth: 740, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
-                    .padding(.top, 10)
-                    .padding(.bottom, 120)
-                    .frame(maxWidth: 740, alignment: .leading)
-                    .frame(maxWidth: .infinity)
                 }
+                .ignoresSafeArea(edges: heroBannerURL != nil ? .top : [])
+                .environment(\.openURL, OpenURLAction { url in
+                    guard let s = url.scheme?.lowercased(), s == "http" || s == "https",
+                          let saved = store.saveURL(url.absoluteString, silentDuplicateBanner: true)?.item else { return .systemAction }
+                    pushedSimilarArticle = saved; return .handled
+                })
                 .coordinateSpace(name: "readerScroll")
                 .readerPodSoftScrollEdges()
                 .onGeometryChange(for: CGFloat.self) { geo in
@@ -354,6 +383,11 @@ public struct ArticleReaderView: View {
                     }
                 }
 
+                Color.black
+                    .opacity(max(0, min(0.75, (1.0 - store.appearance.brightness) * 0.75)))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
                 // Bottom Overlay: Toast / Mini Player / Floating Pills
                 VStack(spacing: 10) {
                     if let toast = toastState {
@@ -391,11 +425,6 @@ public struct ArticleReaderView: View {
                     }
                 }
                 .padding(.bottom, 10)
-
-                Color.black
-                    .opacity(max(0, min(0.75, (1.0 - store.appearance.brightness) * 0.75)))
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isShowingSearchBar {
@@ -436,24 +465,17 @@ public struct ArticleReaderView: View {
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
                     jumpAndFlash(locatorID: pending, proxy: proxy)
-                } else if let savedLocator = liveItem.progressLocatorID {
+                } else if let savedLocator = liveItem.progressLocatorID,
+                          let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
+                          savedIdx >= 4 {
                     activeLocatorID = savedLocator
-                    proxy.scrollTo(savedLocator, anchor: .top)
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(80))
-                    if store.audioPlayer.isPlaying && store.audioPlayer.activeItem?.id == item.id
-                        && !suppressAutoExpandAudio && !isPresentingAppearance && !isPresentingCoReader {
-                        isPresentingAppearance = false; isPresentingCoReader = false; isPresentingSummary = false
-                        isPresentingAddTags = false; isPresentingNotebook = false
-                        store.audioPlayer.isExpandedPlayerPresented = true
-                    }
+                    proxy.scrollTo(savedLocator, anchor: .center)
                 }
             }
             .onDisappear {
                 store.activeReaderDepth = max(0, store.activeReaderDepth - 1)
                 isPresentingAppearance = false; isPresentingCoReader = false
-                isPresentingSummary = false; isPresentingAddTags = false
+                isPresentingAddTags = false
                 isPresentingNotebook = false; isPresentingSimilar = false
             }
             .onChange(of: store.pendingJumpLocatorID) { _, newTarget in
@@ -514,6 +536,7 @@ public struct ArticleReaderView: View {
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
                 AuthorDetailView(
                     authorName: resolvedAuthorDisplayName,
+                    sourceDomain: liveItem.sourceDomain,
                     store: store
                 )
             }
@@ -550,27 +573,6 @@ public struct ArticleReaderView: View {
                     store: store,
                     onJumpToLocator: { locatorID in
                         jumpAndFlash(locatorID: locatorID, proxy: proxy)
-                    }
-                )
-            }
-            .sheet(isPresented: $isPresentingSummary) {
-                SummarySheetView(
-                    item: liveItem,
-                    similarCandidates: similarCandidates,
-                    store: store,
-                    onAskQuestion: { question in
-                        isPresentingSummary = false
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(200))
-                            coReaderSelectedBlock = nil
-                            coReaderInitialPrompt = question
-                            isPresentingCoReader = true
-                        }
-                    },
-                    onOpenSimilar: { card in
-                        isPresentingSummary = false
-                        let saved = store.saveDiscoverCard(card)
-                        pushedSimilarArticle = saved
                     }
                 )
             }
@@ -720,9 +722,14 @@ public struct ArticleReaderView: View {
                 }
             }
         } label: {
-            Image(systemName: "translate")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(languageMode == .original ? .primary : Color.accentColor)
+            if LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage) {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "translate")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(languageMode == .original ? .primary : Color(uiColor: .systemBlue))
+            }
         }
         .accessibilityLabel("Translate article")
 
@@ -782,9 +789,12 @@ public struct ArticleReaderView: View {
                 }
 
                 Button {
-                    isPresentingSummary = true
+                    coReaderSelectedBlock = nil
+                    coReaderSelectedQuote = nil
+                    coReaderInitialPrompt = nil
+                    isPresentingCoReader = true
                 } label: {
-                    Label("Summarize", systemImage: "text.alignleft")
+                    Label("Summarize", systemImage: "sparkles")
                 }
             }
 
@@ -849,10 +859,11 @@ public struct ArticleReaderView: View {
 
                 Button {
                     coReaderSelectedBlock = nil
+                    coReaderSelectedQuote = nil
                     coReaderInitialPrompt = nil
                     isPresentingCoReader = true
                 } label: {
-                    Label("Ask Co-Reader", systemImage: "sparkles")
+                    Label("Ask Folio", systemImage: "sparkles")
                 }
 
                 Menu {
@@ -973,58 +984,44 @@ public struct ArticleReaderView: View {
         return raw.isEmpty ? liveItem.sourceDomain : raw
     }
     private var articleHeader: some View {
-        ArticleReaderHeaderView(
-            item: liveItem,
-            languageMode: languageMode,
-            targetLanguage: targetLanguage,
-            appearance: store.appearance,
-            authorDisplayName: resolvedAuthorDisplayName,
-            authorProfile: resolvedAuthorProfile,
-            formattedPublishDate: formattedPublishDate,
-            onTapAuthor: { isShowingAuthorDetail = true }
-        )
+        ArticleReaderHeaderView(item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage, appearance: store.appearance, authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile, formattedPublishDate: formattedPublishDate, onTapAuthor: { isShowingAuthorDetail = true }, onTapSummary: {
+            coReaderSelectedBlock = nil; coReaderSelectedQuote = nil; coReaderInitialPrompt = nil; isPresentingCoReader = true
+        })
     }
 
+    @ViewBuilder
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {
         let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage)
-        let isUnavailable = !isTranslating && (LiveTranslationCache.shared.hasFailed(articleID: liveItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
-        return HStack(spacing: 8) {
-            if isTranslating {
-                ProgressView().controlSize(.mini)
-            } else if isUnavailable {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-            } else {
-                Image(systemName: "globe")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-            }
-            Text(isTranslating ? "Translating to \(targetLanguage.humanName)…" : (isUnavailable ? "Translation unavailable" : "Translated to \(targetLanguage.humanName)"))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                .lineLimit(1)
-            Spacer()
-            if isUnavailable {
-                Button("Retry") { Task { await requestLiveTranslationsIfNeeded() } }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    .disabled(store.isOfflineMode)
-            }
-            Button("Original") {
-                languageMode = .original
-                if let activeLocatorID { proxy.scrollTo(activeLocatorID, anchor: .top) }
-            }
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+        let hasCachedTranslations = displayBlocks.contains { block in
+            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 2)
-        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        let isUnavailable = !isTranslating && !hasCachedTranslations
+            && (LiveTranslationCache.shared.hasFailed(articleID: liveItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
+        if isUnavailable {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                Text("Translation unavailable")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                Spacer()
+                Button {
+                    Task { await requestLiveTranslationsIfNeeded() }
+                } label: {
+                    Text("Retry")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isOfflineMode)
+            }
+            .padding(.horizontal, 14)
+            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
     }
 
     // MARK: - Keyboard-Docked Bottom In-Article Find Bar (Figma `03C_in_article_search`)
@@ -1135,14 +1132,14 @@ public struct ArticleReaderView: View {
     private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
+        let dwellSeconds: Double = undoActionTitle != nil ? 5.0 : 2.4
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(3000))
+            try? await Task.sleep(for: .seconds(dwellSeconds))
             if toastState == next { withAnimation(.snappy) { toastState = nil } }
         }
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
-        suppressAutoExpandAudio = !expandPlayer
         if liveItem.progressRatio >= 0.95 { store.setReadStatus(itemID: liveItem.id, isRead: false) }
         let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage
             ? (languageMode == .original ? .original : .translated) : store.audioPlayer.audioMode
@@ -1176,8 +1173,10 @@ public struct ArticleReaderView: View {
         guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube,
               !displayBlocks.isEmpty, !hasQueuedPlaceholderBlock,
               let idx = displayBlocks.firstIndex(where: { $0.id == block.id }) else { return }
+        // Don't record a mid-page resume locator while the reader is still on the opening screen.
+        guard idx >= 4 else { return }
         let ratio = min(1.0, Double(idx + 1) / Double(displayBlocks.count))
-        if ratio > liveItem.progressRatio && (ratio - lastPersistedProgressRatio >= 0.08 || idx == displayBlocks.count - 1) {
+        if abs(ratio - lastPersistedProgressRatio) >= 0.08 || idx == displayBlocks.count - 1 {
             lastPersistedProgressRatio = ratio
             store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
         }

@@ -276,3 +276,65 @@ class UserDiscoveryFeedback(models.Model):
                 name="uniq_user_feedback_target",
             )
         ]
+
+
+class AuthorProfile(models.Model):
+    """Zone A canonical author registry with attribution-safe avatar metadata."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    display_name = models.CharField(max_length=255, db_index=True)
+    normalized_name = models.CharField(max_length=255, db_index=True)
+    bio = models.TextField(blank=True, default="")
+    personal_website = models.URLField(max_length=1000, blank=True, default="")
+    primary_domain = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    same_as_urls = models.JSONField(default=list, blank=True)
+    social_handles = models.JSONField(default=dict, blank=True)
+    avatar_source_url = models.URLField(max_length=1000, blank=True, default="")
+    avatar_r2_key = models.CharField(max_length=512, blank=True, default="")
+    avatar_source = models.CharField(max_length=64, blank=True, default="")
+    avatar_license = models.CharField(max_length=128, blank=True, default="")
+    avatar_attribution = models.CharField(max_length=255, blank=True, default="")
+    avatar_cache_allowed = models.BooleanField(default=False)
+    feed_url = models.URLField(max_length=1000, blank=True, default="")
+    identity_conflict = models.BooleanField(default=False, db_index=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_author_profile"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["normalized_name", "primary_domain"],
+                name="idx_author_norm_name_domain",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        if self.primary_domain:
+            return f"{self.display_name} ({self.primary_domain})"
+        return self.display_name
+
+
+class PublisherProfile(models.Model):
+    """Zone A canonical publisher registry keyed by normalized domain."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    domain = models.CharField(max_length=255, unique=True, db_index=True)
+    display_name = models.CharField(max_length=255)
+    logo_source_url = models.URLField(max_length=1000, blank=True, default="")
+    logo_r2_key = models.CharField(max_length=512, blank=True, default="")
+    logo_source = models.CharField(max_length=64, blank=True, default="")
+    logo_cache_allowed = models.BooleanField(default=False)
+    feed_url = models.URLField(max_length=1000, blank=True, default="")
+    verified_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_publisher_profile"
+
+    def __str__(self) -> str:
+        return f"{self.display_name} ({self.domain})"

@@ -1,0 +1,19 @@
+<html>
+<head>
+  <title>Surviving Broken Markup in the Wild</title>
+  <meta name="author" content="Linus Vance">
+  <style>.ad-banner { display: block; color: red; }</style>
+  <script>window.__TRACKER__ = "ignore me"; console.log("noise");</script>
+</head>
+<body>
+  <div class="nav">Home | Login | Subscribe</div>
+  <article>
+    <h1>Surviving Broken Markup in the Wild</h1>
+    <div class="broken-wrapper">
+    <p>Real-world web pages frequently ship unclosed paragraph tags, stray inline scripts, and nested divs that trip naive regex parsers.
+    <script>var badPayload = "MUST_NOT_APPEAR_IN_TEXT";</script>
+    <p>A resilient DOM extractor must recover clean reading paragraphs even when closing tags are missing and inline scripts interrupt the article container.
+    <p>By normalizing whitespace and stripping executable nodes before scoring readability blocks, the mobile reader stays fast, safe, and visually serene.
+    <p>Testing malformed HTML in the golden corpus guarantees that parser upgrades never regress on messy independent blogs.
+  </article>
+</body>

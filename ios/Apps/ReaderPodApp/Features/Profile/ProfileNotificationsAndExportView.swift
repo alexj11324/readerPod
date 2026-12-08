@@ -100,6 +100,7 @@ struct NotificationsOverviewView: View {
     @Bindable var store: ReaderPodAppStore
     @AppStorage("readerpod.customize.pushEnabled") private var pushNotificationsEnabled: Bool = false
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var notificationAlertMessage: String? = nil
 
     var body: some View {
@@ -139,16 +140,11 @@ struct NotificationsOverviewView: View {
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            let settings = await UNUserNotificationCenter.current().notificationSettings()
-            switch settings.authorizationStatus {
-            case .authorized, .provisional, .ephemeral:
-                if UserDefaults.standard.object(forKey: "readerpod.customize.pushEnabled") == nil {
-                    pushNotificationsEnabled = true
-                }
-            case .denied, .notDetermined:
-                pushNotificationsEnabled = false
-            @unknown default:
-                pushNotificationsEnabled = false
+            await refreshNotificationStatus()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                Task { await refreshNotificationStatus() }
             }
         }
         .alert("Notifications Disabled in Settings", isPresented: Binding(
@@ -163,6 +159,21 @@ struct NotificationsOverviewView: View {
             Button("Cancel", role: .cancel) { notificationAlertMessage = nil }
         } message: {
             Text(notificationAlertMessage ?? "")
+        }
+    }
+
+    @MainActor
+    private func refreshNotificationStatus() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            if UserDefaults.standard.object(forKey: "readerpod.customize.pushEnabled") == nil {
+                pushNotificationsEnabled = true
+            }
+        case .denied, .notDetermined:
+            pushNotificationsEnabled = false
+        @unknown default:
+            pushNotificationsEnabled = false
         }
     }
 
@@ -311,11 +322,12 @@ struct WriterNotificationsListView: View {
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(isActive ? Color(.systemBackground) : .primary)
                                         .padding(.horizontal, 16)
-                                        .padding(.vertical, 9)
+                                        .frame(minHeight: 44)
                                         .background(
                                             isActive ? Color.primary : Color(.secondarySystemGroupedBackground),
                                             in: Capsule()
                                         )
+                                        .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -411,7 +423,7 @@ struct WriterNotificationsListView: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                    .background(.regularMaterial, in: Capsule())
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -441,13 +453,13 @@ struct WriterNotificationsListView: View {
                 .padding(.leading, 16)
                 .padding(.trailing, searchText.isEmpty ? 16 : 4)
                 .frame(height: 46)
-                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                .background(.regularMaterial, in: Capsule())
                 .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
             }
         }
-        .navigationTitle("Notifications")
+        .navigationTitle("Following Notifications")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             for sub in store.subscriptions {
@@ -596,7 +608,7 @@ struct SendFeedbackSheet: View {
                 Text("No Mail app is configured on this device. Copy your message and email it to support@getreaderpod.app.")
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }
 

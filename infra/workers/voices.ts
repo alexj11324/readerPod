@@ -31,33 +31,39 @@ interface EdgeVoiceRaw {
 const EDGE_VOICES_URL =
   "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 
-// Curated ElevenReader-style atmospheric bokeh palettes (primary, secondary, accent)
-const ATMOSPHERIC_PALETTES: Array<[[number, number, number], [number, number, number], [number, number, number]]> = [
-  [[0.48, 0.22, 0.24], [0.86, 0.48, 0.34], [0.98, 0.80, 0.62]],
-  [[0.12, 0.38, 0.56], [0.26, 0.72, 0.74], [0.78, 0.96, 0.92]],
-  [[0.36, 0.24, 0.56], [0.64, 0.56, 0.78], [0.82, 0.94, 0.86]],
-  [[0.58, 0.18, 0.28], [0.90, 0.50, 0.32], [0.98, 0.84, 0.68]],
-  [[0.14, 0.20, 0.34], [0.42, 0.36, 0.44], [0.86, 0.60, 0.46]],
-  [[0.08, 0.34, 0.30], [0.18, 0.58, 0.50], [0.68, 0.90, 0.78]],
-  [[0.48, 0.34, 0.14], [0.86, 0.66, 0.28], [0.98, 0.90, 0.66]],
-  [[0.16, 0.18, 0.30], [0.76, 0.34, 0.18], [0.94, 0.68, 0.44]],
-  [[0.66, 0.22, 0.14], [0.94, 0.52, 0.20], [0.99, 0.84, 0.50]],
-  [[0.24, 0.22, 0.58], [0.58, 0.44, 0.86], [0.92, 0.76, 0.96]],
-  [[0.10, 0.36, 0.28], [0.26, 0.68, 0.48], [0.76, 0.94, 0.76]],
-  [[0.30, 0.14, 0.56], [0.72, 0.30, 0.64], [0.96, 0.72, 0.88]],
-  [[0.12, 0.26, 0.62], [0.24, 0.64, 0.78], [0.76, 0.92, 0.98]],
-  [[0.16, 0.44, 0.44], [0.84, 0.56, 0.44], [0.96, 0.86, 0.74]],
-  [[0.44, 0.20, 0.30], [0.82, 0.44, 0.36], [0.98, 0.82, 0.62]],
-  [[0.56, 0.14, 0.38], [0.90, 0.42, 0.64], [0.98, 0.78, 0.88]],
-];
+function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] {
+  const h = ((hDeg % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [
+    Math.round((r + m) * 100) / 100,
+    Math.round((g + m) * 100) / 100,
+    Math.round((b + m) * 100) / 100,
+  ];
+}
 
+// Golden-angle deterministic palette generator — guarantees every voice across all 75+ languages gets a unique orb palette.
 function paletteForKey(key: string): [[number, number, number], [number, number, number], [number, number, number]] {
   let h = 2166136261;
   for (let i = 0; i < key.length; i++) {
     h ^= key.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return ATMOSPHERIC_PALETTES[Math.abs(h) % ATMOSPHERIC_PALETTES.length];
+  const u = Math.abs(h);
+  const baseHue = (u * 137.508) % 360;
+  const shift = 28 + (u % 44);
+  const primary = hslToRgb(baseHue, 0.56, 0.28);
+  const secondary = hslToRgb(baseHue + shift, 0.68, 0.56);
+  const accent = hslToRgb(baseHue + shift * 1.4, 0.82, 0.84);
+  return [primary, secondary, accent];
 }
 
 // Curated official Fish Audio & Xiaomi MiMo preset voices (supplementing 315+ live Edge Neural voices)
@@ -208,114 +214,114 @@ const OFFICIAL_PARTNER_VOICES: CloudVoiceItem[] = [
     secondary_rgb: [0.72, 0.30, 0.64],
     accent_rgb: [0.96, 0.72, 0.88],
   },
-  // Fish Audio Chinese
+  // Fish Audio Chinese (Verified 32-hex reference_ids + unique Chinese palettes)
   {
     id: "fish_yutong",
     display_name: "语彤",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_yutong",
+    provider_voice_id: "cf71d823861b4e0eadff1672d646da36",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "女性 · 年轻",
     subtitle: "声音清晰自然，表达流畅，适合播报与长文",
-    primary_rgb: [0.58, 0.30, 0.26],
-    secondary_rgb: [0.88, 0.62, 0.48],
-    accent_rgb: [0.98, 0.88, 0.76],
+    primary_rgb: [0.76, 0.22, 0.34],
+    secondary_rgb: [0.95, 0.56, 0.62],
+    accent_rgb: [1.00, 0.86, 0.88],
   },
   {
     id: "fish_zixuan",
     display_name: "梓轩",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_zixuan",
+    provider_voice_id: "54bb123f256947d08eb184541793926d",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "男性 · 年轻",
     subtitle: "声音清晰自然，适合长文朗读与播客对谈",
-    primary_rgb: [0.48, 0.34, 0.14],
-    secondary_rgb: [0.86, 0.66, 0.28],
-    accent_rgb: [0.98, 0.90, 0.66],
+    primary_rgb: [0.10, 0.28, 0.44],
+    secondary_rgb: [0.24, 0.56, 0.74],
+    accent_rgb: [0.74, 0.90, 0.98],
   },
   {
     id: "fish_xiaotong",
     display_name: "晓彤",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_xiaotong",
+    provider_voice_id: "b1d6267a706e4b1297061e8fba01ac6f",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "女性 · 年轻",
     subtitle: "自然温和的普通话女声，适合深度阅读",
-    primary_rgb: [0.16, 0.44, 0.44],
-    secondary_rgb: [0.84, 0.56, 0.44],
-    accent_rgb: [0.96, 0.86, 0.74],
+    primary_rgb: [0.46, 0.22, 0.56],
+    secondary_rgb: [0.78, 0.52, 0.88],
+    accent_rgb: [0.94, 0.84, 0.99],
   },
   {
     id: "fish_jianguo",
     display_name: "建国",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_jianguo",
+    provider_voice_id: "7d4cc998f68c413ba5605d892d7acc87",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "男性 · 中年",
     subtitle: "沉稳浑厚的成熟男声，适合深度评论与传记",
-    primary_rgb: [0.10, 0.38, 0.26],
-    secondary_rgb: [0.28, 0.70, 0.48],
-    accent_rgb: [0.76, 0.94, 0.82],
+    primary_rgb: [0.26, 0.20, 0.16],
+    secondary_rgb: [0.62, 0.44, 0.30],
+    accent_rgb: [0.90, 0.78, 0.64],
   },
   {
     id: "fish_shihan",
     display_name: "诗涵",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_shihan",
+    provider_voice_id: "23632847285a487d8e0c6ae5bc593c71",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "女性 · 年轻",
     subtitle: "清亮柔和的叙述风格，适合散文与故事",
-    primary_rgb: [0.62, 0.20, 0.30],
-    secondary_rgb: [0.92, 0.52, 0.48],
-    accent_rgb: [0.98, 0.82, 0.74],
+    primary_rgb: [0.14, 0.48, 0.42],
+    secondary_rgb: [0.42, 0.80, 0.68],
+    accent_rgb: [0.84, 0.97, 0.92],
   },
   {
     id: "fish_haoran",
     display_name: "浩然",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_haoran",
+    provider_voice_id: "d1b4c732b7f446d4a0f3cc20b7c75239",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "男性",
     subtitle: "清爽利落的播报音色，适合科技与商业文章",
-    primary_rgb: [0.10, 0.36, 0.48],
-    secondary_rgb: [0.24, 0.72, 0.76],
-    accent_rgb: [0.76, 0.96, 0.96],
+    primary_rgb: [0.68, 0.34, 0.12],
+    secondary_rgb: [0.94, 0.64, 0.30],
+    accent_rgb: [1.00, 0.90, 0.70],
   },
   {
     id: "fish_chenghan",
     display_name: "承翰",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_chenghan",
+    provider_voice_id: "834e2f9d963246d9a115ae40ea932ad0",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "男性 · 年轻",
     subtitle: "沉静专注的朗读音色，适合长篇技术与历史",
-    primary_rgb: [0.12, 0.22, 0.56],
-    secondary_rgb: [0.34, 0.54, 0.88],
-    accent_rgb: [0.72, 0.86, 0.99],
+    primary_rgb: [0.18, 0.32, 0.24],
+    secondary_rgb: [0.44, 0.64, 0.46],
+    accent_rgb: [0.82, 0.92, 0.78],
   },
   {
     id: "fish_bohan",
     display_name: "柏翰",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_bohan",
+    provider_voice_id: "f4e4280e229b4feba6017a2ffb66149e",
     language_codes: ["zh", "zh-Hans", "zh-Hant"],
     language_tag: "男性 · 台湾",
     subtitle: "温和通透的台湾腔男声，节奏舒缓耐听",
-    primary_rgb: [0.28, 0.16, 0.58],
-    secondary_rgb: [0.58, 0.38, 0.86],
-    accent_rgb: [0.86, 0.74, 0.98],
+    primary_rgb: [0.12, 0.36, 0.52],
+    secondary_rgb: [0.36, 0.72, 0.82],
+    accent_rgb: [0.80, 0.96, 0.98],
   },
   {
     id: "fish_yating",
     display_name: "雅婷",
     provider: "fish_audio",
-    provider_voice_id: "fish_official_yating",
+    provider_voice_id: "64a6a81acca1493a96b789aecca60a48",
     language_codes: ["zh", "zh-Hans"],
     language_tag: "女性",
     subtitle: "富有表现力的播客女声，适合专栏与访谈",
-    primary_rgb: [0.56, 0.14, 0.38],
-    secondary_rgb: [0.90, 0.42, 0.64],
-    accent_rgb: [0.98, 0.78, 0.88],
+    primary_rgb: [0.58, 0.16, 0.48],
+    secondary_rgb: [0.92, 0.44, 0.72],
+    accent_rgb: [0.99, 0.82, 0.92],
   },
   // Xiaomi MiMo Chinese
   {

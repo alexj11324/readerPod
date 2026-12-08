@@ -512,6 +512,7 @@ private struct InstantShareSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var activeSubSheet: ShareSubSheet? = nil
     @State private var isConfirmingDelete: Bool = false
+    @State private var hasUserInteracted: Bool = false
 
     private var canTapBackgroundToDismiss: Bool {
         switch model.state {
@@ -577,16 +578,6 @@ private struct InstantShareSheetView: View {
                     statusHeader
                         .allowsHitTesting(false)
 
-                    if !model.displaySubtitle.isEmpty {
-                        Text(model.displaySubtitle)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 28)
-                            .allowsHitTesting(false)
-                    }
-
                     if let feedback = model.statusFeedback {
                         Text(feedback)
                             .font(.caption.weight(.medium))
@@ -605,6 +596,7 @@ private struct InstantShareSheetView: View {
                 // Primary CTA pill
                 VStack(spacing: 8) {
                     Button {
+                        hasUserInteracted = true
                         switch model.state {
                         case .noLink:
                             onDismiss()
@@ -751,6 +743,29 @@ private struct InstantShareSheetView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }
+        }
+        .onChange(of: activeSubSheet) { _, newValue in
+            if newValue != nil {
+                hasUserInteracted = true
+            }
+        }
+        .onChange(of: model.isFavorite) { _, _ in hasUserInteracted = true }
+        .onChange(of: model.isArchived) { _, _ in hasUserInteracted = true }
+        .onChange(of: isConfirmingDelete) { _, newValue in
+            if newValue { hasUserInteracted = true }
+        }
+        .task(id: model.state) {
+            guard model.state == .saved else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            guard !Task.isCancelled,
+                  model.state == .saved,
+                  !hasUserInteracted,
+                  activeSubSheet == nil,
+                  !isConfirmingDelete,
+                  model.openError == nil else {
+                return
+            }
+            onDismiss()
         }
         .alert(
             "Couldn't Open ReaderPod",

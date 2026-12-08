@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (30 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (43 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,12 +20,12 @@ report_violation() {
   violations=$((violations + 1))
 }
 
-# Rule 1: No raw AsyncImage outside DesignSystem/FixedAspectImage.swift & SharedUI/SourceFaviconView.swift
+# Rule 1: No bare AsyncImage anywhere in iOS targets (must use CachedRemoteImage / FixedAspectImage backed by RemoteImageCache)
 while IFS=: read -r file line content; do
   [[ -z "$file" ]] && continue
-  [[ "$file" == *"/DesignSystem/FixedAspectImage.swift" ]] && continue
-  [[ "$file" == *"/SharedUI/SourceFaviconView.swift" ]] && continue
-  report_violation "NO_RAW_ASYNC_IMAGE" "$file" "$line" "Use FixedAspectImage instead of raw AsyncImage: $content"
+  trimmed="$(echo "$content" | sed 's/^[[:space:]]*//')"
+  [[ "$trimmed" == //* ]] && continue
+  report_violation "NO_BARE_ASYNC_IMAGE" "$file" "$line" "Use CachedRemoteImage or FixedAspectImage (RemoteImageCache) instead of bare AsyncImage: $content"
 done < <(grep -rn --include="*.swift" "AsyncImage(" "${ALL_IOS_DIRS[@]}" || true)
 
 # Rule 2: No .aspectRatio(.fill) without .clipped() within 4 lines
@@ -365,11 +365,192 @@ for path in swift_files:
                 window = "\n".join(lines[max(0, i - 8):i + 1])
                 if "NavigationLink" in window and "EmptyView()" in window:
                     emit("NO_HIDDEN_NAVLINK_IN_LIST", path, i + 1, "Do not use hidden NavigationLink + EmptyView().opacity(0) in List rows (causes solid white cell highlight in Dark Mode on iOS 26/27); use Button(.plain) + .navigationDestination(item:)")
+
+# R36: Swift 6 UIPasteboard Background-Queue Isolation Guard — UIPasteboard.detectPatterns/detectValues invokes its
+# completion handler on a UIKit background dispatch queue. Calling it inside a SwiftUI View or @MainActor context
+# causes Swift 6 to infer @MainActor isolation on the completion closure and trap with _dispatch_assert_queue_fail (SIGTRAP).
+pasteboard_detect_re = re.compile(r"UIPasteboard[^/\n]*\.detect(?:Patterns|Values)\s*\(")
+enclosing_type_re = re.compile(r"^\s*(?:(?:public|internal|fileprivate|private)\s+)?(?:final\s+)?(struct|class|enum|actor)\s+(\w+)(.*)$")
+enclosing_func_re = re.compile(r"^\s*(?:(?:@MainActor|nonisolated|public|internal|fileprivate|private|static|class|override|mutating)\s+)*func\s+\w+")
+for path in swift_files:
+    lines = open(path, encoding="utf-8").readlines()
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("*"):
+            continue
+        if not pasteboard_detect_re.search(line):
+            continue
+        # Walk backwards to find the nearest enclosing function and enclosing type declaration
+        enclosing_func_line = ""
+        enclosing_func_has_mainactor = False
+        enclosing_type_is_mainactor_or_view = False
+        for j in range(i - 1, -1, -1):
+            candidate = lines[j]
+            cstrip = candidate.strip()
+            if not enclosing_func_line and enclosing_func_re.match(candidate):
+                enclosing_func_line = candidate
+                prev_attr = lines[j - 1].strip() if j > 0 else ""
+                if "@MainActor" in candidate or "@MainActor" in prev_attr:
+                    enclosing_func_has_mainactor = True
+            tm = enclosing_type_re.match(candidate)
+            if tm:
+                prev_attr = lines[j - 1].strip() if j > 0 else ""
+                rest = tm.group(3)
+                if "@MainActor" in candidate or "@MainActor" in prev_attr or re.search(r":\s*[^{]*\bView\b", rest):
+                    enclosing_type_is_mainactor_or_view = True
+                break
+        is_explicit_nonisolated_func = "nonisolated" in enclosing_func_line
+        if enclosing_type_is_mainactor_or_view or enclosing_func_has_mainactor or not is_explicit_nonisolated_func:
+            emit(
+                "NO_MAINACTOR_PASTEBOARD_COMPLETION_HANDLER",
+                path,
+                i + 1,
+                "UIPasteboard.detectPatterns/detectValues invokes its completionHandler on a UIKit background queue — calling it from a SwiftUI View or @MainActor context traps with Swift 6 _dispatch_assert_queue_fail (SIGTRAP). Wrap it in an explicit 'nonisolated static func' outside any @MainActor/View type."
+            )
+
+# R37: Ratchet — Raw Color(red:/#) / UIColor(red:) literals outside DesignTokens.swift (baseline cap: 209)
+R37_COLOR_BASELINE = 209
+raw_color_re = re.compile(r'Color\s*\(\s*(?:red:|#)|UIColor\s*\(\s*red:')
+raw_color_hits = []
+for path in swift_files:
+    if path.endswith("DesignSystem/DesignTokens.swift"):
+        continue
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if raw_color_re.search(line):
+            raw_color_hits.append((path, i, line.strip()))
+if len(raw_color_hits) > R37_COLOR_BASELINE:
+    last_path, last_line, _ = raw_color_hits[-1]
+    emit(
+        "RATCHET_RAW_COLOR_LITERALS",
+        last_path,
+        last_line,
+        f"Raw Color(red:/#)/UIColor(red:) count ({len(raw_color_hits)}) exceeds ratchet baseline ({R37_COLOR_BASELINE}). Use DesignTokens.Colors or semantic system colors instead."
+    )
+
+# R38: Ratchet — Hardcoded .font(.system(size:)) calls breaking Dynamic Type (baseline cap: 197)
+R38_FONT_SIZE_BASELINE = 197
+hardcoded_font_re = re.compile(r'\.font\(\s*\.system\(\s*size:')
+hardcoded_font_hits = []
+for path in swift_files:
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if hardcoded_font_re.search(line):
+            hardcoded_font_hits.append((path, i, line.strip()))
+if len(hardcoded_font_hits) > R38_FONT_SIZE_BASELINE:
+    last_path, last_line, _ = hardcoded_font_hits[-1]
+    emit(
+        "RATCHET_HARDCODED_FONT_SIZE",
+        last_path,
+        last_line,
+        f"Hardcoded .font(.system(size:)) count ({len(hardcoded_font_hits)}) exceeds ratchet baseline ({R38_FONT_SIZE_BASELINE}). Use DesignTokens.Typography or Dynamic Type text styles instead."
+    )
+
+# R39: Apple iOS 26 HIG — No Content-Layer Liquid Glass cards (.readerPodGlassRoundedRect)
+# Banned in ProPaywallView, InboxListView, ReaderContentBlockView, and inside any List / LazyVStack content row.
+content_glass_banned_files = ("ProPaywallView.swift", "InboxListView.swift", "ReaderContentBlockView.swift")
+list_container_re = re.compile(r'\b(List|LazyVStack)\s*(\(|\{)')
+for path in swift_files:
+    if path.endswith("DesignSystem/LiquidGlassModifiers.swift"):
+        continue
+    lines = open(path, encoding="utf-8").readlines()
+    is_banned_file = any(path.endswith(name) for name in content_glass_banned_files)
+    container_depths = []
+    brace_depth = 0
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if list_container_re.search(line):
+            container_depths.append(brace_depth)
+        brace_depth += line.count("{") - line.count("}")
+        while container_depths and brace_depth <= container_depths[-1]:
+            container_depths.pop()
+        if ".readerPodGlassRoundedRect(" in line:
+            if is_banned_file:
+                emit(
+                    "NO_CONTENT_LAYER_GLASS_CARD",
+                    path,
+                    i + 1,
+                    "Do not use .readerPodGlassRoundedRect on scrolling content cards/rows — use native grouped surfaces (DesignTokens.Colors.groupedSurface + 0.5pt hairline border)."
+                )
+            elif container_depths:
+                emit(
+                    "NO_CONTENT_LAYER_GLASS_CARD",
+                    path,
+                    i + 1,
+                    "Do not use .readerPodGlassRoundedRect inside List/LazyVStack content rows (Apple iOS 26 HIG: Liquid Glass is strictly for floating chrome)."
+                )
+
+# R40: Swift 6 Concurrency — Zero nonisolated(unsafe) in ReaderPodApp
+nonisolated_unsafe_re = re.compile(r'\bnonisolated\s*\(\s*unsafe\s*\)')
+for path in sorted(glob.glob(f"{app_dir}/**/*.swift", recursive=True)):
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if nonisolated_unsafe_re.search(line):
+            emit(
+                "NO_NONISOLATED_UNSAFE_IN_APP",
+                path,
+                i,
+                "Avoid nonisolated(unsafe) in ReaderPodApp — use an actor or OSAllocatedUnfairLock/NSLock wrapper instead."
+            )
+
+# R41: Repository Hygiene — Zero hardcoded /Users/ or /home/ local paths in ios/UITests & ios/Tests
+test_swift_files = sorted(
+    glob.glob(f"{root_dir}/ios/UITests/**/*.swift", recursive=True)
+    + glob.glob(f"{root_dir}/ios/Tests/**/*.swift", recursive=True)
+)
+for path in test_swift_files:
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if "/Users/" in line or "/home/" in line:
+            emit(
+                "NO_HARDCODED_LOCAL_PATHS_IN_TESTS",
+                path,
+                i,
+                "Never hardcode local /Users/ or /home/ paths in iOS tests; use NSTemporaryDirectory() or XCTAttachment."
+            )
+
+# R42: Ratchet — Direct URLSession.shared usage (baseline cap: 25; new code must use ReaderPodAPIClient / ResilientHTTPClient)
+R42_URLSESSION_BASELINE = 25
+urlsession_shared_re = re.compile(r'\bURLSession\.shared\b')
+urlsession_hits = []
+for path in swift_files:
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if urlsession_shared_re.search(line):
+            urlsession_hits.append((path, i, line.strip()))
+if len(urlsession_hits) > R42_URLSESSION_BASELINE:
+    last_path, last_line, _ = urlsession_hits[-1]
+    emit(
+        "RATCHET_BARE_URLSESSION_SHARED",
+        last_path,
+        last_line,
+        f"Direct URLSession.shared count ({len(urlsession_hits)}) exceeds ratchet baseline ({R42_URLSESSION_BASELINE}). Route new requests through ReaderPodAPIClient / ResilientHTTPClient."
+    )
+
+# R43: Release Config Isolation — Release.xcconfig must never contain pk_test_ or preview.workers.dev
+release_xcconfig = os.path.join(root_dir, "ios", "Config", "Release.xcconfig")
+if os.path.exists(release_xcconfig):
+    for i, line in enumerate(open(release_xcconfig, encoding="utf-8").readlines(), 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if "pk_test_" in line or "preview.workers.dev" in line:
+            emit(
+                "NO_DEV_SECRETS_IN_RELEASE_XCCONFIG",
+                release_xcconfig,
+                i,
+                f"Release.xcconfig must never contain dev Clerk keys (pk_test_) or preview worker URLs: {s}"
+            )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (35 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (43 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

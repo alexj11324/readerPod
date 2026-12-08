@@ -10,17 +10,20 @@ import UIKit
 public struct AccessStateBannerView: View {
     public let accessState: AccessState
     public let fallbackReason: String?
+    public let surfaceColor: Color?
     public let onOpenOriginal: () -> Void
     public let onRetry: (() -> Void)?
 
     public init(
         accessState: AccessState,
         fallbackReason: String? = nil,
+        surfaceColor: Color? = nil,
         onOpenOriginal: @escaping () -> Void,
         onRetry: (() -> Void)? = nil
     ) {
         self.accessState = accessState
         self.fallbackReason = fallbackReason
+        self.surfaceColor = surfaceColor
         self.onOpenOriginal = onOpenOriginal
         self.onRetry = onRetry
     }
@@ -56,6 +59,8 @@ public struct AccessStateBannerView: View {
                 } label: {
                     Label("Open Original in Safari", systemImage: "safari")
                         .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
 
@@ -65,6 +70,8 @@ public struct AccessStateBannerView: View {
                     } label: {
                         Label("Retry", systemImage: "arrow.clockwise")
                             .font(.footnote.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
                 }
@@ -72,7 +79,10 @@ public struct AccessStateBannerView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(
+            surfaceColor ?? Color(.secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
         .accessibilityElement(children: .contain)
     }
 
@@ -88,7 +98,7 @@ public struct AccessStateBannerView: View {
 
     private var tintColor: Color {
         switch accessState {
-        case .paywallPreview: return .orange
+        case .paywallPreview: return .secondary
         case .partialExtraction: return .orange
         case .fetchFailed: return .red
         case .unsupportedFormat: return .secondary
@@ -124,6 +134,102 @@ public struct AccessStateBannerView: View {
 
 // MARK: - Article Reader Header & Hero Artwork
 
+struct ArticleLoadingSkeletonView: View {
+    let theme: ReaderTheme
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 12) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                    .frame(width: 48, height: 48)
+                VStack(alignment: .leading, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(width: 140, height: 14)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(width: 100, height: 12)
+                }
+            }
+
+            VStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                    .frame(height: 28)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                    .frame(width: 220, height: 28)
+            }
+            .frame(maxWidth: .infinity)
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(0..<6, id: \.self) { idx in
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(maxWidth: idx % 3 == 2 ? 230 : .infinity)
+                        .frame(height: 15)
+                }
+            }
+            .padding(.top, 8)
+
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading article…")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
+        }
+        .redacted(reason: .placeholder)
+        .padding(.top, 12)
+    }
+}
+
+struct ArticleHeroBannerView: View {
+    let url: URL
+    let caption: String?
+    let theme: ReaderTheme
+    let horizontalPadding: CGFloat
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            FixedAspectImage(
+                url: url,
+                height: 230,
+                cornerRadius: 0,
+                contentMode: .fill,
+                enableFullScreenTap: true,
+                placeholder: {
+                    ZStack {
+                        theme.secondarySurfaceColor(for: systemColorScheme)
+                        ProgressView()
+                    }
+                },
+                failure: {
+                    EmptyView()
+                }
+            )
+            .frame(maxWidth: .infinity)
+            .clipped()
+
+            if let caption, !caption.isEmpty {
+                Text(caption)
+                    .font(.system(size: 13, weight: .regular, design: .serif).italic())
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, horizontalPadding)
+            }
+        }
+    }
+}
+
 struct ArticleReaderHeaderView: View {
     let item: LibraryItemViewModel
     let languageMode: ReaderLanguageMode
@@ -133,100 +239,862 @@ struct ArticleReaderHeaderView: View {
     let authorProfile: AuthorEntityProfile?
     let formattedPublishDate: String
     let onTapAuthor: () -> Void
+    var onTapSummary: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
 
     private var theme: ReaderTheme { appearance.theme }
 
-    private var publicationEyebrow: String {
-        let cleaned = item.sourceDomain
-            .replacingOccurrences(of: "www.", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(publicationEyebrow)
-                .font(.caption.weight(.semibold))
-                .tracking(1.1)
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-
-            Text(
-                languageMode == .fullTranslation
-                    ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
-                    : item.title
-            )
-            .font(appearance.fontFamily.titleFont(size: 28))
-            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(.isHeader)
-
-            if languageMode == .bilingual && targetLanguage != .en {
-                Text(ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage))
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: onTapAuthor) {
-                HStack(spacing: 8) {
+                HStack(spacing: 12) {
                     let resolvedAvatarURL = AuthorAvatarCache.url(
                         itemID: item.id,
                         authorName: authorDisplayName
                     ) ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
                     if let avatarURL = resolvedAvatarURL {
-                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 12, placeholder: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 12)
+                        FixedAspectImage(url: avatarURL, height: 48, cornerRadius: 12, placeholder: {
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
                         }, failure: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 12)
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
                         })
-                        .frame(width: 24, height: 24)
+                        .frame(width: 48, height: 48)
                     } else {
-                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 6)
+                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
                     }
 
-                    Text("\(authorDisplayName) · \(formattedPublishDate) · \(item.estimatedMinutes) min")
-                        .font(.subheadline)
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(authorDisplayName)
+                            .font(.headline)
+                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                        Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
+                            .font(.subheadline)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
+                .frame(minHeight: 48, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Author: \(authorDisplayName)")
+            .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
 
-            Divider()
-                .padding(.vertical, 4)
+            VStack(spacing: 12) {
+                Text(
+                    languageMode == .fullTranslation
+                        ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                        : item.title
+                )
+                .font(appearance.fontFamily.titleFont(size: 32).bold())
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .multilineTextAlignment(.center)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .accessibilityAddTraits(.isHeader)
 
-            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
-                VStack(alignment: .leading, spacing: 10) {
+                if languageMode == .bilingual && targetLanguage != .en {
+                    let translated = ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                    if translated != item.title {
+                        Text(translated)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+
+                if let onTapSummary {
+                    Button(action: onTapSummary) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.footnote.weight(.semibold))
+                            Text("Summary")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                    .accessibilityLabel("Article Summary")
+                }
+            }
+            .padding(.top, 20)
+        }
+        .padding(.bottom, 8)
+    }
+}
+
+// MARK: - Embedded X / Tweet Card (Readwise-style inline card with text, images & video)
+
+struct EmbeddedTweetCardView: View {
+    let payload: EmbeddedTweetPayload
+    let translatedText: String?
+    let showBilingual: Bool
+    let theme: ReaderTheme
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.openURL) private var openURL
+    @State private var isExpanded: Bool = false
+
+    private var formattedPostedDate: String? {
+        guard let ts = payload.createdTimestamp else { return nil }
+        let date = Date(timeIntervalSince1970: ts)
+        let datePart = date.formatted(date: .abbreviated, time: .omitted)
+        let timePart = date.formatted(date: .omitted, time: .shortened)
+        return "Posted \(datePart) at \(timePart)"
+    }
+
+    private func isLongTweetText(_ text: String) -> Bool {
+        text.count > 480 || text.filter({ $0 == "\n" }).count >= 9
+    }
+
+    private func linkifiedText(_ text: String) -> AttributedString {
+        var attr = AttributedString(text)
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return attr
+        }
+        let nsRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in detector.matches(in: text, options: [], range: nsRange) {
+            guard let url = match.url,
+                  let swiftRange = Range(match.range, in: text),
+                  let attrRange = Range(swiftRange, in: attr) else { continue }
+            attr[attrRange].link = url
+            attr[attrRange].foregroundColor = Color(uiColor: .systemBlue)
+        }
+        return attr
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                if let avatarStr = payload.avatarURL, let avatarURL = URL(string: avatarStr) {
                     FixedAspectImage(
-                        url: heroURL,
-                        height: 220,
-                        cornerRadius: 10,
-                        contentMode: .fill,
+                        url: avatarURL,
+                        height: 40,
+                        cornerRadius: 20,
                         placeholder: {
-                            ZStack {
-                                theme.secondarySurfaceColor(for: systemColorScheme)
-                                ProgressView()
-                            }
+                            SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
                         },
                         failure: {
-                            EmptyView()
+                            SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
                         }
                     )
+                    .frame(width: 40, height: 40)
+                } else {
+                    SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
+                }
 
-                    if let caption = ArticleEditorialMetadata.heroCaption(for: item) {
-                        Text(caption)
-                            .font(.system(size: 14, weight: .regular, design: .serif).italic())
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(payload.authorName)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                    Text("@\(payload.screenName)")
+                        .font(.footnote)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    if let url = URL(string: payload.tweetURL) {
+                        #if canImport(UIKit)
+                        UIApplication.shared.open(url)
+                        #else
+                        openURL(url)
+                        #endif
+                    }
+                } label: {
+                    Text("𝕏")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme).opacity(0.85))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open post on X")
+            }
+
+            let primaryText = (!showBilingual ? translatedText : nil) ?? payload.text
+            let canCollapse = isLongTweetText(primaryText)
+            if !primaryText.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(linkifiedText(primaryText))
+                        .font(.body)
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .tint(Color(uiColor: .systemBlue))
+                        .lineSpacing(4)
+                        .lineLimit(canCollapse && !isExpanded ? 10 : nil)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if canCollapse {
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                isExpanded.toggle()
+                            }
+                        } label: {
+                            Text(isExpanded ? "Show less" : "Show more")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .systemBlue))
+                                .padding(.top, 2)
+                                .padding(.bottom, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if showBilingual, let translatedText, !translatedText.isEmpty, translatedText != payload.text {
+                Text(translatedText)
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .lineSpacing(4)
+                    .lineLimit(canCollapse && !isExpanded ? 10 : nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.accentColor.opacity(0.45))
+                            .frame(width: 2)
+                    }
+            }
+
+            if let videoStr = payload.videoURL, let videoURL = URL(string: videoStr) {
+                InlineVideoBlockView(
+                    videoURL: videoURL,
+                    posterURL: payload.videoPosterURL.flatMap(URL.init(string:)),
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                    height: 200
+                )
+            } else if !payload.imageURLs.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(payload.imageURLs.prefix(4), id: \.self) { imgStr in
+                        if let imgURL = URL(string: imgStr) {
+                            NaturalFitRemoteImage(
+                                url: imgURL,
+                                cornerRadius: 10,
+                                maxHeight: 420,
+                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if let quoted = payload.quotedTweet {
+                nestedQuotedTweetCard(quoted)
+            }
+
+            if let posted = formattedPostedDate {
+                Text(posted)
+                    .font(.footnote)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .padding(.top, 2)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(theme.secondarySurfaceColor(for: systemColorScheme).opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(systemColorScheme == .dark ? 0.16 : 0.12), lineWidth: 1)
+        )
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func nestedQuotedTweetCard(_ quoted: EmbeddedQuotedTweet) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if let avatarStr = quoted.avatarURL, let avatarURL = URL(string: avatarStr) {
+                    FixedAspectImage(
+                        url: avatarURL,
+                        height: 22,
+                        cornerRadius: 11,
+                        placeholder: {
+                            SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
+                        },
+                        failure: {
+                            SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
+                        }
+                    )
+                    .frame(width: 22, height: 22)
+                } else {
+                    SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
+                }
+
+                Text(quoted.authorName)
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .lineLimit(1)
+
+                Text("@\(quoted.screenName)")
+                    .font(.footnote)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .lineLimit(1)
+
+                if let ts = quoted.createdTimestamp {
+                    Text("· \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if let articleTitle = quoted.articleTitle, !articleTitle.isEmpty {
+                Button {
+                    if let url = URL(string: quoted.tweetURL) {
+                        openURL(url)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let coverStr = quoted.articleCoverURL, let coverURL = URL(string: coverStr) {
+                            FixedAspectImage(
+                                url: coverURL,
+                                height: 150,
+                                cornerRadius: 0,
+                                contentMode: .fill,
+                                placeholder: {
+                                    Color(white: 0.14)
+                                },
+                                failure: { EmptyView() }
+                            )
+                            .overlay(alignment: .bottom) {
+                                LinearGradient(
+                                    colors: [.clear, Color(white: 0.09)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 54)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("𝕏 Article")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.82))
+
+                            Text(articleTitle)
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if let preview = quoted.articlePreview, !preview.isEmpty {
+                                Text(preview)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, quoted.articleCoverURL != nil ? 4 : 14)
+                        .padding(.bottom, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .background(Color(white: 0.09))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if !quoted.text.isEmpty {
+                Text(linkifiedText(quoted.text))
+                    .font(.subheadline)
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .tint(Color(uiColor: .systemBlue))
+                    .lineSpacing(3)
+                    .lineLimit(8)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let videoStr = quoted.videoURL, let videoURL = URL(string: videoStr) {
+                InlineVideoBlockView(
+                    videoURL: videoURL,
+                    posterURL: quoted.videoPosterURL.flatMap(URL.init(string:)),
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                    height: 170
+                )
+            } else if let firstImg = quoted.imageURLs.first, let imgURL = URL(string: firstImg) {
+                NaturalFitRemoteImage(
+                    url: imgURL,
+                    cornerRadius: 8,
+                    maxHeight: 280,
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                )
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(theme.backgroundColor(for: systemColorScheme).opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.10), lineWidth: 1)
+        )
+    }
+}
+
+// MARK: - Figma 03G · Paywall & Original-Site Handoff Views
+
+/// `03G.01` — Preview + Soft Fade Handoff:
+/// Renders 1–2 public lead paragraphs fading smoothly into the reader paper background over ~80pt,
+/// followed by a calm grouped Handoff Card with zero error chrome and zero Liquid Glass.
+public struct PaywallPreviewHandoffSection: View {
+    public let item: LibraryItemViewModel
+    public let previewBlocks: [ContentBlock]
+    public let appearance: ReaderAppearanceSettings
+    public let theme: ReaderTheme
+    public let onOpenOriginal: () -> Void
+    public let onArchive: () -> Void
+    public let onRemoveFromQueue: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    public init(
+        item: LibraryItemViewModel,
+        previewBlocks: [ContentBlock],
+        appearance: ReaderAppearanceSettings,
+        theme: ReaderTheme,
+        onOpenOriginal: @escaping () -> Void,
+        onArchive: @escaping () -> Void,
+        onRemoveFromQueue: @escaping () -> Void
+    ) {
+        self.item = item
+        self.previewBlocks = previewBlocks
+        self.appearance = appearance
+        self.theme = theme
+        self.onOpenOriginal = onOpenOriginal
+        self.onArchive = onArchive
+        self.onRemoveFromQueue = onRemoveFromQueue
+    }
+
+    private var cleanHost: String {
+        LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
+    }
+
+    private var paperBackground: Color {
+        theme.backgroundColor(for: systemColorScheme)
+    }
+
+    private var bodyFont: Font {
+        appearance.fontFamily.bodyFont(size: appearance.fontSize)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ZStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(Array(previewBlocks.prefix(2))) { block in
+                        Text(block.plainText)
+                            .font(bodyFont)
+                            .lineSpacing(appearance.lineSpacing)
+                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.bottom, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 12)
+
+                LinearGradient(
+                    colors: [
+                        paperBackground.opacity(0),
+                        paperBackground.opacity(0.82),
+                        paperBackground
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 84)
+                .allowsHitTesting(false)
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    Text("Subscriber-Only Article")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                }
+
+                Text("ReaderPod respects publisher paywalls. Continue on \(cleanHost) to read with your subscription — your Safari login works automatically.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    onOpenOriginal()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Continue on \(cleanHost)")
+                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+
+                HStack(spacing: 12) {
+                    Spacer(minLength: 0)
+                    Button {
+                        onArchive()
+                    } label: {
+                        Text("Archive")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(minHeight: 44)
+                            .padding(.horizontal, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Text("·")
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+
+                    Button {
+                        onRemoveFromQueue()
+                    } label: {
+                        Text("Remove from Queue")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(minHeight: 44)
+                            .padding(.horizontal, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, -4)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(systemColorScheme == .dark ? 0.12 : 0.08),
+                        lineWidth: 0.5
+                    )
+            )
+            .accessibilityElement(children: .contain)
+        }
+    }
+}
+
+/// `03G.02` — Strict Paywall / Zero Preview Direct Handoff:
+/// Centered publisher identity, subtle paywalled capsule tag, centered serif title, metadata,
+/// and calm grouped Safari View handoff card.
+public struct PaywallDirectHandoffView: View {
+    public let item: LibraryItemViewModel
+    public let theme: ReaderTheme
+    public let onOpenOriginal: () -> Void
+    public let onKeepInQueue: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    public init(
+        item: LibraryItemViewModel,
+        theme: ReaderTheme,
+        onOpenOriginal: @escaping () -> Void,
+        onKeepInQueue: @escaping () -> Void
+    ) {
+        self.item = item
+        self.theme = theme
+        self.onOpenOriginal = onOpenOriginal
+        self.onKeepInQueue = onKeepInQueue
+    }
+
+    private var cleanHost: String {
+        LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
+    }
+
+    private var publisherName: String {
+        LiveWebArticleExtractor.publisherDisplayName(for: item.sourceDomain)
+    }
+
+    private var metadataLine: String {
+        var parts: [String] = []
+        let author = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !author.isEmpty && author.caseInsensitiveCompare(cleanHost) != .orderedSame {
+            parts.append(author)
+        }
+        let dateText = (item.publishedAt ?? item.savedAt).formatted(date: .abbreviated, time: .omitted)
+        parts.append(dateText)
+        return parts.joined(separator: " · ")
+    }
+
+    public var body: some View {
+        VStack(spacing: 18) {
+            SourceFaviconView(
+                domain: item.sourceDomain,
+                fallbackTitle: publisherName,
+                artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
+                size: 64,
+                cornerRadius: 16
+            )
+            .padding(.top, 16)
+
+            HStack(spacing: 5) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("\(cleanHost) · Paywalled")
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        Color.primary.opacity(systemColorScheme == .dark ? 0.12 : 0.08),
+                        lineWidth: 0.5
+                    )
+            )
+
+            Text(item.title)
+                .font(.system(.title2, design: .serif).weight(.bold))
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+
+            if !metadataLine.isEmpty {
+                Text(metadataLine)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    Text("Read on \(publisherName)")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                }
+
+                Text("ReaderPod respects publisher paywalls. Open this article in Safari View to read with your subscription automatically.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    onOpenOriginal()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Open in Safari View")
+                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 2)
+
+                Button {
+                    onKeepInQueue()
+                } label: {
+                    Text("Keep link in Queue")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, -4)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(systemColorScheme == .dark ? 0.12 : 0.08),
+                        lineWidth: 0.5
+                    )
+            )
+            .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// `03G.03` — Compact Pre-Import / Post-Save Notice Sheet when saving a non-allowlisted paywalled URL.
+public struct PaywallSavedNoticeSheet: View {
+    public let item: LibraryItemViewModel
+    public let onOpenInSafari: () -> Void
+    public let onKeepInQueue: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        item: LibraryItemViewModel,
+        onOpenInSafari: @escaping () -> Void,
+        onKeepInQueue: @escaping () -> Void
+    ) {
+        self.item = item
+        self.onOpenInSafari = onOpenInSafari
+        self.onKeepInQueue = onKeepInQueue
+    }
+
+    private var cleanHost: String {
+        LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
+    }
+
+    private var publisherName: String {
+        LiveWebArticleExtractor.publisherDisplayName(for: item.sourceDomain)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                SourceFaviconView(
+                    domain: item.sourceDomain,
+                    fallbackTitle: publisherName,
+                    size: 44,
+                    cornerRadius: 12
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Saved as Safari Link")
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Text("\(publisherName) · Subscriber-Only")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text("ReaderPod respects publisher paywalls. This article is saved to your Queue so you can open it in Safari View with your subscription login.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    HStack(spacing: 6) {
+                        Text(cleanHost)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Text("Safari ↗")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: Capsule())
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
+                        lineWidth: 0.5
+                    )
+            )
+
+            VStack(spacing: 6) {
+                Button {
+                    onOpenInSafari()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Open Now in Safari")
+                            .font(.subheadline.weight(.semibold))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(Color.primary, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onKeepInQueue()
+                } label: {
+                    Text("Keep in Queue")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 22)
+        .padding(.bottom, 16)
+        .presentationDetents([.height(370), .medium])
+        .presentationDragIndicator(.visible)
     }
 }
 

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Thread by @karpathy on Tokenization and Context Windows</title>
+  <meta property="og:title" content="Why Tokenization Still Trips Up Frontier LLMs" />
+  <meta name="author" content="Andrej Karpathy" />
+  <meta property="article:published_time" content="2026-07-14T18:10:00Z" />
+</head>
+<body>
+  <article data-testid="tweet-thread">
+    <h1>Why Tokenization Still Trips Up Frontier LLMs</h1>
+    <div class="thread-post">
+      <p>1/ Many bizarre LLM failure modes—spelling words backward, miscounting characters, or breaking YAML indentation—trace directly back to BPE tokenization rather than transformer attention.</p>
+    </div>
+    <div class="thread-post">
+      <p>2/ Because byte-pair encoding merges frequent substrings greedily, non-English scripts like CJK and Devanagari often fragment into uneven byte sequences that inflate token budgets.</p>
+    </div>
+    <div class="thread-post">
+      <p>3/ Byte-level and patch-based architectures are promising, yet practical production systems still rely on careful prompt formatting and deterministic post-processing guards.</p>
+    </div>
+    <div class="thread-post">
+      <p>4/ Always test your JSON parsers and Markdown normalizers against multilingual edge cases before shipping model upgrades to mobile clients.</p>
+    </div>
+  </article>
+</body>
+</html>

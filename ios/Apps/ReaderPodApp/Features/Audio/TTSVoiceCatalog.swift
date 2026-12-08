@@ -1,5 +1,26 @@
 import SwiftUI
 
+public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
+    case premium
+    case enhanced
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .premium: return "Premium"
+        case .enhanced: return "Enhanced"
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .premium: return "Premium"
+        case .enhanced: return "Enhanced"
+        }
+    }
+}
+
 public enum TTSProviderKind: String, CaseIterable, Identifiable, Sendable {
     case fishAudio = "fish_audio"
     case xiaomiMiMo = "xiaomi_mimo"
@@ -7,20 +28,19 @@ public enum TTSProviderKind: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public var displayName: String {
+    public var tier: TTSVoiceTier {
         switch self {
-        case .fishAudio: return "Fish Audio"
-        case .xiaomiMiMo: return "Xiaomi MiMo"
-        case .edgeTTS: return "Edge TTS"
+        case .fishAudio, .xiaomiMiMo: return .premium
+        case .edgeTTS: return .enhanced
         }
     }
 
+    public var displayName: String {
+        tier.displayName
+    }
+
     public var badgeLabel: String {
-        switch self {
-        case .fishAudio: return "Fish Official"
-        case .xiaomiMiMo: return "MiMo Official"
-        case .edgeTTS: return "Edge Neural"
-        }
+        tier.badgeLabel
     }
 }
 
@@ -286,109 +306,109 @@ public enum TTSVoiceCatalog {
             id: "fish_yutong",
             displayName: "语彤",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_yutong",
+            providerVoiceID: "cf71d823861b4e0eadff1672d646da36",
             languageCodes: ["zh-Hans"],
             languageTag: "女性 · 年轻",
             subtitle: "声音清晰自然，表达流畅，适合播报与长文",
-            primaryRGB: (0.58, 0.30, 0.26),
-            secondaryRGB: (0.88, 0.62, 0.48),
-            accentRGB: (0.98, 0.88, 0.76)
+            primaryRGB: (0.76, 0.22, 0.34),
+            secondaryRGB: (0.95, 0.56, 0.62),
+            accentRGB: (1.00, 0.86, 0.88)
         ),
         TTSVoiceOption(
             id: "fish_zixuan",
             displayName: "梓轩",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_zixuan",
+            providerVoiceID: "54bb123f256947d08eb184541793926d",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 年轻",
             subtitle: "声音清晰自然，适合长文朗读与播客对谈",
-            primaryRGB: (0.48, 0.34, 0.14),
-            secondaryRGB: (0.86, 0.66, 0.28),
-            accentRGB: (0.98, 0.90, 0.66)
+            primaryRGB: (0.10, 0.28, 0.44),
+            secondaryRGB: (0.24, 0.56, 0.74),
+            accentRGB: (0.74, 0.90, 0.98)
         ),
         TTSVoiceOption(
             id: "fish_xiaotong",
             displayName: "晓彤",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_xiaotong",
+            providerVoiceID: "b1d6267a706e4b1297061e8fba01ac6f",
             languageCodes: ["zh-Hans"],
             languageTag: "女性 · 年轻",
             subtitle: "自然温和的普通话女声，适合深度阅读",
-            primaryRGB: (0.16, 0.44, 0.44),
-            secondaryRGB: (0.84, 0.56, 0.44),
-            accentRGB: (0.96, 0.86, 0.74)
+            primaryRGB: (0.46, 0.22, 0.56),
+            secondaryRGB: (0.78, 0.52, 0.88),
+            accentRGB: (0.94, 0.84, 0.99)
         ),
         TTSVoiceOption(
             id: "fish_jianguo",
             displayName: "建国",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_jianguo",
+            providerVoiceID: "7d4cc998f68c413ba5605d892d7acc87",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 中年",
             subtitle: "沉稳浑厚的成熟男声，适合深度评论与传记",
-            primaryRGB: (0.10, 0.38, 0.26),
-            secondaryRGB: (0.28, 0.70, 0.48),
-            accentRGB: (0.76, 0.94, 0.82)
+            primaryRGB: (0.26, 0.20, 0.16),
+            secondaryRGB: (0.62, 0.44, 0.30),
+            accentRGB: (0.90, 0.78, 0.64)
         ),
         TTSVoiceOption(
             id: "fish_shihan",
             displayName: "诗涵",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_shihan",
+            providerVoiceID: "23632847285a487d8e0c6ae5bc593c71",
             languageCodes: ["zh-Hans"],
             languageTag: "女性 · 年轻",
             subtitle: "清亮柔和的叙述风格，适合散文与故事",
-            primaryRGB: (0.62, 0.20, 0.30),
-            secondaryRGB: (0.92, 0.52, 0.48),
-            accentRGB: (0.98, 0.82, 0.74)
+            primaryRGB: (0.14, 0.48, 0.42),
+            secondaryRGB: (0.42, 0.80, 0.68),
+            accentRGB: (0.84, 0.97, 0.92)
         ),
         TTSVoiceOption(
             id: "fish_haoran",
             displayName: "浩然",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_haoran",
+            providerVoiceID: "d1b4c732b7f446d4a0f3cc20b7c75239",
             languageCodes: ["zh-Hans"],
             languageTag: "男性",
             subtitle: "清爽利落的播报音色，适合科技与商业文章",
-            primaryRGB: (0.10, 0.36, 0.48),
-            secondaryRGB: (0.24, 0.72, 0.76),
-            accentRGB: (0.76, 0.96, 0.96)
+            primaryRGB: (0.68, 0.34, 0.12),
+            secondaryRGB: (0.94, 0.64, 0.30),
+            accentRGB: (1.00, 0.90, 0.70)
         ),
         TTSVoiceOption(
             id: "fish_chenghan",
             displayName: "承翰",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_chenghan",
+            providerVoiceID: "834e2f9d963246d9a115ae40ea932ad0",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 年轻",
             subtitle: "沉静专注的朗读音色，适合长篇技术与历史",
-            primaryRGB: (0.12, 0.22, 0.56),
-            secondaryRGB: (0.34, 0.54, 0.88),
-            accentRGB: (0.72, 0.86, 0.99)
+            primaryRGB: (0.18, 0.32, 0.24),
+            secondaryRGB: (0.44, 0.64, 0.46),
+            accentRGB: (0.82, 0.92, 0.78)
         ),
         TTSVoiceOption(
             id: "fish_bohan",
             displayName: "柏翰",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_bohan",
+            providerVoiceID: "f4e4280e229b4feba6017a2ffb66149e",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 台湾",
             subtitle: "温和通透的台湾腔男声，节奏舒缓耐听",
-            primaryRGB: (0.28, 0.16, 0.58),
-            secondaryRGB: (0.58, 0.38, 0.86),
-            accentRGB: (0.86, 0.74, 0.98)
+            primaryRGB: (0.12, 0.36, 0.52),
+            secondaryRGB: (0.36, 0.72, 0.82),
+            accentRGB: (0.80, 0.96, 0.98)
         ),
         TTSVoiceOption(
             id: "fish_yating",
             displayName: "雅婷",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_yating",
+            providerVoiceID: "64a6a81acca1493a96b789aecca60a48",
             languageCodes: ["zh-Hans"],
             languageTag: "女性",
             subtitle: "富有表现力的播客女声，适合专栏与访谈",
-            primaryRGB: (0.56, 0.14, 0.38),
-            secondaryRGB: (0.90, 0.42, 0.64),
-            accentRGB: (0.98, 0.78, 0.88)
+            primaryRGB: (0.58, 0.16, 0.48),
+            secondaryRGB: (0.92, 0.44, 0.72),
+            accentRGB: (0.99, 0.82, 0.92)
         ),
 
         // Xiaomi MiMo Official Chinese Presets
@@ -548,7 +568,7 @@ public enum TTSVoiceCatalog {
             id: "fish_ko_jihoon",
             displayName: "Jihoon",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_jihoon",
+            providerVoiceID: "1dc6c2dc086b48c4b2a7f943401059b6",
             languageCodes: ["ko"],
             languageTag: "남성",
             subtitle: "차분하고 명료한 장문 내레이션",
@@ -586,7 +606,7 @@ public enum TTSVoiceCatalog {
             id: "fish_es_mateo",
             displayName: "Mateo",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_mateo",
+            providerVoiceID: "8d2c17a9b26d4d83888ea67a1ee565b2",
             languageCodes: ["es"],
             languageTag: "Masculino",
             subtitle: "Voz cálida y natural para lectura larga",
@@ -831,7 +851,7 @@ public struct VoicePickerSheet: View {
     @Bindable var controller: AudioPlayerController
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedProviderFilter: TTSProviderKind? = nil
+    @State private var selectedTierFilter: TTSVoiceTier? = nil
 
     private var activeLanguageCode: String {
         controller.activeSpokenLanguageCode
@@ -841,13 +861,18 @@ public struct VoicePickerSheet: View {
         TTSVoiceCatalog.normalizedLanguageCode(activeLanguageCode)
     }
 
-    private var availableProviders: [TTSProviderKind] {
-        remoteCatalog.availableProviders(forLanguageCode: activeLanguageCode)
+    private var availableTiers: [TTSVoiceTier] {
+        let allForLang = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil)
+        let present = Set(allForLang.map(\.provider.tier))
+        return TTSVoiceTier.allCases.filter { present.contains($0) }
     }
 
     private var filteredVoices: [TTSVoiceOption] {
-        let effectiveFilter = selectedProviderFilter.flatMap { availableProviders.contains($0) ? $0 : nil }
-        return remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: effectiveFilter)
+        let allForLang = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil)
+        guard let filter = selectedTierFilter, availableTiers.contains(filter) else {
+            return allForLang
+        }
+        return allForLang.filter { $0.provider.tier == filter }
     }
 
     private var previewErrorMessage: String? {
@@ -864,13 +889,13 @@ public struct VoicePickerSheet: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Provider Filter Pills — only show providers that offer voices for the active reading language.
-                if availableProviders.count > 1 {
+                // Tier Filter Pills — All Voices, Premium (metered AI), Enhanced (unlimited Pro).
+                if availableTiers.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            providerChip(title: "All Voices", provider: nil)
-                            ForEach(availableProviders) { provider in
-                                providerChip(title: provider.displayName, provider: provider)
+                            tierChip(title: "All Voices", tier: nil)
+                            ForEach(availableTiers) { tier in
+                                tierChip(title: tier.displayName, tier: tier)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -900,7 +925,7 @@ public struct VoicePickerSheet: View {
                             )
                         } actions: {
                             Button {
-                                selectedProviderFilter = nil
+                                selectedTierFilter = nil
                                 Task {
                                     await remoteCatalog.reload(forLanguageCode: activeLanguageCode)
                                 }
@@ -948,12 +973,16 @@ public struct VoicePickerSheet: View {
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(.primary)
                                                         .lineLimit(1)
+                                                    let isPremium = voice.provider.tier == .premium
                                                     Text(voice.provider.badgeLabel)
-                                                        .font(.caption2.weight(.medium))
-                                                        .foregroundStyle(.secondary)
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(isPremium ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
                                                         .padding(.horizontal, 6)
                                                         .padding(.vertical, 2)
-                                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                                        .background(
+                                                            isPremium ? Color(red: 0.92, green: 0.72, blue: 0.16).opacity(0.16) : Color.primary.opacity(0.06),
+                                                            in: Capsule()
+                                                        )
                                                         .lineLimit(1)
                                                 }
 
@@ -1022,7 +1051,7 @@ public struct VoicePickerSheet: View {
                 await remoteCatalog.loadIfNeeded(forLanguageCode: activeLanguageCode)
             }
             .onDisappear {
-                controller.stopVoicePreview()
+                controller.finishVoicePreviewAndResumeIfNeeded()
             }
             .alert(
                 "Voice Preview Unavailable",
@@ -1043,22 +1072,23 @@ public struct VoicePickerSheet: View {
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
     }
 
-    private func providerChip(title: String, provider: TTSProviderKind?) -> some View {
-        let isSelected = selectedProviderFilter == provider
+    private func tierChip(title: String, tier: TTSVoiceTier?) -> some View {
+        let isSelected = selectedTierFilter == tier
         return Button {
             withAnimation(.snappy(duration: 0.2)) {
-                selectedProviderFilter = provider
+                selectedTierFilter = tier
             }
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : Color.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
                 .background(
                     isSelected ? Color.primary : Color(uiColor: .secondarySystemGroupedBackground),
                     in: Capsule()
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])

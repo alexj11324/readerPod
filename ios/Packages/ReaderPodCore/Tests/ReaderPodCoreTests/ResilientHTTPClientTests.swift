@@ -1,0 +1,303 @@
+import Foundation
+import os
+import Testing
+@testable import ReaderPodCore
+
+private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let handlers = OSAllocatedUnfairLock<[String: Handler]>(initialState: [:])
+
+    static func register(host: String, handler: @escaping Handler) {
+        handlers.withLock { $0[host.lowercased()] = handler }
+    }
+
+    static func unregister(host: String) {
+        handlers.withLock { $0.removeValue(forKey: host.lowercased()) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased() else { return false }
+        return handlers.withLock { $0[host] != nil }
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let host = request.url?.host?.lowercased(),
+              let handler = Self.handlers.withLock({ $0[host] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+private func makeStubSession() -> URLSession {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [StubURLProtocol.self]
+    return URLSession(configuration: config)
+}
+
+private func makeHTTPResponse(
+    url: URL,
+    statusCode: Int,
+    headers: [String: String] = [:]
+) -> HTTPURLResponse {
+    var allHeaders = ["Content-Type": "application/json"]
+    for (key, value) in headers {
+        allHeaders[key] = value
+    }
+    return HTTPURLResponse(
+        url: url,
+        statusCode: statusCode,
+        httpVersion: "HTTP/1.1",
+        headerFields: allHeaders
+    )!
+}
+
+@Suite("ResilientHTTPClient Chaos & Retry Tests")
+struct ResilientHTTPClientTests {
+    private struct SimplePayload: Decodable, Equatable, Sendable {
+        let ok: Bool
+        let message: String
+    }
+
+    @Test("Respects HTTP 429 Retry-After header and succeeds on retry")
+    func respects429RetryAfterAndRecovers() async throws {
+        let host = "retry429.readerpod.test"
+        let url = URL(string: "https://\(host)/v1/translations/blocks")!
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let recordedDelays = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { request in
+            let current = attempts.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if current == 1 {
+                return (
+                    makeHTTPResponse(url: request.url ?? url, statusCode: 429, headers: ["Retry-After": "1.5"]),
+                    Data(#"{"code":"RATE_LIMITED"}"#.utf8)
+                )
+            }
+            return (
+                makeHTTPResponse(url: request.url ?? url, statusCode: 200),
+                Data(#"{"ok":true,"message":"recovered"}"#.utf8)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                maxRetries: 2,
+                baseBackoffSeconds: 0.25,
+                maxBackoffSeconds: 5.0,
+                jitterFactor: 0
+            ),
+            transport: makeStubSession(),
+            sleeper: { delay in
+                recordedDelays.withLock { $0.append(delay) }
+            }
+        )
+
+        let payload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: url))
+        #expect(payload == SimplePayload(ok: true, message: "recovered"))
+        #expect(attempts.withLock { $0 } == 2)
+        #expect(recordedDelays.withLock { $0 } == [1.5])
+    }
+
+    @Test("Retries HTTP 502 with exponential backoff and succeeds on third attempt")
+    func retries502AndRecovers() async throws {
+        let host = "retry502.readerpod.test"
+        let url = URL(string: "https://\(host)/v1/authors/resolve?domain=paulgraham.com")!
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let recordedDelays = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { request in
+            let current = attempts.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if current < 3 {
+                return (
+                    makeHTTPResponse(url: request.url ?? url, statusCode: 502),
+                    Data(#"{"code":"BAD_GATEWAY"}"#.utf8)
+                )
+            }
+            return (
+                makeHTTPResponse(url: request.url ?? url, statusCode: 200),
+                Data(#"{"ok":true,"message":"third-time-lucky"}"#.utf8)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                maxRetries: 2,
+                baseBackoffSeconds: 0.5,
+                maxBackoffSeconds: 8.0,
+                jitterFactor: 0
+            ),
+            transport: makeStubSession(),
+            sleeper: { delay in
+                recordedDelays.withLock { $0.append(delay) }
+            },
+            randomUnit: { 0.5 }
+        )
+
+        let payload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: url))
+        #expect(payload == SimplePayload(ok: true, message: "third-time-lucky"))
+        #expect(attempts.withLock { $0 } == 3)
+        #expect(recordedDelays.withLock { $0 } == [0.5, 1.0])
+    }
+
+    @Test("Retries URLError.timedOut up to maxRetries and surfaces timeout when exhausted")
+    func retriesTimeoutAndSurfacesError() async {
+        let host = "timeout.readerpod.test"
+        let url = URL(string: "https://\(host)/v1/extract")!
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let recordedDelays = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { _ in
+            attempts.withLock { $0 += 1 }
+            throw URLError(.timedOut)
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 5,
+                maxRetries: 2,
+                baseBackoffSeconds: 0.2,
+                maxBackoffSeconds: 4.0,
+                jitterFactor: 0
+            ),
+            transport: makeStubSession(),
+            sleeper: { delay in
+                recordedDelays.withLock { $0.append(delay) }
+            }
+        )
+
+        do {
+            let _: (Data, URLResponse) = try await client.data(for: URLRequest(url: url))
+            Issue.record("Expected URLError(.timedOut) to be thrown")
+        } catch let error as URLError {
+            #expect(error.code == .timedOut)
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+
+        #expect(attempts.withLock { $0 } == 3)
+        #expect(recordedDelays.withLock { $0 } == [0.2, 0.4])
+    }
+
+    @Test("Surfaces decodingFailed cleanly on truncated JSON without retrying 200 OK")
+    func handlesTruncatedJSONCleanly() async {
+        let host = "truncated.readerpod.test"
+        let url = URL(string: "https://\(host)/v1/co-reader/co-reader/ask")!
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        StubURLProtocol.register(host: host) { request in
+            attempts.withLock { $0 += 1 }
+            let truncated = Data(#"{"ok":true,"message":"incompl"#.utf8)
+            return (makeHTTPResponse(url: request.url ?? url, statusCode: 200), truncated)
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(maxRetries: 2, jitterFactor: 0),
+            transport: makeStubSession(),
+            sleeper: { _ in }
+        )
+
+        do {
+            let _: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: url))
+            Issue.record("Expected ResilientHTTPClientError.decodingFailed")
+        } catch let error as ResilientHTTPClientError {
+            if case .decodingFailed(let detail) = error {
+                #expect(!detail.isEmpty)
+            } else {
+                Issue.record("Expected decodingFailed, got \(error)")
+            }
+        } catch {
+            Issue.record("Unexpected error type: \(error)")
+        }
+
+        #expect(attempts.withLock { $0 } == 1)
+    }
+
+    @Test("Opens per-host circuit breaker after threshold failures and recovers after cooldown")
+    func circuitBreakerOpensAndRecovers() async throws {
+        let host = "breaker.readerpod.test"
+        let url = URL(string: "https://\(host)/v1/extract")!
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let clock = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_765_000_000))
+        let shouldFail = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        StubURLProtocol.register(host: host) { request in
+            attempts.withLock { $0 += 1 }
+            if shouldFail.withLock({ $0 }) {
+                return (makeHTTPResponse(url: request.url ?? url, statusCode: 503), Data())
+            }
+            return (
+                makeHTTPResponse(url: request.url ?? url, statusCode: 200),
+                Data(#"{"ok":true,"message":"healthy"}"#.utf8)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                maxRetries: 1,
+                baseBackoffSeconds: 0.1,
+                maxBackoffSeconds: 1.0,
+                jitterFactor: 0,
+                circuitBreakerFailureThreshold: 2,
+                circuitBreakerCooldownSeconds: 30
+            ),
+            transport: makeStubSession(),
+            sleeper: { _ in },
+            nowProvider: { clock.withLock { $0 } }
+        )
+
+        // First call fails twice (attempt 1 + 1 retry) -> trips breaker (threshold = 2)
+        let (_, response) = try await client.data(for: URLRequest(url: url))
+        #expect((response as? HTTPURLResponse)?.statusCode == 503)
+        #expect(attempts.withLock { $0 } == 2)
+
+        // Immediate next call fails fast without hitting transport
+        do {
+            _ = try await client.data(for: URLRequest(url: url))
+            Issue.record("Expected circuitBreakerOpen")
+        } catch let error as ResilientHTTPClientError {
+            if case .circuitBreakerOpen(let failedHost, let retryAfter) = error {
+                #expect(failedHost == host)
+                #expect(retryAfter == 30)
+            } else {
+                Issue.record("Expected circuitBreakerOpen, got \(error)")
+            }
+        }
+        #expect(attempts.withLock { $0 } == 2)
+
+        // Advance clock past cooldown and restore backend health
+        clock.withLock { $0 = $0.addingTimeInterval(31) }
+        shouldFail.withLock { $0 = false }
+
+        let payload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: url))
+        #expect(payload == SimplePayload(ok: true, message: "healthy"))
+        #expect(attempts.withLock { $0 } == 3)
+    }
+}

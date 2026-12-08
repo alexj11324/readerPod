@@ -540,10 +540,41 @@ public enum DiscoverCuratedCatalog {
 }
 
 public enum ArticleEditorialMetadata {
-    /// Returns a hero image URL ONLY if the article itself actually contains an extracted image
-    /// block (`mediaRef`). Never fabricates or substitutes unrelated stock photography for
-    /// text-only essays (e.g., andymatuschak.org/books/).
+    /// Returns a full-bleed top cover banner URL when the source document has an explicit
+    /// structural cover/hero image (`blockType == "cover"`), or — for pre-existing/markdown-extracted
+    /// articles with zero image blocks — falls back to the cached editorial cover artwork
+    /// (excluding circular author avatars and social-share-only card domains).
+    public static func heroBannerURL(for item: LibraryItemViewModel) -> URL? {
+        if let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }),
+           let mediaRef = coverBlock.mediaRef,
+           let url = URL(string: mediaRef) {
+            return url
+        }
+        let hasInlineImage = item.blocks.contains(where: { $0.blockType == "image" })
+        guard !hasInlineImage, !item.isTranscriptItem else { return nil }
+        let host = item.sourceDomain.lowercased()
+        let socialOnlyCardDomains = ["weixin.qq.com", "github.com", "arxiv.org", "news.ycombinator.com"]
+        if socialOnlyCardDomains.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+            return nil
+        }
+        if let cached = PodcastArtworkCache.url(
+            itemID: item.id,
+            canonicalURL: item.canonicalURL,
+            title: item.title
+        ) {
+            let avatarURL = AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay)
+            if cached != avatarURL {
+                return cached
+            }
+        }
+        return nil
+    }
+
+    /// Returns a thumbnail/artwork URL for list rows (prefers `cover`, then falls back to first inline `image`).
     public static func heroImageURL(for item: LibraryItemViewModel) -> URL? {
+        if let coverURL = heroBannerURL(for: item) {
+            return coverURL
+        }
         if let imageBlock = item.blocks.first(where: { $0.blockType == "image" }),
            let mediaRef = imageBlock.mediaRef,
            let url = URL(string: mediaRef) {
@@ -560,10 +591,10 @@ public enum ArticleEditorialMetadata {
     }
 
     public static func heroCaption(for item: LibraryItemViewModel) -> String? {
-        guard let imageBlock = item.blocks.first(where: { $0.blockType == "image" }) else {
+        guard let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }) else {
             return nil
         }
-        let caption = imageBlock.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let caption = coverBlock.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         return caption.isEmpty ? nil : caption
     }
 
@@ -591,17 +622,49 @@ public enum ArticleEditorialMetadata {
 
     public static func displayExcerpt(for item: LibraryItemViewModel) -> String {
         let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSummary.isEmpty && trimmedSummary != trimmedTitle {
-            return trimmedSummary
+        let cleanedSummary = cleanExcerptText(item.summary, strippingTitle: trimmedTitle)
+        if !cleanedSummary.isEmpty
+            && cleanedSummary.caseInsensitiveCompare(trimmedTitle) != .orderedSame {
+            return cleanedSummary
         }
         for block in item.blocks where block.blockType == "paragraph" || block.blockType == "blockquote" {
-            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.count >= 25 && trimmed != trimmedTitle {
-                return trimmed
+            let cleaned = cleanExcerptText(block.plainText, strippingTitle: trimmedTitle)
+            if cleaned.count >= 25
+                && cleaned.caseInsensitiveCompare(trimmedTitle) != .orderedSame {
+                return cleaned
             }
         }
         return ""
+    }
+
+    private static func cleanExcerptText(_ raw: String, strippingTitle trimmedTitle: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+
+        while let match = text.prefixMatch(of: /^\[[\d:]+\]\s*/) {
+            text.removeSubrange(match.range)
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !trimmedTitle.isEmpty,
+           let range = text.range(of: trimmedTitle, options: [.anchored, .caseInsensitive]) {
+            let afterTitle = text[range.upperBound...]
+            if afterTitle.isEmpty || afterTitle.first?.isLetter == false {
+                text = String(afterTitle)
+                    .trimmingCharacters(
+                        in: CharacterSet.whitespacesAndNewlines
+                            .union(CharacterSet(charactersIn: "—–-:|•·"))
+                    )
+            }
+        }
+
+        let datelinePattern = /^(?i)(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:\d{1,2},?\s+)?\d{4}(?:\s*[—–\-:|•·]\s*|\s+|$)/
+        if let match = text.prefixMatch(of: datelinePattern) {
+            text.removeSubrange(match.range)
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        return text
     }
 
     /// Returns the article's real extracted content blocks without substituting local hardcoded prose.

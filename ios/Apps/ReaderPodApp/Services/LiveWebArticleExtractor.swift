@@ -17,6 +17,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let discoveredFeedURL: URL?
     public let authorAvatarURL: URL?
     public let publishedAt: Date?
+    public let accessState: AccessState
+    public let paywallPolicy: String?
 
     public init(
         title: String,
@@ -29,7 +31,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         isPodcast: Bool,
         discoveredFeedURL: URL? = nil,
         authorAvatarURL: URL? = nil,
-        publishedAt: Date? = nil
+        publishedAt: Date? = nil,
+        accessState: AccessState = .publicFull,
+        paywallPolicy: String? = nil
     ) {
         self.title = title
         self.authors = authors
@@ -42,6 +46,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.discoveredFeedURL = discoveredFeedURL
         self.authorAvatarURL = authorAvatarURL
         self.publishedAt = publishedAt
+        self.accessState = accessState
+        self.paywallPolicy = paywallPolicy
     }
 }
 
@@ -83,6 +89,79 @@ public enum LiveWebArticleExtractor {
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
+    /// Publishers that enforce hard subscriber paywalls and are NOT on the full-extraction allowlist
+    /// (note: `nytimes.com` IS allowlisted and intentionally excluded here).
+    public static let nonAllowlistedPaywallHosts: Set<String> = [
+        "wsj.com",
+        "washingtonpost.com",
+        "ft.com",
+        "economist.com",
+        "bloomberg.com",
+        "barrons.com",
+        "theathletic.com",
+        "theinformation.com",
+        "hbr.org",
+        "stratechery.com",
+        "scmp.com",
+        "nikkei.com",
+        "caixin.com"
+    ]
+
+    /// Returns `true` when the URL belongs to a non-allowlisted paywalled publisher that should
+    /// hand off cleanly to in-app Safari View instead of bypassing the paywall.
+    public static func isNonAllowlistedPaywallURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return isNonAllowlistedPaywallHost(host)
+    }
+
+    public static func isNonAllowlistedPaywallHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return false }
+        return nonAllowlistedPaywallHosts.contains { domain in
+            host == domain || host.hasSuffix(".\(domain)")
+        }
+    }
+
+    public static func cleanPublisherHost(for rawHost: String) -> String {
+        let lower = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("www.") {
+            return String(lower.dropFirst(4))
+        }
+        if lower.hasPrefix("m.") {
+            return String(lower.dropFirst(2))
+        }
+        return lower
+    }
+
+    public static func publisherDisplayName(for rawHost: String) -> String {
+        let host = cleanPublisherHost(for: rawHost)
+        let knownNames: [String: String] = [
+            "wsj.com": "The Wall Street Journal",
+            "washingtonpost.com": "The Washington Post",
+            "ft.com": "Financial Times",
+            "economist.com": "The Economist",
+            "bloomberg.com": "Bloomberg",
+            "barrons.com": "Barron's",
+            "theathletic.com": "The Athletic",
+            "theinformation.com": "The Information",
+            "hbr.org": "Harvard Business Review",
+            "stratechery.com": "Stratechery",
+            "scmp.com": "South China Morning Post",
+            "nikkei.com": "Nikkei Asia",
+            "asia.nikkei.com": "Nikkei Asia",
+            "caixin.com": "Caixin",
+            "caixinglobal.com": "Caixin Global",
+            "nytimes.com": "The New York Times"
+        ]
+        if let exact = knownNames[host] {
+            return exact
+        }
+        for (domain, name) in knownNames where host.hasSuffix(".\(domain)") {
+            return name
+        }
+        return host.isEmpty ? "Publisher" : host
+    }
+
     /// Fetches and extracts a real webpage article, RSS/Atom podcast episode, or direct audio stream on-device.
     public static func fetchAndExtract(url: URL) async -> ExtractedWebArticle? {
         try? await fetchAndExtractResult(url: url).get()
@@ -123,14 +202,51 @@ public enum LiveWebArticleExtractor {
         }
 
         // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
-        // shared this webpage directly from Safari, extract cleanly from the captured page HTML first.
-        if let capturedHTML = consumeCapturedSafariHTML(for: url),
-           let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
-           fromCapture.blocks.count >= 2 {
-            return .success(fromCapture)
+        // shared this webpage directly from Safari, try the Cloudflare Edge DOM extractor with the
+        // captured HTML first, then fall back to the local extractor.
+        if let capturedHTML = consumeCapturedSafariHTML(for: url) {
+            if let edgeFromCapture = await extractViaEdgeWorker(url: url, html: capturedHTML) {
+                return .success(edgeFromCapture)
+            }
+            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
+               fromCapture.blocks.count >= 2 {
+                return .success(fromCapture)
+            }
         }
 
-        // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
+        // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
+        // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
+        if let edgeExtracted = await extractViaEdgeWorker(url: url, html: nil) {
+            return .success(edgeExtracted)
+        }
+
+        // 1g. Client-side paywall allowlist fallback: for non-allowlisted paywalled hosts when Edge is
+        // unavailable, return a clean paywall handoff record rather than attempting paywall bypass or
+        // surfacing a raw HTTP 401/403 error.
+        if isNonAllowlistedPaywallURL(url) {
+            let cleanHost = cleanPublisherHost(for: url.host ?? "")
+            let publisher = publisherDisplayName(for: cleanHost)
+            let fallbackTitle = cleanFallbackTitle(for: url)
+            return .success(
+                ExtractedWebArticle(
+                    title: fallbackTitle,
+                    authors: [publisher],
+                    summary: "Subscriber-only article on \(cleanHost). Continue in Safari with your subscription.",
+                    heroImageURL: nil,
+                    blocks: [],
+                    estimatedReadingMinutes: 1,
+                    audioStreamURL: nil,
+                    isPodcast: false,
+                    discoveredFeedURL: nil,
+                    authorAvatarURL: nil,
+                    publishedAt: nil,
+                    accessState: .paywallPreview,
+                    paywallPolicy: "allowlist_handoff"
+                )
+            )
+        }
+
+        // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -176,11 +292,128 @@ public enum LiveWebArticleExtractor {
             }
         }
 
-        // 5. Standard HTML webpage extraction.
+        // 5. Standard HTML webpage extraction (local offline fallback).
         if let extracted = extractHTML(html: text, baseURL: effectiveURL) {
             return .success(extracted)
         }
         return .failure(.unreadableContent)
+    }
+
+    /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
+    /// Returns `nil` on network error, non-HTML content (e.g. RSS/audio 422), or empty blocks so callers fall back locally.
+    private static func extractViaEdgeWorker(url: URL, html: String?) async -> ExtractedWebArticle? {
+        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("extract")
+
+        struct EdgeExtractRequest: Encodable {
+            let url: String
+            let html: String?
+        }
+
+        struct EdgeExtractResponse: Decodable {
+            let title: String?
+            let authors: [String]?
+            let author_avatar_url: String?
+            let summary: String?
+            let hero_image_url: String?
+            let published_at: String?
+            let estimated_reading_minutes: Int?
+            let blocks: [ContentBlock]?
+            let access_state: String?
+            let paywall_policy: String?
+        }
+
+        do {
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.httpBody = try JSONEncoder().encode(
+                EdgeExtractRequest(url: url.absoluteString, html: html)
+            )
+
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+
+            let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
+            let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isPaywallHandoff = rawAccessState == "paywall_preview"
+                || rawAccessState == "paywall_direct"
+                || paywallPolicy == "allowlist_handoff"
+                || isNonAllowlistedPaywallURL(url)
+
+            let rawBlocks = decoded.blocks ?? []
+            let blocks: [ContentBlock]
+            if isPaywallHandoff {
+                if rawAccessState == "paywall_direct" {
+                    blocks = []
+                } else {
+                    blocks = Array(rawBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.prefix(2))
+                }
+            } else {
+                guard !rawBlocks.isEmpty else {
+                    return nil
+                }
+                blocks = rawBlocks
+            }
+
+            let resolvedTitle = decoded.title?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: url)
+            var authors = (decoded.authors ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if authors.isEmpty && isPaywallHandoff, let host = url.host {
+                authors = [publisherDisplayName(for: host)]
+            }
+            let summary = decoded.summary?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalSummary = (summary?.isEmpty == false ? summary : nil)
+                ?? firstParagraphSummary(in: blocks)
+                ?? finalTitle
+
+            let heroImageURL = decoded.hero_image_url
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let authorAvatarURL = decoded.author_avatar_url
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let publishedAt = parseEdgeISO8601Date(decoded.published_at)
+            let readingMinutes = max(1, decoded.estimated_reading_minutes ?? max(1, Int(ceil(Double(totalWordCount(in: blocks)) / 225.0))))
+
+            return ExtractedWebArticle(
+                title: finalTitle,
+                authors: authors,
+                summary: finalSummary,
+                heroImageURL: heroImageURL,
+                blocks: blocks,
+                estimatedReadingMinutes: readingMinutes,
+                audioStreamURL: nil,
+                isPodcast: false,
+                discoveredFeedURL: nil,
+                authorAvatarURL: authorAvatarURL,
+                publishedAt: publishedAt,
+                accessState: isPaywallHandoff ? .paywallPreview : .publicFull,
+                paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy
+            )
+        } catch {
+            logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    private static func parseEdgeISO8601Date(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        if let parsed = try? fractionalStyle.parse(trimmed) {
+            return parsed
+        }
+        let standardStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+        return try? standardStyle.parse(trimmed)
     }
 
     /// Produces a clean optimistic title from a URL path before network extraction finishes.
@@ -237,11 +470,21 @@ public enum LiveWebArticleExtractor {
             let tweet: FXTweet?
         }
         struct FXTweet: Decodable {
+            let id: String?
             let text: String?
             let created_timestamp: Double?
             let author: FXAuthor?
             let media: FXMediaContainer?
             let article: FXArticle?
+            let quote: FXQuotedTweet?
+        }
+        struct FXQuotedTweet: Decodable {
+            let id: String?
+            let url: String?
+            let text: String?
+            let created_timestamp: Double?
+            let author: FXAuthor?
+            let media: FXMediaContainer?
         }
         struct FXAuthor: Decodable {
             let name: String?
@@ -291,6 +534,9 @@ public enum LiveWebArticleExtractor {
         struct FXEntityData: Decodable {
             let mediaItems: [FXMediaItemRef]?
             let markdown: String?
+            let tweetId: String?
+            let tweet_id: String?
+            let url: String?
         }
         struct FXMediaItemRef: Decodable {
             let mediaId: String?
@@ -367,6 +613,41 @@ public enum LiveWebArticleExtractor {
                 }
             }
 
+            func extractEmbeddedTweetID(from data: FXEntityData?) -> String? {
+                if let tid = data?.tweetId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+                    return tid
+                }
+                if let tid = data?.tweet_id?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+                    return tid
+                }
+                if let rawURL = data?.url, let parsed = URL(string: rawURL) {
+                    let parts = parsed.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+                    if let idx = parts.firstIndex(where: { $0.lowercased() == "status" || $0.lowercased() == "statuses" }),
+                       idx + 1 < parts.count,
+                       parts[idx + 1].allSatisfy(\.isNumber) {
+                        return parts[idx + 1]
+                    }
+                }
+                return nil
+            }
+
+            var referencedTweetIDs: [String] = []
+            for draft in article.content?.blocks ?? [] where (draft.type ?? "").lowercased() == "atomic" {
+                for range in draft.entityRanges ?? [] {
+                    guard let key = range.key,
+                          let entity = entityLookup[String(key)],
+                          (entity.type ?? "").uppercased() == "TWEET",
+                          let tid = extractEmbeddedTweetID(from: entity.data),
+                          !referencedTweetIDs.contains(tid) else { continue }
+                    referencedTweetIDs.append(tid)
+                }
+            }
+
+            var resolvedTweets: [String: EmbeddedTweetPayload] = [:]
+            if !referencedTweetIDs.isEmpty {
+                resolvedTweets = await fetchEmbeddedTweets(ids: referencedTweetIDs)
+            }
+
             var blocks: [ContentBlock] = []
             func appendBlock(type: String, level: Int? = nil, text: String, mediaRef: String? = nil) {
                 let pos = blocks.count
@@ -384,7 +665,7 @@ public enum LiveWebArticleExtractor {
             }
 
             if let coverURLString, !coverURLString.isEmpty {
-                appendBlock(type: "image", text: "", mediaRef: coverURLString)
+                appendBlock(type: "cover", text: "", mediaRef: coverURLString)
             }
 
             for draft in article.content?.blocks ?? [] {
@@ -409,6 +690,27 @@ public enum LiveWebArticleExtractor {
                                     appendBlock(type: "image", text: "", mediaRef: imgURL)
                                 }
                             }
+                        } else if entityType == "TWEET",
+                                  let tid = extractEmbeddedTweetID(from: entity.data) {
+                            let payload = resolvedTweets[tid] ?? EmbeddedTweetPayload(
+                                tweetID: tid,
+                                authorName: authorName,
+                                screenName: tweet.author?.screen_name ?? "x",
+                                avatarURL: tweet.author?.avatar_url,
+                                text: "View post on X",
+                                createdTimestamp: nil,
+                                imageURLs: [],
+                                videoURL: nil,
+                                videoPosterURL: nil,
+                                tweetURL: "https://x.com/i/status/\(tid)"
+                            )
+                            appendBlock(
+                                type: "tweet",
+                                text: payload.text,
+                                mediaRef: payload.encodedJSONString()
+                            )
+                        } else if entityType == "DIVIDER" {
+                            appendBlock(type: "divider", text: "")
                         } else if entityType == "MARKDOWN",
                                   let md = entity.data?.markdown?.trimmingCharacters(in: .whitespacesAndNewlines),
                                   !md.isEmpty {
@@ -523,6 +825,32 @@ public enum LiveWebArticleExtractor {
                 )
             )
         }
+        if let quote = tweet.quote, let qText = quote.text?.trimmingCharacters(in: .whitespacesAndNewlines), !qText.isEmpty {
+            let qID = quote.id ?? "\(statusID)-quote"
+            let qHandle = quote.author?.screen_name ?? "x"
+            let qPayload = EmbeddedTweetPayload(
+                tweetID: qID,
+                authorName: quote.author?.name ?? "@\(qHandle)",
+                screenName: qHandle,
+                avatarURL: quote.author?.avatar_url,
+                text: qText,
+                createdTimestamp: quote.created_timestamp,
+                imageURLs: (quote.media?.photos ?? []).compactMap(\.url),
+                videoURL: quote.media?.videos?.first?.url,
+                videoPosterURL: quote.media?.videos?.first?.thumbnail_url,
+                tweetURL: quote.url ?? "https://x.com/\(qHandle)/status/\(qID)"
+            )
+            let pos = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: pos, plainText: qText),
+                    position: pos,
+                    blockType: "tweet",
+                    plainText: qText,
+                    mediaRef: qPayload.encodedJSONString()
+                )
+            )
+        }
         guard !blocks.isEmpty else { return nil }
 
         let titleCandidate = paragraphs.first ?? "Post by \(authorName)"
@@ -543,6 +871,141 @@ public enum LiveWebArticleExtractor {
             authorAvatarURL: authorAvatarURL,
             publishedAt: tweet.created_timestamp.map { Date(timeIntervalSince1970: $0) }
         )
+    }
+
+    private static func fetchEmbeddedTweets(ids: [String]) async -> [String: EmbeddedTweetPayload] {
+        struct MiniFXResponse: Decodable {
+            let tweet: MiniFXTweet?
+        }
+        struct MiniFXTweet: Decodable {
+            let id: String?
+            let url: String?
+            let text: String?
+            let created_timestamp: Double?
+            let author: MiniFXAuthor?
+            let media: MiniFXMedia?
+            let quote: MiniFXQuotedTweet?
+        }
+        struct MiniFXQuotedTweet: Decodable {
+            let id: String?
+            let url: String?
+            let text: String?
+            let created_timestamp: Double?
+            let author: MiniFXAuthor?
+            let media: MiniFXMedia?
+            let article: MiniFXArticlePreview?
+        }
+        struct MiniFXArticlePreview: Decodable {
+            let title: String?
+            let preview_text: String?
+            let cover_media: MiniFXCoverMedia?
+        }
+        struct MiniFXCoverMedia: Decodable {
+            let media_info: MiniFXCoverInfo?
+        }
+        struct MiniFXCoverInfo: Decodable {
+            let original_img_url: String?
+        }
+        struct MiniFXAuthor: Decodable {
+            let name: String?
+            let screen_name: String?
+            let avatar_url: String?
+        }
+        struct MiniFXMedia: Decodable {
+            let photos: [MiniFXPhoto]?
+            let videos: [MiniFXVideo]?
+        }
+        struct MiniFXPhoto: Decodable {
+            let url: String?
+        }
+        struct MiniFXVideo: Decodable {
+            let url: String?
+            let thumbnail_url: String?
+        }
+
+        return await withTaskGroup(of: (String, EmbeddedTweetPayload?).self) { group in
+            for tid in ids.prefix(24) {
+                group.addTask {
+                    guard let apiURL = URL(string: "https://api.fxtwitter.com/i/status/\(tid)") else {
+                        return (tid, nil)
+                    }
+                    var req = URLRequest(url: apiURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
+                    req.setValue("ReaderPod/1.0", forHTTPHeaderField: "User-Agent")
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                          let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                          let decoded = try? JSONDecoder().decode(MiniFXResponse.self, from: data),
+                          let tw = decoded.tweet else {
+                        return (tid, nil)
+                    }
+                    let handle = tw.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
+                    let name = tw.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displayName = (name?.isEmpty == false) ? name! : "@\(handle)"
+                    let text = tw.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let photos = (tw.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
+                    let firstVideo = tw.media?.videos?.first
+                    let nestedQuote: EmbeddedQuotedTweet? = tw.quote.flatMap { q in
+                        let qHandle = q.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
+                        let qNameRaw = q.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qName = (qNameRaw?.isEmpty == false) ? qNameRaw! : "@\(qHandle)"
+                        let rawQText = q.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let qArticleTitle = q.article?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qArticlePreview = q.article?.preview_text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qArticleCover = q.article?.cover_media?.media_info?.original_img_url
+                        let qText: String = {
+                            if qArticleTitle?.isEmpty == false,
+                               rawQText.contains("x.com/i/article/") {
+                                return ""
+                            }
+                            return rawQText
+                        }()
+                        let qPhotos = (q.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
+                        let qVideo = q.media?.videos?.first
+                        guard !qText.isEmpty || !qPhotos.isEmpty || qVideo?.url != nil || qArticleTitle?.isEmpty == false else {
+                            return nil
+                        }
+                        let qID = q.id ?? "\(tid)-quote"
+                        return EmbeddedQuotedTweet(
+                            tweetID: qID,
+                            authorName: qName,
+                            screenName: qHandle,
+                            avatarURL: q.author?.avatar_url,
+                            text: qText,
+                            createdTimestamp: q.created_timestamp,
+                            imageURLs: qPhotos,
+                            videoURL: qVideo?.url,
+                            videoPosterURL: qVideo?.thumbnail_url,
+                            tweetURL: q.url ?? "https://x.com/\(qHandle)/status/\(qID)",
+                            articleTitle: qArticleTitle,
+                            articlePreview: qArticlePreview,
+                            articleCoverURL: qArticleCover
+                        )
+                    }
+                    let payload = EmbeddedTweetPayload(
+                        tweetID: tw.id ?? tid,
+                        authorName: displayName,
+                        screenName: handle,
+                        avatarURL: tw.author?.avatar_url,
+                        text: text,
+                        createdTimestamp: tw.created_timestamp,
+                        imageURLs: photos,
+                        videoURL: firstVideo?.url,
+                        videoPosterURL: firstVideo?.thumbnail_url,
+                        tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)",
+                        quotedTweet: nestedQuote,
+                        schemaVersion: 3
+                    )
+                    return (tid, payload)
+                }
+            }
+            var result: [String: EmbeddedTweetPayload] = [:]
+            for await (tid, payload) in group {
+                if let payload {
+                    result[tid] = payload
+                }
+            }
+            return result
+        }
     }
 
     /// Resolves an Apple Podcasts URL (`podcasts.apple.com/.../id<showID>?i=<episodeID>`) via Apple's
@@ -1167,7 +1630,21 @@ public enum LiveWebArticleExtractor {
             let wc = totalWordCount(in: blocks)
             return max(1, Int(ceil(Double(wc) / 225.0)))
         }()
-        let summary = firstParagraphSummary(in: blocks) ?? (shortDescription.isEmpty ? title : String(shortDescription.prefix(260)))
+        let cleanShortDescription: String? = {
+            let firstLine = shortDescription
+                .components(separatedBy: CharacterSet.newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty && !$0.lowercased().hasPrefix("http://") && !$0.lowercased().hasPrefix("https://") })
+            guard let firstLine, !firstLine.isEmpty else { return nil }
+            let stripped = firstLine
+                .replacing(/^\[[\d:]+\]\s*/, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !stripped.isEmpty else { return nil }
+            if stripped.count <= 260 { return stripped }
+            let endIdx = stripped.index(stripped.startIndex, offsetBy: 257)
+            return String(stripped[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }()
+        let summary = cleanShortDescription ?? firstParagraphSummary(in: blocks) ?? title
 
         return ExtractedWebArticle(
             title: title,
@@ -1552,7 +2029,58 @@ public enum LiveWebArticleExtractor {
             authors = [cleanHost]
         }
 
-        let authorAvatarURL: URL? = jsonLD.authorAvatarURL
+        if cleanHost.contains("weixin.qq.com") {
+            let wechatNickname: String? = {
+                let patterns: [Regex<(Substring, Substring)>] = [
+                    #/var\s+nickname\s*=\s*htmlDecode\(["']([^"']+)["']\)/#,
+                    #/var\s+nickname\s*=\s*["']([^"']+)["']/#,
+                    #/<a[^>]*id=["']js_name["'][^>]*>([\s\S]*?)</a>/#
+                ]
+                for pattern in patterns {
+                    if let match = html.firstMatch(of: pattern) {
+                        let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(String(match.output.1))))
+                        if !cleaned.isEmpty { return cleaned }
+                    }
+                }
+                return nil
+            }()
+            if let wechatNickname {
+                let existingAuthor = authors.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !existingAuthor.isEmpty,
+                   existingAuthor.caseInsensitiveCompare(wechatNickname) != .orderedSame,
+                   !existingAuthor.lowercased().contains("weixin.qq.com") {
+                    authors = ["\(wechatNickname) · \(existingAuthor)"]
+                } else {
+                    authors = [wechatNickname]
+                }
+            }
+        }
+
+        let wechatHeadImgURL: URL? = {
+            guard cleanHost.contains("weixin.qq.com") else { return nil }
+            let patterns: [Regex<(Substring, Substring)>] = [
+                #/ori_head_img_url\s*=\s*["'](https?:[^"']+)["']/#,
+                #/round_head_img\s*=\s*["'](https?:[^"']+)["']/#,
+                #/hd_head_img\s*=\s*["'](https?:[^"']+)["']/#
+            ]
+            for pattern in patterns {
+                if let match = html.firstMatch(of: pattern) {
+                    var raw = String(match.output.1)
+                        .replacingOccurrences(of: "\\/", with: "/")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if raw.hasPrefix("http:") {
+                        raw = "https:" + raw.dropFirst(5)
+                    }
+                    if let url = URL(string: raw) {
+                        return url
+                    }
+                }
+            }
+            return nil
+        }()
+
+        let authorAvatarURL: URL? = wechatHeadImgURL
+            ?? jsonLD.authorAvatarURL
             ?? curatedSeed?.avatarURL.flatMap { resolveHTTPURL($0, relativeTo: baseURL) }
 
         let heroImageURL: URL? = {
@@ -1578,15 +2106,20 @@ public enum LiveWebArticleExtractor {
         // Prefer <article> or <main> container when it has substantial content
         let contentScope = selectPrimaryContentContainer(from: cleanedHTML)
 
+        // Universal cover-banner detection (zero domain hardcoding):
+        // Only promote an image to a top full-bleed `cover` block when the page itself renders it
+        // as an editorial lead/hero image before body prose (e.g., matching `og:image` in HTML `<header>`
+        // or hero container, or leading `<img>` matching `og:image`). Never fabricate a top banner from a
+        // hidden social-share-only `<meta property="og:image">` (like WeChat/GitHub/arXiv share cards).
         var parsedBlocks = extractStructuredBlocks(
             from: contentScope,
             baseURL: baseURL,
-            heroImageURL: heroImageURL
+            heroImageURL: nil
         )
 
         // Fallback for simple/classic HTML pages (e.g. Paul Graham essays using <br><br> inside <td>)
-        let extractedCharCount = parsedBlocks.filter { $0.type != "image" }.reduce(0) { $0 + $1.text.count }
-        if parsedBlocks.filter({ $0.type != "image" }).count < 2 || extractedCharCount < 160 {
+        let extractedCharCount = parsedBlocks.filter { $0.type != "image" && $0.type != "cover" }.reduce(0) { $0 + $1.text.count }
+        if parsedBlocks.filter({ $0.type != "image" && $0.type != "cover" }).count < 2 || extractedCharCount < 160 {
             let brBlocks = extractBreakDelimitedParagraphs(from: contentScope)
             if brBlocks.reduce(0, { $0 + $1.text.count }) > extractedCharCount {
                 parsedBlocks = brBlocks.map { ($0.type, $0.level, $0.text, nil) }
@@ -1600,9 +2133,32 @@ public enum LiveWebArticleExtractor {
             parsedBlocks.removeFirst()
         }
 
+        // Strip leading title prefix and standalone Month YYYY / Month DD, YYYY dateline from first paragraph
+        if !parsedBlocks.isEmpty, parsedBlocks[0].type == "paragraph" {
+            let cleanedFirst = stripLeadingTitleAndDateline(from: parsedBlocks[0].text, title: resolvedTitle)
+            if !cleanedFirst.isEmpty {
+                parsedBlocks[0].text = cleanedFirst
+            }
+        }
+
         var rawBlocks: [(type: String, level: Int?, text: String, mediaRef: String?)] = []
         if let heroImageURL {
-            rawBlocks.append(("image", nil, "", heroImageURL.absoluteString))
+            let heroKey = normalizedImageDedupKey(heroImageURL)
+            // Check if the publisher's `og:image` actually appears as the leading image before prose
+            // or inside an explicit hero/cover/featured container in the document HTML.
+            let firstIsMatchingHero = parsedBlocks.first?.type == "image"
+                && parsedBlocks.first?.mediaRef.flatMap(URL.init(string:)).map(normalizedImageDedupKey) == heroKey
+            let hasExplicitHeroContainer = htmlContainsExplicitHeroImage(html, matchingKey: heroKey, baseURL: baseURL)
+            if firstIsMatchingHero {
+                let lead = parsedBlocks.removeFirst()
+                rawBlocks.append(("cover", nil, lead.text, lead.mediaRef))
+            } else if hasExplicitHeroContainer {
+                rawBlocks.append(("cover", nil, "", heroImageURL.absoluteString))
+                parsedBlocks.removeAll { block in
+                    block.type == "image"
+                        && block.mediaRef.flatMap(URL.init(string:)).map(normalizedImageDedupKey) == heroKey
+                }
+            }
         }
         for item in parsedBlocks {
             rawBlocks.append(item)
@@ -1803,14 +2359,40 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func firstParagraphSummary(in blocks: [ContentBlock]) -> String? {
-        guard let text = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText else {
+        guard let rawText = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText else {
             return nil
         }
+        let text = rawText
+            .replacing(/^\[[\d:]+\]\s*/, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
         if text.count <= 260 {
             return text
         }
         let endIdx = text.index(text.startIndex, offsetBy: 257)
         return String(text[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func stripLeadingTitleAndDateline(from text: String, title: String) -> String {
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty,
+           result.count > cleanTitle.count,
+           result.lowercased().hasPrefix(cleanTitle.lowercased()) {
+            let afterTitle = result.dropFirst(cleanTitle.count)
+            if let nextChar = afterTitle.first,
+               nextChar.isWhitespace || nextChar == ":" || nextChar == "-" || nextChar == "—" || nextChar == "–" {
+                result = String(afterTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let datelinePattern = #"^(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(?:\d{1,2},?\s+)?\d{4})\b[\s—–:\-]*"#
+        if let regex = try? Regex(datelinePattern).ignoresCase() {
+            let stripped = result.replacing(regex, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                result = stripped
+            }
+        }
+        return result
     }
 
     private static func stripNoiseElements(from html: String) -> String {
@@ -1858,6 +2440,29 @@ public enum LiveWebArticleExtractor {
         return cleanedHTML
     }
 
+    /// Detects whether the document HTML explicitly renders an image matching `matchingKey` inside a
+    /// structural hero/cover/featured/lead container (e.g., `<header>`, `.hero`, `.cover`, `.featured`,
+    /// `.wp-post-image`) rather than only hiding it in `<meta property="og:image">`.
+    private static func htmlContainsExplicitHeroImage(_ html: String, matchingKey: String, baseURL: URL) -> Bool {
+        let heroContainerRegex = #/<(?:header|figure|div)\b[^>]*(?:class|id)\s*=\s*["'][^"']*(?:hero|cover|featured|lead[-_]?image|post[-_]?image|article[-_]?image|banner)[^"']*["'][^>]*>([\s\S]{0,4000}?)</(?:header|figure|div)>/#.ignoresCase()
+        for match in html.matches(of: heroContainerRegex) {
+            let inner = String(match.output.1)
+            if let imgURL = extractBestImageURL(from: inner, baseURL: baseURL),
+               normalizedImageDedupKey(imgURL) == matchingKey {
+                return true
+            }
+        }
+        let headerRegex = #/<header\b[^>]*>([\s\S]{0,6000}?)</header>/#.ignoresCase()
+        for match in html.matches(of: headerRegex) {
+            let inner = String(match.output.1)
+            if let imgURL = extractBestImageURL(from: inner, baseURL: baseURL),
+               normalizedImageDedupKey(imgURL) == matchingKey {
+                return true
+            }
+        }
+        return false
+    }
+
     private static func extractStructuredBlocks(
         from html: String,
         baseURL: URL,
@@ -1891,12 +2496,13 @@ public enum LiveWebArticleExtractor {
             // 2. Standalone <img ...>
             if let imgAttrs = match.output.2 {
                 let imgTag = "<img \(imgAttrs)>"
-                if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL) {
+                let alt = extractHTMLAttribute("alt", from: imgTag)
+                    .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
+                if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL),
+                   !isNoiseInlineImage(imgTag: imgTag, alt: alt, url: imgURL) {
                     let key = normalizedImageDedupKey(imgURL)
                     if !seenImageKeys.contains(key) {
                         seenImageKeys.insert(key)
-                        let alt = extractHTMLAttribute("alt", from: imgTag)
-                            .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
                         blocks.append(("image", nil, alt, imgURL.absoluteString))
                     }
                 }
@@ -1907,6 +2513,25 @@ public enum LiveWebArticleExtractor {
             guard let tagSub = match.output.3, let innerSub = match.output.4 else { continue }
             let tag = tagSub.lowercased()
             let innerHTML = String(innerSub)
+
+            // Many CMSs (WeChat, WordPress, Ghost, Medium) wrap inline article photos inside `<p><img ...></p>`.
+            // Extract any non-noise images nested inside `<p>` before stripping HTML tags.
+            if tag == "p", innerHTML.range(of: "<img", options: [.caseInsensitive]) != nil {
+                for imgMatch in innerHTML.matches(of: #/<img\b([^>]*)>/#.ignoresCase()) {
+                    let imgTag = "<img \(imgMatch.output.1)>"
+                    let alt = extractHTMLAttribute("alt", from: imgTag)
+                        .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
+                    if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL),
+                       !isNoiseInlineImage(imgTag: imgTag, alt: alt, url: imgURL) {
+                        let key = normalizedImageDedupKey(imgURL)
+                        if !seenImageKeys.contains(key) {
+                            seenImageKeys.insert(key)
+                            blocks.append(("image", nil, alt, imgURL.absoluteString))
+                        }
+                    }
+                }
+            }
+
             let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(innerHTML)))
             guard !text.isEmpty, text != lastText else { continue }
 
@@ -1942,6 +2567,27 @@ public enum LiveWebArticleExtractor {
             lastText = text
         }
         return blocks
+    }
+
+    private static func isNoiseInlineImage(imgTag: String, alt: String, url: URL) -> Bool {
+        let lowerAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let noiseAlts: Set<String> = [
+            "作者头像", "头像", "avatar", "author avatar", "profile", "profile picture",
+            "logo", "icon", "qr code", "qrcode", "二维码"
+        ]
+        if noiseAlts.contains(lowerAlt) {
+            return true
+        }
+        let lowerTag = imgTag.lowercased()
+        let noiseTagHints = ["avatar", "headimg", "profile_pic", "qr_code", "qrcode", "emoji", "wx_fmt=svg"]
+        if noiseTagHints.contains(where: { lowerTag.contains($0) }) {
+            return true
+        }
+        let lowerURL = url.absoluteString.lowercased()
+        if lowerURL.contains("headimg") || lowerURL.contains("avatar") || lowerURL.contains("qrcode") || lowerURL.hasSuffix(".svg") {
+            return true
+        }
+        return false
     }
 
     private static func isTrailingSectionHeading(_ text: String) -> Bool {
@@ -2162,7 +2808,12 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func stripHTMLTags(_ input: String) -> String {
-        regexReplace(#"<[^>]+>"#, in: input, with: " ")
+        let withoutInline = regexReplace(
+            #"</?(?:span|strong|b|em|i|a|font|u|small|sub|sup|mark|code|label|abbr|cite|time|ins|del|s|strike)\b[^>]*>"#,
+            in: input,
+            with: ""
+        )
+        return regexReplace(#"<[^>]+>"#, in: withoutInline, with: " ")
     }
 
     private static func regexReplace(_ pattern: String, in input: String, with replacement: String) -> String {
@@ -2214,10 +2865,18 @@ public enum LiveWebArticleExtractor {
     }
 
     fileprivate static func normalizeWhitespace(_ input: String) -> String {
-        input
+        var cleaned = input
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Collapse erroneous spaces between CJK characters, CJK punctuation, and Chinese date/age units
+        // (common in WeChat `mp.weixin.qq.com` HTML where phrases are split across adjacent <span> elements).
+        let cjkSpace = /([\p{Han}，。！？；：、（）《》「」【】“”‘’])\s+([\p{Han}，。！？；：、（）《》「」【】“”‘’])/
+        cleaned = cleaned.replacing(cjkSpace) { "\($0.output.1)\($0.output.2)" }
+        cleaned = cleaned.replacing(cjkSpace) { "\($0.output.1)\($0.output.2)" }
+        cleaned = cleaned.replacing(/(\d)\s+([年月日点分秒岁位名条次个家])/) { "\($0.output.1)\($0.output.2)" }
+        cleaned = cleaned.replacing(/([\p{Han}])\s+(\d)/) { "\($0.output.1)\($0.output.2)" }
+        return cleaned
     }
 
     private static func decodeText(from data: Data) -> String {

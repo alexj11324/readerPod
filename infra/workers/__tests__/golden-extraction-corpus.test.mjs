@@ -1,0 +1,494 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  evaluatePaywallPolicy,
+  extractArticleFromHtml,
+  handleWebExtract,
+} from "../extract.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES_DIR = path.join(__dirname, "fixtures");
+
+function loadFixture(name) {
+  return fs.readFileSync(path.join(FIXTURES_DIR, name), "utf8");
+}
+
+function makeExtractRequest(payload) {
+  return new Request("https://api.readerpod.app/v1/extract", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
+  it("Fixture 1 (NYT longform): extracts <picture><source srcset>, promotes cover without duplication, preserves inline figure + caption, and enforces allowlist policy", async () => {
+    const html = loadFixture("nyt-longform.html");
+    const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
+
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+
+    assert.equal(data.title, "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America");
+    assert.deepEqual(data.authors, ["Shane Goldmacher"]);
+    assert.equal(data.is_paywall_allowlisted, true);
+    assert.equal(data.paywall_policy, "allowlisted");
+    assert.ok(data.hero_image_url, "Expected non-null hero_image_url (cover_image_url)");
+
+    const coverBlocks = data.blocks.filter((b) => b.block_type === "cover");
+    const inlineImages = data.blocks.filter((b) => b.block_type === "image");
+    const paragraphs = data.blocks.filter((b) => b.block_type === "paragraph");
+
+    assert.equal(coverBlocks.length, 1, "Expected exactly 1 cover block");
+    assert.ok(inlineImages.length >= 1, `Expected >= 1 inline image block, got ${inlineImages.length}`);
+    assert.ok(
+      inlineImages.some((b) => b.media_ref?.includes("00warren-hearing-superJumbo.jpg")),
+      "Expected inline <picture><source srcset> image URL to be extracted"
+    );
+    assert.ok(
+      inlineImages.some((b) => b.plain_text.includes("Senate Banking Committee")),
+      "Expected inline <figcaption> caption to be preserved"
+    );
+    // Zero duplicate cover + body lead image
+    assert.equal(
+      inlineImages.some((b) => b.media_ref?.includes("00warren-superJumbo.jpg") || b.media_ref?.includes("00warren-facebookJumbo.jpg")),
+      false,
+      "Lead hero image must not be duplicated in inline image blocks"
+    );
+    assert.ok(paragraphs.length >= 3, `Expected >= 3 paragraphs, got ${paragraphs.length}`);
+
+    // L2 Quality Signals contract
+    assert.ok(data.quality_signals, "Expected quality_signals on response");
+    assert.ok(data.quality_signals.raw_img_count >= 2, `Expected raw_img_count >= 2, got ${data.quality_signals.raw_img_count}`);
+    assert.ok(data.quality_signals.extracted_image_count >= 2, `Expected extracted_image_count >= 2, got ${data.quality_signals.extracted_image_count}`);
+    assert.equal(data.quality_signals.has_cover_image, true);
+    assert.ok(data.quality_signals.word_count >= 100);
+    assert.ok(data.quality_signals.image_retention_ratio >= 0.5);
+  });
+
+  it("Fixture 1b (NYT markdown fallback via Exa/Firecrawl/Apify): promotes hero_image_url to cover block with zero duplication", async () => {
+    const url = "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("nytimes.com")) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (target === "https://api.exa.ai/contents") {
+        return Response.json({
+          results: [
+            {
+              url,
+              title: "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America",
+              author: "Shane Goldmacher",
+              publishedDate: "2026-04-05T09:00:00Z",
+              image: "https://static01.nyt.com/images/2026/04/05/us/00warren-facebookJumbo.jpg",
+              text: [
+                "WASHINGTON — For more than a decade, Senator Elizabeth Warren has built her political identity around challenging concentrated corporate power.",
+                "",
+                "Now, as the White House pursues sweeping deregulation and tariffs, Ms. Warren is stepping back into the center of the Democratic Party's economic debate.",
+                "",
+                "![Hearing room](https://static01.nyt.com/images/2026/04/05/us/00warren-hearing-superJumbo.jpg)",
+                "",
+                "Allies and critics alike said her return reflects a broader shift inside the party toward economic populism and consumer protection.",
+              ].join("\n"),
+            },
+          ],
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url }), {
+        EXA_API_KEY: "test-exa-key",
+      });
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.extractor_provider, "exa_contents");
+      assert.equal(data.is_paywall_allowlisted, true);
+      assert.equal(data.blocks.filter((b) => b.block_type === "cover").length, 1, "Markdown fallback must promote hero_image_url to cover block");
+      assert.equal(data.blocks.filter((b) => b.block_type === "image").length, 1, "Inline markdown image must be preserved");
+      assert.equal(data.quality_signals.has_cover_image, true);
+      assert.equal(data.quality_signals.extracted_image_count, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Fixture 2 (WeChat Official Account): extracts data-src editorial image, strips 作者头像/qrcode/emoji noise, and preserves tight CJK without space tearing", async () => {
+    const html = loadFixture("wechat-official-account.html");
+    const url = "https://mp.weixin.qq.com/s/test-article-2026";
+
+    const data = await extractArticleFromHtml(html, url);
+    assert.equal(data.title, "人工智能如何重塑深度阅读体验");
+    assert.deepEqual(data.authors, ["晚点LatePost · 林晴"]);
+
+    const inlineImages = data.blocks.filter((b) => b.block_type === "image");
+    assert.equal(inlineImages.length, 1, `Expected exactly 1 real editorial image, got ${inlineImages.length}`);
+    assert.equal(
+      inlineImages[0].media_ref,
+      "https://mmbiz.qpic.cn/mmbiz_jpg/editorial-chart-2026/640?wx_fmt=jpeg"
+    );
+
+    // Ensure noise images were stripped
+    const allMediaRefs = data.blocks.map((b) => b.media_ref || "").join(" ");
+    assert.equal(allMediaRefs.includes("noise-author-head"), false, "作者头像 must be filtered out");
+    assert.equal(allMediaRefs.includes("noise-qrcode"), false, "qrcode must be filtered out");
+    assert.equal(allMediaRefs.includes("emoji/smile.png"), false, "16x16 emoji must be filtered out");
+
+    // Ensure zero CJK space tearing across <span> splits
+    const allParagraphText = data.blocks
+      .filter((b) => b.block_type === "paragraph")
+      .map((b) => b.plain_text)
+      .join("\n");
+    assert.ok(
+      allParagraphText.includes("人工智能正在重塑阅读体验，越来越多的读者开始使用结构化工具整理长文与笔记。"),
+      `CJK space tearing detected in: ${allParagraphText}`
+    );
+    assert.ok(
+      allParagraphText.includes("新一代阅读器通过精准的正文提取、双语对照与段落级语音朗读"),
+      `CJK space tearing detected in second span-split paragraph: ${allParagraphText}`
+    );
+    assert.equal(allParagraphText.includes("长按识别二维码"), false, "WeChat QR promo line must be filtered out");
+
+    // L2 quality signals
+    assert.equal(data.quality_signals.raw_img_count, 1);
+    assert.equal(data.quality_signals.extracted_image_count, 1);
+    assert.equal(data.quality_signals.image_retention_ratio, 1);
+  });
+
+  it("Fixture 3 (Personal blog / essay): extracts full text, clean title & author, and classifies as open_web", async () => {
+    const html = loadFixture("personal-blog-essay.html");
+    const url = "https://www.oliverburkeman.com/river";
+
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+
+    assert.equal(data.title, "The Antidote to Productivity Anxiety");
+    assert.deepEqual(data.authors, ["Oliver Burkeman"]);
+    assert.equal(data.paywall_policy, "open_web");
+    assert.equal(data.is_paywall_allowlisted, false);
+
+    const paragraphs = data.blocks.filter((b) => b.block_type === "paragraph");
+    assert.ok(paragraphs.length >= 4, `Expected >= 4 paragraphs, got ${paragraphs.length}`);
+    assert.ok(data.quality_signals.word_count >= 120);
+  });
+
+  it("Fixture 4 (Non-allowlisted paywalled publishers wsj.com & ft.com): returns allowlist_handoff with zero Exa/Firecrawl/Apify calls", async () => {
+    const originalFetch = globalThis.fetch;
+    const calledUrls = [];
+
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calledUrls.push(target);
+      if (target.includes("wsj.com") || target.includes("ft.com")) {
+        return new Response(
+          `<!doctype html><html><head><meta property="og:title" content="Markets React to Rate Decision"><meta property="og:description" content="Global bond yields shifted after central bankers signaled a longer pause."></head><body></body></html>`,
+          { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      }
+      throw new Error(`Forbidden paid/scraper call made to: ${target}`);
+    };
+
+    try {
+      for (const paywalledUrl of [
+        "https://www.wsj.com/markets/bonds/sample-rate-decision",
+        "https://www.ft.com/content/12345678-sample-article",
+      ]) {
+        const policy = evaluatePaywallPolicy(paywalledUrl);
+        assert.equal(policy.paywallPolicy, "allowlist_handoff");
+        assert.equal(policy.isPaywallAllowlisted, false);
+
+        const response = await handleWebExtract(makeExtractRequest({ url: paywalledUrl }), {
+          EXA_API_KEY: "should-never-be-called",
+          FIRECRAWL_API_KEY: "should-never-be-called",
+          APIFY_API_TOKEN: "should-never-be-called",
+        });
+        assert.equal(response.status, 200);
+        const data = await response.json();
+        assert.equal(data.paywall_policy, "allowlist_handoff");
+        assert.equal(data.is_paywall_allowlisted, false);
+        assert.equal(data.extractor_provider, "paywall_allowlist_policy");
+        assert.deepEqual(data.blocks, []);
+      }
+
+      assert.equal(
+        calledUrls.some((u) => u.includes("exa.ai") || u.includes("firecrawl.dev") || u.includes("apify.com")),
+        false,
+        `Paid fallback providers must NEVER be called for non-allowlisted paywalls. Called: ${calledUrls.join(", ")}`
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Fixture 5 (L2 Extraction Quality Contract): zero silent image drops on editorial fixtures + emits PostHog extraction_image_drop telemetry when images are dropped", async () => {
+    // Part A: Assert zero silent image drops across all image-bearing golden fixtures
+    const imageFixtures = [
+      {
+        name: "nyt-longform.html",
+        url: "https://www.nytimes.com/2026/04/05/us/politics/elizabeth-warren-trump.html",
+      },
+      {
+        name: "wechat-official-account.html",
+        url: "https://mp.weixin.qq.com/s/test-article-2026",
+      },
+    ];
+
+    for (const fixture of imageFixtures) {
+      const result = await extractArticleFromHtml(loadFixture(fixture.name), fixture.url);
+      const q = result.quality_signals;
+      assert.ok(q, `${fixture.name}: missing quality_signals`);
+      assert.ok(q.raw_img_count > 0, `${fixture.name}: expected raw_img_count > 0`);
+      assert.ok(
+        q.extracted_image_count > 0 || q.has_cover_image,
+        `${fixture.name}: silent image drop! raw_img_count=${q.raw_img_count}, extracted_image_count=${q.extracted_image_count}, has_cover_image=${q.has_cover_image}`
+      );
+      assert.ok(q.image_retention_ratio > 0, `${fixture.name}: expected image_retention_ratio > 0`);
+    }
+
+    // Part B: Verify L2 PostHog telemetry fires `extraction_image_drop` when a raw editorial image is dropped by Readability
+    const syntheticDropHtml = `<!doctype html>
+      <html>
+        <head><title>Synthetic Image Drop Test</title></head>
+        <body>
+          <div class="orphan-media-outside-article">
+            <img src="https://example.com/images/lead-photo.jpg" alt="Lead editorial photo" width="800" height="500">
+          </div>
+          <article>
+            <h1>Synthetic Image Drop Test</h1>
+            <p>This is the first long paragraph of an essay that Readability selects as the primary article body without including the detached image above it.</p>
+            <p>This is the second substantial paragraph ensuring Readability scores this container far higher than the sibling wrapper containing the photograph.</p>
+            <p>This is the third paragraph confirming the article has plenty of clean prose while zero images survived into the extracted blocks.</p>
+          </article>
+        </body>
+      </html>`;
+
+    const posthogEvents = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("posthog.com/capture")) {
+        posthogEvents.push(JSON.parse(String(init?.body || "{}")));
+        return Response.json({ status: 1 });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    const waitUntilPromises = [];
+    const mockCtx = {
+      waitUntil(promise) {
+        waitUntilPromises.push(promise);
+      },
+    };
+
+    try {
+      const response = await handleWebExtract(
+        makeExtractRequest({
+          url: "https://example.com/essays/image-drop-test",
+          html: syntheticDropHtml,
+        }),
+        { POSTHOG_PROJECT_TOKEN: "phc_test_key" },
+        mockCtx
+      );
+      await Promise.all(waitUntilPromises);
+
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.quality_signals.raw_img_count, 1);
+      assert.equal(data.quality_signals.extracted_image_count, 0);
+      assert.equal(data.quality_signals.has_cover_image, false);
+      assert.equal(data.quality_signals.image_retention_ratio, 0);
+
+      const dropEvent = posthogEvents.find((e) => e.event === "extraction_image_drop");
+      assert.ok(dropEvent, `Expected PostHog extraction_image_drop event, got: ${JSON.stringify(posthogEvents)}`);
+      assert.equal(dropEvent.properties.domain, "example.com");
+      assert.equal(dropEvent.properties.raw_img_count, 1);
+      assert.equal(dropEvent.properties.extractor_provider, "dom_readability");
+      assert.ok(dropEvent.properties.word_count > 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Fixture 6 (Substack newsletter): extracts <picture> diagram, cover hero, author, and body prose", async () => {
+    const html = loadFixture("substack-newsletter.html");
+    const url = "https://stratechery.substack.com/p/second-wave-edge-compute";
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.title, "The Second Wave of Edge Compute");
+    assert.deepEqual(data.authors, ["Ben Thompson"]);
+    assert.equal(data.paywall_policy, "open_web");
+    assert.ok(data.hero_image_url?.includes("edge-hero.png"));
+    assert.ok(data.blocks.some((b) => b.block_type === "image" && b.media_ref?.includes("diagram-1.png")));
+    assert.ok(data.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
+  });
+
+  it("Fixture 7 (Medium article): preserves cover, inline figure caption, and blockquote", async () => {
+    const html = loadFixture("medium-article.html");
+    const url = "https://medium.com/@elena/designing-calm-typography-for-bilingual-readers";
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.title, "Designing Calm Typography for Bilingual Readers");
+    assert.deepEqual(data.authors, ["Elena Rostova"]);
+    assert.ok(data.hero_image_url?.includes("calm-typography-hero.jpeg"));
+    assert.ok(data.blocks.some((b) => b.block_type === "image" && b.media_ref?.includes("line-height-grid.png")));
+    assert.ok(data.blocks.some((b) => b.plain_text.includes("Good bilingual typography disappears")));
+  });
+
+  it("Fixture 8 (X/Twitter thread): extracts ordered multi-post thread cleanly", async () => {
+    const html = loadFixture("x-thread.html");
+    const url = "https://x.com/karpathy/status/192837465001";
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.title, "Why Tokenization Still Trips Up Frontier LLMs");
+    assert.deepEqual(data.authors, ["Andrej Karpathy"]);
+    const joined = data.blocks.map((b) => b.plain_text).join("\n");
+    assert.ok(joined.includes("1/ Many bizarre LLM failure modes"));
+    assert.ok(joined.includes("4/ Always test your JSON parsers"));
+  });
+
+  it("Fixture 9 (YouTube transcript): preserves timestamped paragraphs and thumbnail cover", async () => {
+    const html = loadFixture("youtube-transcript.html");
+    const url = "https://www.youtube.com/watch?v=swift6demo26";
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.title, "WWDC Deep Dive: Swift 6 Concurrency Without Data Races");
+    assert.ok(data.hero_image_url?.includes("maxresdefault.jpg"));
+    const joined = data.blocks.map((b) => b.plain_text).join("\n");
+    assert.ok(joined.includes("[00:00]"));
+    assert.ok(joined.includes("OSAllocatedUnfairLock"));
+  });
+
+  it("Fixture 10 (Podcast RSS XML): rejects raw RSS feed cleanly with structured error instead of crashing", async () => {
+    const rssXml = loadFixture("podcast-rss.xml");
+    const url = "https://feeds.acquired.fm/acquired.xml";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === url) {
+        return new Response(rssXml, {
+          status: 200,
+          headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url }), {});
+      assert.ok(response.status >= 400 && response.status < 500, `Expected 4xx for raw RSS XML, got ${response.status}`);
+      const data = await response.json();
+      assert.ok(data.code || data.message, "Expected structured JSON error payload");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Fixture 11 (GBK Chinese article): decodes GBK metadata & preserves clean Chinese paragraphs", async () => {
+    const html = loadFixture("gbk-chinese-article.html");
+    const url = "https://legacy-tech.cn/articles/gbk-typography.html";
+    const data = await extractArticleFromHtml(html, url);
+    assert.equal(data.title, "中文长文排版与编码兼容性观察");
+    assert.deepEqual(data.authors, ["陈思远"]);
+    const joined = data.blocks.map((b) => b.plain_text).join("\n");
+    assert.ok(joined.includes("GBK 或 GB2312 字符编码"));
+    assert.ok(data.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
+  });
+
+  it("Fixture 12 (Shift-JIS Japanese article): extracts clean Japanese prose without corruption", async () => {
+    const html = loadFixture("shift-jis-japanese-article.html");
+    const url = "https://jp-typography.example.jp/articles/digital-reading.html";
+    const data = await extractArticleFromHtml(html, url);
+    assert.equal(data.title, "日本のデジタル読書と組版の美学");
+    assert.deepEqual(data.authors, ["佐藤健太"]);
+    const joined = data.blocks.map((b) => b.plain_text).join("\n");
+    assert.ok(joined.includes("漢字・ひらがな・カタカナ"));
+    assert.ok(data.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
+  });
+
+  it("Fixture 13 (Paywalled preview - Bloomberg): triggers allowlist_handoff with preview metadata", async () => {
+    const html = loadFixture("paywalled-preview.html");
+    const url = "https://www.bloomberg.com/news/articles/2026-05-01/sovereign-ai-cloud-race";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("bloomberg.com")) {
+        return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+    try {
+      const response = await handleWebExtract(makeExtractRequest({ url }), {});
+      assert.equal(response.status, 200);
+      const data = await response.json();
+      assert.equal(data.paywall_policy, "allowlist_handoff");
+      assert.equal(data.is_paywall_allowlisted, false);
+      assert.equal(data.access_state, "paywall_preview");
+      assert.equal(data.title, "Inside the Sovereign AI Cloud Race");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("Fixture 14 (Malformed HTML): recovers clean paragraphs and strips inline <script>/<style> payloads", async () => {
+    const html = loadFixture("malformed-html.html");
+    const url = "https://indie-blog.example.org/broken-markup";
+    const data = await extractArticleFromHtml(html, url);
+    assert.equal(data.title, "Surviving Broken Markup in the Wild");
+    const joined = data.blocks.map((b) => b.plain_text).join("\n");
+    assert.ok(joined.includes("resilient DOM extractor"));
+    assert.equal(joined.includes("MUST_NOT_APPEAR_IN_TEXT"), false, "Inline script text must be stripped");
+    assert.equal(joined.includes(".ad-banner"), false, "Inline style text must be stripped");
+    assert.ok(data.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
+  });
+
+  it("Fixture 15 (The Guardian illustrated): extracts hero + inline illustration without duplicating lead cover", async () => {
+    const html = loadFixture("guardian-illustrated.html");
+    const url = "https://www.theguardian.com/lifeandstyle/2020/sep/04/oliver-burkemans-last-column";
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.title, "The Eight Secrets to a Fairly Fulfilled Life");
+    assert.deepEqual(data.authors, ["Oliver Burkeman"]);
+    assert.equal(data.paywall_policy, "open_web");
+    assert.equal(data.blocks.filter((b) => b.block_type === "cover").length, 1);
+    const inlineImages = data.blocks.filter((b) => b.block_type === "image");
+    assert.equal(inlineImages.length, 1);
+    assert.ok(inlineImages[0].media_ref?.includes("guardian-burkeman-inline"));
+    assert.equal(data.quality_signals.has_cover_image, true);
+  });
+
+  it("Fixture 16 (Aeon essay + WSJ/FT fixture parity): extracts long-form Aeon essay and verifies WSJ/FT fixtures exist", async () => {
+    const aeonHtml = loadFixture("aeon-essay.html");
+    const aeonRes = await handleWebExtract(
+      makeExtractRequest({ url: "https://aeon.co/essays/how-maps-invented-modern-memory", html: aeonHtml })
+    );
+    assert.equal(aeonRes.status, 200);
+    const aeon = await aeonRes.json();
+    assert.equal(aeon.title, "How Maps Invented Modern Memory");
+    assert.deepEqual(aeon.authors, ["Clara Hendricks"]);
+    assert.equal(aeon.paywall_policy, "open_web");
+    assert.ok(aeon.blocks.filter((b) => b.block_type === "paragraph").length >= 4);
+
+    // Verify WSJ & FT fixture files parse metadata cleanly under paywall policy
+    const wsjHtml = loadFixture("wsj-paywall.html");
+    const ftHtml = loadFixture("ft-paywall.html");
+    assert.ok(wsjHtml.includes("Markets React to Central Bank Rate Pause"));
+    assert.ok(ftHtml.includes("European Chipmakers Reassess Supply Chains"));
+
+    // Confirm corpus contains >= 15 fixture files
+    const fixtureFiles = fs.readdirSync(FIXTURES_DIR).filter((f) => !f.startsWith("."));
+    assert.ok(fixtureFiles.length >= 15, `Expected >= 15 fixtures, found ${fixtureFiles.length}`);
+  });
+});

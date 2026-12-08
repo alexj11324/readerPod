@@ -79,3 +79,38 @@ jobs:
             echo "ERROR: PR description must either link a feature spec under specs/###-*/ or explicitly select the Lightweight Track."
             exit 1
           fi
+
+      - name: Run iOS Architecture Guard (36 static rules)
+        run: |
+          set -euo pipefail
+          if [ -f "scripts/ios-architecture-guard.sh" ]; then
+            bash scripts/ios-architecture-guard.sh
+          fi
+
+      - name: Setup Node.js for L1 Golden Extraction Regression Gate
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "infra/package-lock.json"
+
+      - name: Install Edge Extractor Dependencies & Run L1 Golden Extraction Gate
+        run: |
+          set -euo pipefail
+          if [ -f "scripts/extraction-regression-gate.sh" ]; then
+            (cd infra && npm ci --no-audit --no-fund)
+            bash scripts/extraction-regression-gate.sh
+          fi
+
+  ios-swiftlint-gate:
+    name: SwiftLint Strict Gate (macOS)
+    runs-on: macos-26
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SwiftLint
+        run: brew install swiftlint
+
+      - name: Run SwiftLint Strict Gate
+        run: swiftlint lint --strict

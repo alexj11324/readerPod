@@ -379,9 +379,57 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
 
 // MARK: - Filter State & Undo Snapshot
 
+public enum ContentCategoryFilter: String, CaseIterable, Identifiable, Sendable {
+    case articles
+    case pdfs
+    case newsletters
+    case podcasts
+    case youtube
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .articles: return "Articles"
+        case .pdfs: return "PDFs"
+        case .newsletters: return "Newsletters"
+        case .podcasts: return "Podcasts"
+        case .youtube: return "YouTube"
+        }
+    }
+
+    public func matches(_ item: LibraryItemViewModel) -> Bool {
+        let lowerURL = item.canonicalURL.lowercased()
+        let lowerDomain = item.sourceDomain.lowercased()
+        let pathOnly = URL(string: lowerURL)?.path ?? lowerURL
+        let isPDF = pathOnly.hasSuffix(".pdf")
+        let isNewsletter = lowerDomain.contains("substack.com")
+            || lowerDomain.contains("beehiiv.com")
+            || lowerDomain.contains("buttondown.")
+            || lowerDomain.contains("ghost.io")
+            || lowerDomain.contains("stratechery.com")
+            || lowerDomain.contains("platformer.news")
+            || lowerDomain.contains("lennysnewsletter.com")
+            || lowerDomain.contains("pragmaticengineer.com")
+            || item.tags.contains(where: { $0.localizedCaseInsensitiveContains("newsletter") })
+        switch self {
+        case .pdfs:
+            return isPDF
+        case .newsletters:
+            return isNewsletter && item.sourceType != .podcast && item.sourceType != .youtube
+        case .podcasts:
+            return item.sourceType == .podcast
+        case .youtube:
+            return item.sourceType == .youtube
+        case .articles:
+            return !isPDF && !isNewsletter && item.sourceType != .podcast && item.sourceType != .youtube
+        }
+    }
+}
+
 public struct LibraryFilterCriteria: Equatable, Sendable {
     public var readStatus: ReadStatusFilter = .all
-    public var sourceType: SourceType? = nil
+    public var contentCategory: ContentCategoryFilter? = nil
     public var maxMinutes: Int? = nil
     public var favoritesOnly: Bool = false
     public var oldieOnly: Bool = false
@@ -389,12 +437,12 @@ public struct LibraryFilterCriteria: Equatable, Sendable {
     public var tag: String? = nil
 
     public var isActive: Bool {
-        readStatus != .all || sourceType != nil || maxMinutes != nil || favoritesOnly || oldieOnly || noTagsOnly || tag != nil
+        readStatus != .all || contentCategory != nil || maxMinutes != nil || favoritesOnly || oldieOnly || noTagsOnly || tag != nil
     }
 
     public mutating func reset() {
         readStatus = .all
-        sourceType = nil
+        contentCategory = nil
         maxMinutes = nil
         favoritesOnly = false
         oldieOnly = false

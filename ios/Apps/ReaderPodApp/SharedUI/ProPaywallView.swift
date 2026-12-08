@@ -62,7 +62,6 @@ public struct ProPaywallView: View {
     @Namespace private var planSlideNamespace
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedPlan: PlanOption = .annual
-    @State private var planTrackWidth: CGFloat = 320
     @State private var purchasingPlan: PlanOption? = nil
     @State private var isRestoring: Bool = false
     @State private var isShowingComparisonSheet: Bool = false
@@ -83,20 +82,20 @@ public struct ProPaywallView: View {
         ProBenefit(
             id: "tts",
             icon: "waveform",
-            title: "Ultra-realistic AI narration",
-            subtitle: "Listen to any article with studio neural voices"
+            title: "Unlimited Enhanced Voices",
+            subtitle: "Listen endlessly in 75+ languages with natural neural voices"
         ),
         ProBenefit(
-            id: "coreader",
+            id: "credits",
             icon: "sparkles",
-            title: "AI Co-Reader & grounded citations",
-            subtitle: "Ask questions anchored to exact paragraphs"
+            title: "3,000 Monthly AI Credits",
+            subtitle: "Power Premium AI voices, bilingual translation & Folio"
         ),
         ProBenefit(
             id: "translate",
             icon: "globe",
             title: "Instant bilingual translation",
-            subtitle: "Read global essays side-by-side in 10+ languages"
+            subtitle: "Read global articles side-by-side with grounded AI Folio"
         ),
         ProBenefit(
             id: "transcripts",
@@ -107,23 +106,20 @@ public struct ProPaywallView: View {
         ProBenefit(
             id: "sync",
             icon: "books.vertical",
-            title: "Unlimited highlights & sync",
-            subtitle: "Export notes to Readwise, Notion, and Obsidian"
+            title: "Unlimited highlights & open export",
+            subtitle: "Export your highlights and notes anytime in Markdown & JSON"
         )
     ]
 
     private let comparisonRows: [ComparisonRow] = [
-        ComparisonRow(feature: "Unlimited saves", inFree: true, inPro: true),
-        ComparisonRow(feature: "Offline reader mode", inFree: true, inPro: true),
-        ComparisonRow(feature: "Tags & folders", inFree: true, inPro: true),
-        ComparisonRow(feature: "Studio AI text to speech", inFree: false, inPro: true),
-        ComparisonRow(feature: "AI Co-Reader with citations", inFree: false, inPro: true),
+        ComparisonRow(feature: "Unlimited saves & offline reader", inFree: true, inPro: true),
+        ComparisonRow(feature: "Tags, feeds & newsletters", inFree: true, inPro: true),
+        ComparisonRow(feature: "Unlimited Enhanced neural voices", inFree: false, inPro: true),
+        ComparisonRow(feature: "3,000 monthly AI Credits (Premium voices & AI)", inFree: false, inPro: true),
         ComparisonRow(feature: "Bilingual parallel translation", inFree: false, inPro: true),
+        ComparisonRow(feature: "Folio AI with grounded citations", inFree: false, inPro: true),
         ComparisonRow(feature: "Podcast & YouTube transcripts", inFree: false, inPro: true),
-        ComparisonRow(feature: "Tailored recommendations", inFree: false, inPro: true),
-        ComparisonRow(feature: "Highlights & annotations", inFree: false, inPro: true),
-        ComparisonRow(feature: "Newsletter & RSS sync", inFree: false, inPro: true),
-        ComparisonRow(feature: "Readwise / Notion / Obsidian export", inFree: false, inPro: true)
+        ComparisonRow(feature: "Unlimited highlights & Markdown/JSON export", inFree: false, inPro: true)
     ]
 
     public init(
@@ -321,20 +317,12 @@ public struct ProPaywallView: View {
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color.white.opacity(0.05),
+            Color(uiColor: .secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
-        .readerPodGlassRoundedRect(cornerRadius: 24, interactive: false)
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.30), .white.opacity(0.08), .white.opacity(0.16)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
     }
@@ -379,8 +367,9 @@ public struct ProPaywallView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 20)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                         .background(Color.white.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -397,7 +386,7 @@ public struct ProPaywallView: View {
 
         case .loaded(let plans):
             VStack(spacing: 14) {
-                // Interactive drag-to-slide 2-column Liquid Glass selector (Grok layout)
+                // Interactive drag-to-slide 2-column grouped selector (native content-layer surface)
                 HStack(spacing: 6) {
                     ForEach(plans) { plan in
                         planTile(plan)
@@ -405,35 +394,12 @@ public struct ProPaywallView: View {
                 }
                 .padding(5)
                 .background(
-                    Color.white.opacity(0.05),
+                    Color(uiColor: .secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
-                .readerPodGlassRoundedRect(cornerRadius: 20, interactive: true)
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.28), .white.opacity(0.08), .white.opacity(0.14)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1
-                        )
-                )
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
-                    if w > 1 { planTrackWidth = w }
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 10)
-                        .onChanged { value in
-                            guard purchasingPlan == nil, !isRestoring, plans.count == 2 else { return }
-                            let target: PlanOption = value.location.x < (planTrackWidth / 2.0) ? plans[0].option : plans[1].option
-                            if selectedPlan != target {
-                                withAnimation(.spring(duration: 0.34, bounce: 0.18)) {
-                                    selectedPlan = target
-                                }
-                            }
-                        }
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                 )
                 .sensoryFeedback(.selection, trigger: selectedPlan)
 
@@ -517,7 +483,7 @@ public struct ProPaywallView: View {
 
                 Text(plan.subCaption)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.48))
+                    .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
@@ -557,12 +523,12 @@ public struct ProPaywallView: View {
             if let plan = activeLoadedPlan {
                 Text("Renews at \(plan.headlinePrice) \(plan.periodSuffix) unless canceled at least 24 hours before the end of the current period. Manage anytime in App Store Settings.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.46))
+                    .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
             } else {
                 Text("Subscriptions automatically renew unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in App Store Account Settings.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.46))
+                    .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
             }
 
@@ -605,10 +571,11 @@ public struct ProPaywallView: View {
             } label: {
                 Text("Compare Free vs Pro")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.62))
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 32)
+                    .foregroundStyle(.white.opacity(0.74))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
                     .background(Color.white.opacity(0.08), in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
         }

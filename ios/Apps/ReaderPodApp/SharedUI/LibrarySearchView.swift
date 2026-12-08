@@ -2,17 +2,15 @@ import ReaderPodCore
 import SwiftUI
 
 /// Matter-style Search Home (Figma 05 · `28:308`):
-/// Bottom floating `Search` pill with detached leading/trailing circular controls,
-/// 2x2 shortcut cards with bare colored glyphs and no numeric counts,
-/// Content Types with monochrome outline icons (no counts/chevrons),
-/// plain-text Tags with 3-option sort menu (`Most recent`, `Most articles`, `A to Z`),
-/// `Queue Only | Full Library` scoped Search Results with yellow-highlighted serif excerpts and colored tag pills,
-/// and Recents/collection drill-down with `...` toolbar menu and row favorite/highlight/tag badges.
+/// 2x2 shortcut cards with counts, Content Types & Tags with counts/chevrons,
+/// `Queue Only | Full Library` scoped Search Results, and Recents/collection drill-down.
 public struct LibrarySearchView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var searchScopeNamespace
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .fullLibrary
     @State private var activeReaderItem: LibraryItemViewModel? = nil
@@ -113,23 +111,30 @@ public struct LibrarySearchView: View {
 
     private var sortedTags: [TagEntry] {
         var counts: [String: Int] = [:]
+        var displayNames: [String: String] = [:]
         var latestDates: [String: Date] = [:]
 
         for item in store.items {
+            var seenInItem: Set<String> = []
             for rawTag in item.tags {
                 let trimmed = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                counts[trimmed, default: 0] += 1
-                if let existing = latestDates[trimmed] {
-                    if item.savedAt > existing { latestDates[trimmed] = item.savedAt }
+                let canonicalKey = trimmed.lowercased()
+                guard seenInItem.insert(canonicalKey).inserted else { continue }
+                if displayNames[canonicalKey] == nil {
+                    displayNames[canonicalKey] = trimmed
+                }
+                counts[canonicalKey, default: 0] += 1
+                if let existing = latestDates[canonicalKey] {
+                    if item.savedAt > existing { latestDates[canonicalKey] = item.savedAt }
                 } else {
-                    latestDates[trimmed] = item.savedAt
+                    latestDates[canonicalKey] = item.savedAt
                 }
             }
         }
 
         let mapped = counts.map { key, count in
-            TagEntry(tag: key, count: count, latestSavedAt: latestDates[key] ?? .distantPast)
+            TagEntry(tag: displayNames[key] ?? key, count: count, latestSavedAt: latestDates[key] ?? .distantPast)
         }
 
         switch tagSortOrder {
@@ -225,6 +230,7 @@ public struct LibrarySearchView: View {
             .padding(.top, 10)
             .padding(.bottom, 24)
         }
+        .readerPodSoftScrollEdges()
     }
 
     private var quickCollectionsGrid: some View {
@@ -245,7 +251,8 @@ public struct LibrarySearchView: View {
                 quickCollectionCard(
                     title: "Recents",
                     systemImage: "clock.fill",
-                    iconColor: Color(red: 0.42, green: 0.42, blue: 0.85)
+                    iconColor: Color(red: 0.42, green: 0.42, blue: 0.85),
+                    count: store.items.count
                 )
             }
             .buttonStyle(.plain)
@@ -261,7 +268,8 @@ public struct LibrarySearchView: View {
                 quickCollectionCard(
                     title: "Favorites",
                     systemImage: "star.fill",
-                    iconColor: Color(red: 0.90, green: 0.72, blue: 0.14)
+                    iconColor: Color(red: 0.78, green: 0.56, blue: 0.04),
+                    count: store.items.filter(\.isFavorite).count
                 )
             }
             .buttonStyle(.plain)
@@ -275,7 +283,8 @@ public struct LibrarySearchView: View {
                 quickCollectionCard(
                     title: "Highlights",
                     systemImage: "quote.opening",
-                    iconColor: Color(red: 0.91, green: 0.56, blue: 0.22)
+                    iconColor: Color(red: 0.91, green: 0.56, blue: 0.22),
+                    count: store.annotations.count
                 )
             }
             .buttonStyle(.plain)
@@ -289,23 +298,33 @@ public struct LibrarySearchView: View {
                 quickCollectionCard(
                     title: "Archive",
                     systemImage: "archivebox.fill",
-                    iconColor: Color(.systemGray)
+                    iconColor: Color(.systemGray),
+                    count: store.items.filter { $0.state == .archive }.count
                 )
             }
             .buttonStyle(.plain)
         }
     }
 
-    /// 2x2 shortcut card: bare colored glyph + title, NO numeric count, crisp white card + subtle shadow.
     private func quickCollectionCard(
         title: String,
         systemImage: String,
-        iconColor: Color
+        iconColor: Color,
+        count: Int
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Image(systemName: systemImage)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(iconColor)
+            HStack(alignment: .center) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(iconColor)
+
+                Spacer(minLength: 4)
+
+                Text("\(count)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
 
             Text(title)
                 .font(.system(size: 16, weight: .semibold))
@@ -319,7 +338,7 @@ public struct LibrarySearchView: View {
         .shadow(color: cardShadowColor, radius: 8, y: 2)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
+        .accessibilityLabel("\(title), \(count)")
     }
 
     private var contentTypesSection: some View {
@@ -354,8 +373,12 @@ public struct LibrarySearchView: View {
 
                             Text("\(count)")
                                 .font(.subheadline)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                                 .monospacedDigit()
+
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
@@ -369,7 +392,7 @@ public struct LibrarySearchView: View {
                     }
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .shadow(color: cardShadowColor, radius: 8, y: 2)
         }
     }
@@ -425,8 +448,11 @@ public struct LibrarySearchView: View {
                                 Spacer()
                                 Text("\(entry.count)")
                                     .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
                                     .monospacedDigit()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 14)
@@ -441,7 +467,7 @@ public struct LibrarySearchView: View {
                     }
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .shadow(color: cardShadowColor, radius: 8, y: 2)
         }
     }
@@ -455,7 +481,7 @@ public struct LibrarySearchView: View {
                 ForEach(SearchScope.allCases) { scope in
                     let isSelected = searchScope == scope
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                             searchScope = scope
                         }
                     } label: {
@@ -463,8 +489,15 @@ public struct LibrarySearchView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
                             .frame(maxWidth: .infinity)
-                            .frame(height: 36)
-                            .modifier(ScopeSegmentGlassModifier(isSelected: isSelected))
+                            .frame(minHeight: 44)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color.primary)
+                                        .matchedGeometryEffect(id: "searchScopePill", in: searchScopeNamespace)
+                                }
+                            }
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -476,26 +509,32 @@ public struct LibrarySearchView: View {
             .padding(.bottom, 12)
 
             if scopedResults.isEmpty {
-                VStack(spacing: 12) {
-                    Text("No results for \"\(trimmedQuery)\".")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.secondary)
-
-                    if searchScope == .queueOnly {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                ContentUnavailableView {
+                    Label("No Results", systemImage: "magnifyingglass")
+                } description: {
+                    Text(
+                        searchScope == .queueOnly
+                            ? "No Queue articles matched \"\(trimmedQuery)\"."
+                            : "No articles matched \"\(trimmedQuery)\"."
+                    )
+                } actions: {
+                    Button {
+                        if searchScope == .queueOnly {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                                 searchScope = .fullLibrary
                             }
-                        } label: {
-                            Text("Search Full Library")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 10)
-                                .readerPodGlassCapsule(prominent: true)
+                        } else {
+                            store.searchQuery = ""
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        Text(searchScope == .queueOnly ? "Search Full Library" : "Clear Search")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 44)
+                            .readerPodGlassCapsule(prominent: true)
                     }
+                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -511,6 +550,7 @@ public struct LibrarySearchView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(surfaceBackground)
+                .readerPodSoftScrollEdges()
             }
         }
     }
@@ -591,19 +631,6 @@ private struct LibraryItemActionsModifier: ViewModifier {
     }
 }
 
-private struct ScopeSegmentGlassModifier: ViewModifier {
-    let isSelected: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isSelected {
-            content.readerPodGlassCapsule(prominent: true)
-        } else {
-            content
-        }
-    }
-}
-
 // MARK: - Search Result Row with Yellow-Highlighted Serif Excerpt (Figma 33:2929)
 
 private struct SearchResultRowView: View {
@@ -612,6 +639,10 @@ private struct SearchResultRowView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var queryTokens: [String] {
+        query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
+    }
+
     private var excerptSource: String {
         if let block = item.blocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
             return snippetAroundMatch(in: block.plainText, query: query)
@@ -619,9 +650,15 @@ private struct SearchResultRowView: View {
         if let segment = item.transcriptSegments.first(where: { $0.text.range(of: query, options: .caseInsensitive) != nil }) {
             return snippetAroundMatch(in: segment.text, query: query)
         }
-        if !item.summary.isEmpty {
-            return item.summary
+        for token in queryTokens {
+            if let block = item.blocks.first(where: { $0.plainText.range(of: token, options: .caseInsensitive) != nil }) {
+                return snippetAroundMatch(in: block.plainText, query: token)
+            }
+            if let segment = item.transcriptSegments.first(where: { $0.text.range(of: token, options: .caseInsensitive) != nil }) {
+                return snippetAroundMatch(in: segment.text, query: token)
+            }
         }
+        if !item.summary.isEmpty { return item.summary }
         return item.blocks.first(where: { !$0.plainText.isEmpty })?.plainText ?? ""
     }
 
@@ -631,11 +668,12 @@ private struct SearchResultRowView: View {
         let sourceLabel = trimmedAuthors.isEmpty
             ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
             : trimmedAuthors
+        let safeMinutes = max(1, item.estimatedMinutes)
         let isCompleted = item.progressRatio >= 0.95
-        let isInProgress = (0.02..<0.95).contains(item.progressRatio)
+        let isInProgress = item.progressRatio > 0.05 && item.progressRatio < 0.95
         let readingTimeLabel = isInProgress
-            ? "\(max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))) min left"
-            : "\(item.estimatedMinutes) min"
+            ? "\(max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))) min left"
+            : "\(safeMinutes) min"
 
         HStack(alignment: .top, spacing: 12) {
             SourceFaviconView(
@@ -677,7 +715,7 @@ private struct SearchResultRowView: View {
                             .lineLimit(1)
                         Text("·").accessibilityHidden(true)
                     }
-                    Text(EditorialDateFormatter.shortLabel(for: item.publishedAt ?? item.savedAt))
+                    Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
                     Text("·").accessibilityHidden(true)
@@ -696,10 +734,8 @@ private struct SearchResultRowView: View {
                     HStack(spacing: 6) {
                         if item.isFavorite {
                             Image(systemName: "star.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 20, height: 20)
-                                .background(Color(red: 0.90, green: 0.72, blue: 0.14), in: Circle())
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.78, green: 0.56, blue: 0.04))
                                 .accessibilityLabel("Favorited")
                         }
                         ForEach(item.tags.prefix(3), id: \.self) { tag in
@@ -725,20 +761,22 @@ private struct SearchResultRowView: View {
 
     private func highlightedText(_ source: String, matching query: String) -> AttributedString {
         var attributed = AttributedString(source)
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return attributed }
+        let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return attributed }
 
         let highlightBackground: Color = colorScheme == .dark
             ? Color(red: 0.96, green: 0.82, blue: 0.30).opacity(0.32)
             : Color(red: 242.0 / 255.0, green: 230.0 / 255.0, blue: 158.0 / 255.0)
         let highlightForeground: Color = colorScheme == .dark ? .white : .black
 
-        var searchStart = attributed.startIndex
-        while searchStart < attributed.endIndex,
-              let range = attributed[searchStart..<attributed.endIndex].range(of: trimmed, options: .caseInsensitive) {
-            attributed[range].backgroundColor = highlightBackground
-            attributed[range].foregroundColor = highlightForeground
-            searchStart = range.upperBound
+        for token in tokens {
+            var searchStart = attributed.startIndex
+            while searchStart < attributed.endIndex,
+                  let range = attributed[searchStart..<attributed.endIndex].range(of: token, options: .caseInsensitive) {
+                attributed[range].backgroundColor = highlightBackground
+                attributed[range].foregroundColor = highlightForeground
+                searchStart = range.upperBound
+            }
         }
         return attributed
     }
@@ -834,6 +872,9 @@ private struct SearchCollectionListView: View {
         let filtered = favoritesOnly ? liveItems.filter(\.isFavorite) : liveItems
         switch sortMode {
         case .mostRecent:
+            if kind == .recents {
+                return filtered.sorted { $0.savedAt > $1.savedAt }
+            }
             return filtered.sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
         case .titleAZ:
             return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
@@ -940,6 +981,7 @@ private struct SearchCollectionListView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(surfaceBackground)
+                .readerPodSoftScrollEdges()
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1011,20 +1053,20 @@ private struct CollectionArticleRowView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var isCompleted: Bool { item.progressRatio >= 0.95 }
-    private var isInProgress: Bool { (0.02..<0.95).contains(item.progressRatio) }
+    private var isInProgress: Bool { item.progressRatio > 0.05 && item.progressRatio < 0.95 }
 
     private var formattedReadingTime: String {
+        let safeMinutes = max(1, item.estimatedMinutes)
         if isInProgress {
-            let remaining = max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))
+            let remaining = max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))
             return "\(remaining) min left"
         }
-        let minutes = item.estimatedMinutes
-        if minutes >= 60 {
-            let hours = minutes / 60
-            let remainder = minutes % 60
+        if safeMinutes >= 60 {
+            let hours = safeMinutes / 60
+            let remainder = safeMinutes % 60
             return remainder == 0 ? "\(hours)h" : "\(hours)h \(remainder)m"
         }
-        return "\(minutes) min"
+        return "\(safeMinutes) min"
     }
 
     var body: some View {
@@ -1065,7 +1107,7 @@ private struct CollectionArticleRowView: View {
                         Text(sourceLabel).lineLimit(1)
                         Text("·").accessibilityHidden(true)
                     }
-                    Text(EditorialDateFormatter.shortLabel(for: item.publishedAt ?? item.savedAt))
+                    Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
                     Text("·").accessibilityHidden(true)
@@ -1088,10 +1130,9 @@ private struct CollectionArticleRowView: View {
                     HStack(spacing: 6) {
                         if item.isFavorite {
                             Image(systemName: "star.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 20, height: 20)
-                                .background(Color(red: 0.90, green: 0.72, blue: 0.14), in: Circle())
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.78, green: 0.56, blue: 0.04))
+                                .accessibilityLabel("Favorited")
                         }
 
                         if highlightCount > 0 {

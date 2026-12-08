@@ -114,3 +114,25 @@ Create an ADR in `docs/adr/NNNN-short-title.md` using [docs/adr/0000-template.md
 - AI, translation, TTS, or search/ranking vendor selection.
 - Cross-cutting security, privacy, or data-isolation contracts.
 - Breaking API or locator protocol changes.
+
+---
+
+## 9. Anti-Regression & Quality Gate Architecture
+
+ReaderPod enforces a binding four-layer anti-regression architecture across all 8 engineering domains. Full audit baselines, gap scores, and phased hardening plans live in [big-tech-qa-and-anti-regression-audit.md](big-tech-qa-and-anti-regression-audit.md).
+
+### L1–L4 Quality Gate Ownership
+
+| Layer | Gate Scope & Enforcement Mechanism | Owner | Blocking Policy |
+| :--- | :--- | :--- | :--- |
+| **L1 — Static, Unit & Contract (Hermetic PR Gates)** | `scripts/ios-architecture-guard.sh` (43 rules: `DesignTokens`, Anti-AI-Slop, Liquid Glass HIG, concurrency, `ResilientHTTPClient`), `swiftlint --strict`, `swift test --sanitize=thread`, `scripts/extraction-regression-gate.sh`, `scripts/contract-check.sh`, `node scripts/ai-eval-gate.mjs`, and PostgreSQL-backed Django `pytest` + `migrate --check`. | Respective module owners (`ios/`, `infra/`, `backend/`) | **Hard PR-blocking** in CI and local verification before merge. |
+| **L2 — UI, Accessibility, Device & Runtime Telemetry** | Deterministic `ReaderPodUITests` (`accessibilityIdentifier`s, zero `sleep()`, `XCUIApplication.performAccessibilityAudit()`), multi-trait snapshot matrix (`Light`/`Dark`, `Default`/`AX3`, `iPhone`/`iPad`, `en`/`zh-Hans`), `scripts/ios-device-smoke.sh` (`.ips` crash-delta check), and runtime `quality_signals` + PostHog drop/latency telemetry. | `Apps/ReaderPodApp/` & `infra/workers/` owners | **Required pre-merge / pre-TestFlight** for UI, runtime, and extraction changes. |
+| **L3 — Live Synthetic Canaries & Remote Kill-Switches** | Scheduled `infra/workers/canary.ts` (`POST /v1/ops/canary` + Worker `scheduled()`) and `scripts/synthetic-canary.sh` probing live publisher/media targets; **PostHog Feature Flags** kill-switches (`FeatureFlags` with fail-safe local defaults) for < 60s incident mitigation without App Store hotfixes. | `infra/workers/` & release owners | **Continuous production monitoring**; failed canaries page/alert and trigger kill-switches. |
+| **L4 — Production Diagnostics & Release Crash Gates** | `MetricKit` (`MetricKitDiagnosticsMonitor` forwarding `MXCrashDiagnostic`, `MXHangDiagnostic`, `MXCPUExceptionDiagnostic`, `MXDiskWriteExceptionDiagnostic`, and launch/scroll-hitch metrics to PostHog) gated by `scripts/release-crash-gate.sh` (Crash-Free Session Rate ≥ 99.8%). | Release engineering / iOS owners | **Blocks promotion** from TestFlight to 7-day App Store Phased Release expansion. |
+
+### Binding Cross-Cutting Controls
+
+1. **`Release.xcconfig` Environment Isolation**: Build settings MUST be strictly separated across `ios/Config/Debug.xcconfig`, `ios/Config/Staging.xcconfig`, and `ios/Config/Release.xcconfig`. CI and static guards MUST reject any `Release` build referencing `pk_test_*` keys or `preview.workers.dev` endpoints.
+2. **Unified Resilient Networking & Bounded Persistence**: All iOS network calls MUST route through `ResilientHTTPClient` / `ReaderPodAPIClient` (never ad-hoc `URLSession.shared` calls). `UserDefaults` MUST remain strictly scalar (< 64 KB); translations, author profiles, and media caches MUST use GRDB or bounded TTL/LRU disk caches.
+3. **Independent Visual Critique (Anti Self-Approval)**: All user-facing UI changes MUST be captured on a live Simulator via `scripts/sim-capture.sh`, compared side-by-side against Figma (`JS5EViwJvH8J0uUVNWff23`), and signed off by an independent reviewer (never self-approved by the author) against the Cognitive Load (Cowan ≤ 4), Apple iOS 26 Liquid Glass HIG, and Anti-AI-Slop rubric.
+4. **Post-Incident → Permanent Guard Loop**: Every production incident or regression bugfix MUST ship with a permanent automated guard (regression unit test, golden HTML/prompt fixture, contract test, snapshot test, or `scripts/ios-architecture-guard.sh` rule) so the exact failure class cannot recur.

@@ -1,0 +1,12 @@
+// ReaderPod — Debug Build Configuration
+// Local simulator and development device defaults.
+// Note: In .xcconfig files, "//" starts a comment, so URLs escape "//" with "$()".
+
+READERPOD_ENVIRONMENT = debug
+API_BASE_URL = https:/$()/readerpod-edge-gateway.orvilo-preview.workers.dev/v1
+CLERK_PUBLISHABLE_KEY = pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk
+POSTHOG_HOST = https:/$()/us.i.posthog.com
+POSTHOG_PROJECT_TOKEN = phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL
+REVENUECAT_PUBLIC_API_KEY = appl_VNnegAOmHeEzbElZkhsihvhtafT
+
+DEBUG_INFORMATION_FORMAT = dwarf

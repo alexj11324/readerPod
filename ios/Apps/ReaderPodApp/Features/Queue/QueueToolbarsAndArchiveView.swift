@@ -42,14 +42,11 @@ public struct LibraryFilterPopover: View {
                         }
                     }
 
-                    Picker("Source", selection: $filter.sourceType) {
-                        Text("All Sources").tag(SourceType?.none)
-                        Text("Web Articles").tag(SourceType?.some(.web))
-                        Text("X Posts").tag(SourceType?.some(.xPost))
-                        Text("X Articles").tag(SourceType?.some(.xArticle))
-                        Text("WeChat").tag(SourceType?.some(.wechat))
-                        Text("YouTube").tag(SourceType?.some(.youtube))
-                        Text("Podcasts").tag(SourceType?.some(.podcast))
+                    Picker("Content Type", selection: $filter.contentCategory) {
+                        Text("All").tag(ContentCategoryFilter?.none)
+                        ForEach(ContentCategoryFilter.allCases) { category in
+                            Text(category.label).tag(ContentCategoryFilter?.some(category))
+                        }
                     }
 
                     Picker("Max Length", selection: $filter.maxMinutes) {
@@ -218,8 +215,15 @@ public struct UndoToastBar: View {
 
             Spacer()
 
-            Button("Undo", action: onUndo)
-                .font(.footnote.weight(.bold))
+            Button(action: onUndo) {
+                Text("Undo")
+                    .font(.footnote.weight(.bold))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.tint)
+            .padding(.vertical, -10)
 
             Button {
                 onDismiss()
@@ -274,8 +278,11 @@ public struct ArchiveListView: View {
             } else {
                 List {
                     ForEach(archivedItems) { item in
-                        let highlightCount = store.annotations(for: item.id).count
+                        let highlightCount = store.annotations.filter {
+                            $0.itemID == item.id || $0.articleID == item.articleID
+                        }.count
                         let isRead = item.progressRatio >= 0.95
+                        let artworkRev = store.artworkRevision
                         Group {
                             if usesSplitDetailSelection {
                                 Button {
@@ -286,6 +293,7 @@ public struct ArchiveListView: View {
                                         previewStyle: store.previewStyle,
                                         highlightCount: highlightCount
                                     )
+                                    .id("\(item.id)-\(artworkRev)")
                                 }
                                 .buttonStyle(.plain)
                             } else {
@@ -297,6 +305,7 @@ public struct ArchiveListView: View {
                                         previewStyle: store.previewStyle,
                                         highlightCount: highlightCount
                                     )
+                                    .id("\(item.id)-\(artworkRev)")
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -345,6 +354,7 @@ public struct ArchiveListView: View {
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(surfaceBackground)
+                .readerPodSoftScrollEdges()
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {

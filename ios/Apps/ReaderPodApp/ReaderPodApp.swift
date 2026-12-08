@@ -12,9 +12,16 @@ struct ReaderPodApp: App {
     @AppStorage("readerpod.appearance.appTheme") private var appThemeMode: String = "system"
     @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
     @State private var shouldPresentProPaywallAfterOnboardingDismiss: Bool = false
+    @State private var paywallSafariTarget: PaywallSafariTarget? = nil
+
+    private struct PaywallSafariTarget: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
 
     init() {
         LiveServicesManager.configureIfNeeded()
+        MetricKitDiagnosticsMonitor.shared.start()
         _store = State(
             initialValue: ReaderPodAppStore(
                 apiBaseURL: LiveServicesManager.apiBaseURL,
@@ -130,6 +137,28 @@ struct ReaderPodApp: App {
                 }
                 .sheet(isPresented: $store.isPresentingSaveLinkSheet) {
                     SaveLinkSheet(store: store)
+                }
+                .sheet(item: $store.pendingPaywallNoticeItem) { paywallItem in
+                    PaywallSavedNoticeSheet(
+                        item: paywallItem,
+                        onOpenInSafari: {
+                            let targetURL = URL(string: paywallItem.canonicalURL)
+                            store.pendingPaywallNoticeItem = nil
+                            if let targetURL {
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .milliseconds(350))
+                                    paywallSafariTarget = PaywallSafariTarget(url: targetURL)
+                                }
+                            }
+                        },
+                        onKeepInQueue: {
+                            store.pendingPaywallNoticeItem = nil
+                        }
+                    )
+                }
+                .sheet(item: $paywallSafariTarget) { target in
+                    SafariFallbackView(url: target.url)
+                        .ignoresSafeArea()
                 }
                 .sheet(isPresented: $store.isPresentingProPaywall) {
                     ProPaywallView(
@@ -336,6 +365,31 @@ private struct AdaptiveRootView: View {
     }
 
     #if DEBUG
+    private func applyDebugTabScreen(_ screen: String) {
+        store.hasCompletedOnboarding = true
+        store.selectedArticleID = nil
+        store.activeReaderDepth = 0
+        store.isPresentingProfileSheet = false
+        switch screen {
+        case "discover":
+            store.selectedPrimaryTab = .discover
+            store.selectedSidebarDestination = .primary(.discover)
+        case "inbox":
+            store.selectedPrimaryTab = .inbox
+            store.selectedSidebarDestination = .primary(.inbox)
+        case "search":
+            store.selectedPrimaryTab = .search
+            store.selectedSidebarDestination = .primary(.search)
+        case "profile":
+            store.selectedPrimaryTab = .queue
+            store.selectedSidebarDestination = .primary(.queue)
+            store.isPresentingProfileSheet = true
+        default:
+            store.selectedPrimaryTab = .queue
+            store.selectedSidebarDestination = .primary(.queue)
+        }
+    }
+
     @ViewBuilder
     private func debugAcceptanceView(for screen: String) -> some View {
         let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first
@@ -355,28 +409,10 @@ private struct AdaptiveRootView: View {
                 }
             }
             .onAppear {
-                store.hasCompletedOnboarding = true
-                switch screen {
-                case "discover":
-                    store.selectedPrimaryTab = .discover
-                    store.selectedSidebarDestination = .primary(.discover)
-                case "inbox":
-                    store.selectedPrimaryTab = .inbox
-                    store.selectedSidebarDestination = .primary(.inbox)
-                case "search":
-                    store.selectedPrimaryTab = .search
-                    store.selectedSidebarDestination = .primary(.search)
-                case "profile":
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    store.isPresentingProfileSheet = true
-                default:
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    if let firstItem {
-                        store.selectedArticleID = firstItem.id
-                    }
-                }
+                applyDebugTabScreen(screen)
+            }
+            .onChange(of: screen) { _, newScreen in
+                applyDebugTabScreen(newScreen)
             }
         case "reader_original":
             if let firstItem {
@@ -385,9 +421,12 @@ private struct AdaptiveRootView: View {
                 }
             }
         case "reader_bilingual":
-            if let firstItem {
+            let bilingualItem = store.items.first(where: { $0.id == "item-queue-4" })
+                ?? ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" })
+                ?? firstItem
+            if let bilingualItem {
                 NavigationStack {
-                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .bilingual)
+                    ArticleReaderView(item: bilingualItem, store: store, initialLanguageMode: .bilingual)
                 }
             }
         case "reader_audio":

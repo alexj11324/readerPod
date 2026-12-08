@@ -11,6 +11,8 @@ import StoreKit
 public enum LiveServicesManager {
     private static var isConfigured = false
     private static var isClerkConfigured = false
+    private static var isPostHogConfigured = false
+    private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
 
     public enum ProPurchaseError: LocalizedError {
@@ -93,12 +95,63 @@ public enum LiveServicesManager {
             let config = PostHogConfig(projectToken: phToken, host: phHost)
             config.errorTrackingConfig.autoCapture = true
             PostHogSDK.shared.setup(config)
+            isPostHogConfigured = true
         }
+    }
+
+    // MARK: - Feature Flags & Remote Kill-Switches
+
+    private struct PostHogFeatureFlagProvider: FeatureFlagRemoteProvider {
+        func rawFlagValue(forKey key: String) -> FeatureFlagValue? {
+            FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(key))
+        }
+    }
+
+    /// Evaluates a remote PostHog feature flag / kill-switch with fail-safe local defaults.
+    /// Honors local QA overrides first, then PostHog remote value when configured, then `flag.defaultValue`.
+    public static func isFeatureEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
+        let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
+            ? PostHogFeatureFlagProvider()
+            : nil
+        let evaluator = FeatureFlagEvaluator(
+            provider: provider,
+            overrides: featureFlagOverrides
+        )
+        return evaluator.isEnabled(flag)
+    }
+
+    /// Sets or clears a local in-memory override for QA / debug verification.
+    public static func setFeatureFlagOverride(_ flag: ReaderPodFeatureFlag, value: Bool?) {
+        featureFlagOverrides[flag] = value
+    }
+
+    /// Triggers an asynchronous PostHog feature flag refresh when PostHog is configured.
+    public static func reloadFeatureFlags() {
+        guard isPostHogConfigured else { return }
+        PostHogSDK.shared.reloadFeatureFlags()
     }
 
     /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Co-Reader, audio) into PostHog.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
         PostHogSDK.shared.capture(event, properties: properties)
+    }
+
+    /// Captures structured author feed/profile resolution failures into PostHog for observability.
+    public static func trackAuthorFeedLoadFailed(
+        domain: String,
+        author: String,
+        reason: String,
+        httpStatus: Int? = nil
+    ) {
+        var properties: [String: Any] = [
+            "domain": domain,
+            "author": author,
+            "reason": reason
+        ]
+        if let httpStatus {
+            properties["http_status"] = httpStatus
+        }
+        track("author_feed_load_failed", properties: properties)
     }
 
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.

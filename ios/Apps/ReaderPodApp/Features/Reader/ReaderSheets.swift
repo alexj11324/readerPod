@@ -1,3 +1,4 @@
+import OSLog
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -134,275 +135,145 @@ struct AddTagsSheetView: View {
     }
 }
 
-// MARK: - Summary Sheet (Figma `03E_summary_sheet`)
+// MARK: - Shared AI Summary & Entity Cache (Single Source of Truth for Unified Folio Sheet)
 
-struct SummarySheetView: View {
-    let item: LibraryItemViewModel
-    let similarCandidates: [DiscoverCardItem]
-    @Bindable var store: ReaderPodAppStore
-    let onAskQuestion: (String) -> Void
-    let onOpenSimilar: (DiscoverCardItem) -> Void
+@MainActor
+final class ArticleAISummaryCache {
+    static let shared = ArticleAISummaryCache()
 
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isExpandedSummary: Bool = false
-    @State private var quickPrompt: String = ""
+    struct CachedSummary: Codable, Sendable {
+        let text: String
+        let entities: [String]
+        let followUps: [String]
+        let updatedAt: Date
 
-    private var sheetBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.14, green: 0.14, blue: 0.15)
-            : Color(red: 0.95, green: 0.95, blue: 0.96)
-    }
-
-    private var groupedCardBackground: Color {
-        colorScheme == .dark
-            ? Color.white.opacity(0.07)
-            : Color.black.opacity(0.045)
-    }
-
-    private var summaryProse: String? {
-        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSummary.isEmpty {
-            return trimmedSummary
+        init(text: String, entities: [String], followUps: [String], updatedAt: Date = Date()) {
+            self.text = text
+            self.entities = entities
+            self.followUps = followUps
+            self.updatedAt = updatedAt
         }
-        let proseBlocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
-            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "divider" && $0.blockType != "heading"
-                && !$0.plainText.hasPrefix("Queued for extraction")
-                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        let firstTwo = proseBlocks.prefix(2).map(\.plainText).joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return firstTwo.isEmpty ? nil : firstTwo
     }
 
-    private var relatedQuestions: [String] {
-        [
-            "What are the main takeaways from \"\(item.title)\"?",
-            "How does \(item.authorsDisplay) support this central claim?",
-            "Which counterarguments or trade-offs are worth considering?",
-            "How can a reader apply these principles in daily work?",
-            "What related essays expand on this perspective?"
-        ]
+    private static let maxEntries = 200
+    nonisolated private static let logger = Logger(subsystem: "app.readerpod.ios", category: "FolioSummaryCache")
+
+    private let diskQueue = DispatchQueue(label: "app.readerpod.folioSummaryCache.disk", qos: .utility)
+    private let cacheFileURL: URL
+    private var entries: [String: CachedSummary] = [:]
+
+    private init() {
+        let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let cacheFolder = cachesDirectory.appendingPathComponent("ReaderPod", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        } catch {
+            Self.logger.error("Failed to create Folio summary cache directory: \(error.localizedDescription, privacy: .public)")
+        }
+        cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v1.json", isDirectory: false)
+        entries = Self.loadFromDisk(at: cacheFileURL)
     }
 
-    private var entityChips: [String] {
-        var chips = item.authors
-        let source = item.sourceDomain.replacingOccurrences(of: "www.", with: "")
-        if !source.isEmpty && !chips.contains(source) {
-            chips.append(source)
-        }
-        for tag in item.tags.prefix(3) where !chips.contains(tag) {
-            chips.append(tag)
-        }
-        return Array(chips.prefix(5))
+    static func cacheKey(for item: LibraryItemViewModel, language: SupportedLanguage) -> String {
+        cacheKey(
+            canonicalURL: item.canonicalURL,
+            articleID: item.articleID,
+            itemID: item.id,
+            language: language
+        )
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // Top-left circular Liquid Glass X button
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 40, height: 40)
-                            .readerPodGlassCircle()
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Close")
-                    .padding(.top, 14)
+    static func cacheKey(
+        canonicalURL: String,
+        articleID: String,
+        itemID: String,
+        language: SupportedLanguage
+    ) -> String {
+        let identity = normalizedArticleIdentity(
+            canonicalURL: canonicalURL,
+            articleID: articleID,
+            itemID: itemID
+        )
+        return "\(identity)::\(language.rawValue)"
+    }
 
-                    // Summary Heading + Serif Prose + Show more
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Summary")
-                            .font(.title2.weight(.bold))
-                            .foregroundStyle(.primary)
+    func get(for item: LibraryItemViewModel, language: SupportedLanguage) -> CachedSummary? {
+        entries[Self.cacheKey(for: item, language: language)]
+    }
 
-                        if let prose = summaryProse {
-                            Text(prose)
-                                .font(.system(.body, design: .serif))
-                                .lineSpacing(5)
-                                .foregroundStyle(.primary)
-                                .lineLimit(isExpandedSummary ? nil : 7)
+    func set(_ value: CachedSummary, for item: LibraryItemViewModel, language: SupportedLanguage) {
+        let key = Self.cacheKey(for: item, language: language)
+        entries[key] = value
+        pruneIfNeeded()
+        persistToDisk()
+    }
 
-                            if prose.count > 320 {
-                                Button(isExpandedSummary ? "Show less" : "Show more") {
-                                    withAnimation(.snappy) {
-                                        isExpandedSummary.toggle()
-                                    }
-                                }
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(minHeight: 44, alignment: .leading)
-                                .buttonStyle(.plain)
-                            }
-                        } else {
-                            Text("Summary unavailable")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    // Related questions + Entity Chips + Grouped Container
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Related questions")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(.primary)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(entityChips, id: \.self) { chip in
-                                    Button {
-                                        onAskQuestion("Tell me more about \(chip) in \"\(item.title)\".")
-                                    } label: {
-                                        Text(chip)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
-                                            .readerPodGlassCapsule()
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(relatedQuestions.enumerated()), id: \.offset) { idx, question in
-                                Button {
-                                    onAskQuestion(question)
-                                } label: {
-                                    Text(question)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.primary)
-                                        .multilineTextAlignment(.leading)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 14)
-                                }
-                                .buttonStyle(.plain)
-
-                                if idx < relatedQuestions.count - 1 {
-                                    Divider()
-                                        .padding(.horizontal, 16)
-                                }
-                            }
-                        }
-                        .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    }
-
-                    // More like this horizontal match cards
-                    if !similarCandidates.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("More like this")
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.primary)
-
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 12) {
-                                    ForEach(Array(similarCandidates.prefix(3))) { card in
-                                        Button {
-                                            onOpenSimilar(card)
-                                        } label: {
-                                            ZStack(alignment: .bottomLeading) {
-                                                EditorialCardArtworkView(
-                                                    coverImageURL: card.coverImageURL,
-                                                    tone: card.editorialTone,
-                                                    seed: card.id
-                                                )
-                                                LinearGradient(
-                                                    colors: [.clear, Color.black.opacity(0.84)],
-                                                    startPoint: .top,
-                                                    endPoint: .bottom
-                                                )
-                                                VStack(alignment: .leading, spacing: 4) {
-                                                    Text(card.primaryAuthor)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.white.opacity(0.82))
-                                                    Text(card.title)
-                                                        .font(.subheadline.weight(.bold))
-                                                        .foregroundStyle(.white)
-                                                        .lineLimit(2)
-                                                        .multilineTextAlignment(.leading)
-                                                }
-                                                .padding(12)
-                                            }
-                                            .frame(width: 200, height: 170)
-                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                        }
-                    }
+    private static func normalizedArticleIdentity(
+        canonicalURL: String,
+        articleID: String,
+        itemID: String
+    ) -> String {
+        let trimmedURL = canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty {
+            if var components = URLComponents(string: trimmedURL), let host = components.host, !host.isEmpty {
+                components.scheme = components.scheme?.lowercased()
+                components.host = host.lowercased()
+                components.fragment = nil
+                if components.path.count > 1 && components.path.hasSuffix("/") {
+                    components.path.removeLast()
                 }
-                .padding(.horizontal, 18)
-                .padding(.bottom, 20)
-            }
-
-            // Bottom Liquid Glass "Ask Co-Reader..." Pill
-            let cleanQuickPrompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            HStack(spacing: 8) {
-                TextField("Ask Co-Reader...", text: $quickPrompt)
-                    .font(.body)
-                    .submitLabel(.send)
-                    .onSubmit {
-                        guard !cleanQuickPrompt.isEmpty else { return }
-                        onAskQuestion(cleanQuickPrompt)
-                    }
-
-                Button {
-                    guard !cleanQuickPrompt.isEmpty else { return }
-                    onAskQuestion(cleanQuickPrompt)
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(!cleanQuickPrompt.isEmpty ? Color.primary : Color(.tertiarySystemFill))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: "arrow.up")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(!cleanQuickPrompt.isEmpty ? Color(.systemBackground) : Color.secondary)
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                if let normalized = components.string, !normalized.isEmpty {
+                    return "url:\(normalized)"
                 }
-                .buttonStyle(.plain)
-                .disabled(cleanQuickPrompt.isEmpty)
-                .accessibilityLabel("Send question")
             }
-            .padding(.leading, 18)
-            .padding(.trailing, 4)
-            .padding(.vertical, 4)
-            .readerPodGlassCapsule(interactive: true)
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.24, green: 0.56, blue: 0.98),
-                                Color(red: 0.62, green: 0.34, blue: 0.96),
-                                Color(red: 0.92, green: 0.32, blue: 0.66)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        ),
-                        lineWidth: 1.75
-                    )
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            return "url:\(trimmedURL)"
         }
-        .background(sheetBackground.ignoresSafeArea())
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(sheetBackground)
+        let trimmedArticleID = articleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArticleID.isEmpty {
+            return "article:\(trimmedArticleID)"
+        }
+        return "item:\(itemID)"
+    }
+
+    private func pruneIfNeeded() {
+        guard entries.count > Self.maxEntries else { return }
+        let sortedKeys = entries
+            .sorted { $0.value.updatedAt > $1.value.updatedAt }
+            .prefix(Self.maxEntries)
+            .map(\.key)
+        let retained = Set(sortedKeys)
+        entries = entries.filter { retained.contains($0.key) }
+    }
+
+    private static func loadFromDisk(at fileURL: URL) -> [String: CachedSummary] {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return [:]
+        }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode([String: CachedSummary].self, from: data)
+        } catch {
+            logger.error("Failed to load Folio summary cache: \(error.localizedDescription, privacy: .public)")
+            return [:]
+        }
+    }
+
+    private func persistToDisk() {
+        let snapshot = entries
+        let targetURL = cacheFileURL
+        diskQueue.async {
+            do {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(snapshot)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                Self.logger.error("Failed to persist Folio summary cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 }
 
@@ -418,9 +289,9 @@ struct BlockAnnotationEditorSheet: View {
     let onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedColor: HighlightColor
     @State private var noteText: String
     @State private var isConfirmingDiscard: Bool = false
+    @FocusState private var isNoteFocused: Bool
 
     init(
         item: LibraryItemViewModel,
@@ -438,7 +309,6 @@ struct BlockAnnotationEditorSheet: View {
         self.viewLanguage = viewLanguage
         self.onSave = onSave
         self.onDelete = onDelete
-        self._selectedColor = State(initialValue: existing?.color ?? .yellow)
         self._noteText = State(initialValue: existing?.noteBody ?? "")
     }
 
@@ -449,50 +319,24 @@ struct BlockAnnotationEditorSheet: View {
     }
 
     private var hasUnsavedChanges: Bool {
-        let initialColor = existing?.color ?? .yellow
         let initialNote = (existing?.noteBody ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return selectedColor != initialColor || noteText.trimmingCharacters(in: .whitespacesAndNewlines) != initialNote
+        return noteText.trimmingCharacters(in: .whitespacesAndNewlines) != initialNote
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Highlighted Passage") {
+                Section("Highlight") {
                     HStack(alignment: .top, spacing: 10) {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(selectedColor.tintColor)
+                            .fill(HighlightColor.yellow.tintColor)
                             .frame(width: 3.5)
                         Text(previewText)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(4)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(6)
                     }
-                    .padding(.vertical, 2)
-                }
-
-                Section("Highlight Color") {
-                    HStack(spacing: 8) {
-                        ForEach(HighlightColor.allCases) { color in
-                            Button {
-                                selectedColor = color
-                            } label: {
-                                ZStack {
-                                    Circle()
-                                        .fill(color.tintColor)
-                                        .frame(width: 30, height: 30)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(Color.primary, lineWidth: selectedColor == color ? 2.5 : 0)
-                                        )
-                                }
-                                .frame(width: 44, height: 44)
-                                .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(color.label)
-                            .accessibilityAddTraits(selectedColor == color ? .isSelected : [])
-                        }
-                    }
+                    .padding(.vertical, 4)
                 }
 
                 Section("Note") {
@@ -507,8 +351,9 @@ struct BlockAnnotationEditorSheet: View {
                         }
                         TextEditor(text: $noteText)
                             .font(.body)
-                            .frame(minHeight: 110)
+                            .frame(minHeight: 160)
                             .scrollContentBackground(.hidden)
+                            .focused($isNoteFocused)
                     }
                 }
 
@@ -521,7 +366,7 @@ struct BlockAnnotationEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle(existing == nil ? "Add Highlight" : "Edit Highlight")
+            .navigationTitle(existing == nil ? "Add Note" : "Edit Note")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -535,7 +380,7 @@ struct BlockAnnotationEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(selectedColor, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        onSave(.yellow, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -545,9 +390,16 @@ struct BlockAnnotationEditorSheet: View {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             }
+            .onAppear {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    isNoteFocused = true
+                }
+            }
         }
         .interactiveDismissDisabled(hasUnsavedChanges)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
+        .presentationBackground(Color(uiColor: .systemGroupedBackground))
     }
 }
 

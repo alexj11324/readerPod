@@ -99,24 +99,23 @@ public struct ProfileSheetView: View {
                     }
                 }
 
-                // Group 2 (unified card): [Pro when active], Connections, API and CLI, Appearance, Customize
+                // Group 2 (unified card): Subscription, Connections, API and CLI, Appearance, Customize
                 Section {
-                    if store.isProEntitled {
-                        NavigationLink {
-                            SubscriptionStatusView(store: store) {
-                                dismiss()
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(160))
-                                    store.isPresentingProPaywall = true
-                                }
+                    NavigationLink {
+                        SubscriptionStatusView(store: store) {
+                            dismiss()
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(160))
+                                store.isPresentingProPaywall = true
                             }
-                        } label: {
-                            ProfileSettingsRow(
-                                icon: "checkmark.seal.fill",
-                                iconColor: Color(red: 0.88, green: 0.34, blue: 0.68),
-                                title: "Pro"
-                            )
                         }
+                    } label: {
+                        ProfileSettingsRow(
+                            icon: "checkmark.seal.fill",
+                            iconColor: Color(red: 0.88, green: 0.34, blue: 0.68),
+                            title: "Subscription",
+                            subtitle: store.isProEntitled ? "Active" : "Free"
+                        )
                     }
 
                     NavigationLink {

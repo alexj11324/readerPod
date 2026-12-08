@@ -25,8 +25,16 @@ public struct SaveLinkSheet: View {
     }
 
     private var isXURL: Bool {
-        let lower = trimmedURL.lowercased()
-        return lower.contains("x.com/") || lower.contains("twitter.com/")
+        var candidate = trimmedURL
+        guard !candidate.isEmpty else { return false }
+        if !candidate.contains("://") {
+            candidate = "https://\(candidate)"
+        }
+        guard let host = URL(string: candidate)?.host?.lowercased() else { return false }
+        return host == "x.com"
+            || host.hasSuffix(".x.com")
+            || host == "twitter.com"
+            || host.hasSuffix(".twitter.com")
     }
 
     private var isShowingValidationAlert: Binding<Bool> {
@@ -95,7 +103,7 @@ public struct SaveLinkSheet: View {
         .padding(.horizontal, 20)
         .padding(.vertical, 22)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-        .presentationDetents([.height(isXURL ? 310 : 250)])
+        .presentationDetents([.medium])
         .presentationDragIndicator(.visible)
         .alert("Invalid Link", isPresented: isShowingValidationAlert) {
             Button("OK", role: .cancel) {}
@@ -148,13 +156,22 @@ public struct SaveLinkSheet: View {
         if !candidate.isEmpty && !candidate.contains("://") {
             candidate = "https://\(candidate)"
         }
-        if store.saveURL(
+        if let saved = store.saveURL(
             candidate,
             tags: [],
             note: "",
             xSaveMode: isXURL ? xSaveMode : nil
-        ) != nil {
+        ) {
+            let isPaywallLink = saved.item.accessState == .paywallPreview
+                || URL(string: candidate).map(LiveWebArticleExtractor.isNonAllowlistedPaywallURL) == true
             dismiss()
+            if isPaywallLink {
+                let savedItem = saved.item
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    store.pendingPaywallNoticeItem = savedItem
+                }
+            }
         } else {
             validationError = "Please enter a valid web address."
         }
@@ -192,6 +209,8 @@ struct QueueTagsSheet: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -244,6 +263,8 @@ struct QueueTagsSheet: View {
                     isSelected ? Color.primary : Color(uiColor: .tertiarySystemFill),
                     in: Capsule()
                 )
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

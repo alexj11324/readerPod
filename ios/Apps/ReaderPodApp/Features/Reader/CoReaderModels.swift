@@ -190,16 +190,13 @@ public enum CoReaderError: Error, Equatable, Sendable {
         case .networkUnavailable:
             return "You appear to be offline. Check your connection and try again."
         case .timedOut:
-            return "Co-Reader timed out waiting for a response. Please try again."
+            return "Folio timed out waiting for a response. Please try again."
         case .rateLimited:
-            return "Co-Reader is temporarily busy. Please wait a moment and try again."
-        case .serverError(let code):
-            if code > 0 {
-                return "Co-Reader couldn't complete that request (HTTP \(code)). Please try again."
-            }
-            return "Co-Reader couldn't complete that request. Please try again."
+            return "Folio is temporarily busy. Please wait a moment and try again."
+        case .serverError:
+            return "Folio couldn't complete that request right now. Please try again."
         case .emptyArticle:
-            return "This article has no extracted text for Co-Reader to analyze."
+            return "This article has no extracted text for Folio to analyze."
         case .cancelled:
             return "Request cancelled."
         }
@@ -281,6 +278,7 @@ public enum CoReaderLiveClient {
             prompt: prompt,
             item: item,
             selectedBlock: selectedBlock,
+            allowExternalContext: allowExternalContext,
             responseLanguage: responseLanguage,
             history: history
         )
@@ -430,10 +428,14 @@ public enum CoReaderLiveClient {
         prompt: String,
         item: LibraryItemViewModel,
         selectedBlock: ContentBlock?,
+        allowExternalContext: Bool,
         responseLanguage: SupportedLanguage,
         history: [CoReaderMessage]
     ) async -> Result<LiveResponse, CoReaderError> {
-        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "divider"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         guard !blocks.isEmpty else { return .failure(.emptyArticle) }
 
         let url = LiveServicesManager.apiBaseURL
@@ -443,7 +445,7 @@ public enum CoReaderLiveClient {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 45
+        request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -455,7 +457,7 @@ public enum CoReaderLiveClient {
         }
 
         let contextBlocks: [ContentBlock] = {
-            let maxBlocks = 40
+            let maxBlocks = 28
             guard blocks.count > maxBlocks else {
                 if let selectedBlock, !blocks.contains(where: { $0.locatorID == selectedBlock.locatorID }) {
                     return blocks + [selectedBlock]
@@ -463,7 +465,24 @@ public enum CoReaderLiveClient {
                 return blocks
             }
             guard let selectedBlock else {
-                return Array(blocks.prefix(maxBlocks))
+                // Sample across beginning (14), middle (8), and end (6) so long-form articles are
+                // summarized and answered holistically instead of silently dropping the second half.
+                let headCount = 14
+                let tailCount = 6
+                let midCount = maxBlocks - headCount - tailCount
+                let head = Array(blocks.prefix(headCount))
+                let tail = Array(blocks.suffix(tailCount))
+                let midStart = headCount
+                let midEnd = blocks.count - tailCount
+                let span = max(1, midEnd - midStart)
+                let step = max(1, span / max(1, midCount))
+                var mid: [ContentBlock] = []
+                var idx = midStart
+                while idx < midEnd && mid.count < midCount {
+                    mid.append(blocks[idx])
+                    idx += step
+                }
+                return head + mid + tail
             }
             var chosenIndices = Set<Int>()
             for i in 0..<min(12, blocks.count) { chosenIndices.insert(i) }
@@ -488,11 +507,12 @@ public enum CoReaderLiveClient {
             "article_title": item.title,
             "question": String(questionText.prefix(4000)),
             "response_language": responseLanguage.rawValue,
+            "allow_external_context": allowExternalContext,
             "history": recentHistory,
             "blocks": contextBlocks.map { block in
                 [
                     "locator_id": block.locatorID,
-                    "plain_text": String(block.plainText.prefix(1200))
+                    "plain_text": String(block.plainText.prefix(700))
                 ]
             }
         ]

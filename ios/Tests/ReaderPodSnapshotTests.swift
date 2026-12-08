@@ -1,0 +1,724 @@
+import MarkdownUI
+import ReaderPodCore
+@testable import ReaderPod
+import SwiftUI
+import UIKit
+import XCTest
+
+/// Uber-style deterministic Core UI Snapshot & Contract Regression Test Suite.
+///
+/// Renders critical SwiftUI components at iPhone 16 Pro width (`393pt`) via `UIHostingController`,
+/// verifying non-empty dimensions, non-blank pixel variance (proving views never collapse or render blank),
+/// and perceptual pixel diff (`<= 1%`) against golden PNGs in `ios/Tests/__Snapshots__/`.
+///
+/// Run with `RECORD_SNAPSHOTS=1` to record or intentionally update reference snapshots.
+@MainActor
+final class ReaderPodSnapshotTests: XCTestCase {
+    private let iPhone16ProWidth: CGFloat = 393
+    private let iPhone16ProHeight: CGFloat = 852
+    private let iPadWidth: CGFloat = 820
+    private let iPadHeight: CGFloat = 1180
+    private let snapshotScale: CGFloat = 2.0
+    private let maxAllowedPixelDiffRatio: Double = 0.01
+
+    private struct SnapshotTraitConfiguration {
+        let suffix: String
+        let size: CGSize
+        let colorScheme: ColorScheme
+        let dynamicTypeSize: DynamicTypeSize
+        let uiContentSizeCategory: UIContentSizeCategory
+        let horizontalSizeClass: UserInterfaceSizeClass
+        let uiHorizontalSizeClass: UIUserInterfaceSizeClass
+
+        var readerTheme: ReaderPod.ReaderTheme {
+            colorScheme == .dark ? .dark : .paper
+        }
+    }
+
+    private var defaultIPhoneLightTrait: SnapshotTraitConfiguration {
+        SnapshotTraitConfiguration(
+            suffix: "iPhone_Light_Default",
+            size: CGSize(width: iPhone16ProWidth, height: iPhone16ProHeight),
+            colorScheme: .light,
+            dynamicTypeSize: .large,
+            uiContentSizeCategory: .large,
+            horizontalSizeClass: .compact,
+            uiHorizontalSizeClass: .compact
+        )
+    }
+
+    private var multiTraitMatrix: [SnapshotTraitConfiguration] {
+        [
+            defaultIPhoneLightTrait,
+            SnapshotTraitConfiguration(
+                suffix: "iPhone_Dark_Default",
+                size: CGSize(width: iPhone16ProWidth, height: iPhone16ProHeight),
+                colorScheme: .dark,
+                dynamicTypeSize: .large,
+                uiContentSizeCategory: .large,
+                horizontalSizeClass: .compact,
+                uiHorizontalSizeClass: .compact
+            ),
+            SnapshotTraitConfiguration(
+                suffix: "iPhone_Light_AX3",
+                size: CGSize(width: iPhone16ProWidth, height: iPhone16ProHeight),
+                colorScheme: .light,
+                dynamicTypeSize: .accessibility3,
+                uiContentSizeCategory: .accessibilityExtraExtraExtraLarge,
+                horizontalSizeClass: .compact,
+                uiHorizontalSizeClass: .compact
+            ),
+            SnapshotTraitConfiguration(
+                suffix: "iPad_Light_Default",
+                size: CGSize(width: iPadWidth, height: iPadHeight),
+                colorScheme: .light,
+                dynamicTypeSize: .large,
+                uiContentSizeCategory: .large,
+                horizontalSizeClass: .regular,
+                uiHorizontalSizeClass: .regular
+            ),
+            SnapshotTraitConfiguration(
+                suffix: "iPad_Dark_AX3",
+                size: CGSize(width: iPadWidth, height: iPadHeight),
+                colorScheme: .dark,
+                dynamicTypeSize: .accessibility3,
+                uiContentSizeCategory: .accessibilityExtraExtraExtraLarge,
+                horizontalSizeClass: .regular,
+                uiHorizontalSizeClass: .regular
+            )
+        ]
+    }
+
+    // MARK: - 1. PaywallPreviewHandoffSection (03G.01)
+
+    func testPaywallPreviewHandoffSectionSnapshot() throws {
+        let previewBlocks = [
+            ContentBlock(
+                locatorID: "p-1",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "Across the Mediterranean and the American Southwest, urban planners are redesigning shaded corridors and reflective streets to keep neighborhoods livable during multi-week heat domes."
+            ),
+            ContentBlock(
+                locatorID: "p-2",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "Early pilot blocks recorded surface temperatures up to twelve degrees cooler at dusk, reshaping how municipal bond budgets prioritize tree canopy alongside transit."
+            )
+        ]
+
+        let item = makeSampleLibraryItem(
+            id: "snap-paywall-preview",
+            canonicalURL: "https://www.nytimes.com/2026/01/15/climate/cities-extreme-heat.html",
+            sourceDomain: "www.nytimes.com",
+            title: "How Cities Rebuild After Extreme Heat",
+            authors: ["Jane Doe"],
+            accessState: .paywallPreview,
+            blocks: previewBlocks
+        )
+
+        var appearance = ReaderAppearanceSettings()
+        appearance.theme = .paper
+        appearance.fontSize = 18
+
+        let view = PaywallPreviewHandoffSection(
+            item: item,
+            previewBlocks: previewBlocks,
+            appearance: appearance,
+            theme: .paper,
+            onOpenOriginal: {},
+            onArchive: {},
+            onRemoveFromQueue: {}
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 24)
+        .background(Color(uiColor: .systemBackground))
+
+        let image = try renderAndAssertSnapshot(
+            view,
+            named: "03G01_PaywallPreviewHandoffSection",
+            minHeight: 280
+        )
+        XCTAssertGreaterThanOrEqual(image.size.height, 280)
+    }
+
+    // MARK: - 2. PaywallDirectHandoffView (03G.02)
+
+    func testPaywallDirectHandoffViewSnapshot() throws {
+        let item = makeSampleLibraryItem(
+            id: "snap-paywall-direct",
+            canonicalURL: "https://www.wsj.com/tech/global-semiconductor-supply-chain",
+            sourceDomain: "www.wsj.com",
+            title: "Inside the Global Semiconductor Supply Chain",
+            authors: ["Alex Smith"],
+            accessState: .paywallPreview,
+            blocks: []
+        )
+
+        let view = PaywallDirectHandoffView(
+            item: item,
+            theme: .paper,
+            onOpenOriginal: {},
+            onKeepInQueue: {}
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 24)
+        .background(Color(uiColor: .systemBackground))
+
+        let image = try renderAndAssertSnapshot(
+            view,
+            named: "03G02_PaywallDirectHandoffView",
+            minHeight: 280
+        )
+        XCTAssertGreaterThanOrEqual(image.size.height, 280)
+    }
+
+    // MARK: - 3. ArticleHeroBannerView + FixedAspectImage Cached Immediate Render
+
+    func testArticleHeroBannerCachedImageRendersImmediatelySnapshot() throws {
+        let heroURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/snapshots/hero-harbor.png"))
+        let syntheticHero = makeDeterministicHeroImage(size: CGSize(width: 600, height: 360))
+        RemoteImageCache.shared.seedMemoryCache(syntheticHero, for: heroURL)
+
+        XCTAssertNotNil(
+            RemoteImageCache.shared.cachedImage(for: heroURL),
+            "Seeded image must be synchronously available in RemoteImageCache for Frame-0 rendering."
+        )
+
+        let view = ArticleHeroBannerView(
+            url: heroURL,
+            caption: "Archival photograph of the harbor at dawn.",
+            theme: .paper,
+            horizontalPadding: 20
+        )
+        .padding(.vertical, 16)
+        .background(Color(uiColor: .systemBackground))
+
+        let image = try renderAndAssertSnapshot(
+            view,
+            named: "03A_ArticleHeroBannerCached",
+            minHeight: 240
+        )
+
+        // Verify the hero banner region (top 230pt) rendered the colorful synthetic image,
+        // NOT a blank or solid-gray placeholder.
+        let cgImage = try XCTUnwrap(image.cgImage)
+        let heroRegionVariance = try computePixelLuminanceStdDev(
+            in: cgImage,
+            cropRect: CGRect(
+                x: 0,
+                y: Int(16 * snapshotScale),
+                width: cgImage.width,
+                height: min(cgImage.height - Int(16 * snapshotScale), Int(220 * snapshotScale))
+            )
+        )
+        XCTAssertGreaterThan(
+            heroRegionVariance,
+            18.0,
+            "Hero image region must display cached pixel variance immediately with zero placeholder collapse."
+        )
+    }
+
+    // MARK: - 4. FolioMarkdownNormalizer + MarkdownUI CJK Bold
+
+    func testFolioMarkdownNormalizerCJKBoldSnapshot() throws {
+        let raw = "让**“Roof Koreans”**成为洛杉矶历史记忆中的关键符号，同时**「城堡法」**也引发讨论。"
+        let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(raw)
+
+        XCTAssertTrue(
+            normalized.contains("\u{200B}"),
+            "FolioMarkdownNormalizer must insert zero-width space around punctuation inside CJK bold delimiters."
+        )
+
+        // Verify CommonMark parser produces clean bold text with ZERO raw `**` tokens.
+        let attributed = try AttributedString(
+            markdown: normalized,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        )
+        let plainRendered = String(attributed.characters).replacingOccurrences(of: "\u{200B}", with: "")
+        XCTAssertFalse(
+            plainRendered.contains("**"),
+            "Rendered CJK bold text must contain zero raw '**' markers; got: \(plainRendered)"
+        )
+        XCTAssertTrue(
+            plainRendered.contains("让“Roof Koreans”成为"),
+            "Rendered CJK bold text must preserve the exact phrase; got: \(plainRendered)"
+        )
+
+        let view = VStack(alignment: .leading, spacing: 12) {
+            Markdown(normalized)
+                .markdownTextStyle(\.text) {
+                    FontSize(18)
+                }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+        .background(Color(uiColor: .systemBackground))
+
+        _ = try renderAndAssertSnapshot(
+            view,
+            named: "03A_CJKBoldMarkdownUI",
+            minHeight: 72
+        )
+    }
+
+    // MARK: - 5. P1-1 Multi-Trait Matrix (Light + Dark + AX3 + iPhone 393x852 + iPad 820x1180)
+
+    func testPaywallPreviewHandoffSectionMultiTraitMatrix() throws {
+        let previewBlocks = [
+            ContentBlock(
+                locatorID: "p-1",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "Across the Mediterranean and the American Southwest, urban planners are redesigning shaded corridors and reflective streets to keep neighborhoods livable during multi-week heat domes."
+            ),
+            ContentBlock(
+                locatorID: "p-2",
+                position: 1,
+                blockType: "paragraph",
+                plainText: "Early pilot blocks recorded surface temperatures up to twelve degrees cooler at dusk, reshaping how municipal bond budgets prioritize tree canopy alongside transit."
+            )
+        ]
+
+        let item = makeSampleLibraryItem(
+            id: "snap-paywall-preview-matrix",
+            canonicalURL: "https://www.nytimes.com/2026/01/15/climate/cities-extreme-heat.html",
+            sourceDomain: "www.nytimes.com",
+            title: "How Cities Rebuild After Extreme Heat",
+            authors: ["Jane Doe"],
+            accessState: .paywallPreview,
+            blocks: previewBlocks
+        )
+
+        for trait in multiTraitMatrix {
+            var appearance = ReaderAppearanceSettings()
+            appearance.theme = trait.readerTheme
+            appearance.fontSize = 18
+
+            let view = PaywallPreviewHandoffSection(
+                item: item,
+                previewBlocks: previewBlocks,
+                appearance: appearance,
+                theme: trait.readerTheme,
+                onOpenOriginal: {},
+                onArchive: {},
+                onRemoveFromQueue: {}
+            )
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+            .background(Color(uiColor: .systemBackground))
+
+            let image = try renderAndAssertSnapshot(
+                view,
+                named: "Matrix_PaywallPreviewHandoffSection_\(trait.suffix)",
+                minHeight: 280,
+                trait: trait
+            )
+            XCTAssertGreaterThanOrEqual(image.size.height, 280)
+        }
+    }
+
+    func testPaywallDirectHandoffViewMultiTraitMatrix() throws {
+        let item = makeSampleLibraryItem(
+            id: "snap-paywall-direct-matrix",
+            canonicalURL: "https://www.wsj.com/tech/global-semiconductor-supply-chain",
+            sourceDomain: "www.wsj.com",
+            title: "Inside the Global Semiconductor Supply Chain",
+            authors: ["Alex Smith"],
+            accessState: .paywallPreview,
+            blocks: []
+        )
+
+        for trait in multiTraitMatrix {
+            let view = PaywallDirectHandoffView(
+                item: item,
+                theme: trait.readerTheme,
+                onOpenOriginal: {},
+                onKeepInQueue: {}
+            )
+            .padding(.horizontal, 20)
+            .padding(.vertical, 24)
+            .background(Color(uiColor: .systemBackground))
+
+            let image = try renderAndAssertSnapshot(
+                view,
+                named: "Matrix_PaywallDirectHandoffView_\(trait.suffix)",
+                minHeight: 280,
+                trait: trait
+            )
+            XCTAssertGreaterThanOrEqual(image.size.height, 280)
+        }
+    }
+
+    func testArticleHeroBannerViewMultiTraitMatrix() throws {
+        let heroURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/snapshots/hero-harbor-matrix.png"))
+        let syntheticHero = makeDeterministicHeroImage(size: CGSize(width: 820, height: 460))
+        RemoteImageCache.shared.seedMemoryCache(syntheticHero, for: heroURL)
+
+        for trait in multiTraitMatrix {
+            let view = ArticleHeroBannerView(
+                url: heroURL,
+                caption: "Archival photograph of the harbor at dawn.",
+                theme: trait.readerTheme,
+                horizontalPadding: 20
+            )
+            .padding(.vertical, 16)
+            .background(Color(uiColor: .systemBackground))
+
+            let image = try renderAndAssertSnapshot(
+                view,
+                named: "Matrix_ArticleHeroBannerView_\(trait.suffix)",
+                minHeight: 240,
+                trait: trait
+            )
+            XCTAssertGreaterThanOrEqual(image.size.height, 240)
+        }
+    }
+
+    func testCoReaderSheetViewCJKMarkdownMultiTraitMatrix() throws {
+        let blocks = [
+            ContentBlock(
+                locatorID: "p-1",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "In 1992, shopkeepers in Los Angeles became an enduring historical symbol while debates over self-defense statutes reshaped urban policy."
+            )
+        ]
+        let item = makeSampleLibraryItem(
+            id: "snap-coreader-cjk-matrix",
+            canonicalURL: "https://example.com/essays/la-history-cjk",
+            sourceDomain: "example.com",
+            title: "洛杉矶历史记忆与城市治理",
+            authors: ["Jane Doe"],
+            accessState: .publicFull,
+            blocks: blocks
+        )
+
+        let database = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(
+            database: database,
+            seedItems: [item],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.languagePreferences.preferredReadLanguage = .zhHans
+
+        let rawCJKSummary = "这篇文章梳理了**“Roof Koreans”**成为历史记忆关键符号的背景，并讨论**「城堡法」**在现代城市治理中的争议。"
+        let normalizedSummary = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(rawCJKSummary)
+        ArticleAISummaryCache.shared.set(
+            ArticleAISummaryCache.CachedSummary(
+                text: normalizedSummary,
+                entities: ["Roof Koreans", "城堡法", "洛杉矶"],
+                followUps: ["作者的核心论点是什么？", "「城堡法」在文中有何影响？"],
+                updatedAt: Date(timeIntervalSince1970: 1_735_689_600)
+            ),
+            for: item,
+            language: .zhHans
+        )
+
+        for trait in multiTraitMatrix {
+            let view = CoReaderSheetView(
+                item: item,
+                store: store,
+                selectedBlock: blocks.first,
+                initialPrompt: nil,
+                onJumpToLocator: { _ in }
+            )
+
+            let image = try renderAndAssertSnapshot(
+                view,
+                named: "Matrix_CoReaderSheetView_CJK_\(trait.suffix)",
+                minHeight: 420,
+                trait: trait
+            )
+            XCTAssertGreaterThanOrEqual(image.size.height, 420)
+        }
+    }
+
+    // MARK: - Snapshot Harness
+
+    @discardableResult
+    private func renderAndAssertSnapshot<V: View>(
+        _ view: V,
+        named name: String,
+        minHeight: CGFloat,
+        colorScheme: ColorScheme = .light,
+        trait: SnapshotTraitConfiguration? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> UIImage {
+        let resolvedTrait = trait ?? SnapshotTraitConfiguration(
+            suffix: "default",
+            size: CGSize(width: iPhone16ProWidth, height: iPhone16ProHeight),
+            colorScheme: colorScheme,
+            dynamicTypeSize: .large,
+            uiContentSizeCategory: .large,
+            horizontalSizeClass: .compact,
+            uiHorizontalSizeClass: .compact
+        )
+        let image = try renderSwiftUIView(view, minHeight: minHeight, trait: resolvedTrait)
+        let cgImage = try XCTUnwrap(image.cgImage, "Rendered snapshot CGImage must not be nil.", file: file, line: line)
+
+        let expectedPixelWidth = Int(resolvedTrait.size.width * snapshotScale)
+        XCTAssertEqual(
+            cgImage.width,
+            expectedPixelWidth,
+            "Snapshot width must match target width (\(expectedPixelWidth)px @2x).",
+            file: file,
+            line: line
+        )
+        XCTAssertGreaterThanOrEqual(
+            cgImage.height,
+            Int(minHeight * snapshotScale),
+            "Snapshot height collapsed below minimum threshold.",
+            file: file,
+            line: line
+        )
+
+        let stdDev = try computePixelLuminanceStdDev(in: cgImage)
+        XCTAssertGreaterThan(
+            stdDev,
+            4.0,
+            "Rendered snapshot appears blank or flat (luminance stdDev=\(stdDev)).",
+            file: file,
+            line: line
+        )
+
+        let snapshotURL = snapshotFileURL(named: name, testFile: file)
+        let shouldRecord = ProcessInfo.processInfo.environment["RECORD_SNAPSHOTS"] == "1"
+
+        if shouldRecord {
+            try FileManager.default.createDirectory(
+                at: snapshotURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let pngData = try XCTUnwrap(image.pngData(), "Failed to encode snapshot PNG.", file: file, line: line)
+            try pngData.write(to: snapshotURL, options: .atomic)
+            return image
+        }
+
+        if FileManager.default.fileExists(atPath: snapshotURL.path) {
+            let referenceData = try Data(contentsOf: snapshotURL)
+            let referenceImage = try XCTUnwrap(UIImage(data: referenceData), "Failed to decode reference snapshot PNG.", file: file, line: line)
+            let referenceCG = try XCTUnwrap(referenceImage.cgImage, "Reference snapshot CGImage nil.", file: file, line: line)
+
+            let diffRatio = try computePerceptualDiffRatio(actual: cgImage, reference: referenceCG)
+            XCTAssertLessThanOrEqual(
+                diffRatio,
+                maxAllowedPixelDiffRatio,
+                "Snapshot '\(name)' drifted by \(String(format: "%.2f", diffRatio * 100))% (max allowed: \(String(format: "%.2f", maxAllowedPixelDiffRatio * 100))%). Re-run with RECORD_SNAPSHOTS=1 if intentional.",
+                file: file,
+                line: line
+            )
+        }
+
+        return image
+    }
+
+    private func renderSwiftUIView<V: View>(
+        _ view: V,
+        minHeight: CGFloat,
+        trait: SnapshotTraitConfiguration
+    ) throws -> UIImage {
+        let width = trait.size.width
+        let hosting = UIHostingController(
+            rootView: view
+                .frame(width: width)
+                .environment(\.colorScheme, trait.colorScheme)
+                .environment(\.dynamicTypeSize, trait.dynamicTypeSize)
+                .environment(\.horizontalSizeClass, trait.horizontalSizeClass)
+        )
+        hosting.overrideUserInterfaceStyle = trait.colorScheme == .dark ? .dark : .light
+        hosting.traitOverrides.preferredContentSizeCategory = trait.uiContentSizeCategory
+        hosting.traitOverrides.horizontalSizeClass = trait.uiHorizontalSizeClass
+        hosting.view.backgroundColor = .systemBackground
+
+        let measured = hosting.sizeThatFits(
+            in: CGSize(width: width, height: .greatestFiniteMagnitude)
+        )
+        let targetHeight = min(trait.size.height, max(minHeight, ceil(measured.height)))
+        let targetSize = CGSize(width: width, height: targetHeight)
+
+        let window = UIWindow(frame: CGRect(origin: .zero, size: targetSize))
+        window.overrideUserInterfaceStyle = trait.colorScheme == .dark ? .dark : .light
+        window.traitOverrides.preferredContentSizeCategory = trait.uiContentSizeCategory
+        window.traitOverrides.horizontalSizeClass = trait.uiHorizontalSizeClass
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+
+        hosting.view.frame = CGRect(origin: .zero, size: targetSize)
+        hosting.view.setNeedsLayout()
+        hosting.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = snapshotScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let image = renderer.image { _ in
+            hosting.view.drawHierarchy(in: hosting.view.bounds, afterScreenUpdates: true)
+        }
+
+        window.isHidden = true
+        window.rootViewController = nil
+        return image
+    }
+
+    private func snapshotFileURL(named name: String, testFile: StaticString) -> URL {
+        let testFileURL = URL(fileURLWithPath: "\(testFile)")
+        return testFileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("__Snapshots__", isDirectory: true)
+            .appendingPathComponent("\(name).png")
+    }
+
+    private func makeDeterministicHeroImage(size: CGSize) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { context in
+            let cg = context.cgContext
+            let colors = [
+                UIColor(red: 0.12, green: 0.28, blue: 0.48, alpha: 1.0).cgColor,
+                UIColor(red: 0.85, green: 0.45, blue: 0.24, alpha: 1.0).cgColor,
+                UIColor(red: 0.96, green: 0.84, blue: 0.56, alpha: 1.0).cgColor
+            ] as CFArray
+            if let gradient = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: colors,
+                locations: [0.0, 0.55, 1.0]
+            ) {
+                cg.drawLinearGradient(
+                    gradient,
+                    start: .zero,
+                    end: CGPoint(x: size.width, y: size.height),
+                    options: []
+                )
+            }
+            UIColor(red: 0.08, green: 0.14, blue: 0.22, alpha: 0.85).setFill()
+            cg.fill(CGRect(x: 0, y: size.height * 0.65, width: size.width, height: size.height * 0.35))
+            UIColor.white.withAlphaComponent(0.9).setFill()
+            cg.fillEllipse(in: CGRect(x: size.width * 0.65, y: size.height * 0.18, width: 64, height: 64))
+        }
+    }
+
+    private func makeSampleLibraryItem(
+        id: String,
+        canonicalURL: String,
+        sourceDomain: String,
+        title: String,
+        authors: [String],
+        accessState: AccessState,
+        blocks: [ContentBlock]
+    ) -> LibraryItemViewModel {
+        let fixedDate = Date(timeIntervalSince1970: 1_735_689_600) // 2025-01-01T00:00:00Z
+        return LibraryItemViewModel(
+            id: id,
+            articleID: "article-\(id)",
+            sourceType: .web,
+            canonicalURL: canonicalURL,
+            sourceDomain: sourceDomain,
+            title: title,
+            authors: authors,
+            summary: blocks.first?.plainText ?? "",
+            state: .queue,
+            queueOrder: 1.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: accessState,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 6,
+            publishedAt: fixedDate,
+            savedAt: fixedDate,
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+    }
+
+    private func rgbaBytes(for cgImage: CGImage) throws -> [UInt8] {
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerRow = width * 4
+        var buffer = [UInt8](repeating: 0, count: bytesPerRow * height)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let context = CGContext(
+            data: &buffer,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw NSError(domain: "ReaderPodSnapshotTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Unable to create RGBA CGContext."])
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return buffer
+    }
+
+    private func computePixelLuminanceStdDev(in cgImage: CGImage, cropRect: CGRect? = nil) throws -> Double {
+        let targetImage: CGImage
+        if let cropRect, let cropped = cgImage.cropping(to: cropRect) {
+            targetImage = cropped
+        } else {
+            targetImage = cgImage
+        }
+
+        let bytes = try rgbaBytes(for: targetImage)
+        let pixelCount = targetImage.width * targetImage.height
+        guard pixelCount > 0 else { return 0 }
+
+        var sum: Double = 0
+        var sumSquares: Double = 0
+        let stride = 4
+        var idx = 0
+        while idx + 2 < bytes.count {
+            let r = Double(bytes[idx])
+            let g = Double(bytes[idx + 1])
+            let b = Double(bytes[idx + 2])
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            sum += luma
+            sumSquares += luma * luma
+            idx += stride
+        }
+
+        let mean = sum / Double(pixelCount)
+        let variance = max(0, (sumSquares / Double(pixelCount)) - (mean * mean))
+        return sqrt(variance)
+    }
+
+    private func computePerceptualDiffRatio(actual: CGImage, reference: CGImage) throws -> Double {
+        guard actual.width == reference.width, actual.height == reference.height else {
+            return 1.0
+        }
+        let actualBytes = try rgbaBytes(for: actual)
+        let refBytes = try rgbaBytes(for: reference)
+        let totalPixels = actual.width * actual.height
+        guard totalPixels > 0 else { return 0 }
+
+        let channelThreshold: Int = 8
+        var diffPixels = 0
+        var idx = 0
+        while idx + 2 < actualBytes.count {
+            let dr = abs(Int(actualBytes[idx]) - Int(refBytes[idx]))
+            let dg = abs(Int(actualBytes[idx + 1]) - Int(refBytes[idx + 1]))
+            let db = abs(Int(actualBytes[idx + 2]) - Int(refBytes[idx + 2]))
+            if max(dr, max(dg, db)) > channelThreshold {
+                diffPixels += 1
+            }
+            idx += 4
+        }
+        return Double(diffPixels) / Double(totalPixels)
+    }
+}
