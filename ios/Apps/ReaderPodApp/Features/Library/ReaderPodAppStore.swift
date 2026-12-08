@@ -271,21 +271,44 @@ public final class ReaderPodAppStore {
                 for remote in hydrated {
                     let remoteURL = remote.canonicalURL.lowercased()
                     if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
+                        let existing = merged[idx]
+                        let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
+                            && (remote.title.hasSuffix(" / X")
+                                || remote.authorsDisplay.hasPrefix("http")
+                                || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
+                                || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
+                        let keepLocalContent = isDirtyRemoteX
+                            || existing.sourceType == .podcast
+                            || existing.sourceType == .youtube
+                            || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
+
                         var updated = remote
-                        if updated.blocks.isEmpty && !merged[idx].blocks.isEmpty {
-                            updated.blocks = merged[idx].blocks
+                        if keepLocalContent {
+                            updated.title = existing.title
+                            updated.authors = existing.authors
+                            updated.summary = existing.summary
+                            updated.blocks = existing.blocks
+                            updated.transcriptSegments = existing.transcriptSegments
+                            updated.transcriptMetadata = existing.transcriptMetadata
+                            updated.estimatedMinutes = existing.estimatedMinutes
+                            updated.sourceType = existing.sourceType
+                            updated.canonicalURL = existing.canonicalURL
+                        } else {
+                            if updated.blocks.isEmpty && !existing.blocks.isEmpty {
+                                updated.blocks = existing.blocks
+                            }
+                            if updated.transcriptSegments.isEmpty && !existing.transcriptSegments.isEmpty {
+                                updated.transcriptSegments = existing.transcriptSegments
+                            }
+                            if updated.estimatedMinutes <= 5 && existing.estimatedMinutes > updated.estimatedMinutes {
+                                updated.estimatedMinutes = existing.estimatedMinutes
+                            }
+                            if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
+                                updated.authors = existing.authors
+                            }
                         }
-                        if updated.transcriptSegments.isEmpty && !merged[idx].transcriptSegments.isEmpty {
-                            updated.transcriptSegments = merged[idx].transcriptSegments
-                        }
-                        if updated.estimatedMinutes <= 5 && merged[idx].estimatedMinutes > updated.estimatedMinutes {
-                            updated.estimatedMinutes = merged[idx].estimatedMinutes
-                        }
-                        if updated.authors.isEmpty && !merged[idx].authors.isEmpty {
-                            updated.authors = merged[idx].authors
-                        }
-                        updated.queueOrder = merged[idx].queueOrder
-                        updated.savedAt = max(updated.savedAt, merged[idx].savedAt)
+                        updated.queueOrder = existing.queueOrder
+                        updated.savedAt = max(updated.savedAt, existing.savedAt)
                         merged[idx] = updated
                     } else {
                         merged.append(remote)
@@ -296,6 +319,7 @@ public final class ReaderPodAppStore {
                 for item in items {
                     persist(item, includeContent: !item.blocks.isEmpty)
                 }
+                await healIncompleteQueueItems()
             }
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -826,8 +850,10 @@ public final class ReaderPodAppStore {
             let hasPlaceholder = item.blocks.first?.plainText.hasPrefix("Queued for extraction") == true
             let isLegacyXScrape = (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
                 && (item.title.hasSuffix(" / X")
+                    || item.authorsDisplay.hasPrefix("http")
                     || item.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
-                    || item.authorsDisplay.lowercased() == "x.com")
+                    || item.authorsDisplay.lowercased() == "x.com"
+                    || item.blocks.first?.mediaRef?.contains("profile_images") == true)
             return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape
         }
         for candidate in candidates.prefix(6) {
@@ -888,8 +914,10 @@ public final class ReaderPodAppStore {
             && item.title.dropFirst(2).allSatisfy(\.isNumber)
         let isLegacyXScrape = (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
             && (item.title.hasSuffix(" / X")
+                || item.authorsDisplay.hasPrefix("http")
                 || item.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
-                || item.authorsDisplay.lowercased() == "x.com")
+                || item.authorsDisplay.lowercased() == "x.com"
+                || item.blocks.first?.mediaRef?.contains("profile_images") == true)
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
         let needsExtraction = isLegacyXScrape || (!hasSubstantialContent && (
             item.importStatus == "queued"
