@@ -1153,8 +1153,20 @@ public enum ArticleTranslationHelper {
         targetLanguage: SupportedLanguage
     ) -> String {
         if targetLanguage == .en { return originalTitle }
-        if targetLanguage == .zhHans, let curated = curatedZhHansTitles[originalTitle] {
-            return curated
+        if targetLanguage == .zhHans {
+            if let curated = curatedZhHansTitles[originalTitle] {
+                return curated
+            }
+            let normalized = originalTitle
+                .replacingOccurrences(of: "’", with: "'")
+                .replacingOccurrences(of: "‘", with: "'")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if let match = curatedZhHansTitles.first(where: {
+                $0.key.replacingOccurrences(of: "’", with: "'").lowercased() == normalized
+            }) {
+                return match.value
+            }
         }
         return originalTitle
     }

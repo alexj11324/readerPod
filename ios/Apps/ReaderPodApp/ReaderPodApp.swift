@@ -421,7 +421,7 @@ private struct AdaptiveRootView: View {
                 }
             }
         case "reader_bilingual":
-            if let bilingualItem = store.items.first(where: { $0.id == "item-queue-1" }) ?? firstItem {
+            if let bilingualItem = store.items.first(where: { $0.id == "item-queue-4" }) ?? firstItem {
                 NavigationStack {
                     ArticleReaderView(item: bilingualItem, store: store, initialLanguageMode: .bilingual)
                 }
