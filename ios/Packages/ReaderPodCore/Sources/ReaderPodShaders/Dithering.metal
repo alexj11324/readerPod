@@ -249,3 +249,97 @@ static float getBayerValue(float2 uv, int size) {
     half outAlpha = max(alpha, baseGlassAlpha);
     return half4(outRGB, outAlpha);
 }
+
+// MARK: - @paper-design/shaders Liquid Metal (Molten Silver Chrome)
+
+static float liquidMetalColorChanges(
+    float c1,
+    float c2,
+    float stripeP,
+    float3 w,
+    float blur,
+    float bump
+) {
+    float ch = mix(c2, c1, smoothstep(0.0, 2.0 * blur, stripeP));
+    float border = w.x;
+    ch = mix(ch, c2, smoothstep(border, border + 2.0 * blur, stripeP));
+
+    border = w.x + 0.4 * (1.0 - bump) * w.y;
+    ch = mix(ch, c1, smoothstep(border, border + 2.0 * blur, stripeP));
+
+    border = w.x + 0.5 * (1.0 - bump) * w.y;
+    ch = mix(ch, c2, smoothstep(border, border + 2.0 * blur, stripeP));
+
+    border = w.x + w.y;
+    ch = mix(ch, c1, smoothstep(border, border + 2.0 * blur, stripeP));
+
+    float gradientT = (stripeP - w.x - w.y) / max(w.z, 0.001);
+    float gradient = mix(c1, c2, smoothstep(0.0, 1.0, gradientT));
+    ch = mix(ch, gradient, smoothstep(border, border + 0.5 * blur, stripeP));
+    return ch;
+}
+
+/// GPU-native port of `@paper-design/shaders` `liquid-metal.ts` tuned for molten brushed silver/chrome
+/// with subtle iridescent dispersion (`shiftRed` / `shiftBlue`).
+[[ stitchable ]] half4 liquidMetalChrome(
+    float2 position,
+    [[maybe_unused]] half4 currentColor,
+    float2 size,
+    float time
+) {
+    float2 res = max(size, float2(1.0, 1.0));
+    float2 uv = position / res;
+    float t = 0.28 * (time + 2.8);
+
+    // Rotate UV for diagonal chrome sweep
+    float2 centered = uv - 0.5;
+    float angle = 0.52; // ~30 deg diagonal sweep
+    float cosA = cos(angle);
+    float sinA = sin(angle);
+    float2 rotUV = float2(
+        centered.x * cosA - centered.y * sinA,
+        centered.x * sinA + centered.y * cosA
+    ) + 0.5;
+
+    // Soft capsule edge bevel
+    float2 mask = min(uv, 1.0 - uv);
+    float maskX = pow(smoothstep(0.0, 0.22, mask.x), 0.35);
+    float maskY = pow(smoothstep(0.0, 0.32, mask.y), 0.35);
+    float edge = clamp(1.0 - maskX * maskY, 0.0, 1.0);
+
+    float diagBLtoTR = rotUV.x - rotUV.y;
+    float diagTLtoBR = rotUV.x + rotUV.y;
+
+    float3 color1 = float3(0.98, 0.99, 1.0);
+    float3 color2 = float3(0.14, 0.15, 0.18 + 0.08 * smoothstep(0.6, 1.3, diagTLtoBR));
+
+    float dist = length(centered + float2(0.0, 0.2 * diagBLtoTR));
+    float bump = clamp(1.0 - pow(1.6 * dist, 1.2), 0.15, 1.0);
+
+    float cycleWidth = 2.4;
+    float thin1Ratio = 0.12 / cycleWidth * (1.0 - 0.4 * bump);
+    float thin2Ratio = 0.07 / cycleWidth * (1.0 + 0.4 * bump);
+    float wideRatio = max(0.05, 1.0 - thin1Ratio - thin2Ratio);
+    float3 w = float3(cycleWidth * thin1Ratio, cycleWidth * thin2Ratio, wideRatio);
+
+    float noise = getSimplexNoise(uv * 2.4, t * 0.65) * 0.5;
+    edge += (1.0 - edge) * 0.12 * noise;
+
+    float direction = rotUV.x + diagBLtoTR - 1.4 * noise * diagBLtoTR * edge * (1.0 - edge);
+    direction *= (0.25 + (1.05 - edge) * bump);
+    direction *= cycleWidth;
+    direction -= t;
+
+    float dispBase = clamp(1.0 - bump, 0.0, 1.0);
+    float dispR = (dispBase - 0.25 * diagBLtoTR) * 0.016;
+    float dispB = (dispBase * 1.25 - 0.2 * edge) * 0.016;
+
+    float blur = 0.025;
+    float r = liquidMetalColorChanges(color1.r, color2.r, fract(direction + dispR), w, blur, bump);
+    float g = liquidMetalColorChanges(color1.g, color2.g, fract(direction), w, blur, bump);
+    float b = liquidMetalColorChanges(color1.b, color2.b, fract(direction - dispB), w, blur, bump);
+
+    // Lift shadows slightly so silver reads as liquid platinum, never muddy black
+    float3 chrome = mix(float3(0.32, 0.34, 0.38), float3(r, g, b), 0.88);
+    return half4(half3(chrome), 1.0h);
+}

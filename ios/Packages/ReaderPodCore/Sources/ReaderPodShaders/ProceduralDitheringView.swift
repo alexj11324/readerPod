@@ -154,3 +154,51 @@ public extension View {
         )
     }
 }
+
+/// GPU-native `@paper-design/shaders` Liquid Metal silver chrome pill badge (e.g. `PRO`).
+public struct LiquidMetalProBadge: View {
+    public let label: String
+    public let isAnimated: Bool
+
+    public init(label: String = "PRO", isAnimated: Bool = true) {
+        self.label = label
+        self.isAnimated = isAnimated
+    }
+
+    public var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimated)) { context in
+            let t = Float(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(.white)
+                    .colorEffect(
+                        ShaderLibrary.bundle(.module).liquidMetalChrome(
+                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                            .float(t)
+                        )
+                    )
+            }
+        }
+        .frame(width: 54, height: 24)
+        .clipShape(Capsule())
+        .overlay {
+            Text(label)
+                .font(.system(size: 11, weight: .black, design: .rounded))
+                .tracking(1.1)
+                .foregroundStyle(Color(red: 0.05, green: 0.05, blue: 0.07))
+                .shadow(color: .white.opacity(0.45), radius: 0.5, y: 0.5)
+        }
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.85), .white.opacity(0.20), .white.opacity(0.65)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.75
+                )
+        )
+        .shadow(color: .white.opacity(0.18), radius: 8, y: 2)
+    }
+}
