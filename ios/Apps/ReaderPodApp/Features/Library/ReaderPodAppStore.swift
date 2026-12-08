@@ -851,6 +851,22 @@ public final class ReaderPodAppStore {
                 didUpdateArtwork = true
             }
         }
+        let xMissingAvatar = items.filter { item in
+            (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
+                && AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
+        }
+        for xItem in xMissingAvatar.prefix(6) {
+            if let url = URL(string: xItem.canonicalURL),
+               let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
+               let avatarURL = extracted.authorAvatarURL {
+                AuthorAvatarCache.store(
+                    url: avatarURL,
+                    itemID: xItem.id,
+                    authorName: extracted.authors.first ?? xItem.authorsDisplay
+                )
+                didUpdateArtwork = true
+            }
+        }
         if didUpdateArtwork {
             artworkRevision &+= 1
         }
@@ -980,6 +996,14 @@ public final class ReaderPodAppStore {
                     isTranslatedTrack: false
                 )
             }
+        }
+        if let authorAvatarURL = extracted.authorAvatarURL {
+            AuthorAvatarCache.store(
+                url: authorAvatarURL,
+                itemID: updated.id,
+                authorName: updated.authorsDisplay
+            )
+            artworkRevision &+= 1
         }
         if let heroImageURL = extracted.heroImageURL ?? extracted.authorAvatarURL {
             PodcastArtworkCache.store(

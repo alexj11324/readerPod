@@ -944,11 +944,15 @@ public struct ArticleReaderView: View {
                 isShowingAuthorDetail = true
             } label: {
                 HStack(spacing: 8) {
-                    if let avatarStr = resolvedAuthorProfile?.avatarURL, let avatarURL = URL(string: avatarStr) {
-                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 6, placeholder: {
-                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 6)
+                    let resolvedAvatarURL = AuthorAvatarCache.url(
+                        itemID: liveItem.id,
+                        authorName: resolvedAuthorDisplayName
+                    ) ?? resolvedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
+                    if let avatarURL = resolvedAvatarURL {
+                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 12, placeholder: {
+                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 12)
                         }, failure: {
-                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 6)
+                            SourceFaviconView(domain: liveItem.sourceDomain, fallbackTitle: resolvedAuthorDisplayName, size: 24, cornerRadius: 12)
                         })
                         .frame(width: 24, height: 24)
                     } else {

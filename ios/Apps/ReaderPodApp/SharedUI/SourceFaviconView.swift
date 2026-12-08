@@ -43,6 +43,43 @@ public enum PodcastArtworkCache {
     }
 }
 
+/// Persists per-item / per-author avatar URLs (e.g. X author profile photos) without colliding
+/// across shared-hosting domains like `x.com`, `substack.com`, or `youtube.com`.
+public enum AuthorAvatarCache {
+    private static let storageKey = "readerpod.author_avatar_cache.v1"
+    private static let lock = NSLock()
+
+    private static func normalizedKey(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public static func store(url: URL, itemID: String, authorName: String) {
+        let value = url.absoluteString
+        guard !value.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
+        if !itemID.isEmpty { dict["id:\(itemID)"] = value }
+        let normAuthor = normalizedKey(authorName)
+        if !normAuthor.isEmpty && !normAuthor.contains(".") {
+            dict["author:\(normAuthor)"] = value
+        }
+        UserDefaults.standard.set(dict, forKey: storageKey)
+    }
+
+    public static func url(itemID: String, authorName: String) -> URL? {
+        lock.lock()
+        let dict = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
+        lock.unlock()
+        for key in ["id:\(itemID)", "author:\(normalizedKey(authorName))"] {
+            if let raw = dict[key], let url = URL(string: raw) {
+                return url
+            }
+        }
+        return nil
+    }
+}
+
 /// Reusable website favicon / show artwork view that prioritizes real cover artwork when
 /// available (e.g. podcast show `artworkUrl600`), then resolves known publications instantly
 /// from bundled brand assets, and loads other sites via Google's high-resolution favicon service.
