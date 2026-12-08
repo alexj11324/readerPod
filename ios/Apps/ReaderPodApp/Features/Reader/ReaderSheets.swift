@@ -419,9 +419,9 @@ struct BlockAnnotationEditorSheet: View {
     let onDelete: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedColor: HighlightColor
     @State private var noteText: String
     @State private var isConfirmingDiscard: Bool = false
+    @FocusState private var isNoteFocused: Bool
 
     init(
         item: LibraryItemViewModel,
@@ -439,7 +439,6 @@ struct BlockAnnotationEditorSheet: View {
         self.viewLanguage = viewLanguage
         self.onSave = onSave
         self.onDelete = onDelete
-        self._selectedColor = State(initialValue: existing?.color ?? .yellow)
         self._noteText = State(initialValue: existing?.noteBody ?? "")
     }
 
@@ -450,50 +449,24 @@ struct BlockAnnotationEditorSheet: View {
     }
 
     private var hasUnsavedChanges: Bool {
-        let initialColor = existing?.color ?? .yellow
         let initialNote = (existing?.noteBody ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return selectedColor != initialColor || noteText.trimmingCharacters(in: .whitespacesAndNewlines) != initialNote
+        return noteText.trimmingCharacters(in: .whitespacesAndNewlines) != initialNote
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Highlighted Passage") {
+                Section("Highlight") {
                     HStack(alignment: .top, spacing: 10) {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(selectedColor.tintColor)
+                            .fill(HighlightColor.yellow.tintColor)
                             .frame(width: 3.5)
                         Text(previewText)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(4)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(6)
                     }
-                    .padding(.vertical, 2)
-                }
-
-                Section("Highlight Color") {
-                    HStack(spacing: 8) {
-                        ForEach(HighlightColor.allCases) { color in
-                            Button {
-                                selectedColor = color
-                            } label: {
-                                ZStack {
-                                    Circle()
-                                        .fill(color.tintColor)
-                                        .frame(width: 30, height: 30)
-                                        .overlay(
-                                            Circle()
-                                                .strokeBorder(Color.primary, lineWidth: selectedColor == color ? 2.5 : 0)
-                                        )
-                                }
-                                .frame(width: 44, height: 44)
-                                .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(color.label)
-                            .accessibilityAddTraits(selectedColor == color ? .isSelected : [])
-                        }
-                    }
+                    .padding(.vertical, 4)
                 }
 
                 Section("Note") {
@@ -508,8 +481,9 @@ struct BlockAnnotationEditorSheet: View {
                         }
                         TextEditor(text: $noteText)
                             .font(.body)
-                            .frame(minHeight: 110)
+                            .frame(minHeight: 160)
                             .scrollContentBackground(.hidden)
+                            .focused($isNoteFocused)
                     }
                 }
 
@@ -522,7 +496,7 @@ struct BlockAnnotationEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle(existing == nil ? "Add Highlight" : "Edit Highlight")
+            .navigationTitle(existing == nil ? "Add Note" : "Edit Note")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -536,7 +510,7 @@ struct BlockAnnotationEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(selectedColor, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        onSave(.yellow, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -546,9 +520,16 @@ struct BlockAnnotationEditorSheet: View {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             }
+            .onAppear {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    isNoteFocused = true
+                }
+            }
         }
         .interactiveDismissDisabled(hasUnsavedChanges)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
+        .presentationBackground(Color(uiColor: .systemGroupedBackground))
     }
 }
 

@@ -68,8 +68,8 @@ struct ReaderContentBlockView: View {
         if showCenteredAudioPreview {
             return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
         }
-        if let annotation, !isInlineTextKitBlock {
-            return annotation.color.fillColor
+        if annotation != nil, !isInlineTextKitBlock {
+            return HighlightColor.yellow.fillColor
         }
         return Color.clear
     }
@@ -151,14 +151,22 @@ struct ReaderContentBlockView: View {
             onToggleHighlightPopover()
             #endif
         }
-        .overlay(alignment: .top) {
-            if isHighlightPopoverVisible {
-                highlightActionPopover
-                    .offset(y: -52)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
-            }
+        .popover(
+            isPresented: Binding(
+                get: { isHighlightPopoverVisible },
+                set: { newValue in
+                    if !newValue && isHighlightPopoverVisible {
+                        onToggleHighlightPopover()
+                    }
+                }
+            ),
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .top
+        ) {
+            highlightActionPopover
+                .presentationCompactAdaptation(.popover)
         }
-        .zIndex(isHighlightPopoverVisible ? 10 : (showCenteredAudioPreview ? 5 : 0))
+        .zIndex(showCenteredAudioPreview ? 5 : 0)
         .overlay(alignment: .leading) {
             if isAudioPlayingBlock {
                 RoundedRectangle(cornerRadius: 2)
@@ -179,9 +187,9 @@ struct ReaderContentBlockView: View {
             popoverDivider
             popoverActionButton(title: "Remove", systemImage: "trash", isDestructive: true, action: onRemoveHighlight)
         }
-        .padding(.horizontal, 6)
-        .readerPodGlassCapsule()
-        .padding(.bottom, 2)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .fixedSize()
     }
 
     private func popoverActionButton(
@@ -238,7 +246,7 @@ struct ReaderContentBlockView: View {
         if let annotation, !annotation.noteBody.isEmpty {
             attr.underlineStyle = .single
             #if canImport(UIKit)
-            attr.underlineColor = UIColor(annotation.color.tintColor)
+            attr.underlineColor = UIColor(HighlightColor.yellow.tintColor)
             #endif
         }
         return attr
@@ -272,9 +280,9 @@ struct ReaderContentBlockView: View {
                     dimmedColor: UIColor(theme.secondaryTextColor(for: systemColorScheme).opacity(0.36)),
                     searchQuery: searchQuery,
                     isCurrentSearchMatch: isCurrentSearchMatch,
-                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(HighlightColor.yellow.tintColor) : nil,
                     highlightedQuote: annotation?.quotedText,
-                    highlightFillColor: annotation.map { UIColor($0.color.fillColor) },
+                    highlightFillColor: annotation != nil ? UIColor(HighlightColor.yellow.fillColor) : nil,
                     isAudioPlayingBlock: isAudioPlayingBlock,
                     audioTickState: audioTickState,
                     onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
@@ -317,9 +325,9 @@ struct ReaderContentBlockView: View {
                     dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
                     searchQuery: searchQuery,
                     isCurrentSearchMatch: isCurrentSearchMatch,
-                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(HighlightColor.yellow.tintColor) : nil,
                     highlightedQuote: annotation?.quotedText,
-                    highlightFillColor: annotation.map { UIColor($0.color.fillColor) },
+                    highlightFillColor: annotation != nil ? UIColor(HighlightColor.yellow.fillColor) : nil,
                     isAudioPlayingBlock: isAudioPlayingBlock,
                     audioTickState: audioTickState,
                     onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
