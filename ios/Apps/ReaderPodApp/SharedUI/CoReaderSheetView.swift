@@ -119,7 +119,7 @@ public struct CoReaderSheetView: View {
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .readerPodGlassCapsule(interactive: !store.isOfflineMode)
+                                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .disabled(store.isOfflineMode)
@@ -301,7 +301,7 @@ public struct CoReaderSheetView: View {
                                                 .foregroundStyle(.primary)
                                                 .padding(.horizontal, 11)
                                                 .padding(.vertical, 6)
-                                                .readerPodGlassCapsule()
+                                                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                                             }
                                             .buttonStyle(.plain)
                                             .accessibilityLabel("Jump to Passage \(citation.index)")
@@ -452,7 +452,10 @@ public struct CoReaderSheetView: View {
         .padding(.leading, 18)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .readerPodGlassRoundedRect(cornerRadius: 24, interactive: !store.isOfflineMode)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .strokeBorder(

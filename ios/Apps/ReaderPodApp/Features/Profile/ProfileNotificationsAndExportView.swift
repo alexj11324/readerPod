@@ -441,7 +441,7 @@ struct WriterNotificationsListView: View {
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
 
-            // Bottom toast + floating Liquid Glass Search Following pill
+            // Bottom toast + Search Following pill
             VStack(spacing: 10) {
                 if let toastMessage {
                     HStack(spacing: 8) {
@@ -453,7 +453,7 @@ struct WriterNotificationsListView: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .readerPodGlassCapsule(interactive: false)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                     .shadow(color: .black.opacity(0.14), radius: 8, y: 4)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -469,7 +469,7 @@ struct WriterNotificationsListView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 46)
-                .readerPodGlassCapsule(interactive: true)
+                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                 .shadow(color: .black.opacity(0.08), radius: 10, y: 4)
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)

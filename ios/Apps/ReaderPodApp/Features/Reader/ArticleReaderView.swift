@@ -921,13 +921,13 @@ public struct ArticleReaderView: View {
                 .tracking(1.1)
                 .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
 
-            // Bold Sans-Serif Title (matching Figma 03A_reader_top)
+            // Editorial Title matching the reader's selected typeface
             Text(
                 languageMode == .fullTranslation
                     ? ArticleTranslationHelper.translatedTitle(liveItem.title, targetLanguage: targetLanguage)
                     : liveItem.title
             )
-            .font(.system(size: 28, weight: .bold))
+            .font(store.appearance.fontFamily.titleFont(size: 28))
             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)

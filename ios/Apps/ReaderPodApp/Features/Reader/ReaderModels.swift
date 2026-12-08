@@ -401,88 +401,119 @@ public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
+    case charter
     case newYork = "new_york"
-    case valkyrie
-    case lyon
-    case signifier
-    case literata
+    case iowanOldStyle = "iowan_old_style"
+    case athelas
+    case palatino
+    case georgia
+    case baskerville
     case sfPro = "sf_pro"
-    case inter
     case avenirNext = "avenir_next"
-    case atkinson
-    case openDyslexic = "open_dyslexic"
     case pingFang = "ping_fang"
+    case songti = "songti_sc"
     case mono = "sf_mono"
 
-    public static let serifGroup: [ReaderFontFamily] = [.newYork, .valkyrie, .lyon, .signifier, .literata]
-    public static let sansGroup: [ReaderFontFamily] = [.sfPro, .inter, .avenirNext]
-    public static let accessibilityGroup: [ReaderFontFamily] = [.atkinson, .openDyslexic]
+    public static let serifGroup: [ReaderFontFamily] = [.charter, .newYork, .iowanOldStyle, .athelas, .palatino, .georgia, .baskerville]
+    public static let sansGroup: [ReaderFontFamily] = [.sfPro, .avenirNext, .pingFang, .songti, .mono]
+    public static let accessibilityGroup: [ReaderFontFamily] = []
 
     public var id: String { rawValue }
 
     public var label: String {
         switch self {
+        case .charter: return "Charter"
         case .newYork: return "New York"
-        case .valkyrie: return "Valkyrie"
-        case .lyon: return "Lyon"
-        case .signifier: return "Signifier"
-        case .literata: return "Literata"
+        case .iowanOldStyle: return "Iowan Old Style"
+        case .athelas: return "Athelas"
+        case .palatino: return "Palatino"
+        case .georgia: return "Georgia"
+        case .baskerville: return "Baskerville"
         case .sfPro: return "San Francisco"
-        case .inter: return "Inter"
         case .avenirNext: return "Avenir Next"
-        case .atkinson: return "Atkinson Hyperlegible"
-        case .openDyslexic: return "OpenDyslexic"
-        case .pingFang: return "PingFang"
+        case .pingFang: return "PingFang SC"
+        case .songti: return "Songti SC"
         case .mono: return "SF Mono"
         }
     }
 
     public var design: Font.Design {
         switch self {
-        case .newYork, .valkyrie, .lyon, .signifier, .literata: return .serif
-        case .sfPro, .inter, .avenirNext, .atkinson, .pingFang: return .default
-        case .openDyslexic: return .rounded
-        case .mono: return .monospaced
+        case .charter, .newYork, .iowanOldStyle, .athelas, .palatino, .georgia, .baskerville, .songti:
+            return .serif
+        case .sfPro, .avenirNext, .pingFang:
+            return .default
+        case .mono:
+            return .monospaced
         }
     }
 
     public func bodyFont(size: CGFloat) -> Font {
         switch self {
+        case .charter:
+            return .custom("Charter-Roman", size: size, relativeTo: .body)
         case .newYork:
             return .system(size: size, weight: .regular, design: .serif)
-        case .valkyrie:
-            return .custom("Palatino-Roman", size: size, relativeTo: .body)
-        case .lyon:
-            return .custom("Georgia", size: size, relativeTo: .body)
-        case .signifier:
-            return .custom("Baskerville", size: size, relativeTo: .body)
-        case .literata:
+        case .iowanOldStyle:
             return .custom("IowanOldStyle-Roman", size: size, relativeTo: .body)
+        case .athelas:
+            return .custom("Athelas-Regular", size: size, relativeTo: .body)
+        case .palatino:
+            return .custom("Palatino-Roman", size: size, relativeTo: .body)
+        case .georgia:
+            return .custom("Georgia", size: size, relativeTo: .body)
+        case .baskerville:
+            return .custom("Baskerville", size: size, relativeTo: .body)
         case .sfPro:
             return .system(size: size, weight: .regular, design: .default)
-        case .inter:
-            return .custom("HelveticaNeue", size: size, relativeTo: .body)
         case .avenirNext:
             return .custom("AvenirNext-Regular", size: size, relativeTo: .body)
-        case .atkinson:
-            return .custom("Verdana", size: size, relativeTo: .body)
-        case .openDyslexic:
-            return .system(size: size, weight: .regular, design: .rounded)
         case .pingFang:
             return .custom("PingFangSC-Regular", size: size, relativeTo: .body)
+        case .songti:
+            return .custom("STSongti-SC-Regular", size: size, relativeTo: .body)
         case .mono:
             return .system(size: size, weight: .regular, design: .monospaced)
+        }
+    }
+
+    public func titleFont(size: CGFloat) -> Font {
+        switch self {
+        case .charter:
+            return .custom("Charter-Bold", size: size, relativeTo: .title)
+        case .newYork:
+            return .system(size: size, weight: .bold, design: .serif)
+        case .iowanOldStyle:
+            return .custom("IowanOldStyle-Bold", size: size, relativeTo: .title)
+        case .athelas:
+            return .custom("Athelas-Bold", size: size, relativeTo: .title)
+        case .palatino:
+            return .custom("Palatino-Bold", size: size, relativeTo: .title)
+        case .georgia:
+            return .custom("Georgia-Bold", size: size, relativeTo: .title)
+        case .baskerville:
+            return .custom("Baskerville-Bold", size: size, relativeTo: .title)
+        case .sfPro:
+            return .system(size: size, weight: .bold, design: .default)
+        case .avenirNext:
+            return .custom("AvenirNext-DemiBold", size: size, relativeTo: .title)
+        case .pingFang:
+            return .custom("PingFangSC-Semibold", size: size, relativeTo: .title)
+        case .songti:
+            return .custom("STSongti-SC-Bold", size: size, relativeTo: .title)
+        case .mono:
+            return .system(size: size, weight: .bold, design: .monospaced)
         }
     }
 
     public func headingFont(level: Int, baseSize: CGFloat) -> Font {
         let multiplier: CGFloat
         switch level {
-        case 1: multiplier = 1.45
-        case 2: multiplier = 1.24
-        default: multiplier = 1.12
+        case 1: multiplier = 1.42
+        case 2: multiplier = 1.22
+        default: multiplier = 1.10
         }
-        return .system(size: baseSize * multiplier, weight: .bold, design: design)
+        return titleFont(size: baseSize * multiplier)
     }
 }
 
@@ -513,7 +544,7 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
 public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var theme: ReaderTheme = .matchSystem
     public var brightness: Double = 1.0
-    public var fontFamily: ReaderFontFamily = .newYork
+    public var fontFamily: ReaderFontFamily = .charter
     public var fontSize: Double = 18
     public var lineSpacing: Double = 7
     public var marginWidth: ReaderMarginWidth = .standard

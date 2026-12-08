@@ -8,6 +8,7 @@ import UIKit
 /// from the visual presentation layer (`BorderlessTabBar` anchored via `safeAreaInset`).
 public struct MainTabView: View {
     @Bindable var store: ReaderPodAppStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isPresentingRootAudioSheet: Bool = false
 
     public init(store: ReaderPodAppStore) {
@@ -34,7 +35,7 @@ public struct MainTabView: View {
                         BorderlessTabBar(selection: $store.selectedPrimaryTab)
                     }
                     .background(
-                        Color(uiColor: .systemBackground)
+                        ReaderPodPalette.surfaceBackground(for: colorScheme)
                             .ignoresSafeArea(edges: .bottom)
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))

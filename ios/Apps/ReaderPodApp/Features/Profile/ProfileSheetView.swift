@@ -295,10 +295,11 @@ public struct ProfileSheetView: View {
             } label: {
                 Text("Go Pro")
                     .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
-                    .readerPodGlassCapsule(prominent: true)
+                    .background(Color.primary, in: Capsule())
+                    .environment(\.colorScheme, .dark)
             }
             .buttonStyle(.plain)
             .padding(.top, 4)

@@ -89,8 +89,8 @@ public struct SaveLinkSheet: View {
                 .pickerStyle(.segmented)
             }
 
-            // Side-by-side [Cancel] & [Save Link] Liquid Glass capsule buttons
-            actionButtonsContainer
+            // Side-by-side [Cancel] & [Save Link] capsule buttons
+            actionButtonsRow
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 22)
@@ -107,17 +107,6 @@ public struct SaveLinkSheet: View {
         }
     }
 
-    @ViewBuilder
-    private var actionButtonsContainer: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) {
-                actionButtonsRow
-            }
-        } else {
-            actionButtonsRow
-        }
-    }
-
     private var actionButtonsRow: some View {
         HStack(spacing: 12) {
             Button {
@@ -128,7 +117,7 @@ public struct SaveLinkSheet: View {
                     .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
-                    .readerPodGlassCapsule(prominent: false)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             }
             .buttonStyle(.plain)
 
@@ -144,7 +133,10 @@ public struct SaveLinkSheet: View {
                     )
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
-                    .readerPodGlassCapsule(prominent: !trimmedURL.isEmpty)
+                    .background(
+                        trimmedURL.isEmpty ? Color(uiColor: .tertiarySystemFill) : Color.primary,
+                        in: Capsule()
+                    )
             }
             .buttonStyle(.plain)
             .disabled(trimmedURL.isEmpty)
@@ -199,7 +191,7 @@ struct QueueTagsSheet: View {
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .readerPodGlassCapsule(prominent: false)
+                            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
@@ -248,7 +240,10 @@ struct QueueTagsSheet: View {
                 .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
-                .readerPodGlassCapsule(prominent: isSelected)
+                .background(
+                    isSelected ? Color.primary : Color(uiColor: .tertiarySystemFill),
+                    in: Capsule()
+                )
         }
         .buttonStyle(.plain)
     }
@@ -283,7 +278,7 @@ struct ImportLibrarySheet: View {
             }
             .padding(.top, 2)
 
-            importButtonsContainer
+            importButtonsRow
                 .padding(.top, 6)
         }
         .padding(.horizontal, 22)
@@ -321,17 +316,6 @@ struct ImportLibrarySheet: View {
         }
     }
 
-    @ViewBuilder
-    private var importButtonsContainer: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) {
-                importButtonsRow
-            }
-        } else {
-            importButtonsRow
-        }
-    }
-
     private var importButtonsRow: some View {
         HStack(spacing: 12) {
             Button {
@@ -342,7 +326,7 @@ struct ImportLibrarySheet: View {
                     .foregroundStyle(Color(uiColor: .systemBackground))
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
-                    .readerPodGlassCapsule(prominent: true)
+                    .background(Color.primary, in: Capsule())
             }
             .buttonStyle(.plain)
 
@@ -354,7 +338,7 @@ struct ImportLibrarySheet: View {
                     .foregroundStyle(.primary)
                     .frame(width: 96)
                     .frame(height: 50)
-                    .readerPodGlassCapsule(prominent: false)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
             }
             .buttonStyle(.plain)
         }
@@ -431,21 +415,10 @@ struct SetUpLinkSavingSheet: View {
                     stepItem(3, "Tap edit, find \"ReaderPod\", tap the + icon")
                 }
 
-                setupBottomActions
+                setupBottomActionsRow
                     .padding(.top, 10)
             }
             .padding(24)
-        }
-    }
-
-    @ViewBuilder
-    private var setupBottomActions: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) {
-                setupBottomActionsRow
-            }
-        } else {
-            setupBottomActionsRow
         }
     }
 
@@ -458,7 +431,7 @@ struct SetUpLinkSavingSheet: View {
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
+                        .background(Color.primary, in: Capsule())
                 }
             }
 
@@ -469,7 +442,7 @@ struct SetUpLinkSavingSheet: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 92, height: 52)
-                    .readerPodGlassCapsule(prominent: false)
+                    .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)

@@ -1,19 +1,18 @@
 import SwiftUI
 
-/// Matter / Figma `03F · Editing Appearance` sheet:
-/// - Clean neutral sheet background (prevents highlight bleed-through)
-/// - Theme mode selector (`Match System` / `Light` / `Dark`) + 4-column equal-width rounded-rect swatch grid
-///   (`White`, `Sepia`, `Dawn`, `Paper` in Light; `Carbon`, `Black`, `Winter`, `Forest` in Dark) with 2pt blue active border
-/// - Explicit `Brightness` label with primary-tinted slider
-/// - Font pill opening Figma's 10-font grouped picker sheet
-/// - Consistent icon stepper pills for Font Size, Spacing, and Width
+/// Reader Appearance Sheet — strictly aligned with Apple iOS 26 HIG (matte surfaces inside modal sheets,
+/// zero Liquid Glass inside content controls) and Matter-level editorial typography craft:
+/// - Flat matte `Auto | Light | Dark` segmented control
+/// - 4-column `Aa` theme swatch card (`White`/`Sepia`/`Dawn`/`Paper` or `Carbon`/`Black`/`Winter`/`Forest`)
+/// - Brightness slider
+/// - Grouped matte card for Font (pushes 12-font real-typeface picker), Size, Line spacing, and Margins
 public struct AppearanceSheetView: View {
     @Binding var settings: ReaderAppearanceSettings
     @Binding var searchQuery: String
     public let onActivateSearch: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @State private var isPresentingFontPicker: Bool = false
+    @State private var isShowingFontPicker: Bool = false
 
     public init(
         settings: Binding<ReaderAppearanceSettings>,
@@ -25,27 +24,32 @@ public struct AppearanceSheetView: View {
         self.onActivateSearch = onActivateSearch
     }
 
-    private enum AppearanceModeOption: String, CaseIterable {
-        case matchSystem = "Match System"
+    private enum AppearanceModeOption: String, CaseIterable, Identifiable {
+        case matchSystem = "Auto"
         case light = "Light"
         case dark = "Dark"
+
+        var id: String { rawValue }
+
+        var systemImage: String {
+            switch self {
+            case .matchSystem: return "circle.lefthalf.filled"
+            case .light: return "sun.max"
+            case .dark: return "moon"
+            }
+        }
     }
 
     private var currentModeOption: AppearanceModeOption {
-        if settings.theme == .matchSystem {
-            return .matchSystem
-        }
+        if settings.theme == .matchSystem { return .matchSystem }
         return settings.theme.isDarkSwatch ? .dark : .light
     }
 
     private var isShowingDarkSwatches: Bool {
         switch currentModeOption {
-        case .matchSystem:
-            return systemColorScheme == .dark
-        case .light:
-            return false
-        case .dark:
-            return true
+        case .matchSystem: return systemColorScheme == .dark
+        case .light: return false
+        case .dark: return true
         }
     }
 
@@ -57,416 +61,374 @@ public struct AppearanceSheetView: View {
         if settings.theme == .matchSystem {
             return systemColorScheme == .dark ? .carbon : .light
         }
-        if settings.theme == .dark {
-            return .carbon
-        }
+        if settings.theme == .dark { return .carbon }
         return settings.theme
     }
 
     private var sheetBackground: Color {
         isShowingDarkSwatches
-            ? Color(red: 0.10, green: 0.10, blue: 0.11)
-            : Color(red: 0.96, green: 0.96, blue: 0.97)
+            ? Color(red: 0.11, green: 0.11, blue: 0.12)
+            : Color(red: 0.95, green: 0.95, blue: 0.96)
     }
 
-    private var controlStroke: Color {
-        isShowingDarkSwatches ? Color.white.opacity(0.22) : Color.black.opacity(0.11)
+    private var cardSurface: Color {
+        isShowingDarkSwatches
+            ? Color(red: 0.16, green: 0.16, blue: 0.18)
+            : Color(uiColor: .systemBackground)
+    }
+
+    private var pillSurface: Color {
+        isShowingDarkSwatches
+            ? Color.white.opacity(0.10)
+            : Color.black.opacity(0.06)
+    }
+
+    private var activeSegmentSurface: Color {
+        isShowingDarkSwatches
+            ? Color.white.opacity(0.18)
+            : Color(uiColor: .systemBackground)
     }
 
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-            // 1. Theme Mode Row + 4-Column Swatch Grid
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Text("Theme")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 96, alignment: .leading)
+        NavigationStack {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 16) {
+                    modeSegmentedControl
 
-                    Menu {
-                        Button {
-                            settings.theme = .matchSystem
-                        } label: {
-                            HStack {
-                                Text("Match System")
-                                if currentModeOption == .matchSystem {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
+                    // 4-Column Aa Theme Swatch Container
+                    HStack(spacing: 8) {
+                        ForEach(activeSwatches) { theme in
+                            swatchTile(theme)
                         }
-
-                        Button {
-                            if settings.theme.isDarkSwatch || settings.theme == .matchSystem {
-                                settings.theme = .light
-                            }
-                        } label: {
-                            HStack {
-                                Text("Light")
-                                if currentModeOption == .light {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-
-                        Button {
-                            if !settings.theme.isDarkSwatch || settings.theme == .matchSystem {
-                                settings.theme = .carbon
-                            }
-                        } label: {
-                            HStack {
-                                Text("Dark")
-                                if currentModeOption == .dark {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(currentModeOption.rawValue)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 44)
-                        .readerPodGlassCapsule(interactive: true)
                     }
-                    .accessibilityLabel("Theme mode: \(currentModeOption.rawValue)")
-                }
+                    .padding(10)
+                    .background(cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                // 4-Column Equal-Width Rounded-Rect Theme Grid
-                HStack(spacing: 8) {
-                    ForEach(activeSwatches) { theme in
-                        swatchTile(theme)
-                    }
-                }
-            }
-
-            // 2. Brightness Row (Explicit Label + Flanking Sun Icons + Primary-Tinted Slider)
-            HStack(spacing: 12) {
-                Text("Brightness")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 96, alignment: .leading)
-
-                HStack(spacing: 8) {
-                    Image(systemName: "sun.min")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-
-                    Slider(value: $settings.brightness, in: 0.1...1.0)
-                        .tint(.primary)
-                        .accessibilityLabel("Brightness")
-
-                    Image(systemName: "sun.max")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
-                }
-            }
-
-            Divider()
-
-            // 3. Font Row (Opens 10-Font Grouped Picker Sheet)
-            HStack(spacing: 12) {
-                Text("Font")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 96, alignment: .leading)
-
-                Button {
-                    isPresentingFontPicker = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(settings.fontFamily.label)
-                            .font(settings.fontFamily.bodyFont(size: 16))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption.weight(.semibold))
+                    // Brightness Slider Row
+                    HStack(spacing: 10) {
+                        Image(systemName: "sun.min")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+
+                        Slider(value: $settings.brightness, in: 0.1...1.0)
+                            .tint(.primary)
+                            .accessibilityLabel("Brightness")
+
+                        Image(systemName: "sun.max")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }
+                    .padding(.horizontal, 4)
+
+                    // Grouped Typography Card (Font, Size, Line spacing, Margins)
+                    VStack(spacing: 0) {
+                        Button {
+                            isShowingFontPicker = true
+                        } label: {
+                            HStack {
+                                Text("Font")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(settings.fontFamily.label)
+                                    .font(settings.fontFamily.bodyFont(size: 16))
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 52)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Font: \(settings.fontFamily.label)")
+
+                        Divider().padding(.leading, 16)
+
+                        // Size Row
+                        HStack {
+                            HStack(spacing: 6) {
+                                Text("Size")
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text("\(Int(settings.fontSize))pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            pairedCapsuleStepper(
+                                canDecrease: settings.fontSize > 14,
+                                canIncrease: settings.fontSize < 28,
+                                decreaseLabel: "Decrease font size",
+                                increaseLabel: "Increase font size",
+                                onDecrease: { settings.fontSize = max(14, settings.fontSize - 1) },
+                                onIncrease: { settings.fontSize = min(28, settings.fontSize + 1) },
+                                leftContent: {
+                                    Text("A")
+                                        .font(.system(size: 13, weight: .medium))
+                                },
+                                rightContent: {
+                                    Text("A")
+                                        .font(.system(size: 18, weight: .semibold))
+                                }
+                            )
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 52)
+
+                        Divider().padding(.leading, 16)
+
+                        // Line Spacing Row
+                        HStack {
+                            Text("Line spacing")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            pairedCapsuleStepper(
+                                canDecrease: settings.lineSpacing > 2,
+                                canIncrease: settings.lineSpacing < 16,
+                                decreaseLabel: "Decrease line spacing",
+                                increaseLabel: "Increase line spacing",
+                                onDecrease: { settings.lineSpacing = max(2, settings.lineSpacing - 1) },
+                                onIncrease: { settings.lineSpacing = min(16, settings.lineSpacing + 1) },
+                                leftContent: {
+                                    Image(systemName: "minus")
+                                        .font(.system(size: 14, weight: .medium))
+                                },
+                                rightContent: {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 14, weight: .medium))
+                                }
+                            )
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 52)
+
+                        Divider().padding(.leading, 16)
+
+                        // Margins Row
+                        HStack {
+                            Text("Margins")
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            pairedCapsuleStepper(
+                                canDecrease: settings.marginWidth != .compact,
+                                canIncrease: settings.marginWidth != .wide,
+                                decreaseLabel: "Narrower margins",
+                                increaseLabel: "Wider margins",
+                                onDecrease: {
+                                    if settings.marginWidth == .wide {
+                                        settings.marginWidth = .standard
+                                    } else if settings.marginWidth == .standard {
+                                        settings.marginWidth = .compact
+                                    }
+                                },
+                                onIncrease: {
+                                    if settings.marginWidth == .compact {
+                                        settings.marginWidth = .standard
+                                    } else if settings.marginWidth == .standard {
+                                        settings.marginWidth = .wide
+                                    }
+                                },
+                                leftContent: {
+                                    Image(systemName: "arrow.right.to.line.compact")
+                                        .font(.system(size: 13, weight: .medium))
+                                },
+                                rightContent: {
+                                    Image(systemName: "arrow.left.and.right")
+                                        .font(.system(size: 13, weight: .medium))
+                                }
+                            )
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 52)
+                    }
+                    .background(cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 20)
+                .padding(.bottom, 24)
+            }
+            .background(sheetBackground.ignoresSafeArea())
+            .navigationDestination(isPresented: $isShowingFontPicker) {
+                FontPickerListView(
+                    selectedFont: $settings.fontFamily,
+                    sheetBackground: sheetBackground,
+                    cardSurface: cardSurface
+                )
+            }
+        }
+        .preferredColorScheme(
+            currentModeOption == .matchSystem
+                ? nil
+                : (isShowingDarkSwatches ? .dark : .light)
+        )
+    }
+
+    // MARK: - Subviews
+
+    private var modeSegmentedControl: some View {
+        HStack(spacing: 4) {
+            ForEach(AppearanceModeOption.allCases) { option in
+                let isSelected = currentModeOption == option
+                Button {
+                    switch option {
+                    case .matchSystem:
+                        settings.theme = .matchSystem
+                    case .light:
+                        if settings.theme.isDarkSwatch || settings.theme == .matchSystem {
+                            settings.theme = .light
+                        }
+                    case .dark:
+                        if !settings.theme.isDarkSwatch || settings.theme == .matchSystem {
+                            settings.theme = .carbon
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: option.systemImage)
+                            .font(.system(size: 13, weight: .medium))
+                        Text(option.rawValue)
+                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                    }
+                    .foregroundStyle(isSelected ? .primary : .secondary)
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: 44)
-                    .readerPodGlassCapsule(interactive: true)
+                    .frame(height: 36)
+                    .background(
+                        isSelected ? activeSegmentSurface : Color.clear,
+                        in: Capsule()
+                    )
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Font family: \(settings.fontFamily.label)")
+                .accessibilityLabel("Theme mode: \(option.rawValue)")
             }
-
-            // 4. Font Size Row
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Font Size")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Text("\(Int(settings.fontSize)) pt")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                }
-                .frame(width: 96, alignment: .leading)
-
-                HStack(spacing: 10) {
-                    stepperPill(
-                        enabled: settings.fontSize > 14,
-                        accessibilityLabel: "Decrease font size"
-                    ) {
-                        settings.fontSize = max(14, settings.fontSize - 1)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("A")
-                                .font(.system(size: 14, weight: .medium, design: .serif))
-                            Image(systemName: "arrowtriangle.down.fill")
-                                .font(.system(size: 7))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    stepperPill(
-                        enabled: settings.fontSize < 28,
-                        accessibilityLabel: "Increase font size"
-                    ) {
-                        settings.fontSize = min(28, settings.fontSize + 1)
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("A")
-                                .font(.system(size: 19, weight: .medium, design: .serif))
-                            Image(systemName: "arrowtriangle.up.fill")
-                                .font(.system(size: 7))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-
-            // 5. Spacing Row
-            HStack(spacing: 12) {
-                Text("Spacing")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 96, alignment: .leading)
-
-                HStack(spacing: 10) {
-                    stepperPill(
-                        enabled: settings.lineSpacing > 2,
-                        accessibilityLabel: "Decrease line spacing"
-                    ) {
-                        settings.lineSpacing = max(2, settings.lineSpacing - 1)
-                    } label: {
-                        HStack(spacing: 8) {
-                            VStack(spacing: 2) {
-                                Capsule().frame(width: 14, height: 1.5)
-                                Capsule().frame(width: 14, height: 1.5)
-                                Capsule().frame(width: 14, height: 1.5)
-                            }
-                            Image(systemName: "arrowtriangle.down.fill")
-                                .font(.system(size: 7))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    stepperPill(
-                        enabled: settings.lineSpacing < 14,
-                        accessibilityLabel: "Increase line spacing"
-                    ) {
-                        settings.lineSpacing = min(14, settings.lineSpacing + 1)
-                    } label: {
-                        HStack(spacing: 8) {
-                            VStack(spacing: 4.5) {
-                                Capsule().frame(width: 14, height: 1.5)
-                                Capsule().frame(width: 14, height: 1.5)
-                                Capsule().frame(width: 14, height: 1.5)
-                            }
-                            Image(systemName: "arrowtriangle.up.fill")
-                                .font(.system(size: 7))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-
-            // 6. Width Row (Icon Steppers matching Figma 03F)
-            HStack(spacing: 12) {
-                Text("Width")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 96, alignment: .leading)
-
-                HStack(spacing: 10) {
-                    stepperPill(
-                        enabled: settings.marginWidth != .wide,
-                        accessibilityLabel: "Narrower text width"
-                    ) {
-                        switch settings.marginWidth {
-                        case .compact: settings.marginWidth = .standard
-                        case .standard: settings.marginWidth = .wide
-                        case .wide: break
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.right.and.line.vertical.and.arrow.left")
-                                .font(.system(size: 14, weight: .medium))
-                            Image(systemName: "arrowtriangle.down.fill")
-                                .font(.system(size: 7))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    stepperPill(
-                        enabled: settings.marginWidth != .compact,
-                        accessibilityLabel: "Wider text width"
-                    ) {
-                        switch settings.marginWidth {
-                        case .wide: settings.marginWidth = .standard
-                        case .standard: settings.marginWidth = .compact
-                        case .compact: break
-                        }
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.left.and.line.vertical.and.arrow.right")
-                                .font(.system(size: 14, weight: .medium))
-                            Image(systemName: "arrowtriangle.up.fill")
-                                .font(.system(size: 7))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 24)
-            .padding(.bottom, 20)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(sheetBackground.ignoresSafeArea())
-        .preferredColorScheme(isShowingDarkSwatches ? .dark : .light)
-        .presentationDetents([.height(450), .medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(sheetBackground)
-        .sheet(isPresented: $isPresentingFontPicker) {
-            FontPickerSheetView(
-                selectedFont: $settings.fontFamily,
-                isDark: isShowingDarkSwatches
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
+        .padding(4)
+        .background(cardSurface, in: Capsule())
     }
 
     private func swatchTile(_ theme: ReaderTheme) -> some View {
         let isSelected = resolvedSelectedSwatch == theme
-        let tileBackground: Color = theme == .carbon
-            ? Color(red: 0.21, green: 0.21, blue: 0.23)
-            : theme.backgroundColor(for: systemColorScheme)
+        let tileBG = theme.backgroundColor(for: systemColorScheme)
+        let tileText = theme.primaryTextColor(for: systemColorScheme)
+
         return Button {
             settings.theme = theme
         } label: {
-            Text(theme.label)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 44)
-                .background(
-                    tileBackground,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(
-                            isSelected ? Color.accentColor : controlStroke,
-                            lineWidth: isSelected ? 2 : 0.75
-                        )
-                )
+            VStack(spacing: 2) {
+                Text("Aa")
+                    .font(settings.fontFamily.bodyFont(size: 18))
+                    .foregroundStyle(tileText)
+                Text(theme.label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(tileText.opacity(0.75))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 60)
+            .background(tileBG, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.accentColor : Color.primary.opacity(isShowingDarkSwatches ? 0.14 : 0.10),
+                        lineWidth: isSelected ? 2 : 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(theme.label) theme")
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
-    private func stepperPill<Content: View>(
-        enabled: Bool,
-        accessibilityLabel: String,
-        action: @escaping () -> Void,
-        @ViewBuilder label: () -> Content
+    private func pairedCapsuleStepper<Left: View, Right: View>(
+        canDecrease: Bool,
+        canIncrease: Bool,
+        decreaseLabel: String,
+        increaseLabel: String,
+        onDecrease: @escaping () -> Void,
+        onIncrease: @escaping () -> Void,
+        @ViewBuilder leftContent: () -> Left,
+        @ViewBuilder rightContent: () -> Right
     ) -> some View {
-        Button(action: action) {
-            label()
-                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.4))
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 44)
-                .readerPodGlassCapsule(interactive: enabled)
-                .opacity(enabled ? 1.0 : 0.5)
+        HStack(spacing: 0) {
+            Button(action: onDecrease) {
+                leftContent()
+                    .foregroundStyle(canDecrease ? .primary : .tertiary)
+                    .frame(width: 48, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canDecrease)
+            .accessibilityLabel(decreaseLabel)
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 0.75, height: 18)
+
+            Button(action: onIncrease) {
+                rightContent()
+                    .foregroundStyle(canIncrease ? .primary : .tertiary)
+                    .frame(width: 48, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canIncrease)
+            .accessibilityLabel(increaseLabel)
         }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-        .accessibilityLabel(accessibilityLabel)
+        .background(pillSurface, in: Capsule())
     }
 }
 
-// MARK: - 10-Font Grouped Picker Sheet (Figma `03F` 32:2871–32:2955)
+// MARK: - Editorial Font Picker (12 Real Typefaces Rendered in Their Own Cut)
 
-private struct FontPickerSheetView: View {
+private struct FontPickerListView: View {
     @Binding var selectedFont: ReaderFontFamily
-    let isDark: Bool
-
-    @Environment(\.dismiss) private var dismiss
+    let sheetBackground: Color
+    let cardSurface: Color
 
     var body: some View {
-        NavigationStack {
-            List {
-                fontSection(title: "Serif", fonts: ReaderFontFamily.serifGroup)
-                fontSection(title: "Sans-Serif", fonts: ReaderFontFamily.sansGroup)
-                fontSection(title: "Accessibility", fonts: ReaderFontFamily.accessibilityGroup)
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("Font")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
-        }
-        .preferredColorScheme(isDark ? .dark : .light)
-    }
-
-    private func fontSection(title: String, fonts: [ReaderFontFamily]) -> some View {
-        Section(title) {
-            ForEach(fonts) { font in
-                Button {
-                    selectedFont = font
-                    dismiss()
-                } label: {
-                    HStack {
-                        Text(font.label)
-                            .font(font.bodyFont(size: 17))
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if selectedFont == font {
-                            Image(systemName: "checkmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                ForEach(Array(ReaderFontFamily.allCases.enumerated()), id: \.element.id) { index, font in
+                    let isSelected = selectedFont == font
+                    Button {
+                        selectedFont = font
+                    } label: {
+                        HStack {
+                            Text(font.label)
+                                .font(font.bodyFont(size: 18))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
                         }
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 50)
+                        .contentShape(Rectangle())
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-}
+                    .buttonStyle(.plain)
 
-#Preview {
-    AppearanceSheetView(
-        settings: .constant(ReaderAppearanceSettings())
-    )
+                    if index < ReaderFontFamily.allCases.count - 1 {
+                        Divider().padding(.leading, 18)
+                    }
+                }
+            }
+            .background(cardSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 24)
+        }
+        .background(sheetBackground.ignoresSafeArea())
+        .navigationTitle("Font")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 }

@@ -7,6 +7,8 @@ extension ReaderFontFamily {
     public func bodyUIFont(size: CGFloat, italic: Bool = false) -> UIFont {
         let base: UIFont
         switch self {
+        case .charter:
+            base = UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
         case .newYork:
             let sys = UIFont.systemFont(ofSize: size, weight: .regular)
             if let desc = sys.fontDescriptor.withDesign(.serif) {
@@ -14,31 +16,24 @@ extension ReaderFontFamily {
             } else {
                 base = sys
             }
-        case .valkyrie:
-            base = UIFont(name: "Palatino-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .lyon:
-            base = UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .signifier:
-            base = UIFont(name: "Baskerville", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .literata:
+        case .iowanOldStyle:
             base = UIFont(name: "IowanOldStyle-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .athelas:
+            base = UIFont(name: "Athelas-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .palatino:
+            base = UIFont(name: "Palatino-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .georgia:
+            base = UIFont(name: "Georgia", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .baskerville:
+            base = UIFont(name: "Baskerville", size: size) ?? UIFont.systemFont(ofSize: size)
         case .sfPro:
             base = UIFont.systemFont(ofSize: size, weight: .regular)
-        case .inter:
-            base = UIFont(name: "HelveticaNeue", size: size) ?? UIFont.systemFont(ofSize: size)
         case .avenirNext:
             base = UIFont(name: "AvenirNext-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .atkinson:
-            base = UIFont(name: "Verdana", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .openDyslexic:
-            let sys = UIFont.systemFont(ofSize: size, weight: .regular)
-            if let desc = sys.fontDescriptor.withDesign(.rounded) {
-                base = UIFont(descriptor: desc, size: size)
-            } else {
-                base = sys
-            }
         case .pingFang:
             base = UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .songti:
+            base = UIFont(name: "STSongti-SC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
         case .mono:
             base = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
         }

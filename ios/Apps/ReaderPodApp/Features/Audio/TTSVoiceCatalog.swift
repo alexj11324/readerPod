@@ -461,10 +461,13 @@ public struct VoicePickerSheet: View {
         } label: {
             Text(title)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(isSelected ? Color.black : Color.primary)
+                .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : Color.primary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .readerPodGlassCapsule(prominent: isSelected)
+                .background(
+                    isSelected ? Color.primary : Color(uiColor: .tertiarySystemFill),
+                    in: Capsule()
+                )
         }
         .buttonStyle(.plain)
     }

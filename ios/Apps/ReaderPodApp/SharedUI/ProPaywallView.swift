@@ -218,7 +218,7 @@ public struct ProPaywallView: View {
                                 .foregroundStyle(.white.opacity(0.84))
                                 .frame(minHeight: 44)
                                 .padding(.horizontal, 18)
-                                .readerPodGlassCapsule(interactive: true)
+                                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                             }
                             .buttonStyle(.plain)
                             .padding(.bottom, 24)
@@ -244,7 +244,7 @@ public struct ProPaywallView: View {
                                 .foregroundStyle(.white.opacity(0.84))
                                 .frame(minHeight: 44)
                                 .padding(.horizontal, 18)
-                                .readerPodGlassCapsule(interactive: true)
+                                .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                             }
                             .buttonStyle(.plain)
 
@@ -317,10 +317,13 @@ public struct ProPaywallView: View {
                             }
                             .padding(.bottom, 10)
                             .background(
-                                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                    .fill(Color(red: 0.09, green: 0.09, blue: 0.11).opacity(0.88))
+                                Color(uiColor: .secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
                             )
-                            .readerPodGlassRoundedRect(cornerRadius: 24)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                            )
                             .padding(.horizontal, 20)
 
                             // Bottom footer: Restore Purchase · Privacy · Terms
@@ -362,10 +365,13 @@ public struct ProPaywallView: View {
             .frame(maxWidth: .infinity)
             .frame(minHeight: 300)
             .background(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(Color(red: 0.09, green: 0.09, blue: 0.11).opacity(0.85))
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
             )
-            .readerPodGlassRoundedRect(cornerRadius: 24)
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
             .padding(.horizontal, 20)
 
         case .unavailable(let reason):
@@ -394,7 +400,7 @@ public struct ProPaywallView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 24)
                         .frame(minHeight: 44)
-                        .readerPodGlassCapsule(interactive: true)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -402,10 +408,13 @@ public struct ProPaywallView: View {
             .frame(maxWidth: .infinity)
             .frame(minHeight: 300)
             .background(
-                RoundedRectangle(cornerRadius: 24, style: .continuous)
-                    .fill(Color(red: 0.09, green: 0.09, blue: 0.11).opacity(0.88))
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 24, style: .continuous)
             )
-            .readerPodGlassRoundedRect(cornerRadius: 24)
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+            )
             .padding(.horizontal, 20)
 
         case .loaded(let plans):
@@ -784,7 +793,7 @@ private struct PaywallHeroPlanCard: View {
                 }
             }
 
-            // In-card full-width Liquid Glass Subscribe pill
+            // In-card full-width Subscribe pill
             Button(action: onSubscribe) {
                 Group {
                     if isPurchasing {
@@ -793,14 +802,18 @@ private struct PaywallHeroPlanCard: View {
                     } else {
                         Text(isProEntitled ? "ReaderPod Pro Active" : "Subscribe")
                             .font(.headline.weight(.semibold))
-                            .foregroundStyle(isProEntitled ? Color.white.opacity(0.75) : Color(red: 0.06, green: 0.06, blue: 0.08))
+                            .foregroundStyle(
+                                isProEntitled
+                                    ? Color.white.opacity(0.75)
+                                    : Color(uiColor: .systemBackground)
+                            )
                     }
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 50)
-                .readerPodGlassCapsule(
-                    prominent: !isPurchasing && !isProEntitled,
-                    interactive: !isProEntitled && !anyPurchasing
+                .background(
+                    (!isPurchasing && !isProEntitled) ? Color.primary : Color(uiColor: .tertiarySystemFill),
+                    in: Capsule()
                 )
             }
             .buttonStyle(.plain)
@@ -822,10 +835,13 @@ private struct PaywallHeroPlanCard: View {
         .padding(20)
         .frame(minHeight: 322, alignment: .topLeading)
         .background(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .fill(Color(red: 0.09, green: 0.09, blue: 0.11).opacity(0.88))
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
-        .readerPodGlassRoundedRect(cornerRadius: 24)
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
     }
 }
 

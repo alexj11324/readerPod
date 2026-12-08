@@ -527,7 +527,6 @@ struct ImportLibraryView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 15)
                     .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .readerPodGlassRoundedRect(cornerRadius: 16, interactive: true)
                 }
                 .buttonStyle(.plain)
 
