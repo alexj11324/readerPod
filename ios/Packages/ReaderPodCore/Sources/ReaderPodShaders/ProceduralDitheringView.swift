@@ -155,8 +155,10 @@ public extension View {
     }
 }
 
-/// GPU-native `@paper-design/shaders` Liquid Metal silver chrome pill badge (e.g. `PRO`).
-/// Renders flowing molten chrome around a crisp obsidian core so `PRO` is always razor-sharp.
+/// GPU-native `@paper-design/shaders` / `libraries.dev` MetalFx-style Liquid Metal silver pill badge:
+/// - Wandering soft white halo bloom orbiting the pill
+/// - Flowing molten chrome outer rim (`liquidMetalChrome` Metal shader)
+/// - Luminous brushed pearl-silver inner surface with crisp high-contrast dark `PRO` typography
 public struct LiquidMetalProBadge: View {
     public let label: String
     public let isAnimated: Bool
@@ -168,43 +170,59 @@ public struct LiquidMetalProBadge: View {
 
     public var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimated)) { context in
-            let t = Float(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600))
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(.white)
-                    .colorEffect(
-                        ShaderLibrary.bundle(.module).liquidMetalChrome(
-                            .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
-                            .float(t)
+            let t = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 3600)
+            let haloX = CGFloat(cos(t * 1.4)) * 12
+            let haloY = CGFloat(sin(t * 1.1)) * 4
+
+            ZStack {
+                // Wandering halo glow (libraries.dev MetalFx signature)
+                Capsule()
+                    .fill(Color.white.opacity(0.32))
+                    .frame(width: 44, height: 18)
+                    .blur(radius: 10)
+                    .offset(x: haloX, y: haloY)
+
+                // Molten chrome outer shell
+                GeometryReader { geo in
+                    Rectangle()
+                        .fill(.white)
+                        .colorEffect(
+                            ShaderLibrary.bundle(.module).liquidMetalChrome(
+                                .float2(Float(max(geo.size.width, 1)), Float(max(geo.size.height, 1))),
+                                .float(Float(t))
+                            )
                         )
-                    )
+                }
+                .frame(width: 54, height: 24)
+                .clipShape(Capsule())
+                .overlay {
+                    // Luminous pearl-silver satin interior so dark text has 15:1 crisp contrast (matching libraries.dev `New` badge)
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(0.92), location: 0.0),
+                                    .init(color: Color(red: 0.90, green: 0.92, blue: 0.95).opacity(0.84), location: 0.55),
+                                    .init(color: Color(red: 0.78, green: 0.81, blue: 0.86).opacity(0.76), location: 1.0)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .padding(2.0)
+                }
+                .overlay {
+                    Text(label)
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .tracking(0.8)
+                        .foregroundStyle(Color(red: 0.06, green: 0.06, blue: 0.08))
+                }
+                .overlay(
+                    Capsule()
+                        .strokeBorder(.white.opacity(0.65), lineWidth: 0.5)
+                )
             }
+            .frame(width: 54, height: 24)
         }
-        .frame(width: 56, height: 26)
-        .clipShape(Capsule())
-        .overlay {
-            Capsule()
-                .fill(
-                    LinearGradient(
-                        colors: [Color(red: 0.08, green: 0.08, blue: 0.10), Color(red: 0.04, green: 0.04, blue: 0.05)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .padding(2.5)
-        }
-        .overlay {
-            Text(label)
-                .font(.system(size: 11, weight: .heavy, design: .rounded))
-                .tracking(1.3)
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [.white, Color(red: 0.84, green: 0.87, blue: 0.92)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-        }
-        .shadow(color: .white.opacity(0.22), radius: 8, y: 1)
     }
 }

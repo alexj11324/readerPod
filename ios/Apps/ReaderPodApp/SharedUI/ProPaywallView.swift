@@ -59,8 +59,10 @@ public struct ProPaywallView: View {
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var planSlideNamespace
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedPlan: PlanOption = .annual
+    @State private var planTrackWidth: CGFloat = 320
     @State private var purchasingPlan: PlanOption? = nil
     @State private var isRestoring: Bool = false
     @State private var isShowingComparisonSheet: Bool = false
@@ -145,26 +147,43 @@ public struct ProPaywallView: View {
             Color(red: 0.035, green: 0.035, blue: 0.042)
                 .ignoresSafeArea()
 
+            // Ambient silver-starlight glow + full-height subtle dithering behind the smoked glass cards
+            // so real iOS 26 Liquid Glass has visible depth and specular edge refraction (Grok look)
             PaperDitheringView(
                 colorBack: Color(red: 0.035, green: 0.035, blue: 0.042),
-                colorFront: Color(red: 0.76, green: 0.78, blue: 0.84),
+                colorFront: Color(red: 0.80, green: 0.83, blue: 0.90),
                 shape: .simplex,
                 type: .bayer8x8,
-                pixelSize: 2.4,
-                scale: 0.72,
+                pixelSize: 2.2,
+                scale: 0.78,
                 speed: reduceMotion ? 0.0 : 0.12
             )
-            .opacity(0.24)
+            .opacity(0.26)
             .mask(
                 LinearGradient(
                     stops: [
                         .init(color: .white, location: 0.0),
-                        .init(color: .white.opacity(0.45), location: 0.30),
-                        .init(color: .clear, location: 0.62)
+                        .init(color: .white.opacity(0.55), location: 0.45),
+                        .init(color: .white.opacity(0.22), location: 0.80),
+                        .init(color: .clear, location: 1.0)
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
+            )
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+
+            // Soft luminous ambient spotlight behind the upper-center glass cards so the smoked glass refracts visibly
+            RadialGradient(
+                colors: [
+                    Color(red: 0.72, green: 0.76, blue: 0.86).opacity(0.22),
+                    Color(red: 0.46, green: 0.50, blue: 0.62).opacity(0.08),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.5, y: 0.34),
+                startRadius: 20,
+                endRadius: 340
             )
             .ignoresSafeArea()
             .allowsHitTesting(false)
@@ -301,7 +320,23 @@ public struct ProPaywallView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.white.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
         .readerPodGlassRoundedRect(cornerRadius: 24, interactive: false)
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [.white.opacity(0.30), .white.opacity(0.08), .white.opacity(0.16)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
     }
 
     // MARK: - Side-by-Side 2-Column Plan Selector & Primary CTA
@@ -362,14 +397,45 @@ public struct ProPaywallView: View {
 
         case .loaded(let plans):
             VStack(spacing: 14) {
-                // Side-by-side 2-column Liquid Glass selector container (Grok layout)
-                HStack(spacing: 8) {
+                // Interactive drag-to-slide 2-column Liquid Glass selector (Grok layout)
+                HStack(spacing: 6) {
                     ForEach(plans) { plan in
                         planTile(plan)
                     }
                 }
                 .padding(5)
+                .background(
+                    Color.white.opacity(0.05),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
                 .readerPodGlassRoundedRect(cornerRadius: 20, interactive: true)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [.white.opacity(0.28), .white.opacity(0.08), .white.opacity(0.14)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
+                    if w > 1 { planTrackWidth = w }
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { value in
+                            guard plans.count == 2 else { return }
+                            let target: PlanOption = value.location.x < (planTrackWidth / 2.0) ? plans[0].option : plans[1].option
+                            if selectedPlan != target {
+                                withAnimation(.spring(duration: 0.34, bounce: 0.18)) {
+                                    selectedPlan = target
+                                }
+                            }
+                        }
+                )
+                .sensoryFeedback(.selection, trigger: selectedPlan)
 
                 if let activePlan = activeLoadedPlan {
                     let isPurchasing = purchasingPlan == activePlan.option
@@ -405,7 +471,7 @@ public struct ProPaywallView: View {
     private func planTile(_ plan: LoadedPlan) -> some View {
         let isSelected = selectedPlan == plan.option
         return Button {
-            withAnimation(.snappy(duration: 0.2)) {
+            withAnimation(.spring(duration: 0.34, bounce: 0.18)) {
                 selectedPlan = plan.option
             }
         } label: {
@@ -413,7 +479,7 @@ public struct ProPaywallView: View {
                 HStack(spacing: 6) {
                     Text(plan.option.title)
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? .white : .white.opacity(0.62))
+                        .foregroundStyle(isSelected ? .white : .white.opacity(0.60))
 
                     Spacer(minLength: 2)
 
@@ -426,7 +492,7 @@ public struct ProPaywallView: View {
                             .padding(.vertical, 3)
                             .background(
                                 LinearGradient(
-                                    colors: [Color(red: 0.94, green: 0.95, blue: 0.98), Color(red: 0.74, green: 0.77, blue: 0.84)],
+                                    colors: [Color(red: 0.95, green: 0.96, blue: 0.99), Color(red: 0.76, green: 0.79, blue: 0.86)],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
@@ -438,14 +504,14 @@ public struct ProPaywallView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text(plan.headlinePrice)
                         .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(isSelected ? .white : .white.opacity(0.76))
+                        .foregroundStyle(isSelected ? .white : .white.opacity(0.74))
                         .monospacedDigit()
                         .minimumScaleFactor(0.75)
                         .lineLimit(1)
 
                     Text(plan.periodSuffix)
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.52))
+                        .foregroundStyle(.white.opacity(0.54))
                         .lineLimit(1)
                 }
 
@@ -458,17 +524,24 @@ public struct ProPaywallView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? Color(red: 0.145, green: 0.148, blue: 0.165) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.white.opacity(0.72) : Color.clear,
-                        lineWidth: 1.5
-                    )
-            )
+            .background {
+                if isSelected {
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(Color.white.opacity(0.11))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [.white.opacity(0.68), .white.opacity(0.18), .white.opacity(0.42)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 1.25
+                                )
+                        )
+                        .matchedGeometryEffect(id: "activePlanGlass", in: planSlideNamespace)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
         }
         .buttonStyle(.plain)
