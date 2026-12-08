@@ -194,7 +194,7 @@ public struct ArticleReaderView: View {
                             mtDisclosureBanner(proxy: proxy)
                         }
 
-                        if liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull {
+                        if !liveItem.isTranscriptItem && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull {
                             AccessStateBannerView(
                                 accessState: liveItem.accessState,
                                 fallbackReason: liveItem.fallbackReason,

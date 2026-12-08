@@ -496,6 +496,91 @@ public enum LiveWebArticleExtractor {
         return noMillis
     }
 
+    /// Automatic Cloud AI STT fallback when a podcast RSS feed has no `<podcast:transcript>`:
+    /// sends the direct audio URL to ReaderPod Edge `/v1/stt/transcribe` and returns clean `[MM:SS]` blocks.
+    public static func transcribeAudioViaCloudSTT(audioURL: URL, bearerToken: String?) async -> [ContentBlock] {
+        guard let endpoint = URL(string: "https://api.getreaderpod.app/v1/stt/transcribe") else { return [] }
+        struct STTReq: Encodable {
+            let audio_url: String
+            let verbatim: Bool
+        }
+        struct STTSeg: Decodable {
+            let start_ms: Int
+            let text: String
+        }
+        struct STTResp: Decodable {
+            let text: String?
+            let segments: [STTSeg]?
+        }
+        do {
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let bearerToken, !bearerToken.isEmpty {
+                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            }
+            request.httpBody = try JSONEncoder().encode(STTReq(audio_url: audioURL.absoluteString, verbatim: false))
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
+            let decoded = try JSONDecoder().decode(STTResp.self, from: data)
+            if let segs = decoded.segments, !segs.isEmpty {
+                var blocks: [ContentBlock] = []
+                var groupStartMS = segs[0].start_ms
+                var groupTexts: [String] = []
+                var groupChars = 0
+
+                func emit() {
+                    let body = groupTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !body.isEmpty else { return }
+                    let totalSec = max(0, groupStartMS / 1000)
+                    let ts = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
+                    let formatted = "[\(ts)]  \(body)"
+                    let idx = blocks.count
+                    blocks.append(
+                        ContentBlock(
+                            locatorID: LocatorBuilder.blockLocator(position: idx, plainText: formatted),
+                            position: idx,
+                            blockType: "paragraph",
+                            plainText: formatted
+                        )
+                    )
+                    groupTexts.removeAll()
+                    groupChars = 0
+                }
+
+                for seg in segs {
+                    let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !t.isEmpty else { continue }
+                    if groupTexts.isEmpty { groupStartMS = seg.start_ms }
+                    groupTexts.append(t)
+                    groupChars += t.count
+                    if groupTexts.count >= 4 || groupChars >= 420 { emit() }
+                }
+                emit()
+                if !blocks.isEmpty { return blocks }
+            }
+            if let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+                    .components(separatedBy: CharacterSet.newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .enumerated()
+                    .map { idx, para in
+                        ContentBlock(
+                            locatorID: LocatorBuilder.blockLocator(position: idx, plainText: para),
+                            position: idx,
+                            blockType: "paragraph",
+                            plainText: para
+                        )
+                    }
+            }
+        } catch {
+            logger.error("Auto Cloud STT fallback failed: \(error.localizedDescription, privacy: .public)")
+        }
+        return []
+    }
+
     public static func isDirectAudioURL(_ url: URL) -> Bool {
         directAudioExtensions.contains(url.pathExtension.lowercased())
     }

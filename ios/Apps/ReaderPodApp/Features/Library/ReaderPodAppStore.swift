@@ -641,15 +641,22 @@ public final class ReaderPodAppStore {
             }
         }
 
-        // If a podcast episode still only has a short iTunes summary (e.g. canonicalURL was already .mp3),
-        // resolve its RSS feed & full WebVTT/SRT transcript via iTunes episode search!
+        // If a podcast episode still only has a short iTunes summary, first pull official RSS <podcast:transcript>,
+        // and if the feed has none, automatically generate the transcript via Cloud AI STT (never show an error wall).
         if let refreshedPod = items.first(where: { $0.id == itemID }),
            refreshedPod.sourceType == .podcast,
            refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
-            let transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
+            var transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
                 title: refreshedPod.title,
                 author: refreshedPod.authorsDisplay
             )
+            if transcriptBlocks.isEmpty, let audioURL = URL(string: refreshedPod.canonicalURL) {
+                let token = try? await ClerkAuthTokenProvider().bearerToken()
+                transcriptBlocks = await LiveWebArticleExtractor.transcribeAudioViaCloudSTT(
+                    audioURL: audioURL,
+                    bearerToken: token
+                )
+            }
             if !transcriptBlocks.isEmpty,
                let idx = items.firstIndex(where: { $0.id == itemID }) {
                 var updated = items[idx]
