@@ -36,12 +36,15 @@ export interface Env extends IngestionEnv {
 
 const VERTEX_MODEL = "gemini-3.8-flash";
 
+type GeminiThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+
 async function callVertexGemini(
   env: Env,
   systemInstruction: string,
   userPrompt: string,
   responseMimeType: string = "application/json",
-  responseSchema?: Record<string, unknown>
+  responseSchema?: Record<string, unknown>,
+  thinkingLevel: GeminiThinkingLevel = "LOW"
 ): Promise<string> {
   const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
   const gatewayId = env.CF_AIG_GATEWAY_ID || "readerpod-ai-gateway";
@@ -56,7 +59,7 @@ async function callVertexGemini(
   const generationConfig: Record<string, unknown> = {
     temperature: 0.15,
     responseMimeType,
-    thinkingConfig: { thinkingBudget: 0 },
+    thinkingConfig: { thinkingLevel },
   };
   if (responseSchema) {
     generationConfig.responseSchema = responseSchema;
@@ -180,7 +183,8 @@ async function translateBlocksOnce(
     systemInstruction,
     userPrompt,
     "application/json",
-    BLOCK_TRANSLATION_SCHEMA
+    BLOCK_TRANSLATION_SCHEMA,
+    "MINIMAL"
   );
   const parsed = JSON.parse(raw) as {
     translations?: Array<{ locator_id: string; translated_text: string }>;
@@ -331,7 +335,7 @@ async function handleLiveCoReaderAsk(request: Request, env: Env): Promise<Respon
       blocks: blocks.map((b) => ({ locator_id: b.locator_id, text: (b.plain_text || b.text || "").slice(0, 700) })),
     });
 
-    const raw = await callVertexGemini(env, systemInstruction, userPrompt, "application/json");
+    const raw = await callVertexGemini(env, systemInstruction, userPrompt, "application/json", undefined, "LOW");
     const parsed = JSON.parse(raw) as {
       answer_markdown?: string;
       citations?: Array<{ locator_id: string; quoted_text?: string }>;
