@@ -660,6 +660,18 @@ public enum LiveWebArticleExtractor {
             let created_timestamp: Double?
             let author: MiniFXAuthor?
             let media: MiniFXMedia?
+            let article: MiniFXArticlePreview?
+        }
+        struct MiniFXArticlePreview: Decodable {
+            let title: String?
+            let preview_text: String?
+            let cover_media: MiniFXCoverMedia?
+        }
+        struct MiniFXCoverMedia: Decodable {
+            let media_info: MiniFXCoverInfo?
+        }
+        struct MiniFXCoverInfo: Decodable {
+            let original_img_url: String?
         }
         struct MiniFXAuthor: Decodable {
             let name: String?
@@ -703,10 +715,22 @@ public enum LiveWebArticleExtractor {
                         let qHandle = q.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
                         let qNameRaw = q.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let qName = (qNameRaw?.isEmpty == false) ? qNameRaw! : "@\(qHandle)"
-                        let qText = q.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let rawQText = q.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let qArticleTitle = q.article?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qArticlePreview = q.article?.preview_text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qArticleCover = q.article?.cover_media?.media_info?.original_img_url
+                        let qText: String = {
+                            if qArticleTitle?.isEmpty == false,
+                               rawQText.contains("x.com/i/article/") {
+                                return ""
+                            }
+                            return rawQText
+                        }()
                         let qPhotos = (q.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
                         let qVideo = q.media?.videos?.first
-                        guard !qText.isEmpty || !qPhotos.isEmpty || qVideo?.url != nil else { return nil }
+                        guard !qText.isEmpty || !qPhotos.isEmpty || qVideo?.url != nil || qArticleTitle?.isEmpty == false else {
+                            return nil
+                        }
                         let qID = q.id ?? "\(tid)-quote"
                         return EmbeddedQuotedTweet(
                             tweetID: qID,
@@ -718,7 +742,10 @@ public enum LiveWebArticleExtractor {
                             imageURLs: qPhotos,
                             videoURL: qVideo?.url,
                             videoPosterURL: qVideo?.thumbnail_url,
-                            tweetURL: q.url ?? "https://x.com/\(qHandle)/status/\(qID)"
+                            tweetURL: q.url ?? "https://x.com/\(qHandle)/status/\(qID)",
+                            articleTitle: qArticleTitle,
+                            articlePreview: qArticlePreview,
+                            articleCoverURL: qArticleCover
                         )
                     }
                     let payload = EmbeddedTweetPayload(
@@ -733,7 +760,7 @@ public enum LiveWebArticleExtractor {
                         videoPosterURL: firstVideo?.thumbnail_url,
                         tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)",
                         quotedTweet: nestedQuote,
-                        schemaVersion: 2
+                        schemaVersion: 3
                     )
                     return (tid, payload)
                 }

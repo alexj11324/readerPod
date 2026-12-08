@@ -299,7 +299,7 @@ struct EmbeddedTweetCardView: View {
     }
 
     private func isLongTweetText(_ text: String) -> Bool {
-        text.count > 280 || text.filter({ $0 == "\n" }).count >= 5
+        text.count > 480 || text.filter({ $0 == "\n" }).count >= 9
     }
 
     var body: some View {
@@ -358,7 +358,7 @@ struct EmbeddedTweetCardView: View {
                         .font(.body)
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                         .lineSpacing(4)
-                        .lineLimit(canCollapse && !isExpanded ? 6 : nil)
+                        .lineLimit(canCollapse && !isExpanded ? 10 : nil)
                         .fixedSize(horizontal: false, vertical: true)
 
                     if canCollapse {
@@ -368,8 +368,8 @@ struct EmbeddedTweetCardView: View {
                             }
                         } label: {
                             Text(isExpanded ? "Show less" : "Show more")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color.accentColor)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .systemBlue))
                                 .frame(minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                         }
@@ -383,7 +383,7 @@ struct EmbeddedTweetCardView: View {
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(4)
-                    .lineLimit(canCollapse && !isExpanded ? 6 : nil)
+                    .lineLimit(canCollapse && !isExpanded ? 10 : nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
@@ -478,12 +478,72 @@ struct EmbeddedTweetCardView: View {
                 Spacer(minLength: 0)
             }
 
+            if let articleTitle = quoted.articleTitle, !articleTitle.isEmpty {
+                Button {
+                    if let url = URL(string: quoted.tweetURL) {
+                        openURL(url)
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let coverStr = quoted.articleCoverURL, let coverURL = URL(string: coverStr) {
+                            FixedAspectImage(
+                                url: coverURL,
+                                height: 150,
+                                cornerRadius: 0,
+                                contentMode: .fill,
+                                placeholder: {
+                                    Color(white: 0.14)
+                                },
+                                failure: { EmptyView() }
+                            )
+                            .overlay(alignment: .bottom) {
+                                LinearGradient(
+                                    colors: [.clear, Color(white: 0.09)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 54)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("𝕏 Article")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.82))
+
+                            Text(articleTitle)
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            if let preview = quoted.articlePreview, !preview.isEmpty {
+                                Text(preview)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.75))
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, quoted.articleCoverURL != nil ? 4 : 14)
+                        .padding(.bottom, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .background(Color(white: 0.09))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
             if !quoted.text.isEmpty {
                 Text(quoted.text)
                     .font(.subheadline)
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineSpacing(3)
-                    .lineLimit(6)
+                    .lineLimit(8)
                     .fixedSize(horizontal: false, vertical: true)
             }
 

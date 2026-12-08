@@ -1043,7 +1043,7 @@ public final class ReaderPodAppStore {
                         $0.blockType == "paragraph" && $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(":")
                     }).count >= 2)
                 || item.blocks.contains(where: {
-                    $0.blockType == "tweet" && (EmbeddedTweetPayload.decode(from: $0.mediaRef)?.schemaVersion ?? 1) < 2
+                    $0.blockType == "tweet" && (EmbeddedTweetPayload.decode(from: $0.mediaRef)?.schemaVersion ?? 1) < 3
                 })
             )
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent

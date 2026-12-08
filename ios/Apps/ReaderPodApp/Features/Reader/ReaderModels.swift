@@ -643,6 +643,9 @@ public struct EmbeddedQuotedTweet: Codable, Equatable, Sendable {
     public let videoURL: String?
     public let videoPosterURL: String?
     public let tweetURL: String
+    public let articleTitle: String?
+    public let articlePreview: String?
+    public let articleCoverURL: String?
 
     public init(
         tweetID: String,
@@ -654,7 +657,10 @@ public struct EmbeddedQuotedTweet: Codable, Equatable, Sendable {
         imageURLs: [String] = [],
         videoURL: String? = nil,
         videoPosterURL: String? = nil,
-        tweetURL: String
+        tweetURL: String,
+        articleTitle: String? = nil,
+        articlePreview: String? = nil,
+        articleCoverURL: String? = nil
     ) {
         self.tweetID = tweetID
         self.authorName = authorName
@@ -666,6 +672,9 @@ public struct EmbeddedQuotedTweet: Codable, Equatable, Sendable {
         self.videoURL = videoURL
         self.videoPosterURL = videoPosterURL
         self.tweetURL = tweetURL
+        self.articleTitle = articleTitle
+        self.articlePreview = articlePreview
+        self.articleCoverURL = articleCoverURL
     }
 }
 
