@@ -417,6 +417,8 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
 
     // Global Languages (ZH / JA / KO / FR / DE — 100% SIL OFL / Native)
     case lxgwWenKai = "lxgw_wenkai"
+    case notoSerifSC = "noto_serif_sc"
+    case zhuqueFangsong = "zhuque_fangsong"
     case pingFang = "ping_fang"
     case shipporiMincho = "shippori_mincho"
     case gowunBatang = "gowun_batang"
@@ -425,7 +427,10 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
 
     public static let serifGroup: [ReaderFontFamily] = [.newsreader, .literata, .sourceSerif4, .charter, .newYork]
     public static let sansGroup: [ReaderFontFamily] = [.inter, .sfPro, .avenirNext, .atkinson, .mono]
-    public static let globalGroup: [ReaderFontFamily] = [.lxgwWenKai, .pingFang, .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn]
+    public static let globalGroup: [ReaderFontFamily] = [
+        .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang,
+        .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn
+    ]
 
     public var id: String { rawValue }
 
@@ -442,6 +447,8 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
         case .atkinson: return "Atkinson Hyperlegible"
         case .mono: return "SF Mono"
         case .lxgwWenKai: return "霞鹜文楷"
+        case .notoSerifSC: return "思源宋体"
+        case .zhuqueFangsong: return "朱雀仿宋"
         case .pingFang: return "PingFang SC"
         case .shipporiMincho: return "しっぽり明朝"
         case .gowunBatang: return "고운바탕"
@@ -452,7 +459,7 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
 
     public var regionBadge: String? {
         switch self {
-        case .lxgwWenKai, .pingFang: return "中文"
+        case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang: return "中文"
         case .shipporiMincho: return "日本語"
         case .gowunBatang: return "한국어"
         case .ebGaramond: return "Français"
@@ -464,7 +471,7 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
     public var design: Font.Design {
         switch self {
         case .newsreader, .literata, .sourceSerif4, .charter, .newYork,
-             .lxgwWenKai, .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn:
+             .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn:
             return .serif
         case .inter, .sfPro, .avenirNext, .atkinson, .pingFang:
             return .default
@@ -497,6 +504,10 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
             return .system(size: size, weight: .regular, design: .monospaced)
         case .lxgwWenKai:
             return .custom("LXGWWenKaiTC-Regular", size: size, relativeTo: .body)
+        case .notoSerifSC:
+            return .custom("NotoSerifSC-Regular", size: size, relativeTo: .body)
+        case .zhuqueFangsong:
+            return .custom("ZhuqueFangsong-Regular", size: size, relativeTo: .body)
         case .pingFang:
             return .custom("PingFangSC-Regular", size: size, relativeTo: .body)
         case .shipporiMincho:
@@ -534,6 +545,10 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
             return .system(size: size, weight: .bold, design: .monospaced)
         case .lxgwWenKai:
             return .custom("LXGWWenKaiTC-Regular", size: size, relativeTo: .title).weight(.bold)
+        case .notoSerifSC:
+            return .custom("NotoSerifSC-Bold", size: size, relativeTo: .title)
+        case .zhuqueFangsong:
+            return .custom("ZhuqueFangsong-Regular", size: size, relativeTo: .title).weight(.bold)
         case .pingFang:
             return .custom("PingFangSC-Semibold", size: size, relativeTo: .title)
         case .shipporiMincho:

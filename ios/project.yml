@@ -74,6 +74,8 @@ targets:
           - ShipporiMincho-Regular.ttf
           - GowunBatang-Regular.ttf
           - LXGWWenKaiTC-Regular.ttf
+          - NotoSerifSC-Regular.ttf
+          - ZhuqueFangsong-Regular.ttf
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios

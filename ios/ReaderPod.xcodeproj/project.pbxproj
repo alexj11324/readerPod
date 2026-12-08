@@ -34,6 +34,7 @@
 		541C4EA00276DF79887B831A /* ReaderContentBlockView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BF72A48AFE8B6468993E046 /* ReaderContentBlockView.swift */; };
 		5647DC20B04A09E12EE8EE45 /* AtkinsonHyperlegible-Bold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 048F14A1E7A396601D40BCE4 /* AtkinsonHyperlegible-Bold.ttf */; };
 		57EACC04038A10E51BDCC3A9 /* ReaderPodCore in Frameworks */ = {isa = PBXBuildFile; productRef = 0FE62B38605B025DAA224346 /* ReaderPodCore */; };
+		5A780214FF823AC2955282F7 /* ZhuqueFangsong-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 1441426938CDD61A7FBECC15 /* ZhuqueFangsong-Regular.ttf */; };
 		6111E4C2089FF941900ADCDC /* BorderlessTabBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 761EC174A0683783F79D4E01 /* BorderlessTabBar.swift */; };
 		629C5A204800453B3166DCDC /* LiquidGlassModifiers.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA8B18FB29E15C55A387B81A /* LiquidGlassModifiers.swift */; };
 		6324147F5533B38958B3D504 /* RevenueCat in Frameworks */ = {isa = PBXBuildFile; productRef = BB064C2F0572BCFB6153FBA0 /* RevenueCat */; };
@@ -67,6 +68,7 @@
 		BDACE90646001B474741D8AD /* ReaderSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF78FFB51E2FE95B63EAAE85 /* ReaderSheets.swift */; };
 		BFC23E45CFBEA6925A7AA877 /* DiscoverCuratedCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EC5F4DF141C0603C84CE10F /* DiscoverCuratedCatalog.swift */; };
 		C1BCBE44211E15B2711C7C3E /* SourceSerif4-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 3C01E764CF5EE29EC35B0B30 /* SourceSerif4-Regular.ttf */; };
+		C5DC1F08644E704AC08E5598 /* NotoSerifSC-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 5F9B6433E0570ED08781B765 /* NotoSerifSC-Regular.ttf */; };
 		C77E4A2178EE5A683D99D568 /* ProfileNotificationsAndExportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77956712DE0D7C8220129318 /* ProfileNotificationsAndExportView.swift */; };
 		CA72C7464F1D4684604F2A15 /* LibraryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DBABBC4A45E65E9D33326E /* LibraryModels.swift */; };
 		D1AD28AB8520492AC97944FC /* ArticleReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C506D0ECB6D96D6B1C4EB91 /* ArticleReaderView.swift */; };
@@ -126,6 +128,7 @@
 		0D850BCF7CFB9FFFB4B249CC /* TTSVoiceCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TTSVoiceCatalog.swift; sourceTree = "<group>"; };
 		1349C0920C2F6381FCB7B8C4 /* AudioPlayerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPlayerController.swift; sourceTree = "<group>"; };
 		1376E0CD01137BFC694FF436 /* ReaderPodCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = ReaderPodCore; path = Packages/ReaderPodCore; sourceTree = SOURCE_ROOT; };
+		1441426938CDD61A7FBECC15 /* ZhuqueFangsong-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "ZhuqueFangsong-Regular.ttf"; sourceTree = "<group>"; };
 		1480E3EF8E5A43C7C0D958C6 /* QueueListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueListView.swift; sourceTree = "<group>"; };
 		1A9F6E08A7731A8AEBDD9133 /* GowunBatang-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "GowunBatang-Regular.ttf"; sourceTree = "<group>"; };
 		21A3F85310C0A5203BF629A8 /* StableSpokenText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StableSpokenText.swift; sourceTree = "<group>"; };
@@ -149,6 +152,7 @@
 		5C3D2225EFEA221200F8C137 /* InboxGmailAndNewslettersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxGmailAndNewslettersView.swift; sourceTree = "<group>"; };
 		5C506D0ECB6D96D6B1C4EB91 /* ArticleReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleReaderView.swift; sourceTree = "<group>"; };
 		5C9F066BF5C8DB9E2E0CAEC9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		5F9B6433E0570ED08781B765 /* NotoSerifSC-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "NotoSerifSC-Regular.ttf"; sourceTree = "<group>"; };
 		6DE47037C403581463621AF3 /* ReaderPodApp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ReaderPodApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6E0DC76CB7DC5E972E77006A /* ReaderPodApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ReaderPodApp.entitlements; sourceTree = "<group>"; };
 		71DBABBC4A45E65E9D33326E /* LibraryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModels.swift; sourceTree = "<group>"; };
@@ -322,9 +326,11 @@
 				7EA15ED74F46108C68C2BC01 /* Literata-Regular.ttf */,
 				2D457505897C8900A8ADB5C3 /* LXGWWenKaiTC-Regular.ttf */,
 				D3B6E5CD41FCED607654FA2C /* Newsreader-Regular.ttf */,
+				5F9B6433E0570ED08781B765 /* NotoSerifSC-Regular.ttf */,
 				764A6FFC5FF10331C966F35F /* ShipporiMincho-Regular.ttf */,
 				3C01E764CF5EE29EC35B0B30 /* SourceSerif4-Regular.ttf */,
 				C388707C2A6E1753661DFA4B /* Vollkorn-Regular.ttf */,
+				1441426938CDD61A7FBECC15 /* ZhuqueFangsong-Regular.ttf */,
 			);
 			path = Fonts;
 			sourceTree = "<group>";
@@ -618,10 +624,12 @@
 				98A14DE1E11EB698A23C784D /* LXGWWenKaiTC-Regular.ttf in Resources */,
 				095885391D920F4E82F56B62 /* Literata-Regular.ttf in Resources */,
 				2776D99CCDCD8A4584FB39E5 /* Newsreader-Regular.ttf in Resources */,
+				C5DC1F08644E704AC08E5598 /* NotoSerifSC-Regular.ttf in Resources */,
 				1E58962B857A690DB45740C3 /* PrivacyInfo.xcprivacy in Resources */,
 				15D0731A2E8F06DA141B5D0A /* ShipporiMincho-Regular.ttf in Resources */,
 				C1BCBE44211E15B2711C7C3E /* SourceSerif4-Regular.ttf in Resources */,
 				AEF1C09926CE190880C26920 /* Vollkorn-Regular.ttf in Resources */,
+				5A780214FF823AC2955282F7 /* ZhuqueFangsong-Regular.ttf in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

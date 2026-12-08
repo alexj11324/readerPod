@@ -34,6 +34,10 @@ extension ReaderFontFamily {
             base = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
         case .lxgwWenKai:
             base = UIFont(name: "LXGWWenKaiTC-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .notoSerifSC:
+            base = UIFont(name: "NotoSerifSC-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .zhuqueFangsong:
+            base = UIFont(name: "ZhuqueFangsong-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
         case .pingFang:
             base = UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
         case .shipporiMincho:
