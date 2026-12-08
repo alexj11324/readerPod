@@ -700,9 +700,14 @@ public struct ArticleReaderView: View {
                 }
             }
         } label: {
-            Image(systemName: "translate")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(languageMode == .original ? .primary : Color.accentColor)
+            if LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage) {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                Image(systemName: "translate")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(languageMode == .original ? .primary : Color(uiColor: .systemBlue))
+            }
         }
         .accessibilityLabel("Translate article")
 
@@ -962,6 +967,7 @@ public struct ArticleReaderView: View {
         })
     }
 
+    @ViewBuilder
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {
         let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage)
         let hasCachedTranslations = displayBlocks.contains { block in
@@ -970,43 +976,30 @@ public struct ArticleReaderView: View {
         }
         let isUnavailable = !isTranslating && !hasCachedTranslations
             && (LiveTranslationCache.shared.hasFailed(articleID: liveItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
-        return HStack(spacing: 8) {
-            if isTranslating {
-                ProgressView().controlSize(.mini)
-            } else if isUnavailable {
+        if isUnavailable {
+            HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption.weight(.semibold))
+                    .font(.subheadline)
                     .foregroundStyle(.orange)
-            } else {
-                Image(systemName: "globe")
-                    .font(.caption.weight(.semibold))
+                Text("Translation unavailable")
+                    .font(.subheadline)
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                Spacer()
+                Button {
+                    Task { await requestLiveTranslationsIfNeeded() }
+                } label: {
+                    Text("Retry")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isOfflineMode)
             }
-            Text(isTranslating ? "Translating to \(targetLanguage.humanName)…" : (isUnavailable ? "Translation unavailable" : "Translated to \(targetLanguage.humanName)"))
-                .font(.caption.weight(.medium))
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                .lineLimit(1)
-            Spacer()
-            if isUnavailable {
-                Button("Retry") { Task { await requestLiveTranslationsIfNeeded() } }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-                    .disabled(store.isOfflineMode)
-            }
-            Button("Original") {
-                languageMode = .original
-                if let activeLocatorID { proxy.scrollTo(activeLocatorID, anchor: .top) }
-            }
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 14)
+            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 2)
-        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     // MARK: - Keyboard-Docked Bottom In-Article Find Bar (Figma `03C_in_article_search`)

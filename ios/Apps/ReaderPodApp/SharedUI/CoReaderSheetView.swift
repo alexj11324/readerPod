@@ -181,12 +181,21 @@ public struct CoReaderSheetView: View {
                         .accessibilityLabel("Clear conversation")
                     }
                     Button {
-                        startSummaryGeneration(force: true)
+                        if isGeneratingSummary {
+                            cancelSummaryGeneration()
+                        } else {
+                            startSummaryGeneration(force: true)
+                        }
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        if isGeneratingSummary {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
                     }
-                    .disabled(isGeneratingSummary || store.isOfflineMode)
-                    .accessibilityLabel("Regenerate summary")
+                    .disabled(store.isOfflineMode && !isGeneratingSummary)
+                    .accessibilityLabel(isGeneratingSummary ? "Stop summary" : "Regenerate summary")
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -301,30 +310,6 @@ public struct CoReaderSheetView: View {
 
             if isSummaryExpandedInChat || messages.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
-                    if isGeneratingSummary {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(aiSummaryText == nil
-                                 ? (isChineseOutput ? "正在生成 AI 摘要…" : "Generating AI summary…")
-                                 : (isChineseOutput ? "正在重新生成摘要…" : "Updating summary…"))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                            Spacer(minLength: 8)
-                            Button {
-                                cancelSummaryGeneration()
-                            } label: {
-                                Text("Stop")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
                     if let summaryError {
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
@@ -350,12 +335,9 @@ public struct CoReaderSheetView: View {
 
                     if let prose = aiSummaryText, !prose.isEmpty {
                         formattedMarkdownBlocks(prose)
+                            .opacity(isGeneratingSummary ? 0.55 : 1.0)
                     } else if isGeneratingSummary {
-                        VStack(alignment: .leading, spacing: 8) {
-                            RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(height: 14)
-                            RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(height: 14)
-                            RoundedRectangle(cornerRadius: 4).fill(Color(.tertiarySystemFill)).frame(maxWidth: 220).frame(height: 14)
-                        }
+                        FolioSkeletonLines(lineCount: 4)
                     } else if summaryError == nil {
                         Button {
                             startSummaryGeneration(force: true)
@@ -530,38 +512,10 @@ public struct CoReaderSheetView: View {
             }
 
             if isSending {
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(sendingStatusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 8)
-                    Button {
-                        cancelActiveSend(preserveFailedPrompt: true)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "stop.fill")
-                                .font(.caption2)
-                            Text("Stop")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop generating answer")
-                }
-                .padding(.top, 2)
-                .task(id: activeRequestID) {
-                    sendingStatusText = isChineseOutput ? "正在阅读全文…" : "Reading article…"
-                    try? await Task.sleep(for: .seconds(1.4))
-                    guard !Task.isCancelled, isSending else { return }
-                    sendingStatusText = isChineseOutput ? "正在整理回答…" : "Drafting answer…"
-                }
+                FolioSkeletonLines(lineCount: 3)
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             } else if let errorMessage {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -737,22 +691,26 @@ public struct CoReaderSheetView: View {
             }
 
             Button {
-                submit(promptText)
+                if isSending {
+                    cancelActiveSend(preserveFailedPrompt: true)
+                } else {
+                    submit(promptText)
+                }
             } label: {
                 ZStack {
                     Circle()
-                        .fill(canSend ? Color.primary : Color(.tertiarySystemFill))
+                        .fill((isSending || canSend) ? Color.primary : Color(.tertiarySystemFill))
                         .frame(width: 32, height: 32)
-                    Image(systemName: "arrow.up")
+                    Image(systemName: isSending ? "stop.fill" : "arrow.up")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(canSend ? Color(.systemBackground) : Color.secondary)
+                        .foregroundStyle((isSending || canSend) ? Color(.systemBackground) : Color.secondary)
                 }
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(!canSend)
-            .accessibilityLabel("Send question")
+            .disabled(!isSending && !canSend)
+            .accessibilityLabel(isSending ? "Stop generating answer" : "Send question")
         }
         .padding(.leading, 18)
         .padding(.trailing, 4)
@@ -1008,5 +966,27 @@ public struct CoReaderSheetView: View {
             isSending = false
             activeSendTask = nil
         }
+    }
+}
+
+/// Clean Apple-style breathing skeleton placeholder for Folio Summary & Q&A loading states
+/// (zero clunky inline status text or tiny Stop buttons).
+private struct FolioSkeletonLines: View {
+    let lineCount: Int
+    @State private var isPulsing: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(0..<lineCount, id: \.self) { idx in
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color(.tertiarySystemFill))
+                    .frame(maxWidth: idx == lineCount - 1 ? 190 : .infinity, alignment: .leading)
+                    .frame(height: 14)
+            }
+        }
+        .opacity(isPulsing ? 0.45 : 0.95)
+        .animation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true), value: isPulsing)
+        .onAppear { isPulsing = true }
+        .accessibilityHidden(true)
     }
 }
