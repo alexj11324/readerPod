@@ -44,15 +44,15 @@ class OfficialVoiceSpec:
 
 OFFICIAL_TTS_VOICES: tuple[OfficialVoiceSpec, ...] = (
     # Fish Audio Official Voices
-    OfficialVoiceSpec("fish_yutong", "语彤 Yutong", "fish_audio", "fish_official_yutong", "zh-CN", "声音清晰自然，表达流畅", ("#EDB88F", "#94C2C7", "#FAE0C2")),
-    OfficialVoiceSpec("fish_zixuan", "梓轩 Zixuan", "fish_audio", "fish_official_zixuan", "zh-CN", "适合长文朗读与播客对谈", ("#FAC75C", "#99CCF5", "#FCE69E")),
-    OfficialVoiceSpec("fish_xiaotong", "晓彤 Xiaotong", "fish_audio", "fish_official_xiaotong", "zh-CN", "自然温和的普通话女声", ("#F7B380", "#85DBCC", "#FCD6AD")),
-    OfficialVoiceSpec("fish_jianguo", "建国 Jianguo", "fish_audio", "fish_official_jianguo", "zh-CN", "沉稳浑厚的成熟男声", ("#47D18F", "#85EBBD", "#C2F5DB")),
-    OfficialVoiceSpec("fish_shihan", "诗涵 Shihan", "fish_audio", "fish_official_shihan", "zh-CN", "清亮柔和的叙述风格", ("#FA9485", "#FCC7A8", "#F57085")),
-    OfficialVoiceSpec("fish_haoran", "浩然 Haoran", "fish_audio", "fish_official_haoran", "zh-CN", "清爽利落的科技播报音色", ("#3DCCD1", "#8AEBDB", "#BDF5F5")),
-    OfficialVoiceSpec("fish_chenghan", "承翰 Chenghan", "fish_audio", "fish_official_chenghan", "zh-CN", "沉静专注的长篇朗读音色", ("#245CDB", "#5C9EF5", "#8FC7FC")),
-    OfficialVoiceSpec("fish_bohan", "柏翰 Bohan", "fish_audio", "fish_official_bohan", "zh-TW", "温和通透的台湾腔男声", ("#7A47EB", "#AD75FA", "#CCA8FC")),
-    OfficialVoiceSpec("fish_yating", "雅婷 Ya-Ting", "fish_audio", "fish_official_yating", "zh-CN", "富有表现力的播客女声", ("#F5388F", "#FC8FBD", "#FCCCE0")),
+    OfficialVoiceSpec("fish_yutong", "语彤 Yutong", "fish_audio", "cf71d823861b4e0eadff1672d646da36", "zh-CN", "声音清晰自然，表达流畅", ("#C23857", "#F28F9E", "#FFDBE0")),
+    OfficialVoiceSpec("fish_zixuan", "梓轩 Zixuan", "fish_audio", "54bb123f256947d08eb184541793926d", "zh-CN", "适合长文朗读与播客对谈", ("#1A4770", "#3D8FBD", "#BDE6FA")),
+    OfficialVoiceSpec("fish_xiaotong", "晓彤 Xiaotong", "fish_audio", "b1d6267a706e4b1297061e8fba01ac6f", "zh-CN", "自然温和的普通话女声", ("#75388F", "#C785E0", "#F0D6FC")),
+    OfficialVoiceSpec("fish_jianguo", "建国 Jianguo", "fish_audio", "7d4cc998f68c413ba5605d892d7acc87", "zh-CN", "沉稳浑厚的成熟男声", ("#423329", "#9E704D", "#E6C7A3")),
+    OfficialVoiceSpec("fish_shihan", "诗涵 Shihan", "fish_audio", "23632847285a487d8e0c6ae5bc593c71", "zh-CN", "清亮柔和的叙述风格", ("#247A6B", "#6BCCAD", "#D6F7EB")),
+    OfficialVoiceSpec("fish_haoran", "浩然 Haoran", "fish_audio", "d1b4c732b7f446d4a0f3cc20b7c75239", "zh-CN", "清爽利落的科技播报音色", ("#AD571F", "#F0A34D", "#FFE6B3")),
+    OfficialVoiceSpec("fish_chenghan", "承翰 Chenghan", "fish_audio", "834e2f9d963246d9a115ae40ea932ad0", "zh-CN", "沉静专注的长篇朗读音色", ("#2E523D", "#70A375", "#D1EBC7")),
+    OfficialVoiceSpec("fish_bohan", "柏翰 Bohan", "fish_audio", "f4e4280e229b4feba6017a2ffb66149e", "zh-TW", "温和通透的台湾腔男声", ("#1F5C85", "#5CB8D1", "#CCF5FA")),
+    OfficialVoiceSpec("fish_yating", "雅婷 Ya-Ting", "fish_audio", "64a6a81acca1493a96b789aecca60a48", "zh-CN", "富有表现力的播客女声", ("#94297A", "#EB70B8", "#FCD1EB")),
     # Xiaomi MiMo Official Voices
     OfficialVoiceSpec("mimo_aria", "MiMo Aria", "xiaomi_mimo", "mimo_v26_aria", "zh-CN/en-US", "Xiaomi MiMo 细腻情感控制官方音色", ("#FC6B29", "#FCAD4D", "#FCDB8A")),
     OfficialVoiceSpec("mimo_orion", "MiMo Orion", "xiaomi_mimo", "mimo_v26_orion", "zh-CN/en-US", "Xiaomi MiMo 沉稳播客男声", ("#2E3852", "#FA752E", "#6B85AD")),

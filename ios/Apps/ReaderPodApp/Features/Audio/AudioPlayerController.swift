@@ -212,8 +212,8 @@ public final class AudioPlayerController: NSObject {
     private var previewSynthTask: Task<Void, Never>?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
-    private var prefetchTask: Task<Void, Never>?
-    private var prefetchedBlockAudio: (blockIndex: Int, voiceID: String, data: Data)?
+    private var prefetchedAudioTasks: [String: Task<Data?, Never>] = [:]
+    private var prefetchedAudioCache: [String: Data] = [:]
     private var cloudWordTask: Task<Void, Never>?
     private var currentSpokenText: String = ""
     private var progressTask: Task<Void, Never>?
@@ -289,6 +289,9 @@ public final class AudioPlayerController: NSObject {
             self.audioMode = mode
         }
         let isSameItem = activeItem?.id == item.id
+        if !isSameItem {
+            cancelAllPrefetches()
+        }
         activeItem = item
         playbackErrorMessage = nil
 
@@ -425,6 +428,7 @@ public final class AudioPlayerController: NSObject {
 
     public func stop() {
         stopVoicePreview()
+        cancelAllPrefetches()
         wasPlayingBeforePreview = false
         wasPlayingBeforeInterruption = false
         stopLocalAndCloudTTS()
@@ -531,9 +535,7 @@ public final class AudioPlayerController: NSObject {
         lastAppliedVoicePreference = voice.displayName
         // Always discard any stale old-voice player/utterance/prefetch even when paused,
         // so both immediate switch and subsequent Resume use the newly selected voice.
-        prefetchedBlockAudio = nil
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        cancelAllPrefetches()
         if !isPlayingRemoteStream {
             stopLocalAndCloudTTS()
             if shouldResume {
@@ -1116,15 +1118,13 @@ public final class AudioPlayerController: NSObject {
         syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
         ensureSelectedVoiceSupports(languageCode: activeLang)
         let selectedVoice = resolvedCloudVoice(for: text)
-        let cachedData: Data? = {
-            if let prefetched = prefetchedBlockAudio,
-               prefetched.blockIndex == blockIdx,
-               prefetched.voiceID == selectedVoice.id {
-                prefetchedBlockAudio = nil
-                return prefetched.data
-            }
-            return nil
-        }()
+        let cacheKey = "\(blockIdx)::\(selectedVoice.id)"
+
+        // Immediately start 2-block lookahead prefetch in parallel so Block N+1 & N+2 are ready before Block N finishes.
+        prefetchUpcomingBlocks(startingAfter: blockIdx, voice: selectedVoice)
+
+        let cachedData = prefetchedAudioCache.removeValue(forKey: cacheKey)
+        let inFlightTask = prefetchedAudioTasks.removeValue(forKey: cacheKey)
 
         if cachedData == nil {
             isBuffering = true
@@ -1135,6 +1135,8 @@ public final class AudioPlayerController: NSObject {
             let mp3Data: Data?
             if let cachedData {
                 mp3Data = cachedData
+            } else if let inFlightTask {
+                mp3Data = await inFlightTask.value
             } else {
                 mp3Data = await self.fetchCloudTTSAudio(text: text, voice: selectedVoice)
             }
@@ -1161,7 +1163,7 @@ public final class AudioPlayerController: NSObject {
                     player.play()
                     self.startCloudWordTimer()
                     self.updateNowPlayingInfo()
-                    self.prefetchNextBlockAudio(after: blockIdx, voice: selectedVoice)
+                    self.prefetchUpcomingBlocks(startingAfter: blockIdx, voice: selectedVoice)
                     return
                 } catch {
                     // Fall through to clean human offline fallback below
@@ -1172,22 +1174,46 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    private func prefetchNextBlockAudio(after blockIdx: Int, voice: TTSVoiceOption) {
-        let nextIdx = blockIdx + 1
-        guard nextIdx < spokenBlocks.count else { return }
-        if let existing = prefetchedBlockAudio,
-           existing.blockIndex == nextIdx,
-           existing.voiceID == voice.id {
-            return
+    private func cancelAllPrefetches() {
+        for task in prefetchedAudioTasks.values {
+            task.cancel()
         }
-        prefetchTask?.cancel()
-        let nextText = textToSpeak(for: spokenBlocks[nextIdx])
-        prefetchTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            if let data = await self.fetchCloudTTSAudio(text: nextText, voice: voice),
-               !Task.isCancelled {
-                self.prefetchedBlockAudio = (blockIndex: nextIdx, voiceID: voice.id, data: data)
+        prefetchedAudioTasks.removeAll()
+        prefetchedAudioCache.removeAll()
+    }
+
+    private func prefetchUpcomingBlocks(startingAfter blockIdx: Int, voice: TTSVoiceOption) {
+        // Prune already-played blocks so memory stays bounded.
+        for key in Array(prefetchedAudioCache.keys) {
+            if let idx = Int(key.components(separatedBy: "::").first ?? ""), idx < blockIdx {
+                prefetchedAudioCache.removeValue(forKey: key)
             }
+        }
+        for key in Array(prefetchedAudioTasks.keys) {
+            if let idx = Int(key.components(separatedBy: "::").first ?? ""), idx < blockIdx {
+                prefetchedAudioTasks.removeValue(forKey: key)?.cancel()
+            }
+        }
+
+        // Look ahead 2 blocks concurrently so rapid short paragraphs transition with zero spinner gap.
+        for offset in 1...2 {
+            let targetIdx = blockIdx + offset
+            guard targetIdx < spokenBlocks.count else { continue }
+            let key = "\(targetIdx)::\(voice.id)"
+            if prefetchedAudioCache[key] != nil || prefetchedAudioTasks[key] != nil {
+                continue
+            }
+            let nextText = textToSpeak(for: spokenBlocks[targetIdx])
+            let task = Task<Data?, Never> { @MainActor [weak self] in
+                guard let self else { return nil }
+                let data = await self.fetchCloudTTSAudio(text: nextText, voice: voice)
+                if let data, !Task.isCancelled {
+                    self.prefetchedAudioCache[key] = data
+                }
+                self.prefetchedAudioTasks.removeValue(forKey: key)
+                return data
+            }
+            prefetchedAudioTasks[key] = task
         }
     }
 
@@ -1435,15 +1461,16 @@ public final class AudioPlayerController: NSObject {
 
     private func resolvedCloudVoice(for text: String) -> TTSVoiceOption {
         let baseVoice = TTSVoiceCatalog.voice(named: selectedVoiceName)
-        let targetLang = detectedLanguageCode(for: text) ?? activeSpokenLanguageCode
-        if !baseVoice.supports(languageCode: targetLang) {
-            let fallback = TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLang)
-            if selectedVoiceName != fallback.displayName {
-                selectedVoiceName = fallback.displayName
-            }
-            return fallback
+        let articleLang = activeSpokenLanguageCode
+        if baseVoice.supports(languageCode: articleLang) {
+            return baseVoice
         }
-        return baseVoice
+        let targetLang = detectedLanguageCode(for: text) ?? articleLang
+        let fallback = TTSVoiceCatalog.defaultVoice(forLanguageCode: targetLang)
+        if selectedVoiceName != fallback.displayName {
+            selectedVoiceName = fallback.displayName
+        }
+        return fallback
     }
 
     public func applyAudioSessionPreferences() {

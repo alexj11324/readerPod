@@ -286,109 +286,109 @@ public enum TTSVoiceCatalog {
             id: "fish_yutong",
             displayName: "语彤",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_yutong",
+            providerVoiceID: "cf71d823861b4e0eadff1672d646da36",
             languageCodes: ["zh-Hans"],
             languageTag: "女性 · 年轻",
             subtitle: "声音清晰自然，表达流畅，适合播报与长文",
-            primaryRGB: (0.58, 0.30, 0.26),
-            secondaryRGB: (0.88, 0.62, 0.48),
-            accentRGB: (0.98, 0.88, 0.76)
+            primaryRGB: (0.76, 0.22, 0.34),
+            secondaryRGB: (0.95, 0.56, 0.62),
+            accentRGB: (1.00, 0.86, 0.88)
         ),
         TTSVoiceOption(
             id: "fish_zixuan",
             displayName: "梓轩",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_zixuan",
+            providerVoiceID: "54bb123f256947d08eb184541793926d",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 年轻",
             subtitle: "声音清晰自然，适合长文朗读与播客对谈",
-            primaryRGB: (0.48, 0.34, 0.14),
-            secondaryRGB: (0.86, 0.66, 0.28),
-            accentRGB: (0.98, 0.90, 0.66)
+            primaryRGB: (0.10, 0.28, 0.44),
+            secondaryRGB: (0.24, 0.56, 0.74),
+            accentRGB: (0.74, 0.90, 0.98)
         ),
         TTSVoiceOption(
             id: "fish_xiaotong",
             displayName: "晓彤",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_xiaotong",
+            providerVoiceID: "b1d6267a706e4b1297061e8fba01ac6f",
             languageCodes: ["zh-Hans"],
             languageTag: "女性 · 年轻",
             subtitle: "自然温和的普通话女声，适合深度阅读",
-            primaryRGB: (0.16, 0.44, 0.44),
-            secondaryRGB: (0.84, 0.56, 0.44),
-            accentRGB: (0.96, 0.86, 0.74)
+            primaryRGB: (0.46, 0.22, 0.56),
+            secondaryRGB: (0.78, 0.52, 0.88),
+            accentRGB: (0.94, 0.84, 0.99)
         ),
         TTSVoiceOption(
             id: "fish_jianguo",
             displayName: "建国",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_jianguo",
+            providerVoiceID: "7d4cc998f68c413ba5605d892d7acc87",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 中年",
             subtitle: "沉稳浑厚的成熟男声，适合深度评论与传记",
-            primaryRGB: (0.10, 0.38, 0.26),
-            secondaryRGB: (0.28, 0.70, 0.48),
-            accentRGB: (0.76, 0.94, 0.82)
+            primaryRGB: (0.26, 0.20, 0.16),
+            secondaryRGB: (0.62, 0.44, 0.30),
+            accentRGB: (0.90, 0.78, 0.64)
         ),
         TTSVoiceOption(
             id: "fish_shihan",
             displayName: "诗涵",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_shihan",
+            providerVoiceID: "23632847285a487d8e0c6ae5bc593c71",
             languageCodes: ["zh-Hans"],
             languageTag: "女性 · 年轻",
             subtitle: "清亮柔和的叙述风格，适合散文与故事",
-            primaryRGB: (0.62, 0.20, 0.30),
-            secondaryRGB: (0.92, 0.52, 0.48),
-            accentRGB: (0.98, 0.82, 0.74)
+            primaryRGB: (0.14, 0.48, 0.42),
+            secondaryRGB: (0.42, 0.80, 0.68),
+            accentRGB: (0.84, 0.97, 0.92)
         ),
         TTSVoiceOption(
             id: "fish_haoran",
             displayName: "浩然",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_haoran",
+            providerVoiceID: "d1b4c732b7f446d4a0f3cc20b7c75239",
             languageCodes: ["zh-Hans"],
             languageTag: "男性",
             subtitle: "清爽利落的播报音色，适合科技与商业文章",
-            primaryRGB: (0.10, 0.36, 0.48),
-            secondaryRGB: (0.24, 0.72, 0.76),
-            accentRGB: (0.76, 0.96, 0.96)
+            primaryRGB: (0.68, 0.34, 0.12),
+            secondaryRGB: (0.94, 0.64, 0.30),
+            accentRGB: (1.00, 0.90, 0.70)
         ),
         TTSVoiceOption(
             id: "fish_chenghan",
             displayName: "承翰",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_chenghan",
+            providerVoiceID: "834e2f9d963246d9a115ae40ea932ad0",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 年轻",
             subtitle: "沉静专注的朗读音色，适合长篇技术与历史",
-            primaryRGB: (0.12, 0.22, 0.56),
-            secondaryRGB: (0.34, 0.54, 0.88),
-            accentRGB: (0.72, 0.86, 0.99)
+            primaryRGB: (0.18, 0.32, 0.24),
+            secondaryRGB: (0.44, 0.64, 0.46),
+            accentRGB: (0.82, 0.92, 0.78)
         ),
         TTSVoiceOption(
             id: "fish_bohan",
             displayName: "柏翰",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_bohan",
+            providerVoiceID: "f4e4280e229b4feba6017a2ffb66149e",
             languageCodes: ["zh-Hans"],
             languageTag: "男性 · 台湾",
             subtitle: "温和通透的台湾腔男声，节奏舒缓耐听",
-            primaryRGB: (0.28, 0.16, 0.58),
-            secondaryRGB: (0.58, 0.38, 0.86),
-            accentRGB: (0.86, 0.74, 0.98)
+            primaryRGB: (0.12, 0.36, 0.52),
+            secondaryRGB: (0.36, 0.72, 0.82),
+            accentRGB: (0.80, 0.96, 0.98)
         ),
         TTSVoiceOption(
             id: "fish_yating",
             displayName: "雅婷",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_yating",
+            providerVoiceID: "64a6a81acca1493a96b789aecca60a48",
             languageCodes: ["zh-Hans"],
             languageTag: "女性",
             subtitle: "富有表现力的播客女声，适合专栏与访谈",
-            primaryRGB: (0.56, 0.14, 0.38),
-            secondaryRGB: (0.90, 0.42, 0.64),
-            accentRGB: (0.98, 0.78, 0.88)
+            primaryRGB: (0.58, 0.16, 0.48),
+            secondaryRGB: (0.92, 0.44, 0.72),
+            accentRGB: (0.99, 0.82, 0.92)
         ),
 
         // Xiaomi MiMo Official Chinese Presets
