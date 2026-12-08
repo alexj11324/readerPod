@@ -265,7 +265,6 @@ public final class ReaderPodAppStore {
                 }
                 let vm = makeViewModel(from: dto, blocks: blocks)
                 hydrated.append(vm)
-                persist(vm, includeContent: !blocks.isEmpty)
             }
             if !hydrated.isEmpty {
                 var merged = items
@@ -282,12 +281,19 @@ public final class ReaderPodAppStore {
                         if updated.estimatedMinutes <= 5 && merged[idx].estimatedMinutes > updated.estimatedMinutes {
                             updated.estimatedMinutes = merged[idx].estimatedMinutes
                         }
+                        if updated.authors.isEmpty && !merged[idx].authors.isEmpty {
+                            updated.authors = merged[idx].authors
+                        }
                         merged[idx] = updated
                     } else {
                         merged.append(remote)
                     }
                 }
                 items = merged
+                deduplicateLibraryItems()
+                for item in items {
+                    persist(item, includeContent: !item.blocks.isEmpty)
+                }
             }
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -788,6 +794,9 @@ public final class ReaderPodAppStore {
         items = kept
         for id in deletedIDs {
             try? libraryStore?.deleteItem(id: id)
+            if let apiClient {
+                Task { try? await apiClient.deleteLibraryItem(itemID: id) }
+            }
         }
         for winner in kept where modifiedWinnerIDs.contains(winner.id) {
             persist(winner, includeContent: false)
