@@ -14,8 +14,10 @@ public struct QueueListView: View {
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isBulkSelecting: Bool = false
+    @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
+
+    private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var isShowingTagsSheet: Bool = false
     @State private var isShowingImportSheet: Bool = false
     @State private var isShowingPhoneSetupSheet: Bool = false
@@ -133,7 +135,7 @@ public struct QueueListView: View {
             }
 
             if isBulkSelecting {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         if selectedIDs.count == visibleItems.count {
                             selectedIDs.removeAll()
@@ -144,9 +146,7 @@ public struct QueueListView: View {
                         Text("All")
                             .font(.subheadline.weight(.semibold))
                     }
-                }
 
-                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         exitBulkSelect()
                     } label: {
@@ -166,7 +166,7 @@ public struct QueueListView: View {
                         onOpenFromComputer: { isShowingDesktopSetupSheet = true },
                         onOpenTags: { isShowingTagsSheet = true },
                         onOpenImport: { isShowingImportSheet = true },
-                        onStartSelect: { isBulkSelecting = true }
+                        onStartSelect: { editMode = .active }
                     )
                 }
 
@@ -229,11 +229,9 @@ public struct QueueListView: View {
         .sheet(item: $kindleExportPayload, onDismiss: {
             exitBulkSelect()
         }) { payload in
-            KindleExportActivitySheet(
-                fileURL: payload.fileURL,
-                subject: "Send to Kindle (\(payload.kindleEmail))"
-            )
-            .ignoresSafeArea()
+            KindleExportShareSheet(payload: payload)
+                .presentationDetents([.height(260)])
+                .presentationDragIndicator(.visible)
         }
         .alert(
             "Kindle Export Failed",
@@ -299,8 +297,7 @@ public struct QueueListView: View {
 
     @ViewBuilder
     private var queueListContent: some View {
-        let selectionBinding: Binding<Set<String>>? = isBulkSelecting ? $selectedIDs : nil
-        List(selection: selectionBinding) {
+        List(selection: $selectedIDs) {
             if hasActiveChips && !isBulkSelecting {
                 activeFilterChipsRow
                     .listRowBackground(surfaceBackground)
@@ -389,7 +386,7 @@ public struct QueueListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(surfaceBackground)
-        .environment(\.editMode, Binding<EditMode>.constant(isBulkSelecting ? .active : .inactive))
+        .environment(\.editMode, $editMode)
     }
 
     // MARK: - Active Filter / Sort / Tag Chips (Figma 30:997, 30:1331, 30:1595)
@@ -492,27 +489,31 @@ public struct QueueListView: View {
 
     @ViewBuilder
     private func rowContainer(for item: LibraryItemViewModel) -> some View {
-        let _ = store.artworkRevision
         let count = highlightCount(for: item)
+        let artworkRev = store.artworkRevision
         if usesSplitDetailSelection {
             if isBulkSelecting {
                 LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+                    .id("\(item.id)-\(artworkRev)")
             } else {
                 Button {
                     store.selectedArticleID = item.id
                 } label: {
                     LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+                        .id("\(item.id)-\(artworkRev)")
                 }
                 .buttonStyle(.plain)
             }
         } else {
             if isBulkSelecting {
                 LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+                    .id("\(item.id)-\(artworkRev)")
             } else {
                 Button {
                     activeReaderItem = item
                 } label: {
                     LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+                        .id("\(item.id)-\(artworkRev)")
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -602,7 +603,7 @@ public struct QueueListView: View {
 
     private func exitBulkSelect() {
         selectedIDs.removeAll()
-        isBulkSelecting = false
+        editMode = .inactive
     }
 }
 
@@ -612,23 +613,47 @@ private struct KindleExportPayload: Identifiable {
     let kindleEmail: String
 }
 
-#if canImport(UIKit)
-private struct KindleExportActivitySheet: UIViewControllerRepresentable {
-    let fileURL: URL
-    let subject: String
+private struct KindleExportShareSheet: View {
+    let payload: KindleExportPayload
+    @Environment(\.dismiss) private var dismiss
 
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(
-            activityItems: [fileURL],
-            applicationActivities: nil
-        )
-        controller.setValue(subject, forKey: "subject")
-        return controller
+    var body: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 6) {
+                Text("Send to Kindle")
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(.primary)
+
+                Text("Ready to share your digest with \(payload.kindleEmail).")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+
+            ShareLink(
+                item: payload.fileURL,
+                subject: Text("Send to Kindle (\(payload.kindleEmail))")
+            ) {
+                Label("Share to Kindle", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .readerPodGlassCapsule(prominent: true)
+            }
+            .buttonStyle(.plain)
+
+            Button("Done") {
+                dismiss()
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 44)
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 20)
     }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
-#endif
 
 // MARK: - Get Started Checklist Card (Figma 30:1661, 30:1733, 30:435)
 

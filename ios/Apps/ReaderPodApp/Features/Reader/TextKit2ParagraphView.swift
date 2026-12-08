@@ -183,24 +183,18 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     private func applySearchHighlights(to attributed: NSMutableAttributedString, query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let nsString = attributed.string as NSString
-        var searchStart = 0
-        let totalLength = nsString.length
-        while searchStart < totalLength {
-            let range = nsString.range(
-                of: trimmed,
-                options: [.caseInsensitive],
-                range: NSRange(location: searchStart, length: totalLength - searchStart)
-            )
-            guard range.location != NSNotFound else { break }
+        let text = attributed.string
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(of: trimmed, options: [.caseInsensitive], range: searchStart..<text.endIndex) {
             attributed.addAttributes(
                 [
                     .backgroundColor: UIColor(red: 0.96, green: 0.82, blue: 0.24, alpha: 1.0),
                     .foregroundColor: UIColor.black
                 ],
-                range: range
+                range: NSRange(range, in: text)
             )
-            searchStart = NSMaxRange(range)
+            searchStart = range.upperBound
         }
     }
 

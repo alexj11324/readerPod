@@ -468,15 +468,19 @@ private struct ArticleNotebookContentView: View {
                     .fill(ann.color.tintColor)
                     .frame(width: 3)
 
-                Text(ann.quotedText)
-                    .font(.body)
-                    .lineSpacing(3)
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onJumpToHighlight(ann)
-                    }
+                Button {
+                    onJumpToHighlight(ann)
+                } label: {
+                    Text(ann.quotedText)
+                        .font(.body)
+                        .lineSpacing(3)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
 
             // Inline `| Notes` Row Directly Below

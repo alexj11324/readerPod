@@ -140,7 +140,7 @@ public struct SaveLinkSheet: View {
                     .foregroundStyle(
                         trimmedURL.isEmpty
                             ? Color.primary.opacity(0.45)
-                            : Color(red: 0.08, green: 0.08, blue: 0.09)
+                            : Color(uiColor: .systemBackground)
                     )
                     .frame(maxWidth: .infinity)
                     .frame(height: 46)
@@ -245,7 +245,7 @@ struct QueueTagsSheet: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(isSelected ? Color(red: 0.08, green: 0.08, blue: 0.09) : .primary)
+                .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
                 .readerPodGlassCapsule(prominent: isSelected)
@@ -339,7 +339,7 @@ struct ImportLibrarySheet: View {
             } label: {
                 Text("Choose File")
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
                     .readerPodGlassCapsule(prominent: true)
@@ -455,7 +455,7 @@ struct SetUpLinkSavingSheet: View {
                 ShareLink(item: sampleShareURL) {
                     Label("Open Share Menu", systemImage: "square.and.arrow.up")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
                         .frame(maxWidth: .infinity)
                         .frame(height: 52)
                         .readerPodGlassCapsule(prominent: true)

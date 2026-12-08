@@ -114,7 +114,7 @@ struct ReaderContentBlockView: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 18)
                     .frame(minHeight: 44)
-                    .modifier(LiquidGlassCapsuleModifier())
+                    .readerPodGlassCapsule()
                 }
                 .buttonStyle(.plain)
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -203,7 +203,7 @@ struct ReaderContentBlockView: View {
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 6)
-        .modifier(LiquidGlassCapsuleModifier())
+        .readerPodGlassCapsule()
         .padding(.bottom, 2)
     }
 

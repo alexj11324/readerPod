@@ -193,7 +193,7 @@ struct DiscoverWritersView: View {
                             } label: {
                                 Text(followed ? "Following" : "Follow")
                                     .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(followed ? Color.primary : Color(red: 0.08, green: 0.08, blue: 0.09))
+                                    .foregroundStyle(followed ? Color.primary : Color(uiColor: .systemBackground))
                                     .frame(width: 96, height: 34)
                                     .readerPodGlassCapsule(prominent: !followed)
                                     .frame(minHeight: 44)
@@ -409,7 +409,7 @@ struct SoftBlueFollowPill: View {
     var body: some View {
         Text(isFollowing ? "Following" : "Follow")
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(isFollowing ? Color.primary : Color(red: 0.08, green: 0.08, blue: 0.09))
+            .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
             .padding(.horizontal, 16)
             .frame(height: 36)
             .readerPodGlassCapsule(prominent: !isFollowing)
@@ -565,7 +565,7 @@ struct FeedDetailView: View {
                 } label: {
                     Text(isFollowing ? "Following" : "Follow")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isFollowing ? Color.primary : Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
                         .padding(.horizontal, 26)
                         .frame(height: 40)
                         .readerPodGlassCapsule(prominent: !isFollowing)

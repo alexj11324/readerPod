@@ -338,14 +338,13 @@ public enum PersonalDataExporter: Sendable {
         highlights: [HighlightRecord],
         exportedAt: Date = Date()
     ) -> String {
-        let formatter = ISO8601DateFormatter()
         let activeHighlights = highlights.filter { !$0.isDeleted }
         let highlightsByItem = Dictionary(grouping: activeHighlights, by: \.libraryItemID)
 
         var lines: [String] = [
             "# ReaderPod Personal Data Export",
             "",
-            "- Exported At: \(formatter.string(from: exportedAt))",
+            "- Exported At: \(exportedAt.formatted(.iso8601))",
             "- Articles: \(items.count)",
             "- Highlights & Notes: \(activeHighlights.count)",
             ""

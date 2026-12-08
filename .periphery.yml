@@ -1,0 +1,7 @@
+project: ios/ReaderPod.xcodeproj
+schemes:
+  - ReaderPodApp
+retain_public: true
+retain_objc_accessible: true
+retain_unused_protocol_func_params: true
+quiet: true

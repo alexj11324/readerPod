@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if command -v swiftlint >/dev/null 2>&1; then
+  swiftlint lint --strict --quiet
+fi
+
+bash scripts/ios-architecture-guard.sh

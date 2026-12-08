@@ -11,11 +11,6 @@ import UIKit
 
 public struct AuthorDetailView: View {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "AuthorDetailView")
-    private static let metadataDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM d, yyyy"
-        return formatter
-    }()
 
     public let authorName: String
     @Bindable var store: ReaderPodAppStore
@@ -334,10 +329,7 @@ public struct AuthorDetailView: View {
                         Label("Report issue", systemImage: "exclamationmark.bubble")
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(minWidth: 44, minHeight: 44)
+                    Label("Author options", systemImage: "ellipsis")
                 }
                 .accessibilityLabel("Author options")
             }
@@ -637,25 +629,24 @@ public struct AuthorDetailView: View {
         }
 
         let pattern = #"<a\s+href="([a-zA-Z0-9_-]+\.html)"[^>]*>([^<]{4,120})</a>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = try? Regex(pattern).ignoresCase() else {
             return []
         }
-        let nsRange = NSRange(html.startIndex..<html.endIndex, in: html)
-        let matches = regex.matches(in: html, options: [], range: nsRange)
+        let matches = html.matches(of: regex)
         let skipFiles: Set<String> = ["index.html", "articles.html", "rss.html", "bio.html", "faq.html", "books.html", "lisp.html", "arc.html", "bel.html", "quotes.html", "info.html", "ind.html"]
 
         var results: [DiscoverCardItem] = []
         var seenHrefs = Set<String>()
         for match in matches {
-            guard match.numberOfRanges >= 3,
-                  let hrefRange = Range(match.range(at: 1), in: html),
-                  let titleRange = Range(match.range(at: 2), in: html) else {
+            guard match.output.count >= 3,
+                  let hrefSubstring = match.output[1].substring,
+                  let titleSubstring = match.output[2].substring else {
                 continue
             }
-            let href = String(html[hrefRange])
+            let href = String(hrefSubstring)
             let lowerHref = href.lowercased()
             if skipFiles.contains(lowerHref) || seenHrefs.contains(lowerHref) { continue }
-            let rawTitle = String(html[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = String(titleSubstring).trimmingCharacters(in: .whitespacesAndNewlines)
             guard rawTitle.count >= 4,
                   let absoluteURL = URL(string: href, relativeTo: url)?.absoluteURL else {
                 continue
@@ -755,7 +746,7 @@ public struct AuthorDetailView: View {
     }
 
     private func essayMetadataLine(for essay: DiscoverCardItem) -> String {
-        let dateText = Self.metadataDateFormatter.string(from: essay.publishedAt)
+        let dateText = essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year())
         return "\(essay.primaryAuthor) · \(dateText) · \(essay.readingTimeMinutes) min"
     }
 

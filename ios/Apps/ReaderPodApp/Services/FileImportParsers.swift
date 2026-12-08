@@ -371,19 +371,42 @@ public enum KindleClippingsParser {
     }
 
     private static func parseKindleDate(_ raw: String) -> Date? {
-        let formats = [
-            "EEEE, MMMM d, yyyy h:mm:ss a",
-            "EEEE, d MMMM yyyy HH:mm:ss",
-            "EEEE, MMMM d, yyyy HH:mm:ss",
-            "MMMM d, yyyy h:mm:ss a",
-            "yyyy年M月d日EEEE a h:mm:ss",
-            "yyyy-MM-dd HH:mm:ss"
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+        let zhLocale = Locale(identifier: "zh_CN")
+        let strategies: [Date.ParseStrategy] = [
+            Date.ParseStrategy(
+                format: "\(weekday: .wide), \(month: .wide) \(day: .defaultDigits), \(year: .defaultDigits) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits) \(dayPeriod: .standard(.abbreviated))",
+                locale: posixLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .wide), \(day: .defaultDigits) \(month: .wide) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: posixLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .wide), \(month: .wide) \(day: .defaultDigits), \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: posixLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(month: .wide) \(day: .defaultDigits), \(year: .defaultDigits) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits) \(dayPeriod: .standard(.abbreviated))",
+                locale: posixLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)年\(month: .defaultDigits)月\(day: .defaultDigits)日\(weekday: .wide) \(dayPeriod: .standard(.abbreviated)) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: zhLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: posixLocale,
+                timeZone: .current
+            )
         ]
-        for format in formats {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.dateFormat = format
-            if let date = formatter.date(from: raw) {
+        for strategy in strategies {
+            if let date = try? strategy.parse(raw) {
                 return date
             }
         }
@@ -512,32 +535,23 @@ public enum BookmarkCSVParser {
         if lower.contains("netscape-bookmark-file") || lower.contains("<dt><a ") || lower.contains("ril_export") {
             return true
         }
-        let anchorPattern = #"<a\s+[^>]*href\s*=\s*["']https?://"#
-        guard let regex = try? NSRegularExpression(pattern: anchorPattern, options: [.caseInsensitive]) else {
-            return false
-        }
-        let range = NSRange(html.startIndex..<html.endIndex, in: html)
-        let linkCount = regex.numberOfMatches(in: html, range: range)
+        let anchorRegex = #/<a\s+[^>]*href\s*=\s*["']https?:///#.ignoresCase()
+        let linkCount = html.matches(of: anchorRegex).count
         let paragraphCount = lower.components(separatedBy: "<p").count - 1
         return linkCount >= 3 && paragraphCount <= 2
     }
 
     /// Parses HTML bookmark exports (`<a href="...">Title</a>`, including Pocket/Instapaper/browser exports).
     public static func parseHTMLBookmarks(_ html: String) -> [ImportedLibraryEntry] {
-        let pattern = #"<a\s+([^>]+)>([\s\S]*?)</a>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return []
-        }
-
-        let nsHTML = html as NSString
-        let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+        let anchorRegex = #/<a\s+([^>]+)>([\s\S]*?)</a>/#.ignoresCase()
+        let matches = html.matches(of: anchorRegex)
 
         var seenURLs = Set<String>()
         var entries: [ImportedLibraryEntry] = []
 
-        for match in matches where match.numberOfRanges >= 3 {
-            let attributesText = nsHTML.substring(with: match.range(at: 1))
-            let rawInnerTitle = nsHTML.substring(with: match.range(at: 2))
+        for match in matches {
+            let attributesText = String(match.output.1)
+            let rawInnerTitle = String(match.output.2)
 
             guard let rawHref = extractHTMLAttribute("href", from: attributesText) else { continue }
             let cleanURL = decodeHTMLEntities(rawHref).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -631,17 +645,13 @@ public enum BookmarkCSVParser {
 
     private static func extractHTMLAttribute(_ name: String, from attributes: String) -> String? {
         let pattern = #"(?:^|\s)\#(name)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = try? Regex(pattern).ignoresCase(),
+              let match = attributes.firstMatch(of: regex) else {
             return nil
         }
-        let nsAttrs = attributes as NSString
-        guard let match = regex.firstMatch(in: attributes, range: NSRange(location: 0, length: nsAttrs.length)) else {
-            return nil
-        }
-        for group in 1...3 where group < match.numberOfRanges {
-            let r = match.range(at: group)
-            if r.location != NSNotFound {
-                return nsAttrs.substring(with: r)
+        for group in 1...3 where group < match.output.count {
+            if let value = match.output[group].substring {
+                return String(value)
             }
         }
         return nil
@@ -662,8 +672,10 @@ public enum BookmarkCSVParser {
             let normalizedSeconds = seconds > 10_000_000_000 ? seconds / 1000.0 : seconds
             return Date(timeIntervalSince1970: normalizedSeconds)
         }
-        let iso = ISO8601DateFormatter()
-        if let date = iso.date(from: trimmed) {
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle().parse(trimmed) {
             return date
         }
         return nil
@@ -954,45 +966,29 @@ public enum LocalDocumentParser {
 
         // Extract <title> before stripping head/tags.
         var extractedTitle: String? = nil
-        if let titleRegex = try? NSRegularExpression(pattern: #"<title[^>]*>([\s\S]*?)</title>"#, options: [.caseInsensitive]) {
-            let ns = working as NSString
-            if let match = titleRegex.firstMatch(in: working, range: NSRange(location: 0, length: ns.length)),
-               match.numberOfRanges >= 2 {
-                let raw = decodeHTMLEntities(ns.substring(with: match.range(at: 1)))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if !raw.isEmpty {
-                    extractedTitle = raw
-                }
+        if let match = working.firstMatch(of: #/<title[^>]*>([\s\S]*?)</title>/#.ignoresCase()) {
+            let raw = decodeHTMLEntities(String(match.output.1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                extractedTitle = raw
             }
         }
 
         // Remove non-content blocks.
-        let removePatterns = [
-            #"<script[\s\S]*?</script>"#,
-            #"<style[\s\S]*?</style>"#,
-            #"<noscript[\s\S]*?</noscript>"#,
-            #"<svg[\s\S]*?</svg>"#,
-            #"<head[\s\S]*?</head>"#
+        let removeRegexes: [Regex<Substring>] = [
+            #/<script[\s\S]*?</script>/#.ignoresCase(),
+            #/<style[\s\S]*?</style>/#.ignoresCase(),
+            #/<noscript[\s\S]*?</noscript>/#.ignoresCase(),
+            #/<svg[\s\S]*?</svg>/#.ignoresCase(),
+            #/<head[\s\S]*?</head>/#.ignoresCase()
         ]
-        for pattern in removePatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                working = regex.stringByReplacingMatches(
-                    in: working,
-                    range: NSRange(working.startIndex..<working.endIndex, in: working),
-                    withTemplate: "\n\n"
-                )
-            }
+        for regex in removeRegexes {
+            working = working.replacing(regex, with: "\n\n")
         }
 
         // Turn block boundaries into double newlines.
-        let blockBoundaryPattern = #"</?(?:p|div|section|article|blockquote|li|tr|h[1-6]|br|hr)[^>]*>"#
-        if let regex = try? NSRegularExpression(pattern: blockBoundaryPattern, options: [.caseInsensitive]) {
-            working = regex.stringByReplacingMatches(
-                in: working,
-                range: NSRange(working.startIndex..<working.endIndex, in: working),
-                withTemplate: "\n\n"
-            )
-        }
+        let blockBoundaryRegex = #/</?(?:p|div|section|article|blockquote|li|tr|h[1-6]|br|hr)[^>]*>/#.ignoresCase()
+        working = working.replacing(blockBoundaryRegex, with: "\n\n")
 
         let stripped = decodeHTMLEntities(stripHTMLTags(working))
         let paragraphs = splitIntoCleanParagraphs(normalizeNewlines(stripped))
@@ -1029,7 +1025,7 @@ public enum LocalDocumentParser {
         }
 
         let title = cleanFilenameTitle(url.deletingPathExtension().lastPathComponent)
-        let formattedSize = ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)
+        let formattedSize = Int64(byteCount).formatted(.byteCount(style: .file))
 
         // Inspect header to confirm valid EPUB ZIP container.
         let isValidZip: Bool = {
@@ -1359,14 +1355,7 @@ private func splitIntoCleanParagraphs(_ text: String) -> [String] {
 }
 
 private func stripHTMLTags(_ html: String) -> String {
-    guard let regex = try? NSRegularExpression(pattern: #"<[^>]+>"#, options: []) else {
-        return html
-    }
-    return regex.stringByReplacingMatches(
-        in: html,
-        range: NSRange(html.startIndex..<html.endIndex, in: html),
-        withTemplate: ""
-    )
+    html.replacing(/<[^>]+>/, with: "")
 }
 
 private func decodeHTMLEntities(_ text: String) -> String {
@@ -1382,24 +1371,18 @@ private func decodeHTMLEntities(_ text: String) -> String {
         .replacingOccurrences(of: "&ndash;", with: "–")
 
     // Decode numeric decimal entities (e.g. &#8217;) and hex entities (e.g. &#x2019;).
-    if let regex = try? NSRegularExpression(pattern: #"&#(x?[0-9A-Fa-f]+);"#, options: []) {
-        let ns = result as NSString
-        let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
-        for match in matches.reversed() where match.numberOfRanges >= 2 {
-            let token = ns.substring(with: match.range(at: 1))
-            let scalarValue: UInt32?
-            if token.lowercased().hasPrefix("x") {
-                scalarValue = UInt32(token.dropFirst(), radix: 16)
-            } else {
-                scalarValue = UInt32(token, radix: 10)
-            }
-            if let value = scalarValue, let scalar = UnicodeScalar(value) {
-                let swiftRange = Range(match.range, in: result)
-                if let swiftRange {
-                    result.replaceSubrange(swiftRange, with: String(Character(scalar)))
-                }
-            }
+    result = result.replacing(/&#(x?[0-9A-Fa-f]+);/) { match in
+        let token = match.output.1
+        let scalarValue: UInt32?
+        if token.hasPrefix("x") || token.hasPrefix("X") {
+            scalarValue = UInt32(token.dropFirst(), radix: 16)
+        } else {
+            scalarValue = UInt32(token, radix: 10)
         }
+        if let value = scalarValue, let scalar = UnicodeScalar(value) {
+            return String(Character(scalar))
+        }
+        return String(match.output.0)
     }
     return result
 }

@@ -102,14 +102,11 @@ public struct AudioMiniPlayerView: View {
             .padding(.trailing, 8)
             .padding(.vertical, 6)
             .overlay(alignment: .bottom) {
-                GeometryReader { geo in
-                    Rectangle()
-                        .fill(Color.primary)
-                        .frame(width: geo.size.width * progressRatio, height: 2)
-                }
-                .frame(height: 2)
-                .clipShape(Capsule())
-                .padding(.horizontal, 16)
+                Capsule()
+                    .fill(Color.primary)
+                    .frame(height: 2)
+                    .scaleEffect(x: progressRatio, y: 1, anchor: .leading)
+                    .padding(.horizontal, 16)
             }
             .readerPodGlassCapsule()
             .sheet(isPresented: $isPresentingVoicePicker) {
@@ -806,15 +803,5 @@ private struct AirPlayRouteButton: UIViewRepresentable {
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.tintColor = inactiveTint
-    }
-}
-
-// MARK: - Legacy Alias (delegates to shared `readerPodGlassCapsule()`)
-
-public struct LiquidGlassCapsuleModifier: ViewModifier {
-    public init() {}
-
-    public func body(content: Content) -> some View {
-        content.readerPodGlassCapsule()
     }
 }

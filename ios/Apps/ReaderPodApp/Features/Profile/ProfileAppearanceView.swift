@@ -345,13 +345,12 @@ struct AppAppearanceSettingsView: View {
             selectedAppIcon = icon.id
             return
         }
-        UIApplication.shared.setAlternateIconName(icon.alternateIconName) { error in
-            Task { @MainActor in
-                if let error {
-                    appIconErrorMessage = error.localizedDescription
-                } else {
-                    selectedAppIcon = icon.id
-                }
+        Task { @MainActor in
+            do {
+                try await UIApplication.shared.setAlternateIconName(icon.alternateIconName)
+                selectedAppIcon = icon.id
+            } catch {
+                appIconErrorMessage = error.localizedDescription
             }
         }
     }

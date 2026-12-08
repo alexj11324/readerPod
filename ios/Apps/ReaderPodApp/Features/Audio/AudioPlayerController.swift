@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import MediaPlayer
 import NaturalLanguage
+import os
 import OSLog
 import ReaderPodCore
 import SwiftUI
@@ -149,22 +150,44 @@ public final class AudioPlayerController: NSObject {
         "mp3", "m4a", "wav", "aac", "ogg", "opus", "flac", "m4b"
     ]
 
+    private final class ObserverCancellationBag: Sendable {
+        private let tasks = OSAllocatedUnfairLock(initialState: [Task<Void, Never>]())
+
+        func insert(_ task: Task<Void, Never>) {
+            tasks.withLock { $0.append(task) }
+        }
+
+        func cancelAll() {
+            let pending = tasks.withLock { state -> [Task<Void, Never>] in
+                let copy = state
+                state.removeAll()
+                return copy
+            }
+            for task in pending {
+                task.cancel()
+            }
+        }
+
+        deinit {
+            cancelAll()
+        }
+    }
+
     private let synthesizer = AVSpeechSynthesizer()
     private var cloudAudioPlayer: AVAudioPlayer?
     private var remoteStreamPlayer: AVPlayer?
     private var remoteStreamTimeObserver: Any?
-    private var remoteStreamEndObserver: NSObjectProtocol?
-    private var remoteStreamFailedObserver: NSObjectProtocol?
+    private var remoteStreamEndTask: Task<Void, Never>?
+    private var remoteStreamFailedTask: Task<Void, Never>?
     private var remoteStreamStatusObservation: NSKeyValueObservation?
     private var remoteStreamDurationTask: Task<Void, Never>?
-    nonisolated(unsafe) private var audioInterruptionObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var audioRouteChangeObserver: NSObjectProtocol?
+    private let sessionObserverTasks = ObserverCancellationBag()
     private var previewAudioPlayer: AVAudioPlayer?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
-    private var cloudWordTimer: Timer?
+    private var cloudWordTask: Task<Void, Never>?
     private var currentSpokenText: String = ""
-    private var progressTimer: Timer?
+    private var progressTask: Task<Void, Never>?
     private var blockDurations: [Double] = []
     private var sleepDeadline: Date?
     private var lastAppliedVoicePreference: String?
@@ -189,12 +212,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     deinit {
-        if let observer = audioInterruptionObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = audioRouteChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        sessionObserverTasks.cancelAll()
     }
 
     public var hasActiveSession: Bool {
@@ -612,38 +630,37 @@ public final class AudioPlayerController: NSObject {
 
     private func configureAudioSessionObservers() {
         #if os(iOS)
-        audioInterruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            Task { @MainActor in
-                guard let self,
-                      let typeRaw,
+        let session = AVAudioSession.sharedInstance()
+        let interruptionTask = Task { @MainActor [weak self] in
+            for await notification in NotificationCenter.default.notifications(
+                named: AVAudioSession.interruptionNotification,
+                object: session
+            ) {
+                guard let self else { break }
+                guard let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: typeRaw),
                       type == .began else {
-                    return
+                    continue
                 }
                 self.pause()
             }
         }
-        audioRouteChangeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            Task { @MainActor in
-                guard let self,
-                      let reasonRaw,
+        let routeChangeTask = Task { @MainActor [weak self] in
+            for await notification in NotificationCenter.default.notifications(
+                named: AVAudioSession.routeChangeNotification,
+                object: session
+            ) {
+                guard let self else { break }
+                guard let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                       reason == .oldDeviceUnavailable else {
-                    return
+                    continue
                 }
                 self.pause()
             }
         }
+        sessionObserverTasks.insert(interruptionTask)
+        sessionObserverTasks.insert(routeChangeTask)
         #endif
     }
 
@@ -716,30 +733,29 @@ public final class AudioPlayerController: NSObject {
             }
         }
 
-        remoteStreamFailedObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime,
-            object: playerItem,
-            queue: .main
-        ) { [weak self] notification in
-            let message = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
-                ?? "Audio stream failed before completion."
-            Task { @MainActor in
-                guard let self, self.remoteStreamPlayer === player else { return }
+        remoteStreamFailedTask = Task { @MainActor [weak self] in
+            for await notification in NotificationCenter.default.notifications(
+                named: .AVPlayerItemFailedToPlayToEndTime,
+                object: playerItem
+            ) {
+                guard let self, self.remoteStreamPlayer === player else { break }
+                let message = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+                    ?? "Audio stream failed before completion."
                 Self.logger.error("Remote audio stream failed to play to end: \(message, privacy: .public)")
                 self.playbackErrorMessage = message
                 self.isPlaying = false
                 self.teardownRemoteStreamPlayer()
                 self.updateNowPlayingInfo()
+                break
             }
         }
 
-        remoteStreamEndObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: playerItem,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.remoteStreamPlayer === player else { return }
+        remoteStreamEndTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(
+                named: .AVPlayerItemDidPlayToEndTime,
+                object: playerItem
+            ) {
+                guard let self, self.remoteStreamPlayer === player else { break }
                 if self.sleepTimerOption == .endOfArticle || self.sleepTimerOption == .endOfSection {
                     self.sleepTimerOption = .off
                 }
@@ -766,14 +782,10 @@ public final class AudioPlayerController: NSObject {
             player.removeTimeObserver(observer)
         }
         remoteStreamTimeObserver = nil
-        if let endObserver = remoteStreamEndObserver {
-            NotificationCenter.default.removeObserver(endObserver)
-        }
-        remoteStreamEndObserver = nil
-        if let failedObserver = remoteStreamFailedObserver {
-            NotificationCenter.default.removeObserver(failedObserver)
-        }
-        remoteStreamFailedObserver = nil
+        remoteStreamEndTask?.cancel()
+        remoteStreamEndTask = nil
+        remoteStreamFailedTask?.cancel()
+        remoteStreamFailedTask = nil
         remoteStreamStatusObservation?.invalidate()
         remoteStreamStatusObservation = nil
         remoteStreamPlayer?.pause()
@@ -961,27 +973,38 @@ public final class AudioPlayerController: NSObject {
 
     private func startCloudWordTimer() {
         stopCloudWordTimer()
-        cloudWordTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, let player = self.cloudAudioPlayer, player.isPlaying, player.duration > 0 else { return }
+        cloudWordTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(120))
+                } catch {
+                    break
+                }
+                guard let self, let player = self.cloudAudioPlayer, player.isPlaying, player.duration > 0 else {
+                    continue
+                }
                 if let deadline = self.sleepDeadline, Date() >= deadline {
                     self.sleepDeadline = nil
                     self.sleepTimerMinutes = nil
                     self.sleepTimerOption = .off
                     self.pause()
-                    return
+                    break
                 }
                 let fraction = min(1.0, max(0.0, player.currentTime / player.duration))
-                let nsText = self.currentSpokenText as NSString
-                let totalLen = nsText.length
+                let utf16 = self.currentSpokenText.utf16
+                let totalLen = utf16.count
                 if totalLen > 0 {
-                    let targetChar = min(totalLen - 1, Int(Double(totalLen) * fraction))
-                    // Snap to word end so progressive highlighting moves cleanly word-by-word
-                    var wordEnd = targetChar
-                    while wordEnd < totalLen && !CharacterSet.whitespacesAndNewlines.contains(UnicodeScalar(nsText.character(at: wordEnd)) ?? " ") {
-                        wordEnd += 1
+                    let targetOffset = min(totalLen - 1, Int(Double(totalLen) * fraction))
+                    var wordEndIndex = utf16.index(utf16.startIndex, offsetBy: targetOffset)
+                    while wordEndIndex < utf16.endIndex {
+                        if let scalar = Unicode.Scalar(utf16[wordEndIndex]),
+                           CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                            break
+                        }
+                        wordEndIndex = utf16.index(after: wordEndIndex)
                     }
-                    self.activeSpokenRange = NSRange(location: 0, length: max(1, wordEnd))
+                    let wordEndOffset = utf16.distance(from: utf16.startIndex, to: wordEndIndex)
+                    self.activeSpokenRange = NSRange(location: 0, length: max(1, wordEndOffset))
                 }
                 let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
                 self.elapsedSeconds = min(self.totalSeconds, blockStart + player.currentTime)
@@ -990,8 +1013,8 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func stopCloudWordTimer() {
-        cloudWordTimer?.invalidate()
-        cloudWordTimer = nil
+        cloudWordTask?.cancel()
+        cloudWordTask = nil
     }
 
     private func advanceAfterBlockFinished() {
@@ -1114,8 +1137,12 @@ public final class AudioPlayerController: NSObject {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         let mode: AVAudioSession.Mode = enhanceDialogue ? .spokenAudio : .default
-        try? session.setCategory(.playback, mode: mode, options: [.allowAirPlay, .allowBluetoothA2DP])
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playback, mode: mode, options: [])
+            try session.setActive(true)
+        } catch {
+            Self.logger.error("Failed to configure audio session: \(error.localizedDescription, privacy: .public)")
+        }
         #endif
     }
 
@@ -1124,11 +1151,9 @@ public final class AudioPlayerController: NSObject {
         let doubleAction = UserDefaults.standard.string(forKey: Self.headphoneDoubleDefaultsKey) ?? "Highlight text"
         let tripleAction = UserDefaults.standard.string(forKey: Self.headphoneTripleDefaultsKey) ?? "Jump back"
 
-        let forwardInterval: Double = (doubleAction == "Jump forward" || tripleAction == "Jump forward") ? 30 : 15
-        let backwardInterval: Double = (doubleAction == "Jump back" || tripleAction == "Jump back") ? 15 : 15
-
-        center.skipForwardCommand.preferredIntervals = [NSNumber(value: forwardInterval)]
-        center.skipBackwardCommand.preferredIntervals = [NSNumber(value: backwardInterval)]
+        let useLongForwardSkip = (doubleAction == "Jump forward" || tripleAction == "Jump forward")
+        center.skipForwardCommand.preferredIntervals = useLongForwardSkip ? [30] : [15]
+        center.skipBackwardCommand.preferredIntervals = [15]
         center.nextTrackCommand.isEnabled = (doubleAction != "None")
         center.previousTrackCommand.isEnabled = (tripleAction != "None")
     }
@@ -1203,15 +1228,22 @@ public final class AudioPlayerController: NSObject {
     private func startProgressTimer() {
         stopProgressTimer()
         guard cloudAudioPlayer == nil else { return }
-        progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isPlaying, self.cloudAudioPlayer == nil else { return }
+        progressTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                } catch {
+                    break
+                }
+                guard let self, self.isPlaying, self.cloudAudioPlayer == nil else {
+                    break
+                }
                 if let deadline = self.sleepDeadline, Date() >= deadline {
                     self.sleepDeadline = nil
                     self.sleepTimerMinutes = nil
                     self.sleepTimerOption = .off
                     self.pause()
-                    return
+                    break
                 }
                 self.elapsedSeconds = min(self.totalSeconds, self.elapsedSeconds + 0.5 * self.playbackRate)
             }
@@ -1219,8 +1251,8 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func stopProgressTimer() {
-        progressTimer?.invalidate()
-        progressTimer = nil
+        progressTask?.cancel()
+        progressTask = nil
     }
 }
 
@@ -1230,7 +1262,7 @@ extension AudioPlayerController: AVSpeechSynthesizerDelegate {
         willSpeakRangeOfSpeechString characterRange: NSRange,
         utterance: AVSpeechUtterance
     ) {
-        let totalLength = max(1, (utterance.speechString as NSString).length)
+        let totalLength = max(1, utterance.speechString.utf16.count)
         Task { @MainActor in
             guard self.isPlaying else { return }
             self.activeSpokenRange = characterRange
@@ -1297,8 +1329,7 @@ public enum SpokenTextHighlighter {
             attr.foregroundColor = primaryColor
             return
         }
-        let nsText = sourceText as NSString
-        let safeUpper = min(nsText.length, max(0, spokenRange.location + spokenRange.length))
+        let safeUpper = min(sourceText.utf16.count, max(0, spokenRange.location + spokenRange.length))
         guard let swiftRange = Range(NSRange(location: 0, length: safeUpper), in: sourceText),
               let attrSplit = AttributedString.Index(swiftRange.upperBound, within: attr) else {
             attr.foregroundColor = primaryColor

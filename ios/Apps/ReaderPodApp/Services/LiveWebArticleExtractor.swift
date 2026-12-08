@@ -317,10 +317,8 @@ public enum LiveWebArticleExtractor {
         }
 
         // 1. If canonicalURL has an Apple Podcasts collection id (`id1234567890`), look up directly
-        if let regex = try? NSRegularExpression(pattern: #"id(\d{6,})"#),
-           let match = regex.firstMatch(in: canonicalURL, range: NSRange(canonicalURL.startIndex..., in: canonicalURL)),
-           let range = Range(match.range(at: 1), in: canonicalURL) {
-            let collectionID = String(canonicalURL[range])
+        if let match = canonicalURL.firstMatch(of: /id(\d{6,})/) {
+            let collectionID = String(match.output.1)
             if let lookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(collectionID)&entity=podcast") {
                 var request = URLRequest(url: lookupURL)
                 request.timeoutInterval = 8
@@ -479,18 +477,12 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func extractPodcastTranscriptURL(from itemXML: String) -> URL? {
-        let pattern = #"<podcast:transcript[^>]*url\s*=\s*["']([^"']+)["'][^>]*>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
-        let range = NSRange(itemXML.startIndex..<itemXML.endIndex, in: itemXML)
-        let matches = regex.matches(in: itemXML, options: [], range: range)
+        let regex = #/<podcast:transcript[^>]*url\s*=\s*["']([^"']+)["'][^>]*>/#.ignoresCase()
         var fallbackURL: URL?
-        for match in matches {
-            guard match.numberOfRanges >= 2,
-                  let urlRange = Range(match.range(at: 1), in: itemXML),
-                  let tagRange = Range(match.range(at: 0), in: itemXML) else { continue }
-            let rawURL = String(itemXML[urlRange]).replacingOccurrences(of: "&amp;", with: "&")
+        for match in itemXML.matches(of: regex) {
+            let rawURL = String(match.output.1).replacingOccurrences(of: "&amp;", with: "&")
             guard let url = URL(string: rawURL) else { continue }
-            let tag = String(itemXML[tagRange]).lowercased()
+            let tag = String(match.output.0).lowercased()
             if tag.contains("vtt") || tag.contains("srt") || tag.contains("text/plain") {
                 return url
             }
@@ -514,9 +506,9 @@ public enum LiveWebArticleExtractor {
         func flushCue() {
             let joined = currentBuffer
                 .joined(separator: " ")
-                .replacingOccurrences(of: #"<v\s+([^>]+)>"#, with: "\u{24}1: ", options: .regularExpression)
-                .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .replacing(/<v\s+([^>]+)>/, with: { "\($0.output.1): " })
+                .replacing(/<[^>]+>/, with: "")
+                .replacing(/\s+/, with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
                 cues.append((currentTimestamp ?? "00:00", joined))
@@ -598,7 +590,7 @@ public enum LiveWebArticleExtractor {
     /// Automatic Cloud AI STT fallback when a podcast RSS feed has no `<podcast:transcript>`:
     /// sends the direct audio URL to ReaderPod Edge `/v1/reader-audio/audio/transcribe` and returns clean `[MM:SS]` blocks.
     public static func transcribeAudioViaCloudSTT(audioURL: URL, bearerToken: String?) async -> [ContentBlock] {
-        let endpoint = (await LiveServicesManager.apiBaseURL)
+        let endpoint = LiveServicesManager.apiBaseURL
             .appendingPathComponent("reader-audio/audio/transcribe")
         struct STTReq: Encodable {
             let audio_url: String
@@ -879,35 +871,25 @@ public enum LiveWebArticleExtractor {
         var cues: [(startSec: Int, text: String)] = []
 
         // Standard YouTube timedtext XML: <text start="12.34" dur="3.5">...</text>
-        let textPattern = #"<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>"#
-        if let regex = try? NSRegularExpression(pattern: textPattern, options: [.caseInsensitive]) {
-            let range = NSRange(xml.startIndex..., in: xml)
-            for match in regex.matches(in: xml, options: [], range: range) where match.numberOfRanges >= 3 {
-                guard let startRange = Range(match.range(at: 1), in: xml),
-                      let bodyRange = Range(match.range(at: 2), in: xml) else { continue }
-                let startSec = max(0, Int((Double(xml[startRange]) ?? 0).rounded(.down)))
-                let rawBody = String(xml[bodyRange])
-                let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
-                if !cleaned.isEmpty {
-                    cues.append((startSec, cleaned))
-                }
+        let textRegex = #/<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>/#.ignoresCase()
+        for match in xml.matches(of: textRegex) {
+            let startSec = max(0, Int((Double(match.output.1) ?? 0).rounded(.down)))
+            let rawBody = String(match.output.2)
+            let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
+            if !cleaned.isEmpty {
+                cues.append((startSec, cleaned))
             }
         }
 
         // Fallback srv3 XML: <p t="12340" d="3500">...</p>
         if cues.isEmpty {
-            let pPattern = #"<p\b[^>]*t\s*=\s*["']([0-9]+)["'][^>]*>([\s\S]*?)</p>"#
-            if let regex = try? NSRegularExpression(pattern: pPattern, options: [.caseInsensitive]) {
-                let range = NSRange(xml.startIndex..., in: xml)
-                for match in regex.matches(in: xml, options: [], range: range) where match.numberOfRanges >= 3 {
-                    guard let startRange = Range(match.range(at: 1), in: xml),
-                          let bodyRange = Range(match.range(at: 2), in: xml) else { continue }
-                    let startSec = max(0, (Int(xml[startRange]) ?? 0) / 1000)
-                    let rawBody = String(xml[bodyRange])
-                    let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
-                    if !cleaned.isEmpty {
-                        cues.append((startSec, cleaned))
-                    }
+            let pRegex = #/<p\b[^>]*t\s*=\s*["']([0-9]+)["'][^>]*>([\s\S]*?)</p>/#.ignoresCase()
+            for match in xml.matches(of: pRegex) {
+                let startSec = max(0, (Int(match.output.1) ?? 0) / 1000)
+                let rawBody = String(match.output.2)
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
+                if !cleaned.isEmpty {
+                    cues.append((startSec, cleaned))
                 }
             }
         }
@@ -1193,16 +1175,10 @@ public enum LiveWebArticleExtractor {
 
     private static func extractJSONLDMetadata(in html: String, baseURL: URL) -> JSONLDMetadata {
         var result = JSONLDMetadata()
-        let pattern = #"<script\b[^>]*type\s*=\s*(?:"[^"]*application/ld\+json[^"]*"|'[^']*application/ld\+json[^']*'|application/ld\+json)[^>]*>([\s\S]*?)</script>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return result
-        }
+        let regex = #/<script\b[^>]*type\s*=\s*(?:"[^"]*application/ld\+json[^"]*"|'[^']*application/ld\+json[^']*'|application/ld\+json)[^>]*>([\s\S]*?)</script>/#.ignoresCase()
 
-        let range = NSRange(html.startIndex..., in: html)
-        let matches = regex.matches(in: html, options: [], range: range)
-        for match in matches where match.numberOfRanges > 1 {
-            guard let bodyRange = Range(match.range(at: 1), in: html) else { continue }
-            let rawJSON = String(html[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for match in html.matches(of: regex) {
+            let rawJSON = String(match.output.1).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawJSON.isEmpty, let data = rawJSON.data(using: .utf8) else { continue }
             do {
                 let obj = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
@@ -1302,16 +1278,11 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func extractAlternateFeedURL(in html: String, baseURL: URL) -> URL? {
-        guard let linkRegex = try? NSRegularExpression(pattern: #"<link\b[^>]*>"#, options: [.caseInsensitive]) else {
-            return nil
-        }
+        let linkRegex = /<link\b[^>]*>/.ignoresCase()
         let headScope = String(html.prefix(65_536))
-        let range = NSRange(headScope.startIndex..., in: headScope)
-        let matches = linkRegex.matches(in: headScope, options: [], range: range)
 
-        for match in matches {
-            guard let tagRange = Range(match.range, in: headScope) else { continue }
-            let tag = String(headScope[tagRange])
+        for match in headScope.matches(of: linkRegex) {
+            let tag = String(match.output)
             let relTokens = extractHTMLAttribute("rel", from: tag)?
                 .lowercased()
                 .split(whereSeparator: \.isWhitespace)
@@ -1396,13 +1367,11 @@ public enum LiveWebArticleExtractor {
     private static func selectPrimaryContentContainer(from cleanedHTML: String) -> String {
         for tag in ["article", "main"] {
             let pattern = #"<\#(tag)\b[^>]*>([\s\S]*?)</\#(tag)>"#
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(cleanedHTML.startIndex..., in: cleanedHTML)
-                let matches = regex.matches(in: cleanedHTML, options: [], range: range)
+            if let regex = try? Regex(pattern).ignoresCase() {
                 var bestMatch = ""
-                for match in matches where match.numberOfRanges > 1 {
-                    if let innerRange = Range(match.range(at: 1), in: cleanedHTML) {
-                        let candidate = String(cleanedHTML[innerRange])
+                for match in cleanedHTML.matches(of: regex) where match.output.count > 1 {
+                    if let inner = match.output[1].substring {
+                        let candidate = String(inner)
                         if candidate.count > bestMatch.count {
                             bestMatch = candidate
                         }
@@ -1413,13 +1382,8 @@ public enum LiveWebArticleExtractor {
                 }
             }
         }
-        if let bodyRegex = try? NSRegularExpression(pattern: #"<body\b[^>]*>([\s\S]*?)</body>"#, options: [.caseInsensitive]) {
-            let range = NSRange(cleanedHTML.startIndex..., in: cleanedHTML)
-            if let match = bodyRegex.firstMatch(in: cleanedHTML, options: [], range: range),
-               match.numberOfRanges > 1,
-               let innerRange = Range(match.range(at: 1), in: cleanedHTML) {
-                return String(cleanedHTML[innerRange])
-            }
+        if let match = cleanedHTML.firstMatch(of: #/<body\b[^>]*>([\s\S]*?)</body>/#.ignoresCase()) {
+            return String(match.output.1)
         }
         return cleanedHTML
     }
@@ -1427,23 +1391,14 @@ public enum LiveWebArticleExtractor {
     private static func extractStructuredBlocks(
         from html: String
     ) -> [(type: String, level: Int?, text: String)] {
-        let pattern = #"<(h[1-3]|p|blockquote|li)\b[^>]*>([\s\S]*?)</\1>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return []
-        }
-        let range = NSRange(html.startIndex..., in: html)
-        let matches = regex.matches(in: html, options: [], range: range)
+        let regex = #/<(h[1-3]|p|blockquote|li)\b[^>]*>([\s\S]*?)</\1>/#.ignoresCase()
 
         var blocks: [(type: String, level: Int?, text: String)] = []
         var lastText = ""
 
-        for match in matches where match.numberOfRanges >= 3 {
-            guard let tagRange = Range(match.range(at: 1), in: html),
-                  let contentRange = Range(match.range(at: 2), in: html) else {
-                continue
-            }
-            let tag = html[tagRange].lowercased()
-            let innerHTML = String(html[contentRange])
+        for match in html.matches(of: regex) {
+            let tag = match.output.1.lowercased()
+            let innerHTML = String(match.output.2)
             let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(innerHTML)))
             guard !text.isEmpty, text != lastText else { continue }
 
@@ -1495,17 +1450,12 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func extractMetaContent(in html: String, keys: [String]) -> String? {
-        guard let metaRegex = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: [.caseInsensitive]) else {
-            return nil
-        }
+        let metaRegex = /<meta\b[^>]*>/.ignoresCase()
         let headScope = String(html.prefix(65_536))
-        let range = NSRange(headScope.startIndex..., in: headScope)
-        let matches = metaRegex.matches(in: headScope, options: [], range: range)
 
         var found: [String: String] = [:]
-        for match in matches {
-            guard let tagRange = Range(match.range, in: headScope) else { continue }
-            let tag = String(headScope[tagRange])
+        for match in headScope.matches(of: metaRegex) {
+            let tag = String(match.output)
             let key = (extractHTMLAttribute("property", from: tag) ?? extractHTMLAttribute("name", from: tag))?.lowercased()
             guard let key, keys.contains(key), found[key] == nil else { continue }
             if let content = extractHTMLAttribute("content", from: tag) {
@@ -1525,17 +1475,13 @@ public enum LiveWebArticleExtractor {
 
     private static func extractHTMLAttribute(_ attribute: String, from tag: String) -> String? {
         let pattern = #"\b\#(attribute)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = try? Regex(pattern).ignoresCase(),
+              let match = tag.firstMatch(of: regex) else {
             return nil
         }
-        let range = NSRange(tag.startIndex..., in: tag)
-        guard let match = regex.firstMatch(in: tag, options: [], range: range) else {
-            return nil
-        }
-        for groupIndex in 1...3 {
-            let captureRange = match.range(at: groupIndex)
-            if captureRange.location != NSNotFound, let swiftRange = Range(captureRange, in: tag) {
-                return String(tag[swiftRange])
+        for groupIndex in 1...3 where groupIndex < match.output.count {
+            if let value = match.output[groupIndex].substring {
+                return String(value)
             }
         }
         return nil
@@ -1544,16 +1490,13 @@ public enum LiveWebArticleExtractor {
     private static func extractFirstTagText(in html: String, tag: String) -> String? {
         let scope = String(html.prefix(65_536))
         let pattern = #"<\#(tag)\b[^>]*>([\s\S]*?)</\#(tag)>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = try? Regex(pattern).ignoresCase(),
+              let match = scope.firstMatch(of: regex),
+              match.output.count > 1,
+              let inner = match.output[1].substring else {
             return nil
         }
-        let range = NSRange(scope.startIndex..., in: scope)
-        guard let match = regex.firstMatch(in: scope, options: [], range: range),
-              match.numberOfRanges > 1,
-              let innerRange = Range(match.range(at: 1), in: scope) else {
-            return nil
-        }
-        let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(String(scope[innerRange]))))
+        let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(String(inner))))
         return text.isEmpty ? nil : text
     }
 
@@ -1562,11 +1505,10 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func regexReplace(_ pattern: String, in input: String, with replacement: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+        guard let regex = try? Regex(pattern).ignoresCase() else {
             return input
         }
-        let range = NSRange(input.startIndex..., in: input)
-        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: replacement)
+        return input.replacing(regex, with: replacement)
     }
 
     fileprivate static func decodeHTMLEntities(_ input: String) -> String {
@@ -1594,25 +1536,18 @@ public enum LiveWebArticleExtractor {
         }
 
         // Numeric decimal & hex entities (e.g. &#8217; or &#x2019;)
-        if let regex = try? NSRegularExpression(pattern: #"&#(x[0-9a-fA-F]+|[0-9]+);"#, options: []) {
-            let matches = regex.matches(in: result, options: [], range: NSRange(result.startIndex..., in: result))
-            for match in matches.reversed() {
-                guard match.numberOfRanges > 1,
-                      let fullRange = Range(match.range, in: result),
-                      let codeRange = Range(match.range(at: 1), in: result) else {
-                    continue
-                }
-                let code = String(result[codeRange])
-                let scalarValue: UInt32?
-                if code.hasPrefix("x") || code.hasPrefix("X") {
-                    scalarValue = UInt32(code.dropFirst(), radix: 16)
-                } else {
-                    scalarValue = UInt32(code, radix: 10)
-                }
-                if let scalarValue, let scalar = UnicodeScalar(scalarValue) {
-                    result.replaceSubrange(fullRange, with: String(scalar))
-                }
+        result = result.replacing(/&#(x[0-9a-fA-F]+|[0-9]+);/) { match in
+            let code = match.output.1
+            let scalarValue: UInt32?
+            if code.hasPrefix("x") || code.hasPrefix("X") {
+                scalarValue = UInt32(code.dropFirst(), radix: 16)
+            } else {
+                scalarValue = UInt32(code, radix: 10)
             }
+            if let scalarValue, let scalar = UnicodeScalar(scalarValue) {
+                return String(scalar)
+            }
+            return String(match.output.0)
         }
         return result
     }

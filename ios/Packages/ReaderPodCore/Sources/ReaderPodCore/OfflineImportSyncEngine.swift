@@ -82,7 +82,12 @@ public actor OfflineImportSyncEngine {
     public func flushPendingImports(maxRetries: Int = 5) async -> OfflineFlushReport {
         let pending: [PendingImportRecord]
         do {
-            pending = try database.fetchPendingImports()
+            pending = try await database.dbWriter.read { db in
+                try PendingImportRecord.fetchAll(
+                    db,
+                    sql: "SELECT * FROM pending_import_queue ORDER BY createdAt ASC"
+                )
+            }
         } catch {
             return OfflineFlushReport()
         }
@@ -150,20 +155,28 @@ public actor OfflineImportSyncEngine {
                 succeeded.append(response)
             } catch let apiError as ReaderPodAPIError {
                 if Self.isPermanentFailure(apiError) {
-                    try? database.deletePendingImport(idempotencyKey: item.idempotencyKey)
+                    _ = try? await database.dbWriter.write { db in
+                        try PendingImportRecord.deleteOne(db, key: item.idempotencyKey)
+                    }
                     permanentlyFailedKeys.append(item.idempotencyKey)
                 } else {
-                    try? database.recordPendingImportFailure(
-                        idempotencyKey: item.idempotencyKey,
-                        error: String(describing: apiError)
-                    )
+                    let errorDescription = String(describing: apiError)
+                    try? await database.dbWriter.write { db in
+                        try db.execute(
+                            sql: "UPDATE pending_import_queue SET retryCount = retryCount + 1, lastError = ? WHERE idempotencyKey = ?",
+                            arguments: [errorDescription, item.idempotencyKey]
+                        )
+                    }
                     deferredKeys.append(item.idempotencyKey)
                 }
             } catch {
-                try? database.recordPendingImportFailure(
-                    idempotencyKey: item.idempotencyKey,
-                    error: String(describing: error)
-                )
+                let errorDescription = String(describing: error)
+                try? await database.dbWriter.write { db in
+                    try db.execute(
+                        sql: "UPDATE pending_import_queue SET retryCount = retryCount + 1, lastError = ? WHERE idempotencyKey = ?",
+                        arguments: [errorDescription, item.idempotencyKey]
+                    )
+                }
                 deferredKeys.append(item.idempotencyKey)
             }
         }

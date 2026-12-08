@@ -215,7 +215,7 @@ public extension ReaderPodAppStore {
     func exportPersonalDataJSON() -> String {
         let payload: [String: Any] = [
             "schema_version": 1,
-            "exported_at": ISO8601DateFormatter().string(from: Date()),
+            "exported_at": Date.now.formatted(.iso8601),
             "preferred_read_language": languagePreferences.preferredReadLanguage.rawValue,
             "library_items": items.map { item in
                 [

@@ -264,34 +264,37 @@ struct SummarySheetView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 12) {
                                     ForEach(Array(similarCandidates.prefix(3))) { card in
-                                        ZStack(alignment: .bottomLeading) {
-                                            EditorialCardArtworkView(
-                                                coverImageURL: card.coverImageURL,
-                                                tone: card.editorialTone,
-                                                seed: card.id
-                                            )
-                                            LinearGradient(
-                                                colors: [.clear, Color.black.opacity(0.84)],
-                                                startPoint: .top,
-                                                endPoint: .bottom
-                                            )
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(card.primaryAuthor)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.white.opacity(0.82))
-                                                Text(card.title)
-                                                    .font(.subheadline.weight(.bold))
-                                                    .foregroundStyle(.white)
-                                                    .lineLimit(2)
-                                            }
-                                            .padding(12)
-                                        }
-                                        .frame(width: 200, height: 170)
-                                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                        .onTapGesture {
+                                        Button {
                                             onOpenSimilar(card)
+                                        } label: {
+                                            ZStack(alignment: .bottomLeading) {
+                                                EditorialCardArtworkView(
+                                                    coverImageURL: card.coverImageURL,
+                                                    tone: card.editorialTone,
+                                                    seed: card.id
+                                                )
+                                                LinearGradient(
+                                                    colors: [.clear, Color.black.opacity(0.84)],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(card.primaryAuthor)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.white.opacity(0.82))
+                                                    Text(card.title)
+                                                        .font(.subheadline.weight(.bold))
+                                                        .foregroundStyle(.white)
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.leading)
+                                                }
+                                                .padding(12)
+                                            }
+                                            .frame(width: 200, height: 170)
+                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                                         }
+                                        .buttonStyle(.plain)
                                     }
                                 }
                             }

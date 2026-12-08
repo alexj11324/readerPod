@@ -14,8 +14,10 @@ public struct InboxListView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var isBulkSelecting: Bool = false
+    @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
+
+    private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var isShowingFilterPopover: Bool = false
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
@@ -109,7 +111,7 @@ public struct InboxListView: View {
                         }
                     }
                 } else {
-                    List(selection: isBulkSelecting ? $selectedIDs : nil) {
+                    List(selection: $selectedIDs) {
                         if store.inboxFilter.isActive && !isBulkSelecting {
                             Section {
                                 activeFilterChipsRow
@@ -175,7 +177,7 @@ public struct InboxListView: View {
                             showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
                         }
                     }
-                    .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
+                    .environment(\.editMode, $editMode)
                 }
             }
         }
@@ -326,7 +328,7 @@ public struct InboxListView: View {
                         }
 
                         Button {
-                            isBulkSelecting = true
+                            editMode = .active
                         } label: {
                             Label("Select Items", systemImage: "checkmark.circle")
                         }
@@ -477,7 +479,7 @@ public struct InboxListView: View {
                 } label: {
                     Text("Clear filters")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 20)
                         .frame(height: 44)
                         .readerPodGlassCapsule(prominent: true)
@@ -489,7 +491,7 @@ public struct InboxListView: View {
                 } label: {
                     Text("Add sources")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 20)
                         .frame(height: 44)
                         .readerPodGlassCapsule(prominent: true)
@@ -536,7 +538,7 @@ public struct InboxListView: View {
                 }
 
                 Button {
-                    isBulkSelecting = true
+                    editMode = .active
                 } label: {
                     Label("Select Items", systemImage: "checkmark.circle")
                 }
@@ -585,7 +587,7 @@ public struct InboxListView: View {
 
     private func exitBulkSelect() {
         selectedIDs.removeAll()
-        isBulkSelecting = false
+        editMode = .inactive
     }
 
     private func showStatusToast(_ message: String) {

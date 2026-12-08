@@ -9,13 +9,11 @@ struct ReaderPodApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @State private var store: ReaderPodAppStore
     @AppStorage("readerpod.appearance.appTheme") private var appThemeMode: String = "system"
+    @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
     @State private var shouldPresentProPaywallAfterOnboardingDismiss: Bool = false
 
     init() {
         LiveServicesManager.configureIfNeeded()
-        #if canImport(UIKit)
-        UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "readerpod.customize.keepScreenAwake")
-        #endif
         _store = State(
             initialValue: ReaderPodAppStore(
                 apiBaseURL: LiveServicesManager.apiBaseURL,
@@ -38,9 +36,14 @@ struct ReaderPodApp: App {
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
                     #if canImport(UIKit)
-                    UIApplication.shared.isIdleTimerDisabled = UserDefaults.standard.bool(forKey: "readerpod.customize.keepScreenAwake")
+                    UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
                     #endif
                     store.ingestSharedPendingImports()
+                }
+                .onChange(of: keepScreenAwake) { _, newValue in
+                    #if canImport(UIKit)
+                    UIApplication.shared.isIdleTimerDisabled = newValue
+                    #endif
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {

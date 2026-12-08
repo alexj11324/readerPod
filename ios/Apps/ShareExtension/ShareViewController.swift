@@ -209,36 +209,23 @@ public final class ShareViewController: UIViewController {
         Task { @MainActor [weak self] in
             await inFlight?.value
             guard let self else { return }
-            self.openViaResponderChain(url: targetURL) { [weak self] opened in
-                guard let self else { return }
-                if opened {
-                    self.extensionContext?.completeRequest(returningItems: nil)
-                } else {
-                    self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
-                    self.announceVoiceOver("Couldn't open ReaderPod automatically.")
-                }
-            }
-        }
-    }
-
-    private func openViaResponderChain(url: URL, completion: @escaping @MainActor (Bool) -> Void) {
-        var responder: UIResponder? = self
-        while let current = responder {
-            if let application = current as? UIApplication {
-                application.open(url, options: [:]) { success in
-                    Task { @MainActor in
-                        completion(success)
-                    }
-                }
+            guard let context = self.extensionContext else {
+                self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
+                self.announceVoiceOver("Couldn't open ReaderPod automatically.")
                 return
             }
-            responder = current.next
+            let opened = await context.open(targetURL)
+            if opened {
+                context.completeRequest(returningItems: nil)
+            } else {
+                self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
+                self.announceVoiceOver("Couldn't open ReaderPod automatically.")
+            }
         }
-        completion(false)
     }
 
     private func announceVoiceOver(_ message: String) {
-        UIAccessibility.post(notification: .announcement, argument: message)
+        AccessibilityNotification.Announcement(message).post()
     }
 
     // MARK: - App Group Shared ReaderPodDatabase
@@ -336,20 +323,15 @@ public final class ShareViewController: UIViewController {
     }
 
     private static func loadHTTPURL(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                let resolved: URL? = {
-                    if let url = item as? URL { return validHTTPURL(url) }
-                    if let nsurl = item as? NSURL { return validHTTPURL(nsurl as URL) }
-                    if let str = item as? String { return firstHTTPURL(in: str) }
-                    if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
-                        return firstHTTPURL(in: str)
-                    }
-                    return nil
-                }()
-                continuation.resume(returning: resolved)
-            }
+        guard let item = try? await provider.loadItem(forTypeIdentifier: typeIdentifier) else {
+            return nil
         }
+        if let url = item as? URL { return validHTTPURL(url) }
+        if let str = item as? String { return firstHTTPURL(in: str) }
+        if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+            return firstHTTPURL(in: str)
+        }
+        return nil
     }
 
     nonisolated private static func validHTTPURL(_ url: URL) -> URL? {

@@ -431,7 +431,7 @@ public struct LibrarySearchView: View {
                     } label: {
                         Text(scope.rawValue)
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isSelected ? Color(red: 0.08, green: 0.08, blue: 0.09) : .primary)
+                            .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)
                             .modifier(ScopeSegmentGlassModifier(isSelected: isSelected))
@@ -459,7 +459,7 @@ public struct LibrarySearchView: View {
                         } label: {
                             Text("Search Full Library")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
                                 .padding(.horizontal, 20)
                                 .padding(.vertical, 10)
                                 .readerPodGlassCapsule(prominent: true)

@@ -55,18 +55,15 @@ public struct PaperDitheringView: View {
                 Rectangle()
                     .fill(colorBack)
                     .colorEffect(
-                        Shader(
-                            function: ShaderFunction(library: .bundle(.module), name: "paperDithering"),
-                            arguments: [
-                                .float2(proxy.size),
-                                .float(Float(elapsed.truncatingRemainder(dividingBy: 1000.0))),
-                                .float(pixelSize),
-                                .float(scale),
-                                .float(shape.rawValue),
-                                .float(type.rawValue),
-                                .color(colorBack),
-                                .color(colorFront)
-                            ]
+                        ShaderLibrary.bundle(.module).paperDithering(
+                            .float2(proxy.size),
+                            .float(Float(elapsed.truncatingRemainder(dividingBy: 1000.0))),
+                            .float(pixelSize),
+                            .float(scale),
+                            .float(shape.rawValue),
+                            .float(type.rawValue),
+                            .color(colorBack),
+                            .color(colorFront)
                         )
                     )
             }

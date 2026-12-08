@@ -334,30 +334,18 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         guard !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
 
         // Remove <script> and <style> blocks
-        var working = html.replacingOccurrences(
-            of: #"(?is)<(script|style)[^>]*>.*?</\1>"#,
-            with: "",
-            options: .regularExpression
-        )
+        var working = html.replacing(#/<(script|style)[^>]*>.*?</\1>/#.ignoresCase().dotMatchesNewlines(), with: "")
         // Turn block separators into double newlines
-        working = working.replacingOccurrences(
-            of: #"(?i)</?(p|div|br|li|blockquote|h[1-6]|tr)[^>]*>"#,
-            with: "\n\n",
-            options: .regularExpression
-        )
+        working = working.replacing(#/</?(p|div|br|li|blockquote|h[1-6]|tr)[^>]*>/#.ignoresCase(), with: "\n\n")
         // Strip remaining HTML tags
-        working = working.replacingOccurrences(
-            of: #"<[^>]+>"#,
-            with: " ",
-            options: .regularExpression
-        )
+        working = working.replacing(/<[^>]+>/, with: " ")
         working = decodeHTMLEntities(working)
 
         let rawChunks = working.components(separatedBy: "\n\n")
         var result: [String] = []
         for chunk in rawChunks {
             let collapsed = chunk
-                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .replacing(/\s+/, with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if collapsed.count >= 20 {
                 result.append(collapsed)
@@ -389,15 +377,11 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             text = text.replacingOccurrences(of: entity, with: replacement)
         }
         // Decode decimal numeric entities like &#8217;
-        if let regex = try? NSRegularExpression(pattern: #"&#(\d+);"#) {
-            let ns = text as NSString
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed()
-            for match in matches {
-                if let code = UInt32(ns.substring(with: match.range(at: 1))),
-                   let scalar = UnicodeScalar(code) {
-                    text = (text as NSString).replacingCharacters(in: match.range, with: String(scalar))
-                }
+        text = text.replacing(/&#(\d+);/) { match in
+            if let code = UInt32(match.output.1), let scalar = UnicodeScalar(code) {
+                return String(scalar)
             }
+            return String(match.output.0)
         }
         return text
     }
@@ -406,29 +390,54 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let isoFractional = ISO8601DateFormatter()
-        isoFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = isoFractional.date(from: trimmed) { return date }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle().parse(trimmed) {
+            return date
+        }
 
-        let isoStandard = ISO8601DateFormatter()
-        isoStandard.formatOptions = [.withInternetDateTime]
-        if let date = isoStandard.date(from: trimmed) { return date }
-
-        let rfcFormats = [
-            "EEE, dd MMM yyyy HH:mm:ss Z",
-            "EEE, d MMM yyyy HH:mm:ss Z",
-            "EEE, dd MMM yyyy HH:mm:ss zzz",
-            "dd MMM yyyy HH:mm:ss Z",
-            "yyyy-MM-dd'T'HH:mm:ssZ",
-            "yyyy-MM-dd HH:mm:ss Z",
-            "yyyy-MM-dd"
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+        let utc = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let strategies: [Date.ParseStrategy] = [
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .iso8601(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .defaultDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .iso8601(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .defaultDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .iso8601(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .iso8601(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits)",
+                locale: posixLocale,
+                timeZone: utc
+            )
         ]
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        for fmt in rfcFormats {
-            formatter.dateFormat = fmt
-            if let date = formatter.date(from: trimmed) {
+        for strategy in strategies {
+            if let date = try? strategy.parse(trimmed) {
                 return date
             }
         }

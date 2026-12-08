@@ -326,7 +326,9 @@ public final class ReaderPodAppStore {
                 let cards: [DiscoverCardItem] = section.cards.enumerated().map { idx, card in
                     let authorNames = card.authors.map(\.name)
                     let displayAuthor = authorNames.isEmpty ? card.source_name : authorNames.joined(separator: ", ")
-                    let parsedDate = ISO8601DateFormatter().date(from: card.published_at) ?? Date()
+                    let parsedDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(card.published_at))
+                        ?? (try? Date.ISO8601FormatStyle().parse(card.published_at))
+                        ?? Date()
                     let topic = card.topics.first?.capitalized ?? card.source_name
                     return DiscoverCardItem(
                         id: card.catalog_item_id,
@@ -769,7 +771,8 @@ public final class ReaderPodAppStore {
                 if merged.progressLocatorID == nil { merged.progressLocatorID = loser.progressLocatorID }
                 if merged.note.isEmpty && !loser.note.isEmpty { merged.note = loser.note }
                 if !loser.tags.isEmpty {
-                    let combined = Array(NSOrderedSet(array: winner.tags + loser.tags)) as? [String] ?? winner.tags
+                    var seen = Set<String>()
+                    let combined = (winner.tags + loser.tags).filter { seen.insert($0).inserted }
                     merged.tags = combined
                 }
                 if let art = ArticleEditorialMetadata.heroImageURL(for: loser) {

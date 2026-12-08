@@ -1,6 +1,6 @@
 import Foundation
 import GRDB
-import os
+import Synchronization
 
 public enum FractionalQueueOrder {
     public static let defaultStep: Double = 1024.0
@@ -82,7 +82,7 @@ public struct BulkActionResult: Equatable, Sendable {
 
 public final class LibraryStore: Sendable {
     public let database: ReaderPodDatabase
-    private let undoStack = OSAllocatedUnfairLock<[BulkUndoSnapshot]>(initialState: [])
+    private let undoStack = Mutex<[BulkUndoSnapshot]>([])
     private let maxUndoHistory: Int
 
     public init(database: ReaderPodDatabase, maxUndoHistory: Int = 20) {
@@ -327,7 +327,8 @@ public final class LibraryStore: Sendable {
             return BulkActionResult(updatedCount: 0, undoSnapshot: emptySnapshot)
         }
 
-        let uniqueIDs = Array(NSOrderedSet(array: itemIDs)) as? [String] ?? itemIDs
+        var seenIDs = Set<String>()
+        let uniqueIDs = itemIDs.filter { seenIDs.insert($0).inserted }
 
         let result: BulkActionResult = try database.dbWriter.write { db in
             let placeholders = uniqueIDs.map { _ in "?" }.joined(separator: ", ")

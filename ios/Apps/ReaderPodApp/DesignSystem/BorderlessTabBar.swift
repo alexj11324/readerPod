@@ -88,7 +88,7 @@ public struct BorderlessTabBar: View {
             // Resting flat matte pill behind the active icon (fades out cleanly while lens glides)
             Color.clear
                 .frame(width: 64, height: 40)
-                .readerPodTabPillGlass(isDragging: false, restingTint: restingPillTint)
+                .readerPodTabPillGlass(restingTint: restingPillTint)
                 .offset(x: resolvedPillCenterX - 32)
                 .opacity(isGlassLensActive ? 0 : 1)
                 .zIndex(0)
@@ -242,7 +242,7 @@ public struct BorderlessTabBar: View {
             .accessibilityLabel(tab.destination.title)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
             .accessibilityAction {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.2)) {
                     selection = tab.destination
                 }
             }

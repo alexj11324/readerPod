@@ -68,27 +68,10 @@ public extension View {
         }
     }
 
-    /// Interactive Liquid Glass capsule for the borderless tab bar's floating selection pill:
-    /// - At rest: flat matte capsule (`#1C1C1C` in dark mode, no glass rim — matches ChatGPT & native resting tab pill).
-    /// - While dragging: clear refractive `.clear` Liquid Glass lens that optically bends and magnifies
-    ///   the icons underneath as the user scrubs across tabs, then returns to flat matte on release.
-    @ViewBuilder
-    func readerPodTabPillGlass(isDragging: Bool, restingTint: Color) -> some View {
-        if isDragging {
-            if #available(iOS 26, *) {
-                self
-                    .glassEffect(.clear, in: .capsule)
-            } else {
-                self
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.24), lineWidth: 0.75)
-                    )
-            }
-        } else {
-            self
-                .background(restingTint, in: Capsule())
-        }
+    /// Flat matte capsule for the borderless tab bar's floating resting selection pill
+    /// (`#1C1C1C` in dark mode, no glass rim — matches ChatGPT & native resting tab pill).
+    func readerPodTabPillGlass(restingTint: Color) -> some View {
+        self
+            .background(restingTint, in: Capsule())
     }
 }

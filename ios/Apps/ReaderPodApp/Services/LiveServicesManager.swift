@@ -54,7 +54,7 @@ public enum LiveServicesManager {
         return Clerk.shared.user?.primaryEmailAddress?.emailAddress
     }
 
-    public static var apiBaseURL: URL {
+    public nonisolated static var apiBaseURL: URL {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "API_BASE_URL") as? String,
            !raw.isEmpty,
            let url = URL(string: raw)
@@ -102,16 +102,14 @@ public enum LiveServicesManager {
     }
 
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
-    public static func syncAuthenticatedIdentity() {
+    public static func syncAuthenticatedIdentity() async {
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
         guard let userID = currentUserID, !userID.isEmpty else { return }
         PostHogSDK.shared.identify(userID)
         if Purchases.isConfigured {
-            Task {
-                _ = try? await Purchases.shared.logIn(userID)
-            }
+            _ = try? await Purchases.shared.logIn(userID)
         }
     }
 
@@ -145,23 +143,23 @@ public enum LiveServicesManager {
         case .signUp(let signUp):
             _ = try await signUp.verifyEmailCode(code)
         }
-        syncAuthenticatedIdentity()
+        await syncAuthenticatedIdentity()
     }
 
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithGoogle() async throws -> Bool {
         configureIfNeeded()
         if Clerk.shared.user != nil {
-            syncAuthenticatedIdentity()
+            await syncAuthenticatedIdentity()
             return true
         }
         do {
             _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
-            syncAuthenticatedIdentity()
+            await syncAuthenticatedIdentity()
             return true
         } catch {
             if isAlreadySignedInError(error) {
-                syncAuthenticatedIdentity()
+                await syncAuthenticatedIdentity()
                 return true
             }
             if isUserCancelledAuthError(error) {
@@ -175,16 +173,16 @@ public enum LiveServicesManager {
     public static func signInWithApple() async throws -> Bool {
         configureIfNeeded()
         if Clerk.shared.user != nil {
-            syncAuthenticatedIdentity()
+            await syncAuthenticatedIdentity()
             return true
         }
         do {
             _ = try await Clerk.shared.auth.signInWithApple()
-            syncAuthenticatedIdentity()
+            await syncAuthenticatedIdentity()
             return true
         } catch {
             if isAlreadySignedInError(error) {
-                syncAuthenticatedIdentity()
+                await syncAuthenticatedIdentity()
                 return true
             }
             if isUserCancelledAuthError(error) {
@@ -203,15 +201,10 @@ public enum LiveServicesManager {
         if error is CancellationError {
             return true
         }
-        let nsError = error as NSError
-        if nsError.domain == ASAuthorizationError.errorDomain,
-           nsError.code == ASAuthorizationError.canceled.rawValue
-        {
+        if let authError = error as? ASAuthorizationError, authError.code == .canceled {
             return true
         }
-        if nsError.domain == ASWebAuthenticationSessionError.errorDomain,
-           nsError.code == ASWebAuthenticationSessionError.canceledLogin.rawValue
-        {
+        if let webAuthError = error as? ASWebAuthenticationSessionError, webAuthError.code == .canceledLogin {
             return true
         }
         return false
@@ -294,7 +287,7 @@ public enum LiveServicesManager {
         if let user = Clerk.shared.user {
             _ = try await user.update(.init(primaryEmailAddressId: emailAddress.id))
         }
-        syncAuthenticatedIdentity()
+        await syncAuthenticatedIdentity()
     }
 
     // MARK: - RevenueCat Pro Entitlements

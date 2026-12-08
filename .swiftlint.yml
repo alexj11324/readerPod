@@ -1,0 +1,72 @@
+# ReaderPod Modern iOS 26/27 & Swift 6 SwiftLint Configuration
+# Focused on real SDK modernization, safety, and zero legacy Foundation/UIKit patterns.
+
+included:
+  - ios/Apps
+  - ios/Packages/ReaderPodCore/Sources
+
+excluded:
+  - ios/.build
+  - ios/Packages/ReaderPodCore/.build
+  - ios/Packages/ReaderPodCore/Tests
+  - ios/UITests
+
+only_rules:
+  # Built-in SwiftLint legacy & safety rules (zero reinvented wheels)
+  - legacy_cggeometry_functions
+  - legacy_constant
+  - legacy_constructor
+  - legacy_hashing
+  - legacy_multiple
+  - legacy_nsgeometry_functions
+  - legacy_objc_type
+  - legacy_random
+  - force_try
+  - unowned_variable_capture
+  - toggle_bool
+  - redundant_discardable_let
+  - redundant_nil_coalescing
+  - redundant_objc_attribute
+  - redundant_void_return
+  - unused_optional_binding
+  - compiler_protocol_init
+  - duplicate_imports
+  - empty_xctest_method
+  - custom_rules
+
+custom_rules:
+  no_nsregularexpression:
+    name: "No Legacy NSRegularExpression"
+    regex: '\bNSRegularExpression\b'
+    message: "Use Swift 6 native Regex literals (/.../) or Regex(...) instead of legacy NSRegularExpression."
+    severity: error
+
+  no_legacy_dateformatter:
+    name: "No Legacy DateFormatter / ISO8601DateFormatter"
+    regex: '\b(ISO8601DateFormatter|DateFormatter)\s*\('
+    message: "Use modern Date.FormatStyle, Date.ParseStrategy, or .formatted(.iso8601) instead of DateFormatter/ISO8601DateFormatter."
+    severity: error
+
+  no_nsorderedset:
+    name: "No Legacy NSOrderedSet"
+    regex: '\bNSOrderedSet\b'
+    message: "Use Swift Set filtering to preserve order instead of Objective-C NSOrderedSet bridging."
+    severity: error
+
+  no_legacy_bytecountformatter:
+    name: "No Legacy ByteCountFormatter"
+    regex: '\bByteCountFormatter\b'
+    message: "Use Int64.formatted(.byteCount(style:)) instead of ByteCountFormatter."
+    severity: error
+
+  no_timer_scheduled:
+    name: "No Legacy Timer.scheduledTimer"
+    regex: 'Timer\.scheduledTimer\b'
+    message: "Use structured Swift Concurrency Task + Task.sleep(for:) instead of Timer.scheduledTimer."
+    severity: error
+
+  no_responder_chain_uiapplication:
+    name: "No UIApplication Responder-Chain Hack"
+    regex: 'as\?\s*UIApplication\b'
+    message: "Do not walk UIResponder chains to cast UIApplication in extensions; use extensionContext?.open(url)."
+    severity: error

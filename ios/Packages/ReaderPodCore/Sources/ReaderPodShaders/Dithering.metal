@@ -23,7 +23,6 @@ constant int BAYER_8X8[64] = {
     63, 31, 55, 23, 61, 29, 53, 21
 };
 
-constant float PI_F = 3.14159265359;
 constant float TWO_PI_F = 6.28318530718;
 
 static float hash11(float p) {
@@ -91,7 +90,7 @@ static float getBayerValue(float2 uv, int size) {
 /// Types:  1=random, 2=2x2 Bayer, 3=4x4 Bayer, 4=8x8 Bayer
 [[ stitchable ]] half4 paperDithering(
     float2 position,
-    half4 currentColor,
+    [[maybe_unused]] half4 currentColor,
     float2 size,
     float time,
     float pixelSize,
@@ -194,19 +193,6 @@ static float getBayerValue(float2 uv, int size) {
     half3 fgOverBg = colorFront.rgb + colorBack.rgb * (half(1.0) - colorFront.a);
     half3 outRgb = mix(colorBack.rgb, fgOverBg, half(resMask));
     return half4(outRgb, half(1.0));
-}
-
-/// Backwards-compatible entry point delegating to `paperDithering` (warp + 4x4 Bayer).
-[[ stitchable ]] half4 proceduralDithering(
-    float2 position,
-    half4 currentColor,
-    float2 size,
-    float time,
-    float pixelSize,
-    half4 colorBack,
-    half4 colorFront
-) {
-    return paperDithering(position, currentColor, size, time, pixelSize, 0.8, 2.0, 3.0, colorBack, colorFront);
 }
 
 /// Horizontal-only Liquid Glass capsule lens with real RGB chromatic dispersion on left/right caps

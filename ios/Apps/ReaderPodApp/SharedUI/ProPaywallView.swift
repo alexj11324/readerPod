@@ -604,19 +604,16 @@ public struct ProPaywallView: View {
         let annualDecimal = product.price as Decimal
         guard annualDecimal > 0 else { return nil }
         let monthlyDecimal = annualDecimal / Decimal(12)
-        if let formatter = product.priceFormatter {
-            return formatter.string(from: monthlyDecimal as NSDecimalNumber)
+        if let currencyCode = product.currencyCode, !currencyCode.isEmpty {
+            return monthlyDecimal.formatted(.currency(code: currencyCode))
         }
-        let fallbackFormatter = NumberFormatter()
-        fallbackFormatter.numberStyle = .currency
-        fallbackFormatter.currencyCode = product.currencyCode
-        return fallbackFormatter.string(from: monthlyDecimal as NSDecimalNumber)
+        return monthlyDecimal.formatted(.currency(code: Locale.current.currency?.identifier ?? "USD"))
     }
 
     private static func formattedSavingsBadge(annual: StoreProduct, monthly: StoreProduct?) -> String? {
         guard let monthly else { return nil }
-        let annualCost = NSDecimalNumber(decimal: annual.price).doubleValue
-        let yearlyMonthlyCost = NSDecimalNumber(decimal: monthly.price).doubleValue * 12.0
+        let annualCost = Double("\(annual.price)") ?? 0
+        let yearlyMonthlyCost = (Double("\(monthly.price)") ?? 0) * 12.0
         guard yearlyMonthlyCost > 0, annualCost > 0, annualCost < yearlyMonthlyCost else { return nil }
         let percentSaved = Int(((1.0 - (annualCost / yearlyMonthlyCost)) * 100.0).rounded())
         guard percentSaved >= 5 else { return nil }

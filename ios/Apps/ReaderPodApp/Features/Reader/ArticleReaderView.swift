@@ -307,7 +307,7 @@ public struct ArticleReaderView: View {
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 16)
                             .frame(minHeight: 44)
-                            .modifier(LiquidGlassCapsuleModifier())
+                            .readerPodGlassCapsule()
                         }
                         .buttonStyle(.plain)
                         .padding(.top, 10)
@@ -456,8 +456,8 @@ public struct ArticleReaderView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    readerLiquidGlassPill
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    readerToolbarButtons
                 }
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
@@ -599,235 +599,234 @@ public struct ArticleReaderView: View {
         } message: { Text("This permanently removes the article from your library.") }
     }
 
-    // MARK: - Top-Right Liquid Glass Pill (▷ | ↑ | 🔖 | •••)
+    // MARK: - Top-Right Liquid Glass Toolbar Group (▷ | 🌐 | 🔖 | •••)
 
-    private var readerLiquidGlassPill: some View {
-        HStack(spacing: 14) {
-            // ▷ Listen (outlined play matching Figma 03A)
-            Button {
-                if store.audioPlayer.activeItem?.id == liveItem.id {
-                    store.audioPlayer.togglePlayPause()
-                } else {
-                    startAudio(startingAt: activeLocatorID, expandPlayer: false)
-                }
-            } label: {
-                Image(
-                    systemName: (store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying)
-                        ? "pause"
-                        : "play"
-                )
-                .font(.subheadline.weight(.medium))
+    @ViewBuilder
+    private var readerToolbarButtons: some View {
+        // ▷ Listen (outlined play matching Figma 03A)
+        Button {
+            if store.audioPlayer.activeItem?.id == liveItem.id {
+                store.audioPlayer.togglePlayPause()
+            } else {
+                startAudio(startingAt: activeLocatorID, expandPlayer: false)
             }
-            .accessibilityLabel("Listen to article")
-
-            // 🌐 Translate (replaces Share in top-level pill; Share moved to ••• menu)
-            Menu {
-                Section("Display Mode") {
-                    ForEach(ReaderLanguageMode.allCases) { mode in
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                languageMode = mode
-                            }
-                        } label: {
-                            HStack {
-                                Text(mode.fullLabel)
-                                if languageMode == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-                Section("Target Language") {
-                    ForEach(SupportedLanguage.allCases.filter { $0 != .en }) { lang in
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                store.languagePreferences.preferredReadLanguage = lang
-                                if languageMode == .original {
-                                    languageMode = .bilingual
-                                }
-                            }
-                        } label: {
-                            HStack {
-                                Text(lang.humanName)
-                                if targetLanguage == lang {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: "translate")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(languageMode == .original ? .primary : Color.accentColor)
-            }
-            .accessibilityLabel("Translate article")
-
-            // 🔖 Bookmark / Save (Figma 03B)
-            Button {
-                let targetState: LibraryState = isBookmarked ? .archive : .queue
-                withAnimation(.snappy(duration: 0.2)) {
-                    store.moveItem(liveItem.id, to: targetState)
-                }
-                showToast(
-                    icon: targetState == .queue ? "bookmark.fill" : "archivebox.fill",
-                    message: targetState == .queue ? "Saved to Queue" : "Archived",
-                    undoActionTitle: "Undo",
-                    undoKind: .restoreState
-                )
-            } label: {
-                Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
-                    .font(.subheadline.weight(.medium))
-            }
-            .accessibilityLabel(isBookmarked ? "Saved in Queue" : "Save to Queue")
-
-            // ••• More (All Figma 03B + 03C + 03E grouped items)
-            Menu {
-                // Group 1: Share, Web view & Report
-                Section {
-                    if let shareURL = URL(string: liveItem.canonicalURL) {
-                        ShareLink(item: shareURL, subject: Text(liveItem.title)) {
-                            Label("Share", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
-                    Button {
-                        presentWebView()
-                    } label: {
-                        Label("Web view", systemImage: "safari")
-                    }
-
-                    Button {
-                        reportArticleIssue()
-                    } label: {
-                        Label("Report an issue", systemImage: "exclamationmark.bubble")
-                    }
-                }
-
-                // Group 2: Appearance, Open in browser, Summarize
-                Section {
-                    Button {
-                        isPresentingAppearance = true
-                    } label: {
-                        Label("Appearance", systemImage: "textformat.size")
-                    }
-
-                    Button {
-                        openInExternalBrowser()
-                    } label: {
-                        Label("Open in browser", systemImage: "arrow.up.right")
-                    }
-
-                    Button {
-                        isPresentingSummary = true
-                    } label: {
-                        Label("Summarize", systemImage: "text.alignleft")
-                    }
-                }
-
-                // Group 3: Favorite, Add tags, Open notebook, Archive, Delete
-                Section {
-                    Button {
-                        let willFavorite = !liveItem.isFavorite
-                        store.toggleFavorite(liveItem.id)
-                        showToast(
-                            icon: willFavorite ? "star.fill" : "star.slash",
-                            message: willFavorite ? "Favorited" : "Removed from Favorites"
-                        )
-                    } label: {
-                        Label(
-                            liveItem.isFavorite ? "Unfavorite" : "Favorite",
-                            systemImage: liveItem.isFavorite ? "star.fill" : "star"
-                        )
-                    }
-
-                    Button {
-                        isPresentingAddTags = true
-                    } label: {
-                        Label("Add tags", systemImage: "tag")
-                    }
-
-                    Button {
-                        isPresentingNotebook = true
-                    } label: {
-                        Label("Open notebook", systemImage: "book.pages")
-                    }
-
-                    Button {
-                        archiveCurrentArticle()
-                    } label: {
-                        Label(
-                            liveItem.state == .archive ? "Move to Queue" : "Archive",
-                            systemImage: "archivebox"
-                        )
-                    }
-
-                    Button(role: .destructive) {
-                        isConfirmingDelete = true
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
-                }
-
-                // Group 4: More like this, Find in article, Co-Reader, Language
-                Section {
-                    Button {
-                        isPresentingSimilar = true
-                    } label: {
-                        Label("More like this", systemImage: "square.stack")
-                    }
-
-                    Button {
-                        isShowingSearchBar = true
-                        isSearchFieldFocused = true
-                    } label: {
-                        Label("Find in article", systemImage: "magnifyingglass")
-                    }
-
-                    Button {
-                        coReaderSelectedBlock = nil
-                        coReaderInitialPrompt = nil
-                        isPresentingCoReader = true
-                    } label: {
-                        Label("Ask Co-Reader", systemImage: "sparkles")
-                    }
-
-                    Menu {
-                        Picker("Reading Mode", selection: $languageMode) {
-                            ForEach(ReaderLanguageMode.allCases) { mode in
-                                Label(mode.fullLabel, systemImage: mode.systemImage)
-                                    .tag(mode)
-                            }
-                        }
-
-                        Divider()
-
-                        ForEach(SupportedLanguage.allCases) { lang in
-                            Button {
-                                store.languagePreferences.preferredReadLanguage = lang
-                                if lang != .en && languageMode == .original {
-                                    languageMode = .bilingual
-                                }
-                            } label: {
-                                HStack {
-                                    Text(lang.displayName)
-                                    if lang == targetLanguage {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("Language: \(languageMode.shortLabel)", systemImage: "globe")
-                    }
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.subheadline.weight(.medium))
-            }
-            .accessibilityLabel("More reading options")
+        } label: {
+            Image(
+                systemName: (store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying)
+                    ? "pause"
+                    : "play"
+            )
+            .font(.subheadline.weight(.medium))
         }
+        .accessibilityLabel("Listen to article")
+
+        // 🌐 Translate (replaces Share in top-level pill; Share moved to ••• menu)
+        Menu {
+            Section("Display Mode") {
+                ForEach(ReaderLanguageMode.allCases) { mode in
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            languageMode = mode
+                        }
+                    } label: {
+                        HStack {
+                            Text(mode.fullLabel)
+                            if languageMode == mode {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+            Section("Target Language") {
+                ForEach(SupportedLanguage.allCases.filter { $0 != .en }) { lang in
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            store.languagePreferences.preferredReadLanguage = lang
+                            if languageMode == .original {
+                                languageMode = .bilingual
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text(lang.humanName)
+                            if targetLanguage == lang {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "translate")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(languageMode == .original ? .primary : Color.accentColor)
+        }
+        .accessibilityLabel("Translate article")
+
+        // 🔖 Bookmark / Save (Figma 03B)
+        Button {
+            let targetState: LibraryState = isBookmarked ? .archive : .queue
+            withAnimation(.snappy(duration: 0.2)) {
+                store.moveItem(liveItem.id, to: targetState)
+            }
+            showToast(
+                icon: targetState == .queue ? "bookmark.fill" : "archivebox.fill",
+                message: targetState == .queue ? "Saved to Queue" : "Archived",
+                undoActionTitle: "Undo",
+                undoKind: .restoreState
+            )
+        } label: {
+            Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                .font(.subheadline.weight(.medium))
+        }
+        .accessibilityLabel(isBookmarked ? "Saved in Queue" : "Save to Queue")
+
+        // ••• More (All Figma 03B + 03C + 03E grouped items)
+        Menu {
+            // Group 1: Share, Web view & Report
+            Section {
+                if let shareURL = URL(string: liveItem.canonicalURL) {
+                    ShareLink(item: shareURL, subject: Text(liveItem.title)) {
+                        Label("Share", systemImage: "square.and.arrow.up")
+                    }
+                }
+
+                Button {
+                    presentWebView()
+                } label: {
+                    Label("Web view", systemImage: "safari")
+                }
+
+                Button {
+                    reportArticleIssue()
+                } label: {
+                    Label("Report an issue", systemImage: "exclamationmark.bubble")
+                }
+            }
+
+            // Group 2: Appearance, Open in browser, Summarize
+            Section {
+                Button {
+                    isPresentingAppearance = true
+                } label: {
+                    Label("Appearance", systemImage: "textformat.size")
+                }
+
+                Button {
+                    openInExternalBrowser()
+                } label: {
+                    Label("Open in browser", systemImage: "arrow.up.right")
+                }
+
+                Button {
+                    isPresentingSummary = true
+                } label: {
+                    Label("Summarize", systemImage: "text.alignleft")
+                }
+            }
+
+            // Group 3: Favorite, Add tags, Open notebook, Archive, Delete
+            Section {
+                Button {
+                    let willFavorite = !liveItem.isFavorite
+                    store.toggleFavorite(liveItem.id)
+                    showToast(
+                        icon: willFavorite ? "star.fill" : "star.slash",
+                        message: willFavorite ? "Favorited" : "Removed from Favorites"
+                    )
+                } label: {
+                    Label(
+                        liveItem.isFavorite ? "Unfavorite" : "Favorite",
+                        systemImage: liveItem.isFavorite ? "star.fill" : "star"
+                    )
+                }
+
+                Button {
+                    isPresentingAddTags = true
+                } label: {
+                    Label("Add tags", systemImage: "tag")
+                }
+
+                Button {
+                    isPresentingNotebook = true
+                } label: {
+                    Label("Open notebook", systemImage: "book.pages")
+                }
+
+                Button {
+                    archiveCurrentArticle()
+                } label: {
+                    Label(
+                        liveItem.state == .archive ? "Move to Queue" : "Archive",
+                        systemImage: "archivebox"
+                    )
+                }
+
+                Button(role: .destructive) {
+                    isConfirmingDelete = true
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+
+            // Group 4: More like this, Find in article, Co-Reader, Language
+            Section {
+                Button {
+                    isPresentingSimilar = true
+                } label: {
+                    Label("More like this", systemImage: "square.stack")
+                }
+
+                Button {
+                    isShowingSearchBar = true
+                    isSearchFieldFocused = true
+                } label: {
+                    Label("Find in article", systemImage: "magnifyingglass")
+                }
+
+                Button {
+                    coReaderSelectedBlock = nil
+                    coReaderInitialPrompt = nil
+                    isPresentingCoReader = true
+                } label: {
+                    Label("Ask Co-Reader", systemImage: "sparkles")
+                }
+
+                Menu {
+                    Picker("Reading Mode", selection: $languageMode) {
+                        ForEach(ReaderLanguageMode.allCases) { mode in
+                            Label(mode.fullLabel, systemImage: mode.systemImage)
+                                .tag(mode)
+                        }
+                    }
+
+                    Divider()
+
+                    ForEach(SupportedLanguage.allCases) { lang in
+                        Button {
+                            store.languagePreferences.preferredReadLanguage = lang
+                            if lang != .en && languageMode == .original {
+                                languageMode = .bilingual
+                            }
+                        } label: {
+                            HStack {
+                                Text(lang.displayName)
+                                if lang == targetLanguage {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("Language: \(languageMode.shortLabel)", systemImage: "globe")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.subheadline.weight(.medium))
+        }
+        .accessibilityLabel("More reading options")
     }
 
     // MARK: - Bottom Floating Controls (More like this + [Trash | Archive])
@@ -858,7 +857,7 @@ public struct ArticleReaderView: View {
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
-                .modifier(LiquidGlassCapsuleModifier())
+                .readerPodGlassCapsule()
             }
             .buttonStyle(.plain)
 
@@ -888,7 +887,7 @@ public struct ArticleReaderView: View {
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 11)
-            .modifier(LiquidGlassCapsuleModifier())
+            .readerPodGlassCapsule()
         }
         .padding(.horizontal, 16)
     }

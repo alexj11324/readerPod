@@ -37,8 +37,10 @@ jobs:
     needs: [architecture-guard]
     steps:
       - uses: actions/checkout@v4
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen & SwiftLint
+        run: brew install xcodegen swiftlint
+      - name: Run SwiftLint Strict Gate
+        run: swiftlint lint --strict
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate
