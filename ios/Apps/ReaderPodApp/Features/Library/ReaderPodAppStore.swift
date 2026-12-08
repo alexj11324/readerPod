@@ -1037,10 +1037,15 @@ public final class ReaderPodAppStore {
                 || item.authorsDisplay.lowercased() == "x.com"
                 || item.blocks.first?.mediaRef?.contains("profile_images") == true)
         let isXArticleMissingEmbeddedTweets = (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
-            && !item.blocks.contains(where: { $0.blockType == "tweet" })
-            && item.blocks.filter({
-                $0.blockType == "paragraph" && $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(":")
-            }).count >= 2
+            && (
+                (!item.blocks.contains(where: { $0.blockType == "tweet" })
+                    && item.blocks.filter({
+                        $0.blockType == "paragraph" && $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(":")
+                    }).count >= 2)
+                || item.blocks.contains(where: {
+                    $0.blockType == "tweet" && (EmbeddedTweetPayload.decode(from: $0.mediaRef)?.schemaVersion ?? 1) < 2
+                })
+            )
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
         let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || (!hasSubstantialContent && (
             item.importStatus == "queued"

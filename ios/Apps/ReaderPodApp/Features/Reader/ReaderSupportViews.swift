@@ -288,6 +288,7 @@ struct EmbeddedTweetCardView: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
+    @State private var isExpanded: Bool = false
 
     private var formattedPostedDate: String? {
         guard let ts = payload.createdTimestamp else { return nil }
@@ -295,6 +296,10 @@ struct EmbeddedTweetCardView: View {
         let datePart = date.formatted(date: .abbreviated, time: .omitted)
         let timePart = date.formatted(date: .omitted, time: .shortened)
         return "Posted \(datePart) at \(timePart)"
+    }
+
+    private func isLongTweetText(_ text: String) -> Bool {
+        text.count > 280 || text.filter({ $0 == "\n" }).count >= 5
     }
 
     var body: some View {
@@ -346,12 +351,31 @@ struct EmbeddedTweetCardView: View {
             }
 
             let primaryText = (!showBilingual ? translatedText : nil) ?? payload.text
+            let canCollapse = isLongTweetText(primaryText)
             if !primaryText.isEmpty {
-                Text(primaryText)
-                    .font(.body)
-                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(primaryText)
+                        .font(.body)
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .lineSpacing(4)
+                        .lineLimit(canCollapse && !isExpanded ? 6 : nil)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if canCollapse {
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                isExpanded.toggle()
+                            }
+                        } label: {
+                            Text(isExpanded ? "Show less" : "Show more")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(Color.accentColor)
+                                .frame(minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             if showBilingual, let translatedText, !translatedText.isEmpty, translatedText != payload.text {
@@ -359,6 +383,7 @@ struct EmbeddedTweetCardView: View {
                     .font(.subheadline)
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(4)
+                    .lineLimit(canCollapse && !isExpanded ? 6 : nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
@@ -390,6 +415,10 @@ struct EmbeddedTweetCardView: View {
                 }
             }
 
+            if let quoted = payload.quotedTweet {
+                nestedQuotedTweetCard(quoted)
+            }
+
             if let posted = formattedPostedDate {
                 Text(posted)
                     .font(.footnote)
@@ -407,6 +436,82 @@ struct EmbeddedTweetCardView: View {
                 .stroke(Color.primary.opacity(systemColorScheme == .dark ? 0.16 : 0.12), lineWidth: 1)
         )
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func nestedQuotedTweetCard(_ quoted: EmbeddedQuotedTweet) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if let avatarStr = quoted.avatarURL, let avatarURL = URL(string: avatarStr) {
+                    FixedAspectImage(
+                        url: avatarURL,
+                        height: 22,
+                        cornerRadius: 11,
+                        placeholder: {
+                            SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
+                        },
+                        failure: {
+                            SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
+                        }
+                    )
+                    .frame(width: 22, height: 22)
+                } else {
+                    SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
+                }
+
+                Text(quoted.authorName)
+                    .font(.footnote.weight(.bold))
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .lineLimit(1)
+
+                Text("@\(quoted.screenName)")
+                    .font(.footnote)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .lineLimit(1)
+
+                if let ts = quoted.createdTimestamp {
+                    Text("· \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            if !quoted.text.isEmpty {
+                Text(quoted.text)
+                    .font(.subheadline)
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .lineSpacing(3)
+                    .lineLimit(6)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let videoStr = quoted.videoURL, let videoURL = URL(string: videoStr) {
+                InlineVideoBlockView(
+                    videoURL: videoURL,
+                    posterURL: quoted.videoPosterURL.flatMap(URL.init(string:)),
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                    height: 170
+                )
+            } else if let firstImg = quoted.imageURLs.first, let imgURL = URL(string: firstImg) {
+                NaturalFitRemoteImage(
+                    url: imgURL,
+                    cornerRadius: 8,
+                    maxHeight: 280,
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                )
+            }
+        }
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(theme.backgroundColor(for: systemColorScheme).opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.10), lineWidth: 1)
+        )
     }
 }
 

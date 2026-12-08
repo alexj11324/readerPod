@@ -651,6 +651,15 @@ public enum LiveWebArticleExtractor {
             let created_timestamp: Double?
             let author: MiniFXAuthor?
             let media: MiniFXMedia?
+            let quote: MiniFXQuotedTweet?
+        }
+        struct MiniFXQuotedTweet: Decodable {
+            let id: String?
+            let url: String?
+            let text: String?
+            let created_timestamp: Double?
+            let author: MiniFXAuthor?
+            let media: MiniFXMedia?
         }
         struct MiniFXAuthor: Decodable {
             let name: String?
@@ -690,6 +699,28 @@ public enum LiveWebArticleExtractor {
                     let text = tw.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let photos = (tw.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
                     let firstVideo = tw.media?.videos?.first
+                    let nestedQuote: EmbeddedQuotedTweet? = tw.quote.flatMap { q in
+                        let qHandle = q.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
+                        let qNameRaw = q.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let qName = (qNameRaw?.isEmpty == false) ? qNameRaw! : "@\(qHandle)"
+                        let qText = q.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let qPhotos = (q.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
+                        let qVideo = q.media?.videos?.first
+                        guard !qText.isEmpty || !qPhotos.isEmpty || qVideo?.url != nil else { return nil }
+                        let qID = q.id ?? "\(tid)-quote"
+                        return EmbeddedQuotedTweet(
+                            tweetID: qID,
+                            authorName: qName,
+                            screenName: qHandle,
+                            avatarURL: q.author?.avatar_url,
+                            text: qText,
+                            createdTimestamp: q.created_timestamp,
+                            imageURLs: qPhotos,
+                            videoURL: qVideo?.url,
+                            videoPosterURL: qVideo?.thumbnail_url,
+                            tweetURL: q.url ?? "https://x.com/\(qHandle)/status/\(qID)"
+                        )
+                    }
                     let payload = EmbeddedTweetPayload(
                         tweetID: tw.id ?? tid,
                         authorName: displayName,
@@ -700,7 +731,9 @@ public enum LiveWebArticleExtractor {
                         imageURLs: photos,
                         videoURL: firstVideo?.url,
                         videoPosterURL: firstVideo?.thumbnail_url,
-                        tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)"
+                        tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)",
+                        quotedTweet: nestedQuote,
+                        schemaVersion: 2
                     )
                     return (tid, payload)
                 }

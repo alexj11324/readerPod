@@ -16,6 +16,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let failure: () -> Failure
 
     @State private var isShowingFullScreen: Bool = false
+    @Namespace private var imageZoomNamespace
 
     public init(
         url: URL?,
@@ -101,6 +102,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .matchedTransitionSource(id: "zoom-\(url?.absoluteString ?? "none")", in: imageZoomNamespace)
             .contentShape(Rectangle())
             .onTapGesture {
                 if enableFullScreenTap, url != nil {
@@ -110,6 +112,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
             .fullScreenCover(isPresented: $isShowingFullScreen) {
                 if let url {
                     FullScreenImageViewer(url: url)
+                        .navigationTransition(.zoom(sourceID: "zoom-\(url.absoluteString)", in: imageZoomNamespace))
                 }
             }
     }
@@ -138,6 +141,7 @@ public struct NaturalFitRemoteImage: View {
     public var surfaceColor: Color = Color.secondary.opacity(0.12)
 
     @State private var isShowingFullScreen: Bool = false
+    @Namespace private var naturalZoomNamespace
 
     public init(
         url: URL,
@@ -187,8 +191,10 @@ public struct NaturalFitRemoteImage: View {
                 EmptyView()
             }
         }
+        .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
         .fullScreenCover(isPresented: $isShowingFullScreen) {
             FullScreenImageViewer(url: url)
+                .navigationTransition(.zoom(sourceID: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace))
         }
     }
 }

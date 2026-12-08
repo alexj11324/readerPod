@@ -632,7 +632,7 @@ public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-public struct EmbeddedTweetPayload: Codable, Equatable, Sendable {
+public struct EmbeddedQuotedTweet: Codable, Equatable, Sendable {
     public let tweetID: String
     public let authorName: String
     public let screenName: String
@@ -666,6 +666,49 @@ public struct EmbeddedTweetPayload: Codable, Equatable, Sendable {
         self.videoURL = videoURL
         self.videoPosterURL = videoPosterURL
         self.tweetURL = tweetURL
+    }
+}
+
+public struct EmbeddedTweetPayload: Codable, Equatable, Sendable {
+    public let tweetID: String
+    public let authorName: String
+    public let screenName: String
+    public let avatarURL: String?
+    public let text: String
+    public let createdTimestamp: Double?
+    public let imageURLs: [String]
+    public let videoURL: String?
+    public let videoPosterURL: String?
+    public let tweetURL: String
+    public let quotedTweet: EmbeddedQuotedTweet?
+    public let schemaVersion: Int?
+
+    public init(
+        tweetID: String,
+        authorName: String,
+        screenName: String,
+        avatarURL: String? = nil,
+        text: String,
+        createdTimestamp: Double? = nil,
+        imageURLs: [String] = [],
+        videoURL: String? = nil,
+        videoPosterURL: String? = nil,
+        tweetURL: String,
+        quotedTweet: EmbeddedQuotedTweet? = nil,
+        schemaVersion: Int? = 2
+    ) {
+        self.tweetID = tweetID
+        self.authorName = authorName
+        self.screenName = screenName
+        self.avatarURL = avatarURL
+        self.text = text
+        self.createdTimestamp = createdTimestamp
+        self.imageURLs = imageURLs
+        self.videoURL = videoURL
+        self.videoPosterURL = videoPosterURL
+        self.tweetURL = tweetURL
+        self.quotedTweet = quotedTweet
+        self.schemaVersion = schemaVersion
     }
 
     public func encodedJSONString() -> String? {
