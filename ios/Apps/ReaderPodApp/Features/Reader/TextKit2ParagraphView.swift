@@ -88,20 +88,26 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     var onHighlightSelection: ((String, HighlightColor) -> Void)? = nil
     var onNoteSelection: ((String) -> Void)? = nil
     var onAskCoReaderSelection: ((String) -> Void)? = nil
+    var onCopyHighlight: (() -> Void)? = nil
+    var onRemoveHighlight: (() -> Void)? = nil
     var onListenFromHere: (() -> Void)? = nil
     var onTap: (() -> Void)? = nil
 
     @MainActor
-    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
         var lastBaseSignature: Int = 0
         var lastSpokenRange: NSRange?
         var lastHighlightRange: NSRange?
         var lastHighlightColor: UIColor?
         var lastLineSpacing: CGFloat = 0
+        var lastHighlightedQuote: String?
         var highlightLayer: CAShapeLayer?
+        var editMenuInteraction: UIEditMenuInteraction?
         var onHighlightSelection: ((String, HighlightColor) -> Void)?
         var onNoteSelection: ((String) -> Void)?
         var onAskCoReaderSelection: ((String) -> Void)?
+        var onCopyHighlight: (() -> Void)?
+        var onRemoveHighlight: (() -> Void)?
         var onListenFromHere: (() -> Void)?
         var onTap: (() -> Void)?
 
@@ -111,7 +117,50 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                   textView.selectedRange.length == 0 else {
                 return
             }
+            if lastHighlightRange != nil, let interaction = editMenuInteraction {
+                let point = recognizer.location(in: textView)
+                let hitHighlight = highlightLayer?.path?.contains(point) ?? true
+                if hitHighlight {
+                    let config = UIEditMenuConfiguration(identifier: "readerpod.highlightMenu", sourcePoint: point)
+                    interaction.presentEditMenu(with: config)
+                    return
+                }
+            }
             onTap?()
+        }
+
+        nonisolated func editMenuInteraction(
+            _ interaction: UIEditMenuInteraction,
+            menuFor configuration: UIEditMenuConfiguration,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            MainActor.assumeIsolated {
+                let quote = lastHighlightedQuote ?? ""
+                var actions: [UIMenuElement] = []
+                if let onNote = onNoteSelection {
+                    actions.append(UIAction(title: "Note", image: UIImage(systemName: "square.and.pencil")) { _ in
+                        onNote(quote)
+                    })
+                }
+                if let onCopy = onCopyHighlight {
+                    actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                        onCopy()
+                    })
+                }
+                if let onAsk = onAskCoReaderSelection {
+                    actions.append(UIAction(title: "Co-Reader", image: UIImage(systemName: "sparkles")) { _ in
+                        onAsk(quote)
+                    })
+                }
+                if let onRemove = onRemoveHighlight {
+                    actions.append(
+                        UIAction(title: "Remove", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                            onRemove()
+                        }
+                    )
+                }
+                return UIMenu(children: actions)
+            }
         }
 
         func gestureRecognizer(
@@ -201,6 +250,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.adjustsFontForContentSizeCategory = true
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
+        let editInteraction = UIEditMenuInteraction(delegate: context.coordinator)
+        textView.addInteraction(editInteraction)
+        context.coordinator.editMenuInteraction = editInteraction
         let tapGesture = UITapGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.handleTap(_:))
@@ -215,8 +267,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         context.coordinator.onHighlightSelection = onHighlightSelection
         context.coordinator.onNoteSelection = onNoteSelection
         context.coordinator.onAskCoReaderSelection = onAskCoReaderSelection
+        context.coordinator.onCopyHighlight = onCopyHighlight
+        context.coordinator.onRemoveHighlight = onRemoveHighlight
         context.coordinator.onListenFromHere = onListenFromHere
         context.coordinator.onTap = onTap
+        context.coordinator.lastHighlightedQuote = highlightedQuote
 
         let spokenRange: NSRange? = isAudioPlayingBlock ? audioTickState?.activeSpokenRange : nil
 

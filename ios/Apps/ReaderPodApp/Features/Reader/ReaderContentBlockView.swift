@@ -151,21 +151,6 @@ struct ReaderContentBlockView: View {
             onToggleHighlightPopover()
             #endif
         }
-        .popover(
-            isPresented: Binding(
-                get: { isHighlightPopoverVisible },
-                set: { newValue in
-                    if !newValue && isHighlightPopoverVisible {
-                        onToggleHighlightPopover()
-                    }
-                }
-            ),
-            attachmentAnchor: .rect(.bounds),
-            arrowEdge: .top
-        ) {
-            highlightActionPopover
-                .presentationCompactAdaptation(.popover)
-        }
         .zIndex(showCenteredAudioPreview ? 5 : 0)
         .overlay(alignment: .leading) {
             if isAudioPlayingBlock {
@@ -286,8 +271,10 @@ struct ReaderContentBlockView: View {
                     isAudioPlayingBlock: isAudioPlayingBlock,
                     audioTickState: audioTickState,
                     onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-                    onNoteSelection: { selected in onEditNote(selected) },
-                    onAskCoReaderSelection: { selected in onAskCoReader(selected) },
+                    onNoteSelection: { selected in onEditNote(selected.isEmpty ? annotation?.quotedText : selected) },
+                    onAskCoReaderSelection: { selected in onAskCoReader(selected.isEmpty ? annotation?.quotedText : selected) },
+                    onCopyHighlight: onCopyText,
+                    onRemoveHighlight: onRemoveHighlight,
                     onListenFromHere: onListenFromHere,
                     onTap: onToggleHighlightPopover
                 )
@@ -331,8 +318,10 @@ struct ReaderContentBlockView: View {
                     isAudioPlayingBlock: isAudioPlayingBlock,
                     audioTickState: audioTickState,
                     onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-                    onNoteSelection: { selected in onEditNote(selected) },
-                    onAskCoReaderSelection: { selected in onAskCoReader(selected) },
+                    onNoteSelection: { selected in onEditNote(selected.isEmpty ? annotation?.quotedText : selected) },
+                    onAskCoReaderSelection: { selected in onAskCoReader(selected.isEmpty ? annotation?.quotedText : selected) },
+                    onCopyHighlight: onCopyText,
+                    onRemoveHighlight: onRemoveHighlight,
                     onListenFromHere: onListenFromHere,
                     onTap: onToggleHighlightPopover
                 )

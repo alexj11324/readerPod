@@ -9,6 +9,8 @@ public struct LibrarySearchView: View {
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var searchScopeNamespace
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .fullLibrary
     @State private var activeReaderItem: LibraryItemViewModel? = nil
@@ -390,7 +392,7 @@ public struct LibrarySearchView: View {
                     }
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .shadow(color: cardShadowColor, radius: 8, y: 2)
         }
     }
@@ -465,7 +467,7 @@ public struct LibrarySearchView: View {
                     }
                 }
             }
-            .background(cardBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(cardBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .shadow(color: cardShadowColor, radius: 8, y: 2)
         }
     }
@@ -479,7 +481,7 @@ public struct LibrarySearchView: View {
                 ForEach(SearchScope.allCases) { scope in
                     let isSelected = searchScope == scope
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                             searchScope = scope
                         }
                     } label: {
@@ -488,7 +490,13 @@ public struct LibrarySearchView: View {
                             .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
                             .frame(maxWidth: .infinity)
                             .frame(minHeight: 44)
-                            .modifier(ScopeSegmentGlassModifier(isSelected: isSelected))
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color.primary)
+                                        .matchedGeometryEffect(id: "searchScopePill", in: searchScopeNamespace)
+                                }
+                            }
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -501,26 +509,32 @@ public struct LibrarySearchView: View {
             .padding(.bottom, 12)
 
             if scopedResults.isEmpty {
-                VStack(spacing: 12) {
-                    Text("No results for \"\(trimmedQuery)\".")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.secondary)
-
-                    if searchScope == .queueOnly {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
+                ContentUnavailableView {
+                    Label("No Results", systemImage: "magnifyingglass")
+                } description: {
+                    Text(
+                        searchScope == .queueOnly
+                            ? "No Queue articles matched \"\(trimmedQuery)\"."
+                            : "No articles matched \"\(trimmedQuery)\"."
+                    )
+                } actions: {
+                    Button {
+                        if searchScope == .queueOnly {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
                                 searchScope = .fullLibrary
                             }
-                        } label: {
-                            Text("Search Full Library")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .padding(.horizontal, 20)
-                                .frame(minHeight: 44)
-                                .readerPodGlassCapsule(prominent: true)
+                        } else {
+                            store.searchQuery = ""
                         }
-                        .buttonStyle(.plain)
+                    } label: {
+                        Text(searchScope == .queueOnly ? "Search Full Library" : "Clear Search")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .padding(.horizontal, 20)
+                            .frame(minHeight: 44)
+                            .readerPodGlassCapsule(prominent: true)
                     }
+                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -614,19 +628,6 @@ private struct LibraryItemActionsModifier: ViewModifier {
                     Label("Delete", systemImage: "trash")
                 }
             }
-    }
-}
-
-private struct ScopeSegmentGlassModifier: ViewModifier {
-    let isSelected: Bool
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        if isSelected {
-            content.readerPodGlassCapsule(prominent: true)
-        } else {
-            content
-        }
     }
 }
 

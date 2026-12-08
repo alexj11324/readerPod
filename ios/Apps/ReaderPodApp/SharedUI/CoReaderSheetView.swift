@@ -1,5 +1,8 @@
 import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Matter / Figma `03E · Asking Co-Reader` & `Co-Reader Answer`:
 /// - Zero extra header chrome (rely on native sheet drag indicator)
@@ -22,6 +25,8 @@ public struct CoReaderSheetView: View {
     @State private var didDispatchInitialPrompt: Bool = false
     @State private var isConfirmingClearConversation: Bool = false
     @State private var isSending: Bool = false
+    @State private var sendingStatusText: String = "Reading article…"
+    @State private var copiedMessageID: String? = nil
     @State private var activeSendTask: Task<Void, Never>? = nil
     @State private var activeRequestID: UUID? = nil
     @State private var activeBackendThreadID: String? = nil
@@ -296,7 +301,8 @@ public struct CoReaderSheetView: View {
     // MARK: - Editorial Q&A Document Feed (Figma 03E 32:3381)
 
     private var editorialAnswerFeed: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let latestAssistantID = messages.last(where: { !$0.isUser })?.id
+        return VStack(alignment: .leading, spacing: 18) {
             ForEach(messages) { message in
                 Group {
                     if message.isUser {
@@ -391,6 +397,10 @@ public struct CoReaderSheetView: View {
                                     }
                                 }
                             }
+
+                            if !isSending && message.id == latestAssistantID {
+                                assistantFooterActions(for: message)
+                            }
                         }
                     }
                 }
@@ -401,7 +411,7 @@ public struct CoReaderSheetView: View {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Thinking…")
+                    Text(sendingStatusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 8)
@@ -424,6 +434,12 @@ public struct CoReaderSheetView: View {
                     .accessibilityLabel("Stop generating answer")
                 }
                 .padding(.top, 2)
+                .task(id: activeRequestID) {
+                    sendingStatusText = "Reading article…"
+                    try? await Task.sleep(for: .seconds(1.4))
+                    guard !Task.isCancelled, isSending else { return }
+                    sendingStatusText = "Drafting answer…"
+                }
             } else if let errorMessage {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -471,6 +487,66 @@ public struct CoReaderSheetView: View {
             }
             .padding(.top, 4)
         }
+    }
+
+    private func assistantFooterActions(for message: CoReaderMessage) -> some View {
+        let isCopied = copiedMessageID == message.id
+        return HStack(spacing: 12) {
+            Button {
+                #if canImport(UIKit)
+                UIPasteboard.general.string = message.text
+                #endif
+                copiedMessageID = message.id
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.8))
+                    if copiedMessageID == message.id {
+                        copiedMessageID = nil
+                    }
+                }
+            } label: {
+                Label(isCopied ? "Copied" : "Copy", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Copy answer")
+
+            Button {
+                retryAssistantMessage(message)
+            } label: {
+                Label("Retry", systemImage: "arrow.clockwise")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isOfflineMode || isSending)
+            .opacity(store.isOfflineMode ? 0.45 : 1.0)
+            .accessibilityLabel("Retry answer")
+
+            Spacer(minLength: 0)
+        }
+        .padding(.top, -4)
+    }
+
+    private func retryAssistantMessage(_ message: CoReaderMessage) {
+        guard !store.isOfflineMode, !isSending else { return }
+        let existing = store.coReaderThreads[item.id] ?? []
+        guard let assistantIndex = existing.lastIndex(where: { $0.id == message.id }),
+              let userIndex = existing[..<assistantIndex].lastIndex(where: { $0.isUser }) else {
+            return
+        }
+        let prompt = existing[userIndex].text
+        errorMessage = nil
+        failedPrompt = nil
+        store.coReaderThreads[item.id] = Array(existing.prefix(userIndex + 1))
+        let priorHistory = Array(existing.prefix(userIndex))
+        sendToBackend(prompt: prompt, priorHistory: priorHistory, selectedBlock: activeSelectedBlock)
     }
 
     private func externalSourceRow(_ source: CoReaderExternalSource, isLink: Bool) -> some View {

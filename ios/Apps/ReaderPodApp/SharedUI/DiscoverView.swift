@@ -36,45 +36,27 @@ public struct DiscoverView: View {
         self.usesSplitDetailSelection = usesSplitDetailSelection
     }
 
-    private var surfaceBackground: Color {
-        ReaderPodPalette.surfaceBackground(for: colorScheme)
-    }
-
+    private var surfaceBackground: Color { ReaderPodPalette.surfaceBackground(for: colorScheme) }
     private var shouldShowTranslatedCards: Bool {
-        store.languagePreferences.translateDiscoverCards
-            && store.languagePreferences.preferredReadLanguage != .en
+        store.languagePreferences.translateDiscoverCards && store.languagePreferences.preferredReadLanguage != .en
     }
-
-    private var visibleSections: [DiscoverSectionModel] {
-        store.visibleDiscoverSections
-    }
-
+    private var visibleSections: [DiscoverSectionModel] { store.visibleDiscoverSections }
     private var cloudAllCards: [DiscoverCardItem] {
         var seen: Set<String> = []
-        return store.discoverCatalog
-            .flatMap(\.items)
-            .filter { seen.insert($0.id).inserted }
+        return store.discoverCatalog.flatMap(\.items).filter { seen.insert($0.id).inserted }
     }
-
     private var allVisibleCards: [DiscoverCardItem] {
         var seen: Set<String> = []
-        return visibleSections
-            .flatMap(\.items)
-            .filter { seen.insert($0.id).inserted }
+        return visibleSections.flatMap(\.items).filter { seen.insert($0.id).inserted }
     }
-
     private var rawTopPicks: [DiscoverCardItem] {
         visibleSections.first(where: { $0.key == .topPicks })?.items ?? allVisibleCards
     }
-
     private var visibleStaffPick: DiscoverCardItem? {
         rawTopPicks.first(where: { $0.coverImageURL != nil }) ?? rawTopPicks.first
     }
-
     private var visibleTopPicks: [DiscoverCardItem] {
-        guard let staffPickID = visibleStaffPick?.id else {
-            return rawTopPicks
-        }
+        guard let staffPickID = visibleStaffPick?.id else { return rawTopPicks }
         return rawTopPicks.filter { $0.id != staffPickID }
     }
 
@@ -105,14 +87,7 @@ public struct DiscoverView: View {
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 28) {
                     if store.isLoadingDiscover && allVisibleCards.isEmpty {
-                        VStack(spacing: 12) {
-                            ProgressView()
-                            Text("Loading Discover…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 96)
+                        discoverLoadingSkeleton
                     } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
                         ContentUnavailableView {
                             Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
@@ -148,13 +123,7 @@ public struct DiscoverView: View {
                     } else {
                         // 1. Top Picks Carousel
                         if !visibleTopPicks.isEmpty {
-                            carouselSectionView(
-                                title: "Top Picks",
-                                cards: visibleTopPicks,
-                                kickerForCard: { card in
-                                    card.reasonLabel
-                                }
-                            )
+                            carouselSectionView(title: "Top Picks", cards: visibleTopPicks, kickerForCard: \.reasonLabel)
                         }
 
                         // 2. Staff Pick (Figma 2-part Split Card)
@@ -164,13 +133,7 @@ public struct DiscoverView: View {
 
                         // 3. "Because you read ..." / "Timeless Classics" Horizontal Recommendation Row
                         if !visibleBecauseYouRead.isEmpty {
-                            carouselSectionView(
-                                title: becauseYouReadTitle,
-                                cards: visibleBecauseYouRead,
-                                kickerForCard: { card in
-                                    card.reasonLabel
-                                }
-                            )
+                            carouselSectionView(title: becauseYouReadTitle, cards: visibleBecauseYouRead, kickerForCard: \.reasonLabel)
                         }
 
                         // 4. Daily Cap Footer (Figma 03A)
@@ -224,21 +187,15 @@ public struct DiscoverView: View {
             .presentationDragIndicator(.visible)
         }
         .toolbar {
+            let discoverTitle = Text("Discover")
+                .font(.system(size: 28, weight: .bold))
+                .foregroundStyle(.primary)
+                .fixedSize()
             if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Discover")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-                .sharedBackgroundVisibility(.hidden)
+                ToolbarItem(placement: .topBarLeading) { discoverTitle }
+                    .sharedBackgroundVisibility(.hidden)
             } else {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Discover")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
+                ToolbarItem(placement: .topBarLeading) { discoverTitle }
             }
 
             ToolbarItem(placement: .topBarTrailing) {
@@ -250,6 +207,60 @@ public struct DiscoverView: View {
                 .accessibilityLabel("Profile and settings")
             }
         }
+    }
+
+    // MARK: - Loading Skeleton (Layout-Matched Redacted Placeholders)
+
+    private var discoverLoadingSkeleton: some View {
+        let cardWidth: CGFloat = horizontalSizeClass == .regular ? 245 : 225
+        let surface = colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color.white
+        return VStack(alignment: .leading, spacing: 28) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Top Picks")
+                    .font(.title2.weight(.bold))
+                    .padding(.horizontal, 20)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(0..<2, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: cardWidth, height: 325)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+                .scrollDisabled(true)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Staff Pick")
+                    .font(.title2.weight(.bold))
+                    .padding(.horizontal, 20)
+                VStack(alignment: .leading, spacing: 0) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(height: 196)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Editorial Author · 8 min")
+                            .font(.caption)
+                        Text("Featured long-form essay title placeholder")
+                            .font(.title3.weight(.bold))
+                            .lineLimit(2)
+                        Text("Brief editorial summary placeholder copy for the staff pick card.")
+                            .font(.subheadline)
+                            .lineLimit(2)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(surface)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .padding(.horizontal, 20)
+            }
+        }
+        .redacted(reason: .placeholder)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading Discover")
     }
 
     // MARK: - Section Carousel (~225×325 Portrait Cards)
@@ -528,17 +539,13 @@ public struct DiscoverView: View {
 
     // MARK: - Helpers & Actions
 
-    private static func feedbackPreferenceKey(for cardID: String) -> String {
-        "readerpod.discover.feedback.\(cardID)"
-    }
+    private static func feedbackPreferenceKey(for cardID: String) -> String { "readerpod.discover.feedback.\(cardID)" }
 
     private func recordPositiveFeedback(for card: DiscoverCardItem, level: String) {
         UserDefaults.standard.set(level, forKey: Self.feedbackPreferenceKey(for: card.id))
         let saved = store.saveDiscoverCard(card)
         if level == "love" {
-            if !saved.isFavorite {
-                store.toggleFavorite(saved.id)
-            }
+            if !saved.isFavorite { store.toggleFavorite(saved.id) }
             showFeedbackToast("Saved & favorited in your Queue")
         } else {
             showFeedbackToast("Saved to your Queue")
@@ -546,16 +553,10 @@ public struct DiscoverView: View {
     }
 
     private func showFeedbackToast(_ message: String) {
-        withAnimation(.snappy) {
-            feedbackToastMessage = message
-        }
+        withAnimation(.snappy) { feedbackToastMessage = message }
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2.5))
-            if feedbackToastMessage == message {
-                withAnimation(.snappy) {
-                    feedbackToastMessage = nil
-                }
-            }
+            if feedbackToastMessage == message { withAnimation(.snappy) { feedbackToastMessage = nil } }
         }
     }
 
@@ -563,19 +564,14 @@ public struct DiscoverView: View {
         let seedTopics = Set(seed.topics.map { $0.lowercased() })
         return cloudAllCards
             .filter { $0.id != seed.id && !store.isCardDismissed($0) }
-            .sorted { lhs, rhs in
-                let lhsOverlap = Set(lhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
-                let rhsOverlap = Set(rhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
-                return lhsOverlap > rhsOverlap
+            .sorted {
+                Set($0.topics.map { $0.lowercased() }).intersection(seedTopics).count
+                    > Set($1.topics.map { $0.lowercased() }).intersection(seedTopics).count
             }
     }
 
     private func toggleOriginalReveal(for cardID: String) {
-        if revealedOriginalCardIDs.contains(cardID) {
-            revealedOriginalCardIDs.remove(cardID)
-        } else {
-            revealedOriginalCardIDs.insert(cardID)
-        }
+        if revealedOriginalCardIDs.remove(cardID) == nil { revealedOriginalCardIDs.insert(cardID) }
     }
 
     private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -593,11 +589,7 @@ public struct DiscoverView: View {
 
     private func openCard(_ card: DiscoverCardItem) {
         let item = store.saveDiscoverCard(card)
-        if usesSplitDetailSelection {
-            store.selectedArticleID = item.id
-        } else {
-            pushedArticle = item
-        }
+        if usesSplitDetailSelection { store.selectedArticleID = item.id } else { pushedArticle = item }
     }
 }
 

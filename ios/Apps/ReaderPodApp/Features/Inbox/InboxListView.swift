@@ -218,7 +218,13 @@ public struct InboxListView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
                 VStack(spacing: 8) {
-                    if let statusToastMessage {
+                    if let undo = store.undoSnapshot {
+                        UndoToastBar(
+                            message: undo.actionLabel,
+                            onUndo: { store.performUndo() },
+                            onDismiss: { store.dismissUndo() }
+                        )
+                    } else if let statusToastMessage {
                         HStack(spacing: 8) {
                             Text(statusToastMessage)
                                 .font(.subheadline.weight(.medium))
@@ -230,14 +236,6 @@ public struct InboxListView: View {
                         .readerPodGlassCapsule(prominent: false, interactive: false)
                         .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-
-                    if let undo = store.undoSnapshot {
-                        UndoToastBar(
-                            message: undo.actionLabel,
-                            onUndo: { store.performUndo() },
-                            onDismiss: { store.dismissUndo() }
-                        )
                     }
 
                     if isBulkSelecting {
@@ -513,7 +511,7 @@ public struct InboxListView: View {
 
     private var minimalEmptyState: some View {
         VStack(spacing: 16) {
-            Text(store.inboxFilter.isActive ? "No matching items." : "Your inbox is empty.")
+            Text(store.inboxFilter.isActive ? "No matching items" : "Your inbox is empty")
                 .font(.system(size: 18, weight: .regular))
                 .foregroundStyle(.secondary)
 

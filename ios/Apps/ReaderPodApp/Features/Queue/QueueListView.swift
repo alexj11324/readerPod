@@ -91,20 +91,18 @@ public struct QueueListView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
                 VStack(spacing: 8) {
-                    if store.isAddingArticleToastVisible {
-                        DarkStatusToast(message: "Adding article to your queue...")
-                    } else if let statusToastMessage {
-                        DarkStatusToast(message: statusToastMessage)
-                    } else if let bannerMessage = store.bannerMessage {
-                        DarkStatusToast(message: bannerMessage)
-                    }
-
                     if let undo = store.undoSnapshot {
                         UndoToastBar(
                             message: undo.actionLabel,
                             onUndo: { store.performUndo() },
                             onDismiss: { store.dismissUndo() }
                         )
+                    } else if store.isAddingArticleToastVisible {
+                        DarkStatusToast(message: "Adding article to your queue...")
+                    } else if let statusToastMessage {
+                        DarkStatusToast(message: statusToastMessage)
+                    } else if let bannerMessage = store.bannerMessage {
+                        DarkStatusToast(message: bannerMessage)
                     }
 
                     if isBulkSelecting {

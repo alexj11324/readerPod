@@ -974,7 +974,8 @@ public struct ArticleReaderView: View {
             authorDisplayName: resolvedAuthorDisplayName,
             authorProfile: resolvedAuthorProfile,
             formattedPublishDate: formattedPublishDate,
-            onTapAuthor: { isShowingAuthorDetail = true }
+            onTapAuthor: { isShowingAuthorDetail = true },
+            onTapSummary: { isPresentingSummary = true }
         )
     }
 
@@ -1133,8 +1134,9 @@ public struct ArticleReaderView: View {
     private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
+        let dwellSeconds: Double = undoActionTitle != nil ? 5.0 : 2.4
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(3000))
+            try? await Task.sleep(for: .seconds(dwellSeconds))
             if toastState == next { withAnimation(.snappy) { toastState = nil } }
         }
     }

@@ -143,88 +143,20 @@ struct ArticleReaderHeaderView: View {
     let authorProfile: AuthorEntityProfile?
     let formattedPublishDate: String
     let onTapAuthor: () -> Void
+    var onTapSummary: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
 
     private var theme: ReaderTheme { appearance.theme }
 
-    private var publicationEyebrow: String {
-        let cleaned = item.sourceDomain
-            .replacingOccurrences(of: "www.", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "ARTICLE" : cleaned.uppercased()
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(publicationEyebrow)
-                .font(.caption.weight(.semibold))
-                .tracking(1.1)
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-
-            Text(
-                languageMode == .fullTranslation
-                    ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
-                    : item.title
-            )
-            .font(appearance.fontFamily.titleFont(size: 28))
-            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(.isHeader)
-
-            if languageMode == .bilingual && targetLanguage != .en {
-                let translated = ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
-                if translated != item.title {
-                    Text(translated)
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Button(action: onTapAuthor) {
-                HStack(spacing: 8) {
-                    let resolvedAvatarURL = AuthorAvatarCache.url(
-                        itemID: item.id,
-                        authorName: authorDisplayName
-                    ) ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
-                    if let avatarURL = resolvedAvatarURL {
-                        FixedAspectImage(url: avatarURL, height: 24, cornerRadius: 12, placeholder: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 12)
-                        }, failure: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 12)
-                        })
-                        .frame(width: 24, height: 24)
-                    } else {
-                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 6)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(authorDisplayName)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
-                        Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min")
-                            .font(.caption)
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
-                    }
-                }
-                .frame(minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minutes")
-
-            Divider()
-                .padding(.vertical, 4)
-
+        VStack(alignment: .leading, spacing: 18) {
             if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     FixedAspectImage(
                         url: heroURL,
-                        height: 220,
-                        cornerRadius: 10,
+                        height: 210,
+                        cornerRadius: 14,
                         contentMode: .fill,
                         placeholder: {
                             ZStack {
@@ -239,13 +171,96 @@ struct ArticleReaderHeaderView: View {
 
                     if let caption = ArticleEditorialMetadata.heroCaption(for: item) {
                         Text(caption)
-                            .font(.system(size: 14, weight: .regular, design: .serif).italic())
+                            .font(.system(size: 13, weight: .regular, design: .serif).italic())
                             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.bottom, 6)
             }
+
+            Button(action: onTapAuthor) {
+                HStack(spacing: 12) {
+                    let resolvedAvatarURL = AuthorAvatarCache.url(
+                        itemID: item.id,
+                        authorName: authorDisplayName
+                    ) ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
+                    if let avatarURL = resolvedAvatarURL {
+                        FixedAspectImage(url: avatarURL, height: 40, cornerRadius: 9, placeholder: {
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 40, cornerRadius: 9)
+                        }, failure: {
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 40, cornerRadius: 9)
+                        })
+                        .frame(width: 40, height: 40)
+                    } else {
+                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 40, cornerRadius: 9)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(authorDisplayName)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                        Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
+                            .font(.footnote)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
+
+            VStack(spacing: 10) {
+                Text(
+                    languageMode == .fullTranslation
+                        ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                        : item.title
+                )
+                .font(appearance.fontFamily.titleFont(size: 28).bold())
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .accessibilityAddTraits(.isHeader)
+
+                if languageMode == .bilingual && targetLanguage != .en {
+                    let translated = ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                    if translated != item.title {
+                        Text(translated)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+
+                if let onTapSummary {
+                    Button(action: onTapSummary) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.caption.weight(.semibold))
+                            Text("Summary")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Article Summary")
+                }
+            }
+            .padding(.top, 4)
+
+            Divider()
+                .padding(.top, 2)
         }
     }
 }
