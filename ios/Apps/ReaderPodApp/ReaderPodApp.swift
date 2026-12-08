@@ -77,10 +77,10 @@ struct ReaderPodApp: App {
                     store.selectedPrimaryTab = .queue
                     if let (saved, _) = store.saveURL(targetURL, tags: tags, note: note) {
                         if isFavorite && !saved.isFavorite {
-                            store.toggleFavorite(id: saved.id)
+                            store.toggleFavorite(saved.id)
                         }
                         if isArchived {
-                            store.archive(id: saved.id)
+                            store.bulkArchive([saved.id])
                         }
                         store.selectedArticleID = saved.id
                     }
