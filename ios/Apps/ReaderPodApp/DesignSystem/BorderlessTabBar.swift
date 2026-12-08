@@ -93,24 +93,51 @@ public struct BorderlessTabBar: View {
                 .zIndex(0)
                 .allowsHitTesting(false)
 
+            // Inactive icons live BELOW the moving glass lens (zIndex 1) so the lens
+            // refracts adjacent icons horizontally as it sweeps over them.
             HStack(spacing: 0) {
                 ForEach(Array(Self.tabs.enumerated()), id: \.element.id) { index, tab in
                     tabSlot(for: tab, index: index)
+                        .opacity(activeVisualDestination == tab.destination ? 0 : 1)
                 }
             }
             .zIndex(1)
 
-            // Persistent clear refractive Liquid Glass lens above icons (90×58pt gives ~18.5pt vertical
-            // clearance around the 21pt icon so top/bottom bevels never refract the icon — only horizontal
-            // edges refract as the lens sweeps across icons, matching native iOS 26/27 & ChatGPT).
+            // Persistent clear refractive Liquid Glass lens (zIndex 2) with subtle prismatic rim.
             Color.clear
-                .frame(width: 90, height: 58)
+                .frame(width: 82, height: 50)
                 .readerPodTabPillGlass(isDragging: true, restingTint: .clear)
-                .scaleEffect(isGlassLensActive ? 1.0 : 0.78)
-                .offset(x: resolvedPillCenterX - 45)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.45, green: 0.78, blue: 1.0).opacity(0.32),
+                                    Color.white.opacity(0.22),
+                                    Color(red: 1.0, green: 0.80, blue: 0.45).opacity(0.30)
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            ),
+                            lineWidth: 0.8
+                        )
+                )
+                .scaleEffect(isGlassLensActive ? 1.0 : 0.82)
+                .offset(x: resolvedPillCenterX - 41)
                 .opacity(isGlassLensActive ? 1 : 0)
                 .zIndex(2)
                 .allowsHitTesting(false)
+
+            // Active icon lives ABOVE the glass lens (zIndex 3) so the centered icon stays
+            // 100% razor-sharp with ZERO top/bottom bevel distortion!
+            HStack(spacing: 0) {
+                ForEach(Array(Self.tabs.enumerated()), id: \.element.id) { index, tab in
+                    tabSlot(for: tab, index: index)
+                        .opacity(activeVisualDestination == tab.destination ? 1 : 0)
+                }
+            }
+            .zIndex(3)
+            .allowsHitTesting(false)
         }
         .frame(maxWidth: 344)
         .frame(height: 52)
