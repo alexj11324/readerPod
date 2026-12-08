@@ -214,26 +214,9 @@ public struct LibraryRowView: View {
     }
 
     private var formattedDateLabel: String? {
-        if let published = item.publishedAt {
-            let now = Date()
-            let interval = now.timeIntervalSince(published)
-            if interval >= 0 && interval < 86_400 {
-                let hours = max(1, Int(interval / 3_600))
-                return "\(hours)h ago"
-            }
-            if interval >= 86_400 && interval < 86_400 * 7 {
-                let days = Int(interval / 86_400)
-                return "\(days)d ago"
-            }
-            let calendar = Calendar.current
-            let pubYear = calendar.component(.year, from: published)
-            let curYear = calendar.component(.year, from: now)
-            if pubYear == curYear {
-                return published.formatted(.dateTime.month(.abbreviated).day(.twoDigits))
-            }
-            return "\(pubYear)"
-        }
-        return nil
+        guard let published = item.publishedAt else { return nil }
+        let year = Calendar.current.component(.year, from: published)
+        return "\(year)"
     }
 
     private func tagColor(for tag: String) -> Color {

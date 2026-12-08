@@ -15,6 +15,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let isPodcast: Bool
     public let discoveredFeedURL: URL?
     public let authorAvatarURL: URL?
+    public let publishedAt: Date?
 
     public init(
         title: String,
@@ -26,7 +27,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         audioStreamURL: URL?,
         isPodcast: Bool,
         discoveredFeedURL: URL? = nil,
-        authorAvatarURL: URL? = nil
+        authorAvatarURL: URL? = nil,
+        publishedAt: Date? = nil
     ) {
         self.title = title
         self.authors = authors
@@ -38,6 +40,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.isPodcast = isPodcast
         self.discoveredFeedURL = discoveredFeedURL
         self.authorAvatarURL = authorAvatarURL
+        self.publishedAt = publishedAt
     }
 }
 
@@ -185,6 +188,7 @@ public enum LiveWebArticleExtractor {
         }
         struct FXTweet: Decodable {
             let text: String?
+            let created_timestamp: Double?
             let author: FXAuthor?
             let media: FXMediaContainer?
             let article: FXArticle?
@@ -209,6 +213,7 @@ public enum LiveWebArticleExtractor {
         struct FXArticle: Decodable {
             let title: String?
             let preview_text: String?
+            let created_at: String?
             let cover_media: FXMediaEntity?
             let content: FXArticleContent?
             let media_entities: [FXMediaEntity]?
@@ -398,6 +403,14 @@ public enum LiveWebArticleExtractor {
                 ?? blocks.first(where: { $0.blockType == "paragraph" })?.plainText
                 ?? title
 
+            let articlePublishedAt: Date? = {
+                if let iso = article.created_at {
+                    if let parsed = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(iso) { return parsed }
+                    if let parsed = try? Date.ISO8601FormatStyle().parse(iso) { return parsed }
+                }
+                return tweet.created_timestamp.map { Date(timeIntervalSince1970: $0) }
+            }()
+
             return ExtractedWebArticle(
                 title: title,
                 authors: [authorName],
@@ -407,7 +420,8 @@ public enum LiveWebArticleExtractor {
                 estimatedReadingMinutes: max(1, Int(ceil(Double(max(wordCount, 80)) / 225.0))),
                 audioStreamURL: nil,
                 isPodcast: false,
-                authorAvatarURL: authorAvatarURL
+                authorAvatarURL: authorAvatarURL,
+                publishedAt: articlePublishedAt
             )
         }
 
@@ -476,7 +490,8 @@ public enum LiveWebArticleExtractor {
             estimatedReadingMinutes: max(1, Int(ceil(Double(max(wordCount, 50)) / 225.0))),
             audioStreamURL: nil,
             isPodcast: false,
-            authorAvatarURL: authorAvatarURL
+            authorAvatarURL: authorAvatarURL,
+            publishedAt: tweet.created_timestamp.map { Date(timeIntervalSince1970: $0) }
         )
     }
 
@@ -514,6 +529,7 @@ public enum LiveWebArticleExtractor {
             let feedUrl: String?
             let artworkUrl600: String?
             let trackTimeMillis: Int?
+            let releaseDate: String?
         }
 
         do {
@@ -605,6 +621,12 @@ public enum LiveWebArticleExtractor {
             let artworkURL = (targetEpisode?.artworkUrl600 ?? show?.artworkUrl600).flatMap(URL.init(string:))
             let feedURL = show?.feedUrl.flatMap(URL.init(string:))
 
+            let releaseDate: Date? = {
+                guard let raw = targetEpisode?.releaseDate ?? show?.releaseDate else { return nil }
+                if let parsed = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) { return parsed }
+                return try? Date.ISO8601FormatStyle().parse(raw)
+            }()
+
             return ExtractedWebArticle(
                 title: resolvedTitle,
                 authors: [author],
@@ -615,7 +637,8 @@ public enum LiveWebArticleExtractor {
                 audioStreamURL: audioURL,
                 isPodcast: true,
                 discoveredFeedURL: feedURL,
-                authorAvatarURL: artworkURL
+                authorAvatarURL: artworkURL,
+                publishedAt: releaseDate
             )
         } catch {
             logger.error("Apple Podcasts iTunes lookup failed: \(error.localizedDescription, privacy: .public)")

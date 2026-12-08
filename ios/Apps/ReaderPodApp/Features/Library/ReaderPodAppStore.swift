@@ -622,7 +622,7 @@ public final class ReaderPodAppStore {
             fallbackReason: nil,
             importStatus: "queued",
             estimatedMinutes: 5,
-            publishedAt: Date(),
+            publishedAt: nil,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
@@ -1015,6 +1015,9 @@ public final class ReaderPodAppStore {
             updated.blocks = extracted.blocks
         }
         updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
+        if let publishedAt = extracted.publishedAt {
+            updated.publishedAt = publishedAt
+        }
         updated.importStatus = "ready"
         if extracted.isPodcast {
             updated.accessState = .publicFull

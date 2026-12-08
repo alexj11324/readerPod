@@ -397,69 +397,96 @@ struct ReaderContentBlockView: View {
 }
 
 /// Inline video block renderer (e.g. X Article embedded AmplifyVideo MP4s).
-/// Shows the poster thumbnail with a play pill at rest so scrolling stays 120fps,
-/// and swaps in a native `AVKit.VideoPlayer` on tap.
+/// Auto-plays muted in a seamless loop when scrolled into view, pauses on disappear,
+/// and provides a floating bottom-right Mute/Unmute toggle (default muted).
 private struct InlineVideoBlockView: View {
     let videoURL: URL
     let posterURL: URL?
     let surfaceColor: Color
 
     @State private var player: AVPlayer?
+    @State private var isMuted: Bool = true
+    @State private var loopTask: Task<Void, Never>?
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .bottomTrailing) {
             if let player {
                 VideoPlayer(player: player)
                     .frame(height: 220)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else {
-                Button {
-                    let avPlayer = AVPlayer(url: videoURL)
-                    player = avPlayer
-                    avPlayer.play()
-                } label: {
-                    ZStack {
-                        if let posterURL {
-                            FixedAspectImage(
-                                url: posterURL,
-                                height: 220,
-                                cornerRadius: 12,
-                                contentMode: .fill,
-                                placeholder: {
-                                    ZStack {
-                                        surfaceColor
-                                        ProgressView()
-                                    }
-                                },
-                                failure: {
-                                    surfaceColor
-                                }
-                            )
-                        } else {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(surfaceColor)
-                                .frame(height: 220)
+            } else if let posterURL {
+                FixedAspectImage(
+                    url: posterURL,
+                    height: 220,
+                    cornerRadius: 12,
+                    contentMode: .fill,
+                    placeholder: {
+                        ZStack {
+                            surfaceColor
+                            ProgressView()
                         }
-
-                        Circle()
-                            .fill(.ultraThinMaterial)
-                            .frame(width: 56, height: 56)
-                            .overlay {
-                                Image(systemName: "play.fill")
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .offset(x: 2)
-                            }
-                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                    },
+                    failure: {
+                        surfaceColor
                     }
-                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Play embedded video")
+                )
+            } else {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(surfaceColor)
+                    .frame(height: 220)
             }
+
+            Button {
+                isMuted.toggle()
+                player?.isMuted = isMuted
+            } label: {
+                Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color.black.opacity(0.62), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(4)
+            .accessibilityLabel(isMuted ? "Unmute video" : "Mute video")
+        }
+        .onAppear {
+            startAutoPlayIfNeeded()
         }
         .onDisappear {
             player?.pause()
+            loopTask?.cancel()
+            loopTask = nil
+        }
+    }
+
+    private func startAutoPlayIfNeeded() {
+        let activePlayer: AVPlayer
+        if let existing = player {
+            activePlayer = existing
+        } else {
+            let item = AVPlayerItem(url: videoURL)
+            let created = AVPlayer(playerItem: item)
+            created.isMuted = isMuted
+            created.actionAtItemEnd = .none
+            player = created
+            activePlayer = created
+        }
+        activePlayer.isMuted = isMuted
+        activePlayer.play()
+
+        loopTask?.cancel()
+        if let item = activePlayer.currentItem {
+            loopTask = Task { @MainActor in
+                for await _ in NotificationCenter.default.notifications(named: .AVPlayerItemDidPlayToEndTime, object: item) {
+                    guard !Task.isCancelled else { break }
+                    await activePlayer.seek(to: .zero)
+                    activePlayer.play()
+                }
+            }
         }
     }
 }
