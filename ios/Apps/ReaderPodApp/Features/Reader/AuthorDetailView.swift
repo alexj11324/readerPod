@@ -13,6 +13,7 @@ public struct AuthorDetailView: View {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "AuthorDetailView")
 
     public let authorName: String
+    public let sourceDomainHint: String?
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.dismiss) private var dismiss
@@ -30,8 +31,9 @@ public struct AuthorDetailView: View {
     @State private var feedErrorMessage: String? = nil
     @State private var resolvedProfile: AuthorEntityProfile? = nil
 
-    public init(authorName: String, store: ReaderPodAppStore) {
+    public init(authorName: String, sourceDomain: String? = nil, store: ReaderPodAppStore) {
         self.authorName = authorName
+        self.sourceDomainHint = sourceDomain
         self.store = store
     }
 
@@ -102,10 +104,7 @@ public struct AuthorDetailView: View {
         var merged: [DiscoverCardItem] = []
 
         for essay in liveEssays + localAuthorEssays + matchingStaticEssays {
-            let urlKey = essay.canonicalURL
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let urlKey = ReaderPodAppStore.normalizedCanonicalURLKey(essay.canonicalURL)
             let titleKey = essay.title
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
@@ -130,6 +129,11 @@ public struct AuthorDetailView: View {
     private var primaryDomain: String {
         if let profileDomain = resolvedProfile?.domain, !profileDomain.isEmpty {
             return profileDomain
+        }
+        if let hint = sourceDomainHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hint.isEmpty,
+           !AuthorDirectory.isSharedHostingDomain(hint) {
+            return hint
         }
         if let localProfile = AuthorDirectory.profile(forAuthorName: authorName),
            !localProfile.domain.isEmpty {
@@ -164,14 +168,14 @@ public struct AuthorDetailView: View {
     }
 
     private var resolvedAvatarURL: URL? {
-        guard let raw = resolvedProfile?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              let url = URL(string: raw),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
-            return nil
+        if let raw = resolvedProfile?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let url = URL(string: raw),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "https" || scheme == "http" {
+            return url
         }
-        return url
+        return AuthorAvatarCache.url(itemID: "", authorName: displayAuthorName)
     }
 
     private var notificationDefaultsKey: String {
@@ -563,6 +567,15 @@ public struct AuthorDetailView: View {
 
                 ForEach(combinedEssays) { essay in
                     let isSaved = store.isDiscoverCardSaved(essay)
+                    let rowArtworkURL: URL? = {
+                        if let cover = essay.coverImageURL, let coverURL = URL(string: cover) {
+                            return coverURL
+                        }
+                        if !normalizedDomain.isEmpty && Self.cleanDomain(essay.sourceDomain) == normalizedDomain {
+                            return resolvedAvatarURL
+                        }
+                        return nil
+                    }()
                     Button {
                         pushedArticle = saveEssay(essay)
                     } label: {
@@ -570,6 +583,7 @@ public struct AuthorDetailView: View {
                             SourceFaviconView(
                                 domain: essay.sourceDomain,
                                 fallbackTitle: essay.sourceName,
+                                artworkURL: rowArtworkURL,
                                 size: 44,
                                 cornerRadius: 10
                             )
@@ -644,7 +658,7 @@ public struct AuthorDetailView: View {
         let needsRemoteResolve = forceRefresh
             || profile == nil
             || profile?.avatarURL == nil
-            || (profile?.feedURL == nil && (profile?.articles.isEmpty ?? true))
+            || (profile?.articles.isEmpty ?? true)
 
         if needsRemoteResolve && !initialDomain.isEmpty {
             let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -963,7 +977,14 @@ public struct AuthorDetailView: View {
     }
 
     private func essayMetadataLine(for essay: DiscoverCardItem) -> String {
-        var parts: [String] = [essay.primaryAuthor]
+        let entryDomain = Self.cleanDomain(essay.sourceDomain)
+        var parts: [String] = []
+        if !entryDomain.isEmpty && entryDomain != normalizedDomain {
+            let sourceLabel = essay.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            parts.append(sourceLabel.isEmpty ? entryDomain : sourceLabel)
+        } else {
+            parts.append(essay.primaryAuthor)
+        }
         if essay.publishedAt != .distantPast {
             parts.append(essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year()))
         }

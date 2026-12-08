@@ -130,8 +130,8 @@ public struct ArticleReaderView: View {
             .caseInsensitiveCompare(liveItem.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
             enriched.removeFirst()
         }
-        // Avoid rendering the cover/hero image twice (already displayed in `articleHeader`)
-        if let heroURL = ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
+        // Avoid rendering the cover/hero image twice (only deduplicate against the actually rendered hero banner)
+        if let heroURL = ArticleEditorialMetadata.heroBannerURL(for: liveItem)?.absoluteString,
            let dupIndex = enriched.firstIndex(where: { $0.blockType == "image" && $0.mediaRef == heroURL }) {
             enriched.remove(at: dupIndex)
         }
@@ -170,8 +170,11 @@ public struct ArticleReaderView: View {
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
-                let isAwaitingExtraction = displayBlocks.isEmpty && (isExtractingContent || liveItem.importStatus == "queued" || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock))
-                let heroBannerURL: URL? = isAwaitingExtraction ? nil : ArticleEditorialMetadata.heroBannerURL(for: liveItem)
+                let previewTextBlocks = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }
+                let isPaywallHandoff = !liveItem.isTranscriptItem && liveItem.accessState == .paywallPreview
+                let isDirectPaywallHandoff = isPaywallHandoff && previewTextBlocks.isEmpty
+                let isAwaitingExtraction = displayBlocks.isEmpty && !isPaywallHandoff && (isExtractingContent || liveItem.importStatus == "queued" || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock))
+                let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff) ? nil : ArticleEditorialMetadata.heroBannerURL(for: liveItem)
                 ScrollView {
                     VStack(spacing: 0) {
                         if let heroBannerURL {
@@ -180,6 +183,24 @@ public struct ArticleReaderView: View {
                         LazyVStack(alignment: .leading, spacing: 18) {
                             if isAwaitingExtraction {
                                 ArticleLoadingSkeletonView(theme: theme)
+                            } else if isDirectPaywallHandoff {
+                                PaywallDirectHandoffView(
+                                    item: liveItem,
+                                    theme: theme,
+                                    onOpenOriginal: { presentWebView() },
+                                    onKeepInQueue: { dismiss() }
+                                )
+                            } else if isPaywallHandoff {
+                                articleHeader
+                                PaywallPreviewHandoffSection(
+                                    item: liveItem,
+                                    previewBlocks: previewTextBlocks,
+                                    appearance: store.appearance,
+                                    theme: theme,
+                                    onOpenOriginal: { presentWebView() },
+                                    onArchive: { archiveCurrentArticle() },
+                                    onRemoveFromQueue: { deleteCurrentArticle() }
+                                )
                             } else {
                                 articleHeader
 
@@ -187,7 +208,7 @@ public struct ArticleReaderView: View {
                                     mtDisclosureBanner(proxy: proxy)
                                 }
 
-                                let hasSubstantialBody = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count >= 5
+                                let hasSubstantialBody = previewTextBlocks.count >= 5
                                 let showsAccessBanner = !liveItem.isTranscriptItem && !hasSubstantialBody
                                     && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull
                                 if showsAccessBanner {
@@ -515,6 +536,7 @@ public struct ArticleReaderView: View {
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
                 AuthorDetailView(
                     authorName: resolvedAuthorDisplayName,
+                    sourceDomain: liveItem.sourceDomain,
                     store: store
                 )
             }

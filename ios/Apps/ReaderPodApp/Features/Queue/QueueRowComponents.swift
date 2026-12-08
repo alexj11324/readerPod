@@ -381,6 +381,21 @@ public struct LibraryRowView: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                         .fixedSize()
+
+                    if item.accessState == .paywallPreview {
+                        Text("Safari ↗")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07),
+                                in: Capsule()
+                            )
+                            .layoutPriority(1)
+                            .fixedSize()
+                            .accessibilityLabel("Opens in Safari")
+                    }
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)

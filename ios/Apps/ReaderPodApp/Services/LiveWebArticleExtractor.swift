@@ -17,6 +17,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let discoveredFeedURL: URL?
     public let authorAvatarURL: URL?
     public let publishedAt: Date?
+    public let accessState: AccessState
+    public let paywallPolicy: String?
 
     public init(
         title: String,
@@ -29,7 +31,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         isPodcast: Bool,
         discoveredFeedURL: URL? = nil,
         authorAvatarURL: URL? = nil,
-        publishedAt: Date? = nil
+        publishedAt: Date? = nil,
+        accessState: AccessState = .publicFull,
+        paywallPolicy: String? = nil
     ) {
         self.title = title
         self.authors = authors
@@ -42,6 +46,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.discoveredFeedURL = discoveredFeedURL
         self.authorAvatarURL = authorAvatarURL
         self.publishedAt = publishedAt
+        self.accessState = accessState
+        self.paywallPolicy = paywallPolicy
     }
 }
 
@@ -82,6 +88,79 @@ public enum LiveWebArticleExtractor {
     private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+
+    /// Publishers that enforce hard subscriber paywalls and are NOT on the full-extraction allowlist
+    /// (note: `nytimes.com` IS allowlisted and intentionally excluded here).
+    public static let nonAllowlistedPaywallHosts: Set<String> = [
+        "wsj.com",
+        "washingtonpost.com",
+        "ft.com",
+        "economist.com",
+        "bloomberg.com",
+        "barrons.com",
+        "theathletic.com",
+        "theinformation.com",
+        "hbr.org",
+        "stratechery.com",
+        "scmp.com",
+        "nikkei.com",
+        "caixin.com"
+    ]
+
+    /// Returns `true` when the URL belongs to a non-allowlisted paywalled publisher that should
+    /// hand off cleanly to in-app Safari View instead of bypassing the paywall.
+    public static func isNonAllowlistedPaywallURL(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+        return isNonAllowlistedPaywallHost(host)
+    }
+
+    public static func isNonAllowlistedPaywallHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return false }
+        return nonAllowlistedPaywallHosts.contains { domain in
+            host == domain || host.hasSuffix(".\(domain)")
+        }
+    }
+
+    public static func cleanPublisherHost(for rawHost: String) -> String {
+        let lower = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("www.") {
+            return String(lower.dropFirst(4))
+        }
+        if lower.hasPrefix("m.") {
+            return String(lower.dropFirst(2))
+        }
+        return lower
+    }
+
+    public static func publisherDisplayName(for rawHost: String) -> String {
+        let host = cleanPublisherHost(for: rawHost)
+        let knownNames: [String: String] = [
+            "wsj.com": "The Wall Street Journal",
+            "washingtonpost.com": "The Washington Post",
+            "ft.com": "Financial Times",
+            "economist.com": "The Economist",
+            "bloomberg.com": "Bloomberg",
+            "barrons.com": "Barron's",
+            "theathletic.com": "The Athletic",
+            "theinformation.com": "The Information",
+            "hbr.org": "Harvard Business Review",
+            "stratechery.com": "Stratechery",
+            "scmp.com": "South China Morning Post",
+            "nikkei.com": "Nikkei Asia",
+            "asia.nikkei.com": "Nikkei Asia",
+            "caixin.com": "Caixin",
+            "caixinglobal.com": "Caixin Global",
+            "nytimes.com": "The New York Times"
+        ]
+        if let exact = knownNames[host] {
+            return exact
+        }
+        for (domain, name) in knownNames where host.hasSuffix(".\(domain)") {
+            return name
+        }
+        return host.isEmpty ? "Publisher" : host
+    }
 
     /// Fetches and extracts a real webpage article, RSS/Atom podcast episode, or direct audio stream on-device.
     public static func fetchAndExtract(url: URL) async -> ExtractedWebArticle? {
@@ -139,6 +218,32 @@ public enum LiveWebArticleExtractor {
         // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
         if let edgeExtracted = await extractViaEdgeWorker(url: url, html: nil) {
             return .success(edgeExtracted)
+        }
+
+        // 1g. Client-side paywall allowlist fallback: for non-allowlisted paywalled hosts when Edge is
+        // unavailable, return a clean paywall handoff record rather than attempting paywall bypass or
+        // surfacing a raw HTTP 401/403 error.
+        if isNonAllowlistedPaywallURL(url) {
+            let cleanHost = cleanPublisherHost(for: url.host ?? "")
+            let publisher = publisherDisplayName(for: cleanHost)
+            let fallbackTitle = cleanFallbackTitle(for: url)
+            return .success(
+                ExtractedWebArticle(
+                    title: fallbackTitle,
+                    authors: [publisher],
+                    summary: "Subscriber-only article on \(cleanHost). Continue in Safari with your subscription.",
+                    heroImageURL: nil,
+                    blocks: [],
+                    estimatedReadingMinutes: 1,
+                    audioStreamURL: nil,
+                    isPodcast: false,
+                    discoveredFeedURL: nil,
+                    authorAvatarURL: nil,
+                    publishedAt: nil,
+                    accessState: .paywallPreview,
+                    paywallPolicy: "allowlist_handoff"
+                )
+            )
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
@@ -213,6 +318,8 @@ public enum LiveWebArticleExtractor {
             let published_at: String?
             let estimated_reading_minutes: Int?
             let blocks: [ContentBlock]?
+            let access_state: String?
+            let paywall_policy: String?
         }
 
         do {
@@ -230,16 +337,37 @@ public enum LiveWebArticleExtractor {
             }
 
             let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
-            guard let blocks = decoded.blocks, !blocks.isEmpty else {
-                return nil
+            let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let isPaywallHandoff = rawAccessState == "paywall_preview"
+                || rawAccessState == "paywall_direct"
+                || paywallPolicy == "allowlist_handoff"
+                || isNonAllowlistedPaywallURL(url)
+
+            let rawBlocks = decoded.blocks ?? []
+            let blocks: [ContentBlock]
+            if isPaywallHandoff {
+                if rawAccessState == "paywall_direct" {
+                    blocks = []
+                } else {
+                    blocks = Array(rawBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.prefix(2))
+                }
+            } else {
+                guard !rawBlocks.isEmpty else {
+                    return nil
+                }
+                blocks = rawBlocks
             }
 
             let resolvedTitle = decoded.title?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: url)
-            let authors = (decoded.authors ?? [])
+            var authors = (decoded.authors ?? [])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
+            if authors.isEmpty && isPaywallHandoff, let host = url.host {
+                authors = [publisherDisplayName(for: host)]
+            }
             let summary = decoded.summary?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let finalSummary = (summary?.isEmpty == false ? summary : nil)
@@ -266,7 +394,9 @@ public enum LiveWebArticleExtractor {
                 isPodcast: false,
                 discoveredFeedURL: nil,
                 authorAvatarURL: authorAvatarURL,
-                publishedAt: publishedAt
+                publishedAt: publishedAt,
+                accessState: isPaywallHandoff ? .paywallPreview : .publicFull,
+                paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy
             )
         } catch {
             logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")

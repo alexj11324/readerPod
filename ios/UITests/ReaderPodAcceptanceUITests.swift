@@ -2,18 +2,44 @@ import XCTest
 
 final class ReaderPodAcceptanceUITests: XCTestCase {
     private var app: XCUIApplication!
-    private let outDir = "/Users/alexjiang/.gemini/antigravity/brain/b5e82949-d258-4a86-89eb-d897d3c7298f/scratch/page_verify"
+    private var screenshotDirectoryURL: URL {
+        URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("readerpod-acceptance-screenshots", isDirectory: true)
+    }
 
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
     }
 
+    @MainActor
     private func snap(_ name: String) {
         let screenshot = XCUIScreen.main.screenshot()
-        let dirURL = URL(fileURLWithPath: outDir, isDirectory: true)
+
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        let dirURL = screenshotDirectoryURL
         try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         try? screenshot.pngRepresentation.write(to: dirURL.appendingPathComponent("\(name).png"))
+    }
+
+    @MainActor
+    @discardableResult
+    private func waitForElementToDisappear(_ element: XCUIElement, timeout: TimeInterval = 5) -> XCTWaiter.Result {
+        let predicate = NSPredicate(format: "exists == false")
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout)
+    }
+
+    @MainActor
+    @discardableResult
+    private func waitForForegroundReady(timeout: TimeInterval = 8) -> XCTWaiter.Result {
+        let predicate = NSPredicate(format: "state == %d", XCUIApplication.State.runningForeground.rawValue)
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: app as Any)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout)
     }
 
     // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
@@ -33,6 +59,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 5), "Invalid URL should trigger native 'Invalid Link' alert")
         snap("p01_invalid_alert")
         alert.buttons["OK"].tap()
+        waitForElementToDisappear(alert, timeout: 4)
 
         // Clear and enter real URL
         urlField.tap()
@@ -41,8 +68,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         urlField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 15))
         urlField.typeText("https://paulgraham.com/read.html")
         snap("p01_valid_url_typed")
-        app.buttons["Save Link"].firstMatch.tap()
-        sleep(1)
+
+        let saveButton = app.buttons["Save Link"].firstMatch
+        saveButton.tap()
+        waitForElementToDisappear(saveButton, timeout: 6)
         snap("p01_after_save")
     }
 
@@ -58,18 +87,24 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let menuTrigger = moreBtn.waitForExistence(timeout: 6) ? moreBtn : fallbackMore
         XCTAssertTrue(menuTrigger.waitForExistence(timeout: 6), "Queue overflow menu button should exist")
         menuTrigger.tap()
-        sleep(1)
-        snap("p02_queue_menu")
 
         let importBtn = app.buttons["Import a library"].firstMatch
-        if importBtn.waitForExistence(timeout: 3) {
+        let importVisible = importBtn.waitForExistence(timeout: 4)
+        snap("p02_queue_menu")
+
+        if importVisible {
             importBtn.tap()
-            sleep(1)
+            let importFileBtn = app.buttons["Import File"]
+            XCTAssertTrue(importFileBtn.waitForExistence(timeout: 5), "Real Import File button should exist")
             snap("p02_import_sheet")
             XCTAssertFalse(app.buttons["Email Me Instructions"].exists, "Fake Email Me Instructions button must not exist")
-            XCTAssertTrue(app.buttons["Import File"].waitForExistence(timeout: 4), "Real Import File button should exist")
             let doneBtn = app.buttons["Done"].firstMatch
-            if doneBtn.exists { doneBtn.tap() } else { app.swipeDown() }
+            if doneBtn.exists {
+                doneBtn.tap()
+                waitForElementToDisappear(importFileBtn, timeout: 4)
+            } else {
+                app.swipeDown()
+            }
         }
     }
 
@@ -79,24 +114,25 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     func testPage03_Inbox_ConnectGmail_HonestAlert() throws {
         app.launchArguments = ["--acceptance-screen", "inbox"]
         app.launch()
-
-        sleep(1)
-        snap("p03_inbox")
+        waitForForegroundReady(timeout: 6)
 
         let connectBtn = app.buttons["Connect Gmail"].firstMatch
-        if connectBtn.waitForExistence(timeout: 5) {
+        let hasConnectButton = connectBtn.waitForExistence(timeout: 5)
+        snap("p03_inbox")
+
+        if hasConnectButton {
             connectBtn.tap()
-            sleep(1)
             let alert = app.alerts["Gmail Sync Coming Soon"]
-            if !alert.waitForExistence(timeout: 3) {
+            if !alert.waitForExistence(timeout: 4) {
                 let innerConnect = app.buttons["Connect Gmail"].firstMatch
                 if innerConnect.waitForExistence(timeout: 3) {
                     innerConnect.tap()
                 }
             }
-            XCTAssertTrue(app.alerts["Gmail Sync Coming Soon"].waitForExistence(timeout: 5), "Connect Gmail must show honest alert instead of fake progress")
+            XCTAssertTrue(alert.waitForExistence(timeout: 5), "Connect Gmail must show honest alert instead of fake progress")
             snap("p03_gmail_honest_alert")
-            app.alerts["Gmail Sync Coming Soon"].buttons.firstMatch.tap()
+            alert.buttons.firstMatch.tap()
+            waitForElementToDisappear(alert, timeout: 4)
         }
     }
 
@@ -106,19 +142,20 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     func testPage04_Discover_LoveAndSave() throws {
         app.launchArguments = ["--acceptance-screen", "discover"]
         app.launch()
-
-        sleep(1)
-        snap("p04_discover")
+        waitForForegroundReady(timeout: 6)
 
         let ellipsis = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
-        if ellipsis.waitForExistence(timeout: 4) {
+        let hasEllipsis = ellipsis.waitForExistence(timeout: 5)
+        snap("p04_discover")
+
+        if hasEllipsis {
             ellipsis.tap()
-            sleep(1)
-            snap("p04_discover_menu")
             let loveBtn = app.buttons["Love it!"].firstMatch
-            if loveBtn.waitForExistence(timeout: 3) {
+            let hasLove = loveBtn.waitForExistence(timeout: 4)
+            snap("p04_discover_menu")
+            if hasLove {
                 loveBtn.tap()
-                sleep(1)
+                waitForElementToDisappear(loveBtn, timeout: 4)
                 snap("p04_discover_after_love")
             }
         }
@@ -137,9 +174,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 5), "Search field should appear")
         field.tap()
         field.typeText("river")
-        sleep(1)
+
+        let riverMatch = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'river'")).firstMatch
+        XCTAssertTrue(riverMatch.waitForExistence(timeout: 6), "Search should return matching 'river' article")
         snap("p05_search_results")
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'river'")).firstMatch.waitForExistence(timeout: 5), "Search should return matching 'river' article")
     }
 
     // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Co-Reader
@@ -149,15 +187,18 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
         app.launch()
 
-        sleep(1)
+        let bilingualText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '河流'")).firstMatch
+        XCTAssertTrue(bilingualText.waitForExistence(timeout: 6), "Bilingual Chinese translation should render")
         snap("p06_reader_bilingual")
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '河流'")).firstMatch.waitForExistence(timeout: 5), "Bilingual Chinese translation should render")
 
         // Tap Play -> Audio Mini Player -> Expand -> Enhance Dialogue
         let listenBtn = app.buttons["Listen to article"].firstMatch
         if listenBtn.waitForExistence(timeout: 4) {
             listenBtn.tap()
-            sleep(1)
+            let audioControl = app.buttons.matching(
+                NSPredicate(format: "label CONTAINS[c] 'Pause' OR label CONTAINS[c] 'Play' OR label CONTAINS[c] 'Audio'")
+            ).firstMatch
+            _ = audioControl.waitForExistence(timeout: 4)
             snap("p06_audio_mini")
         }
 
@@ -171,12 +212,18 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
             let coReaderMenu = app.buttons["Ask Folio"].firstMatch
             if coReaderMenu.waitForExistence(timeout: 3) { coReaderMenu.tap() }
         }
-        sleep(1)
+
         let qBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'argument' OR label CONTAINS[c] 'ideas'")).firstMatch
-        if qBtn.waitForExistence(timeout: 4) {
+        if qBtn.waitForExistence(timeout: 5) {
             qBtn.tap()
-            sleep(2)
-            XCTAssertFalse(app.staticTexts["Broader Editorial & Technical Context"].exists, "Fake self-referencing external link must never appear")
+            let answerIndicator = app.staticTexts.matching(
+                NSPredicate(format: "label.length > 40")
+            ).firstMatch
+            _ = answerIndicator.waitForExistence(timeout: 6)
+            XCTAssertFalse(
+                app.staticTexts["Broader Editorial & Technical Context"].exists,
+                "Fake self-referencing external link must never appear"
+            )
             snap("p06_coreader_answer")
         }
     }
@@ -188,13 +235,15 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "profile"]
         app.launch()
 
-        sleep(1)
-        snap("p07_profile")
-
         let goProBtn = app.buttons["Go Pro"].firstMatch
         XCTAssertTrue(goProBtn.waitForExistence(timeout: 6), "Go Pro button should exist")
+        snap("p07_profile")
+
         goProBtn.tap()
-        sleep(2)
+        let paywallControl = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS[c] 'Restore' OR label CONTAINS[c] 'Subscribe' OR label CONTAINS[c] 'Continue' OR label CONTAINS[c] 'Close'")
+        ).firstMatch
+        _ = paywallControl.waitForExistence(timeout: 6)
         snap("p07_paywall")
 
         XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")

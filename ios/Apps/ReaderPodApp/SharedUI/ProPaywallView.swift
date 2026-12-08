@@ -317,20 +317,12 @@ public struct ProPaywallView: View {
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color.white.opacity(0.05),
+            Color(uiColor: .secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
-        .readerPodGlassRoundedRect(cornerRadius: 24, interactive: false)
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [.white.opacity(0.30), .white.opacity(0.08), .white.opacity(0.16)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
         )
         .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
     }
@@ -394,7 +386,7 @@ public struct ProPaywallView: View {
 
         case .loaded(let plans):
             VStack(spacing: 14) {
-                // Interactive drag-to-slide 2-column Liquid Glass selector (Grok layout)
+                // Interactive drag-to-slide 2-column grouped selector (native content-layer surface)
                 HStack(spacing: 6) {
                     ForEach(plans) { plan in
                         planTile(plan)
@@ -402,20 +394,12 @@ public struct ProPaywallView: View {
                 }
                 .padding(5)
                 .background(
-                    Color.white.opacity(0.05),
+                    Color(uiColor: .secondarySystemGroupedBackground),
                     in: RoundedRectangle(cornerRadius: 20, style: .continuous)
                 )
-                .readerPodGlassRoundedRect(cornerRadius: 20, interactive: true)
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [.white.opacity(0.28), .white.opacity(0.08), .white.opacity(0.14)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1
-                        )
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                 )
                 .sensoryFeedback(.selection, trigger: selectedPlan)
 

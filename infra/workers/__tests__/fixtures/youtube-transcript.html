@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>WWDC Deep Dive: Swift 6 Concurrency Without Data Races — Transcript</title>
+  <meta property="og:title" content="WWDC Deep Dive: Swift 6 Concurrency Without Data Races" />
+  <meta name="author" content="Apple Developer" />
+  <meta property="og:image" content="https://i.ytimg.com/vi/swift6demo26/maxresdefault.jpg" />
+</head>
+<body>
+  <article class="youtube-transcript">
+    <h1>WWDC Deep Dive: Swift 6 Concurrency Without Data Races</h1>
+    <p>[00:00] Welcome everyone. Today we will examine how Swift 6 eliminates data races at compile time by enforcing isolation boundaries across actors, tasks, and Sendable value types.</p>
+    <p>[01:15] A common trap during migration is reaching for nonisolated(unsafe) on static caches. Even though the compiler quiets down, concurrent scrolls on iPhone hardware can corrupt memory.</p>
+    <p>[02:40] Instead, wrap mutable caches inside an OSAllocatedUnfairLock or a dedicated actor, and verify your Swift packages in CI with Thread Sanitizer enabled on every pull request.</p>
+    <p>[04:10] Finally, combine compile-time isolation with MetricKit hang diagnostics so any main-thread contention shows up immediately in production telemetry.</p>
+  </article>
+</body>
+</html>

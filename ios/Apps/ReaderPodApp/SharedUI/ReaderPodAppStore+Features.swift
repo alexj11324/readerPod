@@ -43,18 +43,49 @@ public extension ReaderPodAppStore {
         return false
     }
 
+    static func normalizedCanonicalURLKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard var components = URLComponents(string: trimmed) else {
+            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        components.scheme = components.scheme?.lowercased()
+        if let host = components.host?.lowercased() {
+            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        }
+        if let queryItems = components.queryItems {
+            let filtered = queryItems.filter {
+                let name = $0.name.lowercased()
+                return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
+            }
+            components.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        components.fragment = nil
+        var result = (components.string ?? trimmed).lowercased()
+        while result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result
+    }
+
     func isDiscoverCardSaved(_ card: DiscoverCardItem) -> Bool {
-        items.contains {
-            $0.canonicalURL.caseInsensitiveCompare(card.canonicalURL) == .orderedSame
-                || $0.articleID == card.articleID
+        let targetKey = Self.normalizedCanonicalURLKey(card.canonicalURL)
+        return items.contains { item in
+            if !targetKey.isEmpty, Self.normalizedCanonicalURLKey(item.canonicalURL) == targetKey {
+                return true
+            }
+            return item.articleID == card.articleID
         }
     }
 
     @discardableResult
     func saveDiscoverCard(_ card: DiscoverCardItem) -> LibraryItemViewModel {
-        if let existing = items.first(where: {
-            $0.canonicalURL.caseInsensitiveCompare(card.canonicalURL) == .orderedSame
-                || $0.articleID == card.articleID
+        let targetKey = Self.normalizedCanonicalURLKey(card.canonicalURL)
+        if let existing = items.first(where: { item in
+            if !targetKey.isEmpty, Self.normalizedCanonicalURLKey(item.canonicalURL) == targetKey {
+                return true
+            }
+            return item.articleID == card.articleID
         }) {
             if existing.state != .queue {
                 moveItem(existing.id, to: .queue)
@@ -92,6 +123,7 @@ public extension ReaderPodAppStore {
             transcriptSegments: []
         )
         items.insert(newItem, at: 0)
+        persist(newItem, includeContent: !newItem.blocks.isEmpty)
         bannerMessage = "Saved \"\(card.title)\" to Queue."
         return newItem
     }

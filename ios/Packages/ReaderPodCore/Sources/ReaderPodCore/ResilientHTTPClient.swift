@@ -1,0 +1,247 @@
+import Foundation
+import os
+
+public enum ResilientHTTPClientError: Error, Equatable, Sendable {
+    case circuitBreakerOpen(host: String, retryAfter: TimeInterval)
+    case invalidHTTPResponse
+    case httpStatus(statusCode: Int, body: String)
+    case decodingFailed(String)
+}
+
+public struct ResilientHTTPClientConfiguration: Equatable, Sendable {
+    public let defaultTimeout: TimeInterval
+    public let maxRetries: Int
+    public let baseBackoffSeconds: TimeInterval
+    public let maxBackoffSeconds: TimeInterval
+    public let jitterFactor: Double
+    public let retryableStatusCodes: Set<Int>
+    public let circuitBreakerFailureThreshold: Int
+    public let circuitBreakerCooldownSeconds: TimeInterval
+
+    public init(
+        defaultTimeout: TimeInterval = 25,
+        maxRetries: Int = 2,
+        baseBackoffSeconds: TimeInterval = 0.4,
+        maxBackoffSeconds: TimeInterval = 8.0,
+        jitterFactor: Double = 0.25,
+        retryableStatusCodes: Set<Int> = [429, 502, 503, 504],
+        circuitBreakerFailureThreshold: Int = 5,
+        circuitBreakerCooldownSeconds: TimeInterval = 30.0
+    ) {
+        self.defaultTimeout = defaultTimeout
+        self.maxRetries = max(0, maxRetries)
+        self.baseBackoffSeconds = max(0, baseBackoffSeconds)
+        self.maxBackoffSeconds = max(baseBackoffSeconds, maxBackoffSeconds)
+        self.jitterFactor = min(max(jitterFactor, 0), 1)
+        self.retryableStatusCodes = retryableStatusCodes
+        self.circuitBreakerFailureThreshold = max(1, circuitBreakerFailureThreshold)
+        self.circuitBreakerCooldownSeconds = max(0, circuitBreakerCooldownSeconds)
+    }
+}
+
+/// Shared resilient HTTP transport with configurable timeouts, jittered exponential backoff retries
+/// on transient status codes (`429`, `502`, `503`, `504`) and network errors, `Retry-After` support,
+/// and a per-host circuit breaker.
+public final class ResilientHTTPClient: HTTPTransport, Sendable {
+    private struct HostCircuitState: Sendable {
+        var consecutiveFailures: Int = 0
+        var openUntil: Date?
+    }
+
+    public static let shared = ResilientHTTPClient()
+
+    public let configuration: ResilientHTTPClientConfiguration
+    private let transport: any HTTPTransport
+    private let sleeper: @Sendable (TimeInterval) async throws -> Void
+    private let nowProvider: @Sendable () -> Date
+    private let randomUnit: @Sendable () -> Double
+    private let circuitState = OSAllocatedUnfairLock<[String: HostCircuitState]>(initialState: [:])
+
+    public init(
+        configuration: ResilientHTTPClientConfiguration = ResilientHTTPClientConfiguration(),
+        transport: (any HTTPTransport)? = nil,
+        sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0...1) }
+    ) {
+        self.configuration = configuration
+        if let transport {
+            self.transport = transport
+        } else {
+            let sessionConfig = URLSessionConfiguration.default
+            sessionConfig.timeoutIntervalForRequest = configuration.defaultTimeout
+            sessionConfig.timeoutIntervalForResource = max(configuration.defaultTimeout * 2, 60)
+            self.transport = URLSession(configuration: sessionConfig)
+        }
+        self.sleeper = sleeper ?? { seconds in
+            guard seconds > 0 else { return }
+            let nanoseconds = UInt64((seconds * 1_000_000_000).rounded())
+            try await Task.sleep(nanoseconds: nanoseconds)
+        }
+        self.nowProvider = nowProvider
+        self.randomUnit = randomUnit
+    }
+
+    public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let host = request.url?.host?.lowercased() ?? "unknown"
+        try checkCircuitBreaker(host: host)
+
+        var effectiveRequest = request
+        if effectiveRequest.timeoutInterval <= 0 {
+            effectiveRequest.timeoutInterval = configuration.defaultTimeout
+        }
+
+        let maxAttempts = configuration.maxRetries + 1
+        var attempt = 0
+
+        while attempt < maxAttempts {
+            try Task.checkCancellation()
+            do {
+                let (data, response) = try await transport.data(for: effectiveRequest)
+                guard let http = response as? HTTPURLResponse else {
+                    recordSuccess(host: host)
+                    return (data, response)
+                }
+
+                if configuration.retryableStatusCodes.contains(http.statusCode) {
+                    if http.statusCode >= 500 {
+                        recordFailure(host: host)
+                    }
+                    if attempt + 1 < maxAttempts {
+                        let delay = retryDelay(forAttempt: attempt, response: http)
+                        try await sleeper(delay)
+                        attempt += 1
+                        continue
+                    }
+                    return (data, response)
+                }
+
+                recordSuccess(host: host)
+                return (data, response)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw urlError
+            } catch let urlError as URLError where Self.isRetryableURLError(urlError) {
+                recordFailure(host: host)
+                if attempt + 1 < maxAttempts {
+                    let delay = retryDelay(forAttempt: attempt, response: nil)
+                    try await sleeper(delay)
+                    attempt += 1
+                    continue
+                }
+                throw urlError
+            } catch {
+                throw error
+            }
+        }
+
+        throw ResilientHTTPClientError.invalidHTTPResponse
+    }
+
+    public func decodeJSON<T: Decodable>(
+        _ type: T.Type,
+        for request: URLRequest,
+        decoder: JSONDecoder = ReaderPodAPIClient.makeDecoder()
+    ) async throws -> T {
+        let (data, response) = try await data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ResilientHTTPClientError.invalidHTTPResponse
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body)
+        }
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            throw ResilientHTTPClientError.decodingFailed(String(describing: error))
+        }
+    }
+
+    public func resetCircuitBreaker(forHost host: String? = nil) {
+        circuitState.withLock { state in
+            if let host {
+                state.removeValue(forKey: host.lowercased())
+            } else {
+                state.removeAll()
+            }
+        }
+    }
+
+    public static func parseRetryAfter(_ rawValue: String?) -> TimeInterval? {
+        guard let trimmed = rawValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if let seconds = Double(trimmed), seconds >= 0 {
+            return seconds
+        }
+        return nil
+    }
+
+    private func retryDelay(forAttempt attempt: Int, response: HTTPURLResponse?) -> TimeInterval {
+        if let retryAfterHeader = response?.value(forHTTPHeaderField: "Retry-After"),
+           let parsed = Self.parseRetryAfter(retryAfterHeader) {
+            return min(parsed, configuration.maxBackoffSeconds)
+        }
+
+        let exponential = configuration.baseBackoffSeconds * pow(2.0, Double(attempt))
+        let capped = min(exponential, configuration.maxBackoffSeconds)
+        let jitterRange = capped * configuration.jitterFactor
+        let offset = (randomUnit() * 2.0 - 1.0) * jitterRange
+        return max(0, min(configuration.maxBackoffSeconds, capped + offset))
+    }
+
+    private func checkCircuitBreaker(host: String) throws {
+        let now = nowProvider()
+        let remaining: TimeInterval? = circuitState.withLock { state in
+            guard var hostState = state[host], let openUntil = hostState.openUntil else {
+                return nil
+            }
+            if openUntil > now {
+                return openUntil.timeIntervalSince(now)
+            }
+            // Cooldown elapsed: transition to half-open by allowing the probe request.
+            hostState.openUntil = nil
+            state[host] = hostState
+            return nil
+        }
+        if let remaining {
+            throw ResilientHTTPClientError.circuitBreakerOpen(host: host, retryAfter: remaining)
+        }
+    }
+
+    private func recordSuccess(host: String) {
+        circuitState.withLock { state in
+            state.removeValue(forKey: host)
+        }
+    }
+
+    private func recordFailure(host: String) {
+        let now = nowProvider()
+        circuitState.withLock { state in
+            var hostState = state[host] ?? HostCircuitState()
+            hostState.consecutiveFailures += 1
+            if hostState.consecutiveFailures >= configuration.circuitBreakerFailureThreshold {
+                hostState.openUntil = now.addingTimeInterval(configuration.circuitBreakerCooldownSeconds)
+            }
+            state[host] = hostState
+        }
+    }
+
+    private static func isRetryableURLError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .timedOut,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .networkConnectionLost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .resourceUnavailable:
+            return true
+        default:
+            return false
+        }
+    }
+}

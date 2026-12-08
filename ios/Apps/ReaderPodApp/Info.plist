@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>API_BASE_URL</key>
-	<string>https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1</string>
+	<string>$(API_BASE_URL)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleExecutable</key>
@@ -33,15 +33,15 @@
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>CLERK_PUBLISHABLE_KEY</key>
-	<string>pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5kZXYk</string>
+	<string>$(CLERK_PUBLISHABLE_KEY)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>POSTHOG_HOST</key>
-	<string>https://us.i.posthog.com</string>
+	<string>$(POSTHOG_HOST)</string>
 	<key>POSTHOG_PROJECT_TOKEN</key>
-	<string>phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL</string>
+	<string>$(POSTHOG_PROJECT_TOKEN)</string>
 	<key>REVENUECAT_PUBLIC_API_KEY</key>
-	<string>appl_VNnegAOmHeEzbElZkhsihvhtafT</string>
+	<string>$(REVENUECAT_PUBLIC_API_KEY)</string>
 	<key>UIAppFonts</key>
 	<array>
 		<string>Newsreader-Regular.ttf</string>

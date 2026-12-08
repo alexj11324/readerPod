@@ -26,12 +26,12 @@ from apps.core.provider_governance import (
     assert_billing_allowed,
 )
 from apps.extraction.locators import ContentBlock, build_content_blocks
+from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
     UnsafeURLError,
     assert_safe_public_url,
     canonicalize_url,
     detect_source_type,
-    is_blocklisted_extraction_domain,
 )
 from apps.extraction.transcripts import (
     ResolvedTranscript,
@@ -208,6 +208,8 @@ class FetchedDocument:
     error_category: str | None = None
     latency_ms: int = 0
     cost_units: float = 0.0
+    paywall_policy: str = "open_web"
+    is_paywall_allowlisted: bool = False
     authorized: bool = False
     transcript_tracks: list[TranscriptTrack] = field(default_factory=list)
     audio_url: str | None = None
@@ -969,6 +971,8 @@ class ExtractedContent:
     resolved_target_url: str | None = None
     latency_ms: int = 0
     cost_units: float = 0.0
+    paywall_policy: str = "open_web"
+    is_paywall_allowlisted: bool = False
 
     def to_content_payload(self, article_id: str, content_version: int = 1) -> dict[str, Any]:
         """Serialize to OpenAPI ArticleContentPayload schema (v1)."""
@@ -1056,8 +1060,9 @@ class ContentExtractionService:
         source_type = detect_source_type(canonical_url)
         domain = (urlsplit(canonical_url).hostname or "").lower()
 
-        # ADR 0004: Configurable Domain Blocklist — short-circuit BEFORE any HTTP fetch
-        if is_blocklisted_extraction_domain(domain):
+        # ADR 0004: Extraction Domain Policy (Admin Blocklist & Paywall Allowlist) — short-circuit BEFORE any HTTP fetch
+        policy = evaluate_extraction_policy(domain)
+        if policy.decision == "blocklisted":
             return ExtractedContent(
                 canonical_url=canonical_url,
                 source_type=source_type,
@@ -1073,6 +1078,28 @@ class ContentExtractionService:
                 provider_used="domain_blocklist",
                 latency_ms=0,
                 cost_units=0.0,
+                paywall_policy=policy.paywall_policy,
+                is_paywall_allowlisted=False,
+            )
+
+        if policy.decision == "paywall_handoff" and authorized_html is None:
+            return ExtractedContent(
+                canonical_url=canonical_url,
+                source_type=source_type,
+                source_domain=domain,
+                title=canonical_url,
+                authors=[],
+                published_at=None,
+                detected_language="und",
+                access_state="paywall_preview",
+                fallback_reason="paywall_allowlist_handoff",
+                blocks=[],
+                word_count=0,
+                provider_used="paywall_allowlist_policy",
+                latency_ms=0,
+                cost_units=0.0,
+                paywall_policy=policy.paywall_policy,
+                is_paywall_allowlisted=False,
             )
 
         # Optional lawful user-authorized capture (Zone C)
@@ -1198,4 +1225,6 @@ class ContentExtractionService:
             resolved_target_url=None,
             latency_ms=fetched.latency_ms,
             cost_units=fetched.cost_units,
+            paywall_policy=policy.paywall_policy,
+            is_paywall_allowlisted=policy.is_paywall_allowlisted,
         )

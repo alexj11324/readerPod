@@ -1,5 +1,6 @@
 import Foundation
 import OSLog
+import ReaderPodCore
 
 // MARK: - Author Entity Profile
 
@@ -81,10 +82,23 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
 
 @MainActor
 public enum AuthorDirectory {
-    private static let cacheDefaultsKey = "readerpod.authorDirectory.cache.v1"
+    private static let legacyCacheDefaultsKey = "readerpod.authorDirectory.cache.v2"
+    private static let cacheTTLSeconds: TimeInterval = 24 * 60 * 60
+    private static let maxCachedEntries = 200
     private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "AuthorDirectory")
 
-    private static var memoryCache: [String: AuthorEntityProfile]?
+    private struct CachedAuthorEntry: Codable, Equatable {
+        var profile: AuthorEntityProfile
+        var cachedAt: Date
+        var lastAccessedAt: Date
+    }
+
+    private struct DiskCacheEnvelope: Codable {
+        var schemaVersion: Int
+        var entries: [String: CachedAuthorEntry]
+    }
+
+    private static var memoryCache: [String: CachedAuthorEntry]?
 
     public nonisolated static let sharedHostingDomains: Set<String> = [
         "podcasts.apple.com",
@@ -413,9 +427,9 @@ public enum AuthorDirectory {
         let normalized = normalizedDomain(from: domain)
         guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return }
 
-        var cache = loadCacheIfNeeded()
+        var entries = loadCacheEntriesIfNeeded()
         let curated = curatedSeeds[normalized]
-        let existing = cache[normalized] ?? curated
+        let existing = entries[normalized]?.profile ?? curated
 
         let cleanedDisplayName: String? = {
             guard let raw = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -455,10 +469,16 @@ public enum AuthorDirectory {
             articles: resolvedArticles
         )
 
-        guard cache[normalized] != merged else { return }
-        cache[normalized] = merged
-        memoryCache = cache
-        saveCache(cache)
+        guard entries[normalized]?.profile != merged else { return }
+        let now = Date()
+        entries[normalized] = CachedAuthorEntry(
+            profile: merged,
+            cachedAt: now,
+            lastAccessedAt: now
+        )
+        let bounded = Self.pruneEntries(entries, now: now)
+        memoryCache = bounded
+        saveCache(bounded)
     }
 
     public static func resolveRemote(
@@ -492,11 +512,11 @@ public enum AuthorDirectory {
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
-        request.timeoutInterval = 10
+        request.timeoutInterval = 18
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .public)")
@@ -537,34 +557,118 @@ public enum AuthorDirectory {
         }
     }
 
-    // MARK: - Cache Storage
+    // MARK: - Bounded Disk Cache Storage (24h TTL, Max 200 Entries)
 
-    private static func loadCacheIfNeeded() -> [String: AuthorEntityProfile] {
-        if let memoryCache {
-            return memoryCache
-        }
-        guard let data = UserDefaults.standard.data(forKey: cacheDefaultsKey) else {
-            memoryCache = [:]
-            return [:]
-        }
-        do {
-            let decoded = try JSONDecoder().decode([String: AuthorEntityProfile].self, from: data)
-            let sanitized = decoded.filter { !sharedHostingDomains.contains($0.key) }
-            memoryCache = sanitized
-            return sanitized
-        } catch {
-            logger.error("Failed to decode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
-            memoryCache = [:]
-            return [:]
-        }
+    private static var cacheFileURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent("author_directory_v2.json", isDirectory: false)
     }
 
-    private static func saveCache(_ cache: [String: AuthorEntityProfile]) {
+    private static func loadCacheIfNeeded() -> [String: AuthorEntityProfile] {
+        let entries = loadCacheEntriesIfNeeded()
+        var profiles: [String: AuthorEntityProfile] = [:]
+        profiles.reserveCapacity(entries.count)
+        for (domain, entry) in entries {
+            profiles[domain] = entry.profile
+        }
+        return profiles
+    }
+
+    private static func loadCacheEntriesIfNeeded() -> [String: CachedAuthorEntry] {
+        let now = Date()
+        if let memoryCache {
+            let pruned = pruneEntries(memoryCache, now: now)
+            if pruned.count != memoryCache.count {
+                self.memoryCache = pruned
+                saveCache(pruned)
+            }
+            return pruned
+        }
+
+        let fileURL = cacheFileURL
+        if let data = try? Data(contentsOf: fileURL) {
+            do {
+                let envelope = try JSONDecoder().decode(DiskCacheEnvelope.self, from: data)
+                let pruned = pruneEntries(envelope.entries, now: now)
+                memoryCache = pruned
+                if pruned.count != envelope.entries.count {
+                    saveCache(pruned)
+                }
+                return pruned
+            } catch {
+                logger.error("Failed to decode AuthorDirectory disk cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        // One-time migration from legacy UserDefaults.standard storage
+        if let legacyData = UserDefaults.standard.data(forKey: legacyCacheDefaultsKey) {
+            defer { UserDefaults.standard.removeObject(forKey: legacyCacheDefaultsKey) }
+            do {
+                let decoded = try JSONDecoder().decode([String: AuthorEntityProfile].self, from: legacyData)
+                var migrated: [String: CachedAuthorEntry] = [:]
+                migrated.reserveCapacity(min(decoded.count, maxCachedEntries))
+                for (domain, profile) in decoded where !sharedHostingDomains.contains(domain) {
+                    migrated[domain] = CachedAuthorEntry(
+                        profile: profile,
+                        cachedAt: now,
+                        lastAccessedAt: now
+                    )
+                }
+                let bounded = pruneEntries(migrated, now: now)
+                memoryCache = bounded
+                saveCache(bounded)
+                return bounded
+            } catch {
+                logger.error("Failed to migrate legacy AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        memoryCache = [:]
+        return [:]
+    }
+
+    private static func pruneEntries(
+        _ entries: [String: CachedAuthorEntry],
+        now: Date
+    ) -> [String: CachedAuthorEntry] {
+        let live = entries.filter { domain, entry in
+            !sharedHostingDomains.contains(domain)
+                && now.timeIntervalSince(entry.cachedAt) <= cacheTTLSeconds
+        }
+        guard live.count > maxCachedEntries else {
+            return live
+        }
+        let sortedKeys = live
+            .sorted { lhs, rhs in
+                if lhs.value.lastAccessedAt != rhs.value.lastAccessedAt {
+                    return lhs.value.lastAccessedAt > rhs.value.lastAccessedAt
+                }
+                return lhs.value.cachedAt > rhs.value.cachedAt
+            }
+            .prefix(maxCachedEntries)
+        var bounded: [String: CachedAuthorEntry] = [:]
+        bounded.reserveCapacity(maxCachedEntries)
+        for (key, value) in sortedKeys {
+            bounded[key] = value
+        }
+        return bounded
+    }
+
+    private static func saveCache(_ entries: [String: CachedAuthorEntry]) {
+        let fileURL = cacheFileURL
         do {
-            let data = try JSONEncoder().encode(cache)
-            UserDefaults.standard.set(data, forKey: cacheDefaultsKey)
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let envelope = DiskCacheEnvelope(schemaVersion: 2, entries: entries)
+            let data = try JSONEncoder().encode(envelope)
+            try data.write(to: fileURL, options: .atomic)
         } catch {
-            logger.error("Failed to encode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to save AuthorDirectory disk cache: \(error.localizedDescription, privacy: .public)")
         }
     }
 }

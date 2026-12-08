@@ -85,3 +85,52 @@ Pure documentation edits, typo fixes, dependency bumps without behavior changes,
    - **Zero Kill-and-Restart Loops**: NEVER run `xcrun simctl terminate` + `xcrun simctl launch` in a loop to capture multiple screens. Launch `app.readerpod.ios` **once**, then switch screens in-process on the live running app via `scripts/sim-capture.sh <udid> <out_dir> <screens...>` (Darwin notification `app.readerpod.debug.navigate` — zero alerts, zero restarts). Only terminate/relaunch after a fresh `xcodebuild` binary install.
    - **Full Figma 1:1 Coverage (Never Subset-Audit)**: Visual parity audits MUST enumerate **all pages** in Figma (`JS5EViwJvH8J0uUVNWff23`, including Profile sub-screens `06A`/`06B`/`06C`/`06D`/`06E`, `04B`, `02A–02C`, `03A–03F`, `05`), fetch the actual Figma PNG via `figma_figma:get_screenshot`, and inspect side-by-side against live Simulator PNGs. Never report PASS from a partial screen subset or memory.
    - **Real Content First**: Never leave hardcoded fake/placeholder articles as the primary user-visible demo when real extracted articles from the live backend/feed can be displayed.
+
+## 7. Permanent Big-Tech Anti-Regression & UI Craft Engineering Standards (Binding)
+
+Every coding agent, subagent, and contributor MUST follow these 8-domain standards (full audit and roadmap in [docs/architecture/big-tech-qa-and-anti-regression-audit.md](docs/architecture/big-tech-qa-and-anti-regression-audit.md)):
+
+1. **D1 — iOS Runtime Stability, Concurrency & Performance**: Maintain Swift 6 strict concurrency (`complete`, warnings-as-errors) with zero `nonisolated(unsafe)` data races. Run Thread Sanitizer (`--sanitize=thread`) on `ReaderPodCore` tests, preserve `MetricKit` crash/hang/OOM telemetry, keep launch/scroll-hitch/retain-cycle budgets green, and verify zero `.ips` crash deltas on physical devices when modifying runtime/UI code.
+2. **D2 — UI, Visual, Accessibility & Multi-Form-Factor Regression**: All UI tests MUST be deterministic (zero `sleep()`, stable `accessibilityIdentifier`s decoupled from localized copy) and invoke `XCUIApplication.performAccessibilityAudit()`. Verify Light/Dark, Dynamic Type (`Default` + `AX3`), `iPhone` + `iPad`, and `en` + `zh-Hans` without breaking layout or truncation.
+3. **D3 — Local Persistence, Caching & Migration Safety**: Keep `UserDefaults` strictly for tiny scalar preferences (< 64 KB total). Persist translations, author profiles, subscriptions, annotations, and media caches in GRDB or bounded, TTL/LRU-capped disk caches. Guard GRDB schema changes with forward migration tests (`v1 → vN`) and App Group WAL concurrency safety for `ShareExtension`.
+4. **D4 — Content Extraction, Author Enrichment & Media Pipeline**: Protect parser fidelity with the hermetic L1 Golden HTML corpus, L2 runtime `quality_signals` + PostHog drop telemetry, and L3 live synthetic canaries (`canary.ts` + `scripts/synthetic-canary.sh`). Never bypass publisher paywalls or drop media/structure silently.
+5. **D5 — AI / LLM Evals, Prompt Regression & Rendering**: Externalize and version prompts; gate prompt, model, or AI-handler changes with the offline Golden Prompt Eval suite (schema validity, locator grounding, non-refusal, latency/token ceilings) and CJK/Markdown normalization tests.
+6. **D6 — Client–Server API Contracts & Failure Resilience**: Never introduce breaking field renames across Django Ninja or Cloudflare Workers `/v1/*` routes; keep OpenAPI/Edge schemas and Swift DTOs locked via contract checks. Route all iOS HTTP traffic through `ResilientHTTPClient` / `ReaderPodAPIClient` (never bare `URLSession.shared` bypasses) with timeouts, jittered `5xx`/`429` retries, circuit breaking, and Edge rate limiting (`429 Retry-After`) + fail-closed auth.
+7. **D7 — Release Engineering, Feature Flags, CI/CD & Post-Incident Guard Loop**:
+   - Keep `ios/Config/{Debug,Staging,Release}.xcconfig` strictly isolated — NEVER leak `pk_test_*` keys or `preview.workers.dev` URLs into `Release`.
+   - Wrap risky AI, extraction, and UI capabilities behind **PostHog Feature Flags** kill-switches with fail-safe local defaults so production regressions can be mitigated in < 60s without an App Store hotfix.
+   - **Mandatory Post-Incident → Permanent Guard Loop**: Every bugfix or regression resolution MUST add a permanent automated guard (unit test, golden HTML/prompt fixture, contract test, snapshot test, or `scripts/ios-architecture-guard.sh` rule) so the same bug class can never recur.
+8. **D8 — UI Craft, Apple iOS 26 HIG Compliance & Anti-AI-Slop Gates**:
+   - Use canonical `DesignTokens` for colors, typography, spacing (4pt/8pt grid), and radii — zero new raw `Color(red:/#)` literals or unscaled `.font(.system(size:))` outside tokens.
+   - Enforce strict iOS 26 Liquid Glass layer segregation: `.readerPodGlass*` is reserved for **floating navigation & control chrome only** — NEVER on content-layer cards, list rows, or document bodies — and MUST honor `accessibilityReduceTransparency`.
+   - Zero AI slop (no redundant inline `Copy`/`Retry` pill clusters, clunky inline status banners, or nested cards-in-cards). UI changes require an **independent visual critique** against Figma (`JS5EViwJvH8J0uUVNWff23`) — never self-approved.
+
+### Mandatory Verification Commands Before Declaring Done
+
+Run every command applicable to the domains you touched (all non-interactive) and report concrete pass/fail output:
+
+```bash
+# iOS static architecture, HIG & Anti-AI-Slop guard (43 rules)
+bash scripts/ios-architecture-guard.sh
+
+# Swift 6 concurrency & data-race verification (Thread Sanitizer)
+swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread
+
+# L1 Golden HTML extraction regression gate
+bash scripts/extraction-regression-gate.sh
+
+# Client-Server OpenAPI, Edge schema & Swift DTO contract check
+bash scripts/contract-check.sh
+
+# Offline Golden Prompt AI eval gate
+node scripts/ai-eval-gate.mjs
+
+# L3 Live synthetic canary (required for extraction/media/edge changes)
+bash scripts/synthetic-canary.sh
+
+# Physical iOS device build, launch soak & .ips crash-delta check (when device connected)
+bash scripts/ios-device-smoke.sh
+
+# Release Crash-Free Session Rate gate (before TestFlight / App Store promotion)
+bash scripts/release-crash-gate.sh
+```

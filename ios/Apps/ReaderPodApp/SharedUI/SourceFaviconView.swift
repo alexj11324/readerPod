@@ -1,4 +1,4 @@
-import CryptoKit
+import os
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -9,41 +9,41 @@ import UIKit
 /// rows immediately render real show cover art instead of a generic platform icon.
 public enum PodcastArtworkCache {
     private static let storageKey = "readerpod.podcast_artwork_cache.v1"
-    private static let lock = NSLock()
-    private nonisolated(unsafe) static var cachedDictionary: [String: String]?
+    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
 
     private static func normalizedKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private static func loadLocked() -> [String: String] {
-        if let cachedDictionary {
-            return cachedDictionary
+    private static func loadLocked(_ state: inout [String: String]?) -> [String: String] {
+        if let cached = state {
+            return cached
         }
         let loaded = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        cachedDictionary = loaded
+        state = loaded
         return loaded
     }
 
     public static func store(url: URL, itemID: String, canonicalURL: String, title: String) {
         let value = url.absoluteString
         guard !value.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = loadLocked()
-        if !itemID.isEmpty { dict["id:\(itemID)"] = value }
-        let normURL = normalizedKey(canonicalURL)
-        if !normURL.isEmpty { dict["url:\(normURL)"] = value }
-        let normTitle = normalizedKey(title)
-        if normTitle.count >= 6 { dict["title:\(normTitle)"] = value }
-        cachedDictionary = dict
-        UserDefaults.standard.set(dict, forKey: storageKey)
+        let updated = cacheLock.withLock { state -> [String: String] in
+            var dict = loadLocked(&state)
+            if !itemID.isEmpty { dict["id:\(itemID)"] = value }
+            let normURL = normalizedKey(canonicalURL)
+            if !normURL.isEmpty { dict["url:\(normURL)"] = value }
+            let normTitle = normalizedKey(title)
+            if normTitle.count >= 6 { dict["title:\(normTitle)"] = value }
+            state = dict
+            return dict
+        }
+        UserDefaults.standard.set(updated, forKey: storageKey)
     }
 
     public static func url(itemID: String, canonicalURL: String, title: String) -> URL? {
-        lock.lock()
-        let dict = loadLocked()
-        lock.unlock()
+        let dict = cacheLock.withLock { state in
+            loadLocked(&state)
+        }
         let candidates = [
             "id:\(itemID)",
             "url:\(normalizedKey(canonicalURL))",
@@ -62,41 +62,41 @@ public enum PodcastArtworkCache {
 /// across shared-hosting domains like `x.com`, `substack.com`, or `youtube.com`.
 public enum AuthorAvatarCache {
     private static let storageKey = "readerpod.author_avatar_cache.v1"
-    private static let lock = NSLock()
-    private nonisolated(unsafe) static var cachedDictionary: [String: String]?
+    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
 
     private static func normalizedKey(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private static func loadLocked() -> [String: String] {
-        if let cachedDictionary {
-            return cachedDictionary
+    private static func loadLocked(_ state: inout [String: String]?) -> [String: String] {
+        if let cached = state {
+            return cached
         }
         let loaded = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        cachedDictionary = loaded
+        state = loaded
         return loaded
     }
 
     public static func store(url: URL, itemID: String, authorName: String) {
         let value = url.absoluteString
         guard !value.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var dict = loadLocked()
-        if !itemID.isEmpty { dict["id:\(itemID)"] = value }
-        let normAuthor = normalizedKey(authorName)
-        if !normAuthor.isEmpty && !normAuthor.contains(".") {
-            dict["author:\(normAuthor)"] = value
+        let updated = cacheLock.withLock { state -> [String: String] in
+            var dict = loadLocked(&state)
+            if !itemID.isEmpty { dict["id:\(itemID)"] = value }
+            let normAuthor = normalizedKey(authorName)
+            if !normAuthor.isEmpty && !normAuthor.contains(".") {
+                dict["author:\(normAuthor)"] = value
+            }
+            state = dict
+            return dict
         }
-        cachedDictionary = dict
-        UserDefaults.standard.set(dict, forKey: storageKey)
+        UserDefaults.standard.set(updated, forKey: storageKey)
     }
 
     public static func url(itemID: String, authorName: String) -> URL? {
-        lock.lock()
-        let dict = loadLocked()
-        lock.unlock()
+        let dict = cacheLock.withLock { state in
+            loadLocked(&state)
+        }
         for key in ["id:\(itemID)", "author:\(normalizedKey(authorName))"] {
             if let raw = dict[key], let url = URL(string: raw) {
                 return url
@@ -248,13 +248,25 @@ public struct SourceFaviconView: View {
     public var body: some View {
         Group {
             if let effectiveArtworkURL {
-                CachedRemoteAvatarImage(
+                CachedRemoteImage(
                     url: effectiveArtworkURL,
-                    size: size,
-                    containerShape: containerShape,
-                    strokeColor: strokeColor,
-                    loadingPlaceholder: { loadingSkeleton },
-                    failureFallback: { styledDefaultBadge }
+                    content: { image in
+                        image
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipShape(containerShape)
+                            .overlay(containerShape.stroke(strokeColor, lineWidth: 0.5))
+                    },
+                    placeholder: {
+                        loadingSkeleton
+                            .frame(width: size, height: size)
+                            .clipShape(containerShape)
+                    },
+                    failure: {
+                        styledDefaultBadge
+                    }
                 )
             } else {
                 styledDefaultBadge
@@ -282,21 +294,17 @@ public struct SourceFaviconView: View {
                 .interpolation(.high)
                 .scaledToFill()
         } else if let faviconURL {
-            AsyncImage(url: faviconURL) { phase in
-                switch phase {
-                case .success(let image):
+            CachedRemoteImage(
+                url: faviconURL,
+                content: { image in
                     image
                         .resizable()
                         .interpolation(.high)
                         .scaledToFill()
-                case .empty:
-                    loadingSkeleton
-                case .failure:
-                    fallbackGlobe
-                @unknown default:
-                    fallbackGlobe
-                }
-            }
+                },
+                placeholder: { loadingSkeleton },
+                failure: { fallbackGlobe }
+            )
         } else {
             fallbackGlobe
         }
@@ -377,122 +385,3 @@ public enum EditorialDateFormatter {
         return calendarDateLabel(for: date, now: now)
     }
 }
-
-#if canImport(UIKit)
-/// Thread-safe memory + disk cache for row thumbnails and author avatars so icons render
-/// on Frame 0 across cold launches without re-downloading or flashing fallback favicons.
-private final class AvatarImageDiskCache: @unchecked Sendable {
-    static let shared = AvatarImageDiskCache()
-
-    private let lock = NSLock()
-    private var memory: [String: UIImage] = [:]
-    private let diskDirectory: URL
-
-    private init() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        diskDirectory = caches.appendingPathComponent("ReaderPodAvatarCache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
-    }
-
-    private func key(for url: URL) -> String {
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
-    }
-
-    func cachedImage(for url: URL) -> UIImage? {
-        let k = key(for: url)
-        lock.lock()
-        let mem = memory[k]
-        lock.unlock()
-        if let mem { return mem }
-
-        let fileURL = diskDirectory.appendingPathComponent(k)
-        if let data = try? Data(contentsOf: fileURL), let img = UIImage(data: data) {
-            lock.lock()
-            if memory.count >= 300 { memory.removeAll(keepingCapacity: true) }
-            memory[k] = img
-            lock.unlock()
-            return img
-        }
-        return nil
-    }
-
-    func store(_ data: Data, image: UIImage, for url: URL) {
-        let k = key(for: url)
-        lock.lock()
-        if memory.count >= 300 { memory.removeAll(keepingCapacity: true) }
-        memory[k] = image
-        lock.unlock()
-        let fileURL = diskDirectory.appendingPathComponent(k)
-        try? data.write(to: fileURL, options: .atomic)
-    }
-}
-
-private struct CachedRemoteAvatarImage<Placeholder: View, Fallback: View>: View {
-    let url: URL
-    let size: CGFloat
-    let containerShape: AnyShape
-    let strokeColor: Color
-    @ViewBuilder let loadingPlaceholder: () -> Placeholder
-    @ViewBuilder let failureFallback: () -> Fallback
-
-    @State private var loadedImage: UIImage?
-    @State private var didFail: Bool = false
-
-    init(
-        url: URL,
-        size: CGFloat,
-        containerShape: AnyShape,
-        strokeColor: Color,
-        @ViewBuilder loadingPlaceholder: @escaping () -> Placeholder,
-        @ViewBuilder failureFallback: @escaping () -> Fallback
-    ) {
-        self.url = url
-        self.size = size
-        self.containerShape = containerShape
-        self.strokeColor = strokeColor
-        self.loadingPlaceholder = loadingPlaceholder
-        self.failureFallback = failureFallback
-        self._loadedImage = State(initialValue: AvatarImageDiskCache.shared.cachedImage(for: url))
-    }
-
-    var body: some View {
-        Group {
-            if let img = loadedImage ?? AvatarImageDiskCache.shared.cachedImage(for: url) {
-                Image(uiImage: img)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFill()
-                    .frame(width: size, height: size)
-                    .clipShape(containerShape)
-                    .overlay(containerShape.stroke(strokeColor, lineWidth: 0.5))
-            } else if didFail {
-                failureFallback()
-            } else {
-                loadingPlaceholder()
-                    .frame(width: size, height: size)
-                    .clipShape(containerShape)
-            }
-        }
-        .task(id: url) {
-            if let cached = AvatarImageDiskCache.shared.cachedImage(for: url) {
-                loadedImage = cached
-                didFail = false
-                return
-            }
-            didFail = false
-            var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
-            req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-               let img = UIImage(data: data) {
-                AvatarImageDiskCache.shared.store(data, image: img, for: url)
-                loadedImage = img
-            } else {
-                didFail = true
-            }
-        }
-    }
-}
-#endif

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Acquired — Tech &amp; Business History</title>
+    <link>https://www.acquired.fm</link>
+    <description>Every company has a story. We tell the great ones.</description>
+    <item>
+      <title>TSMC: The Foundry That Built Modern Computing</title>
+      <link>https://www.acquired.fm/episodes/tsmc</link>
+      <pubDate>Sun, 10 May 2026 12:00:00 GMT</pubDate>
+      <enclosure url="https://cdn.acquired.fm/episodes/tsmc-2026.mp3" length="98234112" type="audio/mpeg" />
+      <description><![CDATA[Morris Chang founded TSMC in 1987 on a radical pure-play foundry model that separated chip design from semiconductor manufacturing.]]></description>
+    </item>
+  </channel>
+</rss>

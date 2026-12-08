@@ -11,18 +11,84 @@ export type ExtractorProvider =
   | "dom_readability"
   | "exa_contents"
   | "firecrawl"
-  | "apify_crawler";
+  | "apify_crawler"
+  | "paywall_allowlist_policy";
 
 export interface ExtractEnv extends PostHogEnv, ApifyEnv {
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
+  EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
+  PAYWALL_ALLOWLIST_DOMAINS?: string;
 }
 
-export const EXTRACTION_BLOCKLIST_DOMAINS: readonly string[] = [
-  "washingtonpost.com",
+export const KNOWN_PAYWALLED_DOMAINS: readonly string[] = [
   "wsj.com",
+  "washingtonpost.com",
+  "ft.com",
+  "economist.com",
+  "bloomberg.com",
+  "barrons.com",
+  "theathletic.com",
+  "theinformation.com",
+  "newyorker.com",
+  "theatlantic.com",
+  "wired.com",
+  "hbr.org",
+  "stratechery.com",
+  "nytimes.com",
+  "scmp.com",
+  "nikkei.com",
+  "caixin.com",
 ];
+
+export const DEFAULT_PAYWALL_ALLOWLIST_DOMAINS: readonly string[] = ["nytimes.com"];
+
+// Explicit admin blocklist is empty by default; paywalled publishers are governed by
+// KNOWN_PAYWALLED_DOMAINS + PAYWALL_ALLOWLIST_DOMAINS unless explicitly blocklisted via env.
+export const EXTRACTION_BLOCKLIST_DOMAINS: readonly string[] = [];
+
+const PUBLISHER_DISPLAY_NAMES: Record<string, string> = {
+  "wsj.com": "The Wall Street Journal",
+  "washingtonpost.com": "The Washington Post",
+  "ft.com": "Financial Times",
+  "economist.com": "The Economist",
+  "bloomberg.com": "Bloomberg",
+  "barrons.com": "Barron's",
+  "theathletic.com": "The Athletic",
+  "theinformation.com": "The Information",
+  "newyorker.com": "The New Yorker",
+  "theatlantic.com": "The Atlantic",
+  "wired.com": "WIRED",
+  "hbr.org": "Harvard Business Review",
+  "stratechery.com": "Stratechery",
+  "nytimes.com": "The New York Times",
+  "scmp.com": "South China Morning Post",
+  "nikkei.com": "Nikkei Asia",
+  "caixin.com": "Caixin",
+};
+
+export type PaywallPolicyDecisionKind =
+  | "blocklisted"
+  | "paywall_handoff"
+  | "allowlisted_paywall"
+  | "open";
+
+export type PaywallPolicyLabel =
+  | "domain_blocklisted"
+  | "allowlist_handoff"
+  | "allowlisted"
+  | "open_web";
+
+export interface PaywallPolicyEvaluation {
+  decision: PaywallPolicyDecisionKind;
+  domain: string;
+  isKnownPaywalled: boolean;
+  isPaywallAllowlisted: boolean;
+  isBlocklisted: boolean;
+  paywallPolicy: PaywallPolicyLabel;
+  matchedPublisherDomain: string | null;
+}
 
 function extractNormalizedHostname(domainOrUrl: string): string {
   const trimmed = domainOrUrl.trim().toLowerCase();
@@ -35,32 +101,124 @@ function extractNormalizedHostname(domainOrUrl: string): string {
   }
 }
 
-export function getEffectiveBlocklistDomains(extraCsv?: string): string[] {
-  const domains = new Set<string>(EXTRACTION_BLOCKLIST_DOMAINS);
-  if (extraCsv) {
-    for (const part of extraCsv.split(",")) {
-      const normalized = extractNormalizedHostname(part).replace(/^www\./, "");
-      if (normalized) {
-        domains.add(normalized);
-      }
+function parseCsvDomains(rawCsv?: string): string[] {
+  if (!rawCsv) return [];
+  const domains = new Set<string>();
+  for (const part of rawCsv.split(",")) {
+    const normalized = extractNormalizedHostname(part).replace(/^www\./, "");
+    if (normalized) {
+      domains.add(normalized);
     }
   }
   return Array.from(domains);
+}
+
+function matchDomainList(host: string, domainList: readonly string[]): string | null {
+  if (!host) return null;
+  for (const domain of domainList) {
+    if (host === domain || host.endsWith(`.${domain}`)) {
+      return domain;
+    }
+  }
+  return null;
+}
+
+export function getEffectiveBlocklistDomains(blocklistCsv?: string, extraCsv?: string): string[] {
+  const domains = new Set<string>(EXTRACTION_BLOCKLIST_DOMAINS);
+  for (const d of parseCsvDomains(blocklistCsv)) domains.add(d);
+  for (const d of parseCsvDomains(extraCsv)) domains.add(d);
+  return Array.from(domains);
+}
+
+export function getEffectivePaywallAllowlistDomains(allowlistCsv?: string): string[] {
+  if (allowlistCsv === undefined) {
+    return [...DEFAULT_PAYWALL_ALLOWLIST_DOMAINS];
+  }
+  return parseCsvDomains(allowlistCsv);
 }
 
 /**
  * Matches apex domain AND any subdomain (e.g. `wsj.com`, `www.wsj.com`, `cn.wsj.com`).
  * Accepts either a bare hostname or a full URL.
  */
-export function isBlocklistedDomain(domainOrUrl: string, extraCsv?: string): boolean {
+export function isBlocklistedDomain(
+  domainOrUrl: string,
+  blocklistCsv?: string,
+  extraCsv?: string
+): boolean {
   const host = extractNormalizedHostname(domainOrUrl);
   if (!host) return false;
-  for (const blocked of getEffectiveBlocklistDomains(extraCsv)) {
-    if (host === blocked || host.endsWith(`.${blocked}`)) {
-      return true;
-    }
+  return matchDomainList(host, getEffectiveBlocklistDomains(blocklistCsv, extraCsv)) !== null;
+}
+
+export function isKnownPaywalledDomain(domainOrUrl: string): boolean {
+  const host = extractNormalizedHostname(domainOrUrl);
+  return matchDomainList(host, KNOWN_PAYWALLED_DOMAINS) !== null;
+}
+
+export function isPaywallAllowlistedDomain(domainOrUrl: string, allowlistCsv?: string): boolean {
+  const host = extractNormalizedHostname(domainOrUrl);
+  return matchDomainList(host, getEffectivePaywallAllowlistDomains(allowlistCsv)) !== null;
+}
+
+export function evaluatePaywallPolicy(
+  domainOrUrl: string,
+  env?: ExtractEnv
+): PaywallPolicyEvaluation {
+  const host = extractNormalizedHostname(domainOrUrl);
+  const matchedPaywall = matchDomainList(host, KNOWN_PAYWALLED_DOMAINS);
+  const isKnownPaywalled = matchedPaywall !== null;
+
+  const blocklist = getEffectiveBlocklistDomains(
+    env?.EXTRACTION_DOMAIN_BLOCKLIST,
+    env?.EXTRACTION_BLOCKLIST_EXTRA
+  );
+  const matchedBlock = matchDomainList(host, blocklist);
+  if (matchedBlock !== null) {
+    return {
+      decision: "blocklisted",
+      domain: host,
+      isKnownPaywalled,
+      isPaywallAllowlisted: false,
+      isBlocklisted: true,
+      paywallPolicy: "domain_blocklisted",
+      matchedPublisherDomain: matchedBlock,
+    };
   }
-  return false;
+
+  if (isKnownPaywalled) {
+    const allowlist = getEffectivePaywallAllowlistDomains(env?.PAYWALL_ALLOWLIST_DOMAINS);
+    if (matchDomainList(host, allowlist) !== null) {
+      return {
+        decision: "allowlisted_paywall",
+        domain: host,
+        isKnownPaywalled: true,
+        isPaywallAllowlisted: true,
+        isBlocklisted: false,
+        paywallPolicy: "allowlisted",
+        matchedPublisherDomain: matchedPaywall,
+      };
+    }
+    return {
+      decision: "paywall_handoff",
+      domain: host,
+      isKnownPaywalled: true,
+      isPaywallAllowlisted: false,
+      isBlocklisted: false,
+      paywallPolicy: "allowlist_handoff",
+      matchedPublisherDomain: matchedPaywall,
+    };
+  }
+
+  return {
+    decision: "open",
+    domain: host,
+    isKnownPaywalled: false,
+    isPaywallAllowlisted: false,
+    isBlocklisted: false,
+    paywallPolicy: "open_web",
+    matchedPublisherDomain: null,
+  };
 }
 
 export interface ExtractedBlock {
@@ -80,6 +238,14 @@ export interface ExtractedBlock {
   media_ref: string | null;
 }
 
+export interface ExtractionQualitySignals {
+  raw_img_count: number;
+  extracted_image_count: number;
+  has_cover_image: boolean;
+  word_count: number;
+  image_retention_ratio: number;
+}
+
 export interface WebExtractResponse {
   title: string;
   authors: string[];
@@ -89,8 +255,13 @@ export interface WebExtractResponse {
   published_at: string | null;
   estimated_reading_minutes: number;
   blocks: ExtractedBlock[];
+  quality_signals?: ExtractionQualitySignals;
   extractor_provider?: ExtractorProvider;
   skipped_providers?: string[];
+  access_state?: "public_full" | "paywall_preview" | "paywall_direct";
+  paywall_policy?: PaywallPolicyLabel;
+  is_paywall_allowlisted?: boolean;
+  canonical_url?: string;
 }
 
 interface RawBlock {
@@ -503,6 +674,20 @@ function extractWeChatMetadata(
   return { nickname, author, avatarUrl, publishedAt, title };
 }
 
+function pickBestSrcsetUrl(srcset: string | null | undefined, baseUrl: string): string | null {
+  if (!srcset) return null;
+  const entries = srcset
+    .split(",")
+    .map((part) => part.trim().split(/\s+/)[0])
+    .filter(Boolean);
+  // Prefer the last (typically highest-res) valid candidate
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const resolved = resolveHttpUrl(entries[i], baseUrl);
+    if (resolved) return resolved;
+  }
+  return null;
+}
+
 function resolveImgElementSrc(img: Element, baseUrl: string): string | null {
   const candidates = [
     img.getAttribute("data-src"),
@@ -516,19 +701,72 @@ function resolveImgElementSrc(img: Element, baseUrl: string): string | null {
     const resolved = resolveHttpUrl(candidate, baseUrl);
     if (resolved) return resolved;
   }
-  const srcset = img.getAttribute("data-srcset") || img.getAttribute("srcset");
-  if (srcset) {
-    const entries = srcset
-      .split(",")
-      .map((part) => part.trim().split(/\s+/)[0])
-      .filter(Boolean);
-    // Prefer the last (typically highest-res) valid candidate
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const resolved = resolveHttpUrl(entries[i], baseUrl);
-      if (resolved) return resolved;
+  const fromImgSrcset = pickBestSrcsetUrl(
+    img.getAttribute("data-srcset") || img.getAttribute("srcset"),
+    baseUrl
+  );
+  if (fromImgSrcset) return fromImgSrcset;
+
+  // NYT and modern responsive publishers frequently wrap <img> inside <picture><source srcset=...></picture>
+  const parent = img.parentElement;
+  if (parent && parent.tagName.toLowerCase() === "picture") {
+    const sources = Array.from(parent.querySelectorAll("source"));
+    let fallbackUrl: string | null = null;
+    for (const source of sources) {
+      const typeAttr = (source.getAttribute("type") || "").toLowerCase();
+      const resolved = pickBestSrcsetUrl(
+        source.getAttribute("data-srcset") || source.getAttribute("srcset"),
+        baseUrl
+      );
+      if (!resolved) continue;
+      // Prefer universally decodable JPEG/PNG/WebP over AVIF when both are offered
+      if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(resolved)) {
+        return resolved;
+      }
+      if (!fallbackUrl) fallbackUrl = resolved;
     }
+    if (fallbackUrl) return fallbackUrl;
   }
+
   return null;
+}
+
+function normalizedEditorialAssetStem(urlString: string): string {
+  try {
+    const u = new URL(urlString);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const parts = u.pathname.replace(/\/+$/, "").split("/").filter(Boolean);
+    if (parts.length === 0) return host;
+    const filename = parts[parts.length - 1]
+      .replace(/\.[a-z0-9]{2,5}$/i, "")
+      .replace(/[-_](facebookjumbo|superjumbo|articlelarge|jumbo|mediumthreebytwo\d*|square\d*|thumb\w*|master\d*|video\w*|og|social|card|hero|large|medium|small|w\d+)$/i, "");
+    const dir = parts.slice(0, -1).join("/");
+    return `${host}/${dir}/${filename}`.toLowerCase();
+  } catch {
+    return urlString.trim().toLowerCase();
+  }
+}
+
+function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
+  if (normalizedImageDedupKey(urlA) === normalizedImageDedupKey(urlB)) return true;
+  const stemA = normalizedEditorialAssetStem(urlA);
+  const stemB = normalizedEditorialAssetStem(urlB);
+  return stemA.length > 0 && stemA === stemB;
+}
+
+const SOCIAL_ONLY_CARD_DOMAINS = new Set([
+  "weixin.qq.com",
+  "github.com",
+  "arxiv.org",
+  "news.ycombinator.com",
+]);
+
+function isSocialOnlyCardHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^www\./, "");
+  for (const domain of SOCIAL_ONLY_CARD_DOMAINS) {
+    if (host === domain || host.endsWith(`.${domain}`)) return true;
+  }
+  return false;
 }
 
 function isNoiseImage(img: Element, resolvedUrl: string): boolean {
@@ -552,23 +790,44 @@ function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   return false;
 }
 
-function hasExplicitHeroImageInDom(doc: Document, heroKey: string, baseUrl: string): boolean {
+function hasExplicitHeroImageInDom(doc: Document, heroUrl: string, baseUrl: string): boolean {
   const containers = Array.from(doc.querySelectorAll("header, figure, div, section"));
   for (const el of containers) {
     const tag = el.tagName.toLowerCase();
     const classAndId = `${el.getAttribute("class") || ""} ${el.getAttribute("id") || ""}`;
-    if (tag !== "header" && !HERO_CONTAINER_RE.test(classAndId)) {
+    const testId = (el.getAttribute("data-testid") || "").toLowerCase();
+    const isHeroContainer =
+      tag === "header" ||
+      HERO_CONTAINER_RE.test(classAndId) ||
+      testId.includes("photoviewer") ||
+      testId.includes("hero") ||
+      testId.includes("lead");
+    if (!isHeroContainer) {
       continue;
     }
     const imgs = Array.from(el.querySelectorAll("img"));
     for (const img of imgs) {
       const src = resolveImgElementSrc(img, baseUrl);
-      if (src && normalizedImageDedupKey(src) === heroKey) {
+      if (src && !isNoiseImage(img, src) && imagesMatchEditorialAsset(src, heroUrl)) {
         return true;
       }
     }
   }
   return false;
+}
+
+function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
+  const { document: scanDoc } = parseHTML(rawHtml);
+  for (const el of Array.from(scanDoc.querySelectorAll(NOISE_CONTAINER_SELECTOR))) {
+    el.remove();
+  }
+  const seen = new Set<string>();
+  for (const img of Array.from(scanDoc.querySelectorAll("img"))) {
+    const resolved = resolveImgElementSrc(img, baseUrl);
+    if (!resolved || isNoiseImage(img, resolved)) continue;
+    seen.add(normalizedImageDedupKey(resolved));
+  }
+  return seen.size;
 }
 
 function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: string): void {
@@ -968,7 +1227,7 @@ async function computeBlockLocator(position: number, plainText: string): Promise
   return `blk_v1_${String(position).padStart(4, "0")}_${hex}`;
 }
 
-function estimateReadingMinutes(blocks: RawBlock[]): number {
+function countEffectiveWords(blocks: Array<{ block_type: string; plain_text: string }>): number {
   let effectiveWords = 0;
   for (const b of blocks) {
     if (b.block_type === "image" || b.block_type === "cover" || b.block_type === "divider") {
@@ -980,7 +1239,32 @@ function estimateReadingMinutes(blocks: RawBlock[]): number {
     const latinWords = nonCjk.trim().split(/\s+/).filter(Boolean).length;
     effectiveWords += latinWords + Math.ceil(cjkCount / 2);
   }
-  return Math.max(1, Math.ceil(effectiveWords / 225));
+  return effectiveWords;
+}
+
+function estimateReadingMinutes(blocks: RawBlock[]): number {
+  return Math.max(1, Math.ceil(countEffectiveWords(blocks) / 225));
+}
+
+function computeQualitySignals(
+  rawImgCount: number,
+  blocks: Array<{ block_type: string; plain_text: string }>,
+  heroImageUrl: string | null
+): ExtractionQualitySignals {
+  const extractedImageCount = blocks.filter(
+    (b) => b.block_type === "image" || b.block_type === "cover"
+  ).length;
+  const hasCoverImage = Boolean(heroImageUrl) || blocks.some((b) => b.block_type === "cover");
+  const wordCount = countEffectiveWords(blocks);
+  const imageRetentionRatio =
+    rawImgCount > 0 ? Number(Math.min(1, extractedImageCount / rawImgCount).toFixed(3)) : 1;
+  return {
+    raw_img_count: rawImgCount,
+    extracted_image_count: extractedImageCount,
+    has_cover_image: hasCoverImage,
+    word_count: wordCount,
+    image_retention_ratio: imageRetentionRatio,
+  };
 }
 
 export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string): Promise<WebExtractResponse> {
@@ -1004,10 +1288,10 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const metaDescription = getMetaContent(origDoc, ["og:description", "description", "twitter:description"]);
   const rawHero = getMetaContent(origDoc, ["og:image", "og:image:secure_url", "twitter:image"]);
   const heroImageUrl = resolveHttpUrl(rawHero, effectiveUrl);
-  const heroKey = heroImageUrl ? normalizedImageDedupKey(heroImageUrl) : null;
+  const rawImgCount = countRawEditorialImages(rawHtml, effectiveUrl);
 
   // Check structural hero container BEFORE Readability strips <header>
-  const hasExplicitHero = heroKey ? hasExplicitHeroImageInDom(origDoc, heroKey, effectiveUrl) : false;
+  const hasExplicitHero = heroImageUrl ? hasExplicitHeroImageInDom(origDoc, heroImageUrl, effectiveUrl) : false;
 
   // Published date
   const timeEl = origDoc.querySelector("time[datetime]");
@@ -1141,12 +1425,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
   // 6. Universal cover-banner promotion (NEVER fabricate from hidden social-only og:image)
   const finalRawBlocks: RawBlock[] = [];
-  if (heroImageUrl && heroKey) {
+  if (heroImageUrl) {
     const firstIsMatchingHero =
       parsedBlocks.length > 0 &&
       parsedBlocks[0].block_type === "image" &&
       parsedBlocks[0].media_ref !== null &&
-      normalizedImageDedupKey(parsedBlocks[0].media_ref) === heroKey;
+      imagesMatchEditorialAsset(parsedBlocks[0].media_ref, heroImageUrl);
 
     if (firstIsMatchingHero) {
       const lead = parsedBlocks.shift()!;
@@ -1164,7 +1448,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         media_ref: heroImageUrl,
       });
       parsedBlocks = parsedBlocks.filter(
-        (b) => !(b.block_type === "image" && b.media_ref && normalizedImageDedupKey(b.media_ref) === heroKey)
+        (b) => !(b.block_type === "image" && b.media_ref && imagesMatchEditorialAsset(b.media_ref, heroImageUrl))
       );
     }
   }
@@ -1210,6 +1494,8 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const rawSummary = firstPara || readabilityExcerpt || metaDescription || resolvedTitle;
   const summary = rawSummary.length > 280 ? `${rawSummary.slice(0, 277).trimEnd()}...` : rawSummary;
 
+  const qualitySignals = computeQualitySignals(rawImgCount, blocks, heroImageUrl);
+
   return {
     title: resolvedTitle,
     authors,
@@ -1219,6 +1505,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     published_at: publishedAt,
     estimated_reading_minutes: estimateReadingMinutes(finalRawBlocks),
     blocks,
+    quality_signals: qualitySignals,
   };
 }
 
@@ -1388,6 +1675,34 @@ async function buildExtractResponseFromMarkdown(params: {
   }
 
   const resolvedHero = resolveHttpUrl(params.heroImageUrl, params.effectiveUrl);
+  const markdownImgMatches = params.markdown.match(/!\[[^\]]*\]\([^)]+\)/g) || [];
+  const rawImgCount = markdownImgMatches.length;
+
+  // Promote editorial hero image to a top `cover` block (zero duplicate cover+body images)
+  if (resolvedHero && !NOISE_IMAGE_URL_RE.test(resolvedHero) && !isSocialOnlyCardHost(cleanHost)) {
+    const firstIsMatchingHero =
+      rawBlocks.length > 0 &&
+      rawBlocks[0].block_type === "image" &&
+      rawBlocks[0].media_ref !== null &&
+      imagesMatchEditorialAsset(rawBlocks[0].media_ref, resolvedHero);
+
+    if (firstIsMatchingHero) {
+      rawBlocks[0].block_type = "cover";
+    } else if (!rawBlocks.some((b) => b.block_type === "cover")) {
+      const filtered = rawBlocks.filter(
+        (b) => !(b.block_type === "image" && b.media_ref && imagesMatchEditorialAsset(b.media_ref, resolvedHero))
+      );
+      rawBlocks.length = 0;
+      rawBlocks.push({
+        block_type: "cover",
+        level: null,
+        plain_text: "",
+        media_ref: resolvedHero,
+      });
+      for (const b of filtered) rawBlocks.push(b);
+    }
+  }
+
   const blocks: ExtractedBlock[] = await Promise.all(
     rawBlocks.map(async (raw, idx) => ({
       locator_id: await computeBlockLocator(idx, raw.plain_text || raw.media_ref || raw.block_type),
@@ -1407,6 +1722,8 @@ async function buildExtractResponseFromMarkdown(params: {
     .map((a) => cleanTextWhitespace(a))
     .filter(Boolean);
 
+  const qualitySignals = computeQualitySignals(rawImgCount, blocks, resolvedHero);
+
   return {
     title: resolvedTitle,
     authors: authors.length > 0 ? authors : cleanHost ? [cleanHost] : [],
@@ -1416,6 +1733,7 @@ async function buildExtractResponseFromMarkdown(params: {
     published_at: parseIsoDate(params.publishedAt),
     estimated_reading_minutes: estimateReadingMinutes(rawBlocks),
     blocks,
+    quality_signals: qualitySignals,
     extractor_provider: params.provider,
   };
 }
@@ -1431,12 +1749,20 @@ function mergeFallbackMetadata(
   },
   provider: ExtractorProvider
 ): WebExtractResponse {
+  const mergedHero = base.hero_image_url || meta.heroImageUrl || null;
+  const mergedQuality = base.quality_signals
+    ? {
+        ...base.quality_signals,
+        has_cover_image: base.quality_signals.has_cover_image || Boolean(mergedHero),
+      }
+    : undefined;
   return {
     ...base,
     title: base.title || (meta.title ? cleanTextWhitespace(meta.title) : base.title),
     authors: base.authors.length > 0 ? base.authors : meta.authors && meta.authors.length > 0 ? meta.authors : base.authors,
-    hero_image_url: base.hero_image_url || meta.heroImageUrl || null,
+    hero_image_url: mergedHero,
     published_at: base.published_at || parseIsoDate(meta.publishedAt),
+    quality_signals: mergedQuality,
     extractor_provider: provider,
   };
 }
@@ -1626,6 +1952,207 @@ async function fetchApifyCrawlerFallback(
   return best;
 }
 
+const PAYWALL_META_TIMEOUT_MS = 2_500;
+const PAYWALL_META_MAX_BYTES = 64 * 1024;
+const BOT_BLOCK_TITLE_RE =
+  /(access\s+(to\s+this\s+page\s+has\s+been\s+)?denied|just\s+a\s+moment|attention\s+required|robot\s+or\s+human|please\s+enable\s+js|verify\s+you\s+are\s+human|403\s+forbidden|401\s+unauthorized)/i;
+
+interface LightweightPublicMeta {
+  title: string;
+  author: string | null;
+  siteName: string;
+  canonicalUrl: string;
+  leadExcerpt: string | null;
+  heroImageUrl: string | null;
+  publishedAt: string | null;
+  accessState: "paywall_preview" | "paywall_direct";
+}
+
+async function fetchLightweightPublicMetadata(
+  targetUrl: string,
+  matchedPublisherDomain: string | null
+): Promise<LightweightPublicMeta> {
+  const cleanHost = extractNormalizedHostname(targetUrl).replace(/^www\./, "");
+  const fallbackSiteName =
+    (matchedPublisherDomain && PUBLISHER_DISPLAY_NAMES[matchedPublisherDomain]) ||
+    PUBLISHER_DISPLAY_NAMES[cleanHost] ||
+    cleanHost ||
+    "Publisher";
+  const fallbackTitle = cleanFallbackTitle(targetUrl);
+
+  const fallbackMeta: LightweightPublicMeta = {
+    title: fallbackTitle,
+    author: null,
+    siteName: fallbackSiteName,
+    canonicalUrl: targetUrl,
+    leadExcerpt: null,
+    heroImageUrl: null,
+    publishedAt: null,
+    accessState: "paywall_direct",
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PAYWALL_META_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(targetUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": DESKTOP_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+      },
+    });
+
+    if (!resp.ok) {
+      return fallbackMeta;
+    }
+
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    if (!contentType.includes("text/html") && !contentType.includes("application/xhtml+xml")) {
+      return fallbackMeta;
+    }
+
+    let headHtml = "";
+    if (resp.body) {
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      let totalBytes = 0;
+      try {
+        while (totalBytes < PAYWALL_META_MAX_BYTES) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          totalBytes += value.byteLength;
+          headHtml += decoder.decode(value, { stream: true });
+          const headEndIdx = headHtml.toLowerCase().indexOf("</head>");
+          if (headEndIdx !== -1) {
+            headHtml = headHtml.slice(0, headEndIdx + 7);
+            break;
+          }
+        }
+      } finally {
+        reader.cancel().catch(() => {});
+      }
+    } else {
+      headHtml = (await resp.text()).slice(0, PAYWALL_META_MAX_BYTES);
+    }
+
+    if (!headHtml.trim()) {
+      return fallbackMeta;
+    }
+
+    const { document: doc } = parseHTML(
+      headHtml.toLowerCase().includes("<html") ? headHtml : `<html><head>${headHtml}</head><body></body></html>`
+    );
+
+    const rawTitle =
+      getMetaContent(doc, ["og:title", "twitter:title", "title"]) ||
+      cleanTextWhitespace(doc.querySelector("title")?.textContent || "");
+    const title = rawTitle && !BOT_BLOCK_TITLE_RE.test(rawTitle) ? rawTitle : fallbackTitle;
+
+    const rawAuthor = getMetaContent(doc, ["author", "article:author", "parsely-author", "byl", "twitter:creator"]);
+    const author =
+      rawAuthor && !rawAuthor.startsWith("http://") && !rawAuthor.startsWith("https://")
+        ? rawAuthor.replace(/^by\s+/i, "").trim() || null
+        : null;
+
+    const siteName = getMetaContent(doc, ["og:site_name", "application-name"]) || fallbackSiteName;
+
+    const canonicalHref = doc.querySelector('link[rel="canonical"]')?.getAttribute("href");
+    const canonicalUrl =
+      resolveHttpUrl(canonicalHref || getMetaContent(doc, ["og:url"]), resp.url || targetUrl) ||
+      resp.url ||
+      targetUrl;
+
+    const rawExcerpt = getMetaContent(doc, ["og:description", "description", "twitter:description"]);
+    const leadExcerpt =
+      rawExcerpt && rawExcerpt.length >= 20 && !BOT_BLOCK_TITLE_RE.test(rawExcerpt) ? rawExcerpt : null;
+
+    const heroImageUrl = resolveHttpUrl(
+      getMetaContent(doc, ["og:image", "twitter:image", "twitter:image:src"]),
+      canonicalUrl
+    );
+    const publishedAt = parseIsoDate(
+      getMetaContent(doc, ["article:published_time", "og:article:published_time", "publish-date", "date"])
+    );
+
+    return {
+      title,
+      author,
+      siteName,
+      canonicalUrl,
+      leadExcerpt,
+      heroImageUrl,
+      publishedAt,
+      accessState: leadExcerpt ? "paywall_preview" : "paywall_direct",
+    };
+  } catch {
+    return fallbackMeta;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function buildPaywallHandoffResponse(
+  targetUrl: string,
+  policy: PaywallPolicyEvaluation,
+  env?: ExtractEnv,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const cleanDomain = policy.domain.replace(/^www\./, "");
+  const meta = await fetchLightweightPublicMetadata(targetUrl, policy.matchedPublisherDomain);
+  const authors = meta.author ? [meta.author] : [meta.siteName];
+  const summary =
+    meta.leadExcerpt ||
+    `${meta.siteName} requires a publisher subscription. Open in Safari to read the full article.`;
+
+  capturePostHogEvent(
+    env,
+    "extraction_paywall_handoff",
+    {
+      domain: cleanDomain,
+      url: meta.canonicalUrl,
+      access_state: meta.accessState,
+      paywall_policy: policy.paywallPolicy,
+      is_paywall_allowlisted: false,
+      has_lead_excerpt: meta.leadExcerpt !== null,
+    },
+    ctx
+  );
+
+  return Response.json(
+    {
+      access_state: meta.accessState,
+      paywall_policy: policy.paywallPolicy,
+      is_paywall_allowlisted: false,
+      domain: cleanDomain,
+      title: meta.title,
+      author: meta.author,
+      authors,
+      author_avatar_url: null,
+      site_name: meta.siteName,
+      canonical_url: meta.canonicalUrl,
+      lead_excerpt: meta.leadExcerpt,
+      summary,
+      hero_image_url: meta.heroImageUrl,
+      published_at: meta.publishedAt,
+      estimated_reading_minutes: 0,
+      blocks: [],
+      extractor_provider: "paywall_allowlist_policy",
+      message:
+        "This publication is not on the paywall extraction allowlist. Open the original page in Safari to read with your subscription.",
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": "no-store",
+      },
+    }
+  );
+}
+
 function buildBlocklistedResponse(
   domain: string,
   url: string,
@@ -1647,6 +2174,8 @@ function buildBlocklistedResponse(
     {
       code: "DOMAIN_BLOCKLISTED",
       access_state: "paywall_preview",
+      paywall_policy: "domain_blocklisted",
+      is_paywall_allowlisted: false,
       domain: cleanDomain,
       message:
         "This publication is on the extraction blocklist. Open the original page in Safari to read with your subscription.",
@@ -1683,16 +2212,20 @@ export async function handleWebExtract(
       return Response.json({ code: "INVALID_URL", message: "Only http and https URLs are supported" }, { status: 400 });
     }
 
-    // Check Domain Blocklist FIRST — zero HTTP fetches or scraping attempts!
-    if (isBlocklistedDomain(parsedUrl.hostname, env?.EXTRACTION_BLOCKLIST_EXTRA)) {
-      return buildBlocklistedResponse(parsedUrl.hostname, parsedUrl.toString(), env, ctx);
-    }
-
     const suppliedHtml = typeof body.html === "string" ? body.html : "";
     let effectiveUrl = parsedUrl.toString();
 
     if (!suppliedHtml.trim() && isPrivateOrBlockedHost(parsedUrl.hostname)) {
       return Response.json({ code: "FORBIDDEN_HOST", message: "Private or loopback host is not allowed" }, { status: 400 });
+    }
+
+    // Enforce Admin Blocklist & Paywall Allowlist Policy BEFORE any scraping/Firecrawl/Exa/Apify calls
+    let activePolicy = evaluatePaywallPolicy(parsedUrl.hostname, env);
+    if (activePolicy.decision === "blocklisted") {
+      return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
+    }
+    if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
+      return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
     // Stage 1: Existing linkedom/worker + @mozilla/readability DOM extractor
@@ -1706,10 +2239,14 @@ export async function handleWebExtract(
         html = fetched.html;
         effectiveUrl = fetched.effectiveUrl;
 
-        // Also enforce blocklist if a redirect landed on a blocklisted domain
+        // Re-evaluate policy if a redirect landed on a blocklisted or non-allowlisted paywalled domain
         const redirectedHost = extractNormalizedHostname(effectiveUrl);
-        if (isBlocklistedDomain(redirectedHost, env?.EXTRACTION_BLOCKLIST_EXTRA)) {
+        activePolicy = evaluatePaywallPolicy(redirectedHost, env);
+        if (activePolicy.decision === "blocklisted") {
           return buildBlocklistedResponse(redirectedHost, effectiveUrl, env, ctx);
+        }
+        if (activePolicy.decision === "paywall_handoff") {
+          return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
         }
       }
 
@@ -1789,11 +2326,40 @@ export async function handleWebExtract(
       throw stage1Error ?? new Error("Extraction failed across all configured providers");
     }
 
+    const qualitySignals =
+      bestResult.quality_signals ??
+      computeQualitySignals(0, bestResult.blocks, bestResult.hero_image_url);
+
     const finalPayload: WebExtractResponse = {
       ...bestResult,
+      quality_signals: qualitySignals,
+      canonical_url: effectiveUrl,
+      access_state: "public_full",
+      paywall_policy: activePolicy.paywallPolicy,
+      is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
       extractor_provider: bestResult.extractor_provider || "dom_readability",
       ...(skippedProviders.length > 0 ? { skipped_providers: skippedProviders } : {}),
     };
+
+    const domain = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
+    if (
+      qualitySignals.raw_img_count > 0 &&
+      qualitySignals.extracted_image_count === 0 &&
+      !qualitySignals.has_cover_image
+    ) {
+      capturePostHogEvent(
+        env,
+        "extraction_image_drop",
+        {
+          domain,
+          url: effectiveUrl,
+          raw_img_count: qualitySignals.raw_img_count,
+          word_count: qualitySignals.word_count,
+          extractor_provider: finalPayload.extractor_provider,
+        },
+        ctx
+      );
+    }
 
     const hasCoverBlock = finalPayload.blocks.some((b) => b.block_type === "cover");
     if (!finalPayload.hero_image_url && !hasCoverBlock) {
@@ -1801,7 +2367,7 @@ export async function handleWebExtract(
         env,
         "article_cover_missing",
         {
-          domain: parsedUrl.hostname.toLowerCase().replace(/^www\./, ""),
+          domain,
           url: effectiveUrl,
           has_inline_images: finalPayload.blocks.some((b) => b.block_type === "image"),
           block_count: finalPayload.blocks.length,

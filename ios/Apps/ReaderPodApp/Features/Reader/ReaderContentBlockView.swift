@@ -134,7 +134,12 @@ struct ReaderContentBlockView: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 14)
                     .frame(minHeight: 44)
-                    .readerPodGlassCapsule()
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                 }
                 .buttonStyle(.plain)
                 .offset(y: -26)

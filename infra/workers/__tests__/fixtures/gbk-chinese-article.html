@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=gbk" />
+  <title>中文长文排版与编码兼容性观察</title>
+  <meta name="author" content="陈思远" />
+</head>
+<body>
+  <article>
+    <h1>中文长文排版与编码兼容性观察</h1>
+    <p>在中文互联网早期的门户与行业论坛中，大量有价值的历史文章仍然采用 GBK 或 GB2312 字符编码保存。如果阅读器仅按 UTF-8 解码，正文会出现大面积乱码。</p>
+    <p>现代边缘解析服务应当先检查 HTTP 响应头中的 charset 声明与 HTML 头部 meta 标签，在识别到 GBK、GB2312 或 GB18030 时自动切换解码器，确保汉字与标点完整还原。</p>
+    <p>此外，清洗老旧表格布局与广告脚本后，保留清晰的分段与标题层级，能让这些珍贵的中文资料在移动端获得与现代专栏一致的阅读质感。</p>
+  </article>
+</body>
+</html>

@@ -88,6 +88,11 @@ public struct QueueListView: View {
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !isBulkSelecting {
+                ClipboardLinkPromptBanner(store: store)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
                 VStack(spacing: 8) {

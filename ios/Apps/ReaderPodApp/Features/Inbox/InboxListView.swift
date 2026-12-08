@@ -499,7 +499,11 @@ public struct InboxListView: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 14)
             .frame(height: 36)
-            .readerPodGlassCapsule(prominent: false)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -524,7 +528,8 @@ public struct InboxListView: View {
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 20)
                         .frame(height: 44)
-                        .readerPodGlassCapsule(prominent: true)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             } else {
@@ -536,7 +541,8 @@ public struct InboxListView: View {
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 20)
                         .frame(height: 44)
-                        .readerPodGlassCapsule(prominent: true)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -885,7 +891,8 @@ struct GmailSyncCompleteBanner: View {
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 16)
                         .frame(height: 36)
-                        .readerPodGlassCapsule(prominent: true)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }

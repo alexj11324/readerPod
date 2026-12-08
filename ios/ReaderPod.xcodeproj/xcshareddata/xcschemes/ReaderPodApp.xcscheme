@@ -30,6 +30,20 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "DC4286A686026066C130C369"
+               BuildableName = "ReaderPodAppTests.xctest"
+               BlueprintName = "ReaderPodAppTests"
+               ReferencedContainer = "container:ReaderPod.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "NO"
+            buildForProfiling = "NO"
+            buildForArchiving = "NO"
+            buildForAnalyzing = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "20103D80FF48A79375DAA8CA"
                BuildableName = "ReaderPodUITests.xctest"
                BlueprintName = "ReaderPodUITests"
@@ -68,6 +82,17 @@
          </BuildableReference>
       </MacroExpansion>
       <Testables>
+         <TestableReference
+            skipped = "NO"
+            parallelizable = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "DC4286A686026066C130C369"
+               BuildableName = "ReaderPodAppTests.xctest"
+               BlueprintName = "ReaderPodAppTests"
+               ReferencedContainer = "container:ReaderPod.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
          <TestableReference
             skipped = "NO"
             parallelizable = "NO">

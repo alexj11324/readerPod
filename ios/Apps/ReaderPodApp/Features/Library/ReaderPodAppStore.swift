@@ -67,6 +67,7 @@ public final class ReaderPodAppStore {
     public var inboxFilter = LibraryFilterCriteria()
 
     public var isPresentingSaveLinkSheet: Bool = false
+    public var pendingPaywallNoticeItem: LibraryItemViewModel? = nil
     public var isPresentingProPaywall: Bool = false
     public var isPresentingSubscriptions: Bool = false
     public var isPresentingProfileSheet: Bool = false
@@ -661,9 +662,13 @@ public final class ReaderPodAppStore {
         }
 
         let sourceType = detectSourceType(host: host, path: parsed.path, xSaveMode: xSaveMode)
+        let isPaywallHandoffHost = LiveWebArticleExtractor.isNonAllowlistedPaywallURL(parsed)
         let nextOrder = (items.map(\.queueOrder).min() ?? 1000.0) - 100.0
         let articleID = UUID().uuidString
-        let placeholderText = "Queued for extraction from \(host). Offline copy will sync automatically."
+        let cleanHost = LiveWebArticleExtractor.cleanPublisherHost(for: host)
+        let placeholderText = isPaywallHandoffHost
+            ? "Subscriber-only article on \(cleanHost). Continue in Safari with your subscription."
+            : "Queued for extraction from \(host). Offline copy will sync automatically."
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: placeholderText)
 
         let newItem = normalizeAuthors(for: LibraryItemViewModel(
@@ -673,7 +678,7 @@ public final class ReaderPodAppStore {
             canonicalURL: normalizedURL,
             sourceDomain: host,
             title: LiveWebArticleExtractor.cleanFallbackTitle(for: parsed),
-            authors: [],
+            authors: isPaywallHandoffHost ? [LiveWebArticleExtractor.publisherDisplayName(for: host)] : [],
             summary: placeholderText,
             state: .queue,
             queueOrder: nextOrder,
@@ -681,15 +686,15 @@ public final class ReaderPodAppStore {
             isFavorite: false,
             tags: cleanTags,
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-            accessState: .publicFull,
+            accessState: isPaywallHandoffHost ? .paywallPreview : .publicFull,
             fallbackReason: nil,
             importStatus: "queued",
-            estimatedMinutes: 5,
+            estimatedMinutes: isPaywallHandoffHost ? 1 : 5,
             publishedAt: nil,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
-            blocks: [
+            blocks: isPaywallHandoffHost ? [] : [
                 ContentBlock(
                     locatorID: locator,
                     position: 0,
@@ -1073,21 +1078,22 @@ public final class ReaderPodAppStore {
             && (AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
                 || hasNoiseAvatarBlock
                 || item.blocks.contains(where: { $0.blockType == "paragraph" && $0.plainText.contains(/[\p{Han}]\s+[\p{Han}]/) }))
+        let isReadyPaywallHandoff = item.accessState == .paywallPreview && item.importStatus == "ready"
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
-        let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || (!hasSubstantialContent && (
+        let needsExtraction = !isReadyPaywallHandoff && (isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || (!hasSubstantialContent && (
             item.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
                 || item.blocks.isEmpty
                 || item.blocks.count <= 1
                 || totalTextLength < 180
-        ))
+        )))
         if needsExtraction,
            let url = URL(string: item.canonicalURL),
            let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
-            case .success(let extracted) where !extracted.blocks.isEmpty:
+            case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
                 applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
                 markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
@@ -1130,8 +1136,8 @@ public final class ReaderPodAppStore {
         if !domain.isEmpty,
            rawAuthor.isEmpty || rawAuthor.contains(".") || rawAuthor.caseInsensitiveCompare(domain) == .orderedSame {
             var resolved = AuthorDirectory.profile(forDomain: domain)
-            if resolved == nil {
-                resolved = await AuthorDirectory.resolveRemote(domain: domain, sampleTitle: refreshed.title)
+            if resolved == nil || resolved?.avatarURL == nil {
+                resolved = await AuthorDirectory.resolveRemote(domain: domain, sampleTitle: nil)
             }
             if let resolved, !resolved.displayName.isEmpty,
                let idx = items.firstIndex(where: { $0.id == itemID }) {
@@ -1211,12 +1217,26 @@ public final class ReaderPodAppStore {
         if !extracted.summary.isEmpty {
             updated.summary = extracted.summary
         }
+        let isPaywallHandoff = extracted.accessState == .paywallPreview
+            || extracted.paywallPolicy == "allowlist_handoff"
+            || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
         let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
-        if !extracted.blocks.isEmpty {
+        if isPaywallHandoff {
             updated.blocks = extracted.blocks
-            if previousTextCount <= 2 && updated.progressRatio >= 0.95 {
-                updated.progressRatio = 0
-                updated.progressLocatorID = nil
+            updated.accessState = .paywallPreview
+            updated.fallbackReason = nil
+        } else {
+            if !extracted.blocks.isEmpty {
+                updated.blocks = extracted.blocks
+                if previousTextCount <= 2 && updated.progressRatio >= 0.95 {
+                    updated.progressRatio = 0
+                    updated.progressLocatorID = nil
+                }
+            }
+            let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" }.count
+            if extracted.isPodcast || extractedTextBlocks >= 2 {
+                updated.accessState = .publicFull
+                updated.fallbackReason = nil
             }
         }
         updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
@@ -1224,11 +1244,6 @@ public final class ReaderPodAppStore {
             updated.publishedAt = publishedAt
         }
         updated.importStatus = "ready"
-        let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" }.count
-        if extracted.isPodcast || extractedTextBlocks >= 2 {
-            updated.accessState = .publicFull
-            updated.fallbackReason = nil
-        }
         if extracted.isPodcast, let audioStreamURL = extracted.audioStreamURL {
             updated.sourceType = .podcast
             updated.canonicalURL = audioStreamURL.absoluteString
@@ -1753,7 +1768,7 @@ public final class ReaderPodAppStore {
         persist(item, includeContent: includeContent)
     }
 
-    private func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
+    func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
         guard let store = libraryStore else { return }
         var record = item.toLocalRecord
         let blocksWordCount = item.blocks.reduce(0) { count, block in

@@ -540,13 +540,32 @@ public enum DiscoverCuratedCatalog {
 }
 
 public enum ArticleEditorialMetadata {
-    /// Returns a full-bleed top cover banner URL ONLY when the source document explicitly has a
-    /// structural cover/hero image (`blockType == "cover"`), never promoting arbitrary inline body images.
+    /// Returns a full-bleed top cover banner URL when the source document has an explicit
+    /// structural cover/hero image (`blockType == "cover"`), or — for pre-existing/markdown-extracted
+    /// articles with zero image blocks — falls back to the cached editorial cover artwork
+    /// (excluding circular author avatars and social-share-only card domains).
     public static func heroBannerURL(for item: LibraryItemViewModel) -> URL? {
         if let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }),
            let mediaRef = coverBlock.mediaRef,
            let url = URL(string: mediaRef) {
             return url
+        }
+        let hasInlineImage = item.blocks.contains(where: { $0.blockType == "image" })
+        guard !hasInlineImage, !item.isTranscriptItem else { return nil }
+        let host = item.sourceDomain.lowercased()
+        let socialOnlyCardDomains = ["weixin.qq.com", "github.com", "arxiv.org", "news.ycombinator.com"]
+        if socialOnlyCardDomains.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
+            return nil
+        }
+        if let cached = PodcastArtworkCache.url(
+            itemID: item.id,
+            canonicalURL: item.canonicalURL,
+            title: item.title
+        ) {
+            let avatarURL = AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay)
+            if cached != avatarURL {
+                return cached
+            }
         }
         return nil
     }

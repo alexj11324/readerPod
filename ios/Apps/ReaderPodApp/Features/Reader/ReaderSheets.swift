@@ -1,3 +1,4 @@
+import OSLog
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -140,20 +141,139 @@ struct AddTagsSheetView: View {
 final class ArticleAISummaryCache {
     static let shared = ArticleAISummaryCache()
 
-    struct CachedSummary {
+    struct CachedSummary: Codable, Sendable {
         let text: String
         let entities: [String]
         let followUps: [String]
+        let updatedAt: Date
+
+        init(text: String, entities: [String], followUps: [String], updatedAt: Date = Date()) {
+            self.text = text
+            self.entities = entities
+            self.followUps = followUps
+            self.updatedAt = updatedAt
+        }
     }
 
+    private static let maxEntries = 200
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "FolioSummaryCache")
+
+    private let diskQueue = DispatchQueue(label: "app.readerpod.folioSummaryCache.disk", qos: .utility)
+    private let cacheFileURL: URL
     private var entries: [String: CachedSummary] = [:]
 
-    func get(itemID: String, language: SupportedLanguage) -> CachedSummary? {
-        entries["\(itemID)::\(language.rawValue)"]
+    private init() {
+        let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let cacheFolder = cachesDirectory.appendingPathComponent("ReaderPod", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        } catch {
+            Self.logger.error("Failed to create Folio summary cache directory: \(error.localizedDescription, privacy: .public)")
+        }
+        cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v1.json", isDirectory: false)
+        entries = Self.loadFromDisk(at: cacheFileURL)
     }
 
-    func set(_ value: CachedSummary, itemID: String, language: SupportedLanguage) {
-        entries["\(itemID)::\(language.rawValue)"] = value
+    static func cacheKey(for item: LibraryItemViewModel, language: SupportedLanguage) -> String {
+        cacheKey(
+            canonicalURL: item.canonicalURL,
+            articleID: item.articleID,
+            itemID: item.id,
+            language: language
+        )
+    }
+
+    static func cacheKey(
+        canonicalURL: String,
+        articleID: String,
+        itemID: String,
+        language: SupportedLanguage
+    ) -> String {
+        let identity = normalizedArticleIdentity(
+            canonicalURL: canonicalURL,
+            articleID: articleID,
+            itemID: itemID
+        )
+        return "\(identity)::\(language.rawValue)"
+    }
+
+    func get(for item: LibraryItemViewModel, language: SupportedLanguage) -> CachedSummary? {
+        entries[Self.cacheKey(for: item, language: language)]
+    }
+
+    func set(_ value: CachedSummary, for item: LibraryItemViewModel, language: SupportedLanguage) {
+        let key = Self.cacheKey(for: item, language: language)
+        entries[key] = value
+        pruneIfNeeded()
+        persistToDisk()
+    }
+
+    private static func normalizedArticleIdentity(
+        canonicalURL: String,
+        articleID: String,
+        itemID: String
+    ) -> String {
+        let trimmedURL = canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty {
+            if var components = URLComponents(string: trimmedURL), let host = components.host, !host.isEmpty {
+                components.scheme = components.scheme?.lowercased()
+                components.host = host.lowercased()
+                components.fragment = nil
+                if components.path.count > 1 && components.path.hasSuffix("/") {
+                    components.path.removeLast()
+                }
+                if let normalized = components.string, !normalized.isEmpty {
+                    return "url:\(normalized)"
+                }
+            }
+            return "url:\(trimmedURL)"
+        }
+        let trimmedArticleID = articleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArticleID.isEmpty {
+            return "article:\(trimmedArticleID)"
+        }
+        return "item:\(itemID)"
+    }
+
+    private func pruneIfNeeded() {
+        guard entries.count > Self.maxEntries else { return }
+        let sortedKeys = entries
+            .sorted { $0.value.updatedAt > $1.value.updatedAt }
+            .prefix(Self.maxEntries)
+            .map(\.key)
+        let retained = Set(sortedKeys)
+        entries = entries.filter { retained.contains($0.key) }
+    }
+
+    private static func loadFromDisk(at fileURL: URL) -> [String: CachedSummary] {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return [:]
+        }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode([String: CachedSummary].self, from: data)
+        } catch {
+            logger.error("Failed to load Folio summary cache: \(error.localizedDescription, privacy: .public)")
+            return [:]
+        }
+    }
+
+    private func persistToDisk() {
+        let snapshot = entries
+        let targetURL = cacheFileURL
+        diskQueue.async {
+            do {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(snapshot)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                Self.logger.error("Failed to persist Folio summary cache: \(error.localizedDescription, privacy: .public)")
+            }
+        }
     }
 }
 

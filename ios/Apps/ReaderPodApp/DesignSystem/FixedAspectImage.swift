@@ -1,10 +1,382 @@
+import CryptoKit
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+#if canImport(UIKit)
+/// Industry-standard two-tier (Memory LRU + Persistent Disk) remote image cache with
+/// synchronous cache lookup for Frame-0 rendering and in-flight request deduplication.
+public final class RemoteImageCache: @unchecked Sendable {
+    public static let shared = RemoteImageCache()
+
+    private struct MemoryEntry {
+        let image: UIImage
+        let costBytes: Int
+    }
+
+    private let maxMemoryCount = 150
+    private let maxMemoryBytes = 80 * 1024 * 1024 // 80 MB
+    private let maxDiskBytes: Int64 = 250 * 1024 * 1024 // 250 MB
+    private let diskPruneTargetBytes: Int64 = 200 * 1024 * 1024 // 200 MB
+    private let syncDiskReadLimitBytes: Int64 = 2 * 1024 * 1024 // 2 MB
+
+    private let lock = NSLock()
+    private var memory: [String: MemoryEntry] = [:]
+    private var lruOrder: [String] = []
+    private var currentMemoryBytes: Int = 0
+    private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+    private var diskWriteCount: Int = 0
+
+    private let diskDirectory: URL
+    private let session: URLSession
+    private var memoryWarningObserver: Any?
+
+    private init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        diskDirectory = caches
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent("remote_images_v1", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+
+        let config = URLSessionConfiguration.default
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.httpMaximumConnectionsPerHost = 6
+        session = URLSession(configuration: config)
+
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clearMemoryCache()
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    /// Evicts all in-memory images (e.g., on memory pressure) while preserving persistent disk cache.
+    public func clearMemoryCache() {
+        lock.lock()
+        memory.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
+        currentMemoryBytes = 0
+        lock.unlock()
+    }
+
+    /// Seeds the Tier-1 memory cache directly for instant Frame-0 rendering and deterministic tests.
+    public func seedMemoryCache(_ image: UIImage, for url: URL) {
+        storeInMemory(image, forKey: cacheKey(for: url))
+    }
+
+    /// Synchronous Tier-1 memory cache lookup for instant Frame-0 rendering.
+    public func memoryImage(for url: URL) -> UIImage? {
+        let key = cacheKey(for: url)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = memory[key] else { return nil }
+        touchLocked(key)
+        return entry.image
+    }
+
+    /// Synchronous Tier-1 (memory) + fast Tier-2 (disk <= 2 MB) lookup so previously loaded
+    /// images render on Frame 0 with zero spinner or flicker even right after cold app launch.
+    public func cachedImage(for url: URL) -> UIImage? {
+        if let mem = memoryImage(for: url) {
+            return mem
+        }
+        let key = cacheKey(for: url)
+        let fileURL = diskDirectory.appendingPathComponent(key)
+        guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
+              let fileSize = values.fileSize,
+              Int64(fileSize) <= syncDiskReadLimitBytes,
+              let data = try? Data(contentsOf: fileURL),
+              let image = UIImage(data: data) else {
+            return nil
+        }
+        storeInMemory(image, forKey: key)
+        return image
+    }
+
+    /// Loads an image through Memory -> Disk -> Network with in-flight request deduplication.
+    public func image(for url: URL) async -> UIImage? {
+        if let mem = memoryImage(for: url) {
+            return mem
+        }
+
+        let key = cacheKey(for: url)
+        let task = deduplicatedTask(for: url, key: key)
+        return await task.value
+    }
+
+    private func deduplicatedTask(for url: URL, key: String) -> Task<UIImage?, Never> {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = inFlightTasks[key] {
+            return existing
+        }
+        let newTask = Task<UIImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            defer { self.clearInFlightTask(forKey: key) }
+            return await self.loadFromDiskOrNetwork(url: url, key: key)
+        }
+        inFlightTasks[key] = newTask
+        return newTask
+    }
+
+    private func clearInFlightTask(forKey key: String) {
+        lock.lock()
+        inFlightTasks.removeValue(forKey: key)
+        lock.unlock()
+    }
+
+    private func loadFromDiskOrNetwork(url: URL, key: String) async -> UIImage? {
+        let fileURL = diskDirectory.appendingPathComponent(key)
+        if let data = try? Data(contentsOf: fileURL),
+           let image = UIImage(data: data) {
+            storeInMemory(image, forKey: key)
+            touchDiskFile(at: fileURL)
+            return image
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15)
+        request.setValue("image/*", forHTTPHeaderField: "Accept")
+        let lowerHost = url.host?.lowercased() ?? ""
+        if lowerHost.contains("wikimedia.org") || lowerHost.contains("wikipedia.org") {
+            request.setValue(
+                "ReaderPod/1.0 (https://readerpod.app; ios)",
+                forHTTPHeaderField: "User-Agent"
+            )
+        } else {
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+                forHTTPHeaderField: "User-Agent"
+            )
+        }
+        if lowerHost.contains("mmbiz.qpic.cn") || lowerHost.contains("qpic.cn") {
+            request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
+        }
+
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let image = UIImage(data: data) else {
+            return nil
+        }
+
+        store(data, image: image, forKey: key)
+        return image
+    }
+
+    private func cacheKey(for url: URL) -> String {
+        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func estimatedCost(for image: UIImage) -> Int {
+        if let cgImage = image.cgImage {
+            return max(1, cgImage.bytesPerRow * cgImage.height)
+        }
+        let pixels = Int(image.size.width * image.scale * image.size.height * image.scale)
+        return max(1, pixels * 4)
+    }
+
+    private func touchLocked(_ key: String) {
+        if let idx = lruOrder.lastIndex(of: key) {
+            if idx != lruOrder.count - 1 {
+                lruOrder.remove(at: idx)
+                lruOrder.append(key)
+            }
+        } else {
+            lruOrder.append(key)
+        }
+    }
+
+    private func storeInMemory(_ image: UIImage, forKey key: String) {
+        let cost = estimatedCost(for: image)
+        lock.lock()
+        if let previous = memory[key] {
+            currentMemoryBytes -= previous.costBytes
+        }
+        memory[key] = MemoryEntry(image: image, costBytes: cost)
+        currentMemoryBytes += cost
+        touchLocked(key)
+
+        while (memory.count > maxMemoryCount || currentMemoryBytes > maxMemoryBytes),
+              let oldestKey = lruOrder.first {
+            lruOrder.removeFirst()
+            if let evicted = memory.removeValue(forKey: oldestKey) {
+                currentMemoryBytes = max(0, currentMemoryBytes - evicted.costBytes)
+            }
+        }
+        lock.unlock()
+    }
+
+    private func store(_ data: Data, image: UIImage, forKey key: String) {
+        storeInMemory(image, forKey: key)
+        let fileURL = diskDirectory.appendingPathComponent(key)
+        try? data.write(to: fileURL, options: .atomic)
+
+        lock.lock()
+        diskWriteCount += 1
+        let shouldPrune = diskWriteCount.isMultiple(of: 25)
+        lock.unlock()
+
+        if shouldPrune {
+            let dir = diskDirectory
+            let maxBytes = maxDiskBytes
+            let targetBytes = diskPruneTargetBytes
+            Task.detached(priority: .utility) {
+                Self.pruneDiskCache(directory: dir, maxBytes: maxBytes, targetBytes: targetBytes)
+            }
+        }
+    }
+
+    private func touchDiskFile(at fileURL: URL) {
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()],
+            ofItemAtPath: fileURL.path
+        )
+    }
+
+    private static func pruneDiskCache(directory: URL, maxBytes: Int64, targetBytes: Int64) {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        struct DiskItem {
+            let url: URL
+            let size: Int64
+            let modified: Date
+        }
+
+        var items: [DiskItem] = []
+        var totalSize: Int64 = 0
+        for fileURL in files {
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { continue }
+            let size = Int64(values.fileSize ?? 0)
+            let modified = values.contentModificationDate ?? .distantPast
+            items.append(DiskItem(url: fileURL, size: size, modified: modified))
+            totalSize += size
+        }
+
+        guard totalSize > maxBytes else { return }
+        items.sort { $0.modified < $1.modified }
+        for item in items where totalSize > targetBytes {
+            try? FileManager.default.removeItem(at: item.url)
+            totalSize -= item.size
+        }
+    }
+}
+
+/// Zero-flicker SwiftUI remote image view backed by `RemoteImageCache`.
+/// Synchronously resolves memory/fast-disk cache hits in `init` so cached images render on Frame 0.
+public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
+    private let url: URL
+    private let placeholderDelay: Duration?
+    private let content: (Image) -> Content
+    private let placeholder: () -> Placeholder
+    private let failure: () -> Failure
+
+    @State private var loadedImage: UIImage?
+    @State private var loadedURL: URL?
+    @State private var didFail: Bool = false
+    @State private var showDelayedPlaceholder: Bool
+
+    public init(
+        url: URL,
+        placeholderDelay: Duration? = nil,
+        @ViewBuilder content: @escaping (Image) -> Content,
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+        @ViewBuilder failure: @escaping () -> Failure
+    ) {
+        self.url = url
+        self.placeholderDelay = placeholderDelay
+        self.content = content
+        self.placeholder = placeholder
+        self.failure = failure
+        let initial = RemoteImageCache.shared.cachedImage(for: url)
+        self._loadedImage = State(initialValue: initial)
+        self._loadedURL = State(initialValue: initial != nil ? url : nil)
+        self._showDelayedPlaceholder = State(initialValue: placeholderDelay == nil)
+    }
+
+    private var resolvedImage: UIImage? {
+        if loadedURL == url, let loadedImage {
+            return loadedImage
+        }
+        return RemoteImageCache.shared.memoryImage(for: url)
+    }
+
+    public var body: some View {
+        Group {
+            if let uiImage = resolvedImage {
+                content(Image(uiImage: uiImage))
+            } else if didFail {
+                failure()
+            } else if showDelayedPlaceholder {
+                placeholder()
+            } else {
+                Color.clear
+            }
+        }
+        .task(id: url) {
+            if let cached = RemoteImageCache.shared.cachedImage(for: url) {
+                loadedImage = cached
+                loadedURL = url
+                didFail = false
+                return
+            }
+
+            loadedImage = nil
+            loadedURL = nil
+            didFail = false
+            showDelayedPlaceholder = (placeholderDelay == nil)
+
+            var delayTask: Task<Void, Never>?
+            if let delay = placeholderDelay {
+                delayTask = Task { @MainActor in
+                    try? await Task.sleep(for: delay)
+                    if !Task.isCancelled, resolvedImage == nil, !didFail {
+                        showDelayedPlaceholder = true
+                    }
+                }
+            }
+
+            let fetched = await RemoteImageCache.shared.image(for: url)
+            delayTask?.cancel()
+            guard !Task.isCancelled else { return }
+
+            if let fetched {
+                loadedImage = fetched
+                loadedURL = url
+                didFail = false
+            } else {
+                didFail = true
+            }
+        }
+    }
+}
+#endif
 
 /// Layout-stable remote image primitive enforced by `scripts/ios-architecture-guard.sh`.
 ///
 /// Guarantees zero layout shift during loading and prevents decoded images from overflowing
 /// parent bounds by anchoring geometry to an explicit `height` or `aspectRatio` before
-/// rendering `AsyncImage` inside a clipped `Color.clear.overlay`.
+/// rendering `CachedRemoteImage` inside a clipped `Color.clear.overlay`.
 public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let url: URL?
     private let fixedHeight: CGFloat?
@@ -81,21 +453,16 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         geometryContainer
             .overlay {
                 if let url {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
+                    CachedRemoteImage(
+                        url: url,
+                        content: { image in
                             image
                                 .resizable()
                                 .aspectRatio(contentMode: contentMode)
-                                .transition(.opacity.animation(.easeIn(duration: 0.18)))
-                        case .failure:
-                            failure()
-                        case .empty:
-                            placeholder()
-                        @unknown default:
-                            placeholder()
-                        }
-                    }
+                        },
+                        placeholder: placeholder,
+                        failure: failure
+                    )
                 } else {
                     failure()
                 }
@@ -156,9 +523,9 @@ public struct NaturalFitRemoteImage: View {
     }
 
     public var body: some View {
-        AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image):
+        CachedRemoteImage(
+            url: url,
+            content: { image in
                 image
                     .resizable()
                     .scaledToFit()
@@ -168,8 +535,17 @@ public struct NaturalFitRemoteImage: View {
                     .onTapGesture {
                         isShowingFullScreen = true
                     }
-                    .transition(.opacity.animation(.easeIn(duration: 0.18)))
-            case .failure:
+            },
+            placeholder: {
+                ZStack {
+                    surfaceColor
+                    DelayedProgressIndicator()
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 200)
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            },
+            failure: {
                 ZStack {
                     surfaceColor
                     Label("Image unavailable offline", systemImage: "photo")
@@ -179,22 +555,30 @@ public struct NaturalFitRemoteImage: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 160)
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            case .empty:
-                ZStack {
-                    surfaceColor
-                    ProgressView()
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 200)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            @unknown default:
-                EmptyView()
             }
-        }
+        )
         .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
         .fullScreenCover(isPresented: $isShowingFullScreen) {
             FullScreenImageViewer(url: url)
                 .navigationTransition(.zoom(sourceID: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace))
+        }
+    }
+}
+
+private struct DelayedProgressIndicator: View {
+    @State private var isVisible = false
+
+    var body: some View {
+        Group {
+            if isVisible {
+                ProgressView()
+            }
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(150))
+            if !Task.isCancelled {
+                isVisible = true
+            }
         }
     }
 }
@@ -220,9 +604,10 @@ public struct FullScreenImageViewer: View {
                 .opacity(max(0.35, 1.0 - abs(dismissDragY) / 360.0))
                 .ignoresSafeArea()
 
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
+            CachedRemoteImage(
+                url: url,
+                placeholderDelay: .milliseconds(150),
+                content: { image in
                     image
                         .resizable()
                         .scaledToFit()
@@ -285,7 +670,12 @@ public struct FullScreenImageViewer: View {
                                 }
                             }
                         }
-                case .failure:
+                },
+                placeholder: {
+                    ProgressView()
+                        .tint(.white)
+                },
+                failure: {
                     VStack(spacing: 10) {
                         Image(systemName: "photo")
                             .font(.largeTitle)
@@ -294,13 +684,8 @@ public struct FullScreenImageViewer: View {
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.75))
                     }
-                case .empty:
-                    ProgressView()
-                        .tint(.white)
-                @unknown default:
-                    EmptyView()
                 }
-            }
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlay(alignment: .top) {

@@ -156,13 +156,22 @@ public struct SaveLinkSheet: View {
         if !candidate.isEmpty && !candidate.contains("://") {
             candidate = "https://\(candidate)"
         }
-        if store.saveURL(
+        if let saved = store.saveURL(
             candidate,
             tags: [],
             note: "",
             xSaveMode: isXURL ? xSaveMode : nil
-        ) != nil {
+        ) {
+            let isPaywallLink = saved.item.accessState == .paywallPreview
+                || URL(string: candidate).map(LiveWebArticleExtractor.isNonAllowlistedPaywallURL) == true
             dismiss()
+            if isPaywallLink {
+                let savedItem = saved.item
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    store.pendingPaywallNoticeItem = savedItem
+                }
+            }
         } else {
             validationError = "Please enter a valid web address."
         }

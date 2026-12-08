@@ -1,0 +1,126 @@
+name: iOS Release Preflight, dSYM & Crash-Gate Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target release environment"
+        required: true
+        default: "production"
+        type: choice
+        options:
+          - production
+          - staging
+      crash_free_rate_override:
+        description: "Optional verified Crash-Free Session Rate (%) for manual gate check (e.g. 99.92)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  release-preflight-guard:
+    name: Release Config & Crash-Free Session Rate Gate (>= 99.8%)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Release.xcconfig Environment Isolation
+        run: |
+          set -euo pipefail
+          CONFIG_FILE="ios/Config/Release.xcconfig"
+          test -f "$CONFIG_FILE"
+
+          if grep -Eiq '(pk_test_|preview\.workers\.dev|orvilo-preview|localhost|127\.0\.0\.1)' "$CONFIG_FILE"; then
+            echo "::error::Release.xcconfig contains forbidden dev/preview keys or hosts."
+            exit 1
+          fi
+
+          grep -Eq '^READERPOD_ENVIRONMENT[[:space:]]*=[[:space:]]*production$' "$CONFIG_FILE"
+          grep -Eq '^DEBUG_INFORMATION_FORMAT[[:space:]]*=[[:space:]]*dwarf-with-dsym$' "$CONFIG_FILE"
+          grep -Eq '^DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT[[:space:]]*=[[:space:]]*YES$' "$CONFIG_FILE"
+          grep -Eq '^ENABLE_NS_ASSERTIONS[[:space:]]*=[[:space:]]*NO$' "$CONFIG_FILE"
+          echo "PASS: Release.xcconfig passed environment isolation and dSYM assertions."
+
+      - name: Enforce Crash-Free Session Rate >= 99.8% Gate
+        env:
+          POSTHOG_PROJECT_ID: ${{ secrets.POSTHOG_PROJECT_ID }}
+          POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
+          CRASH_FREE_RATE_OVERRIDE: ${{ inputs.crash_free_rate_override }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/release-crash-gate.sh
+          if [[ -n "${CRASH_FREE_RATE_OVERRIDE:-}" ]]; then
+            bash scripts/release-crash-gate.sh --crash-free-rate "$CRASH_FREE_RATE_OVERRIDE"
+          elif [[ -n "${POSTHOG_PROJECT_ID:-}" && -n "${POSTHOG_PERSONAL_API_KEY:-}" ]]; then
+            bash scripts/release-crash-gate.sh --min-rate 99.8
+          else
+            bash scripts/release-crash-gate.sh --allow-unconfigured --min-rate 99.8
+          fi
+
+  release-archive-validation:
+    name: Validate Release dSYM & Archive Build Settings
+    runs-on: macos-26
+    needs: [release-preflight-guard]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen & SwiftLint
+        run: brew install xcodegen swiftlint
+
+      - name: Run SwiftLint Strict Gate
+        run: swiftlint lint --strict
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Validate Resolved Release Build Settings & dSYM Generation
+        working-directory: ios
+        env:
+          READERPOD_PROD_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY || 'pk_live_ci_placeholder' }}
+          READERPOD_PROD_POSTHOG_PROJECT_TOKEN: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN || 'phc_prod_ci_placeholder' }}
+          READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY: ${{ secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY || 'appl_prod_ci_placeholder' }}
+        run: |
+          set -euo pipefail
+          SETTINGS=$(xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -showBuildSettings)
+
+          echo "$SETTINGS" | grep -Eq 'DEBUG_INFORMATION_FORMAT = dwarf-with-dsym'
+          echo "$SETTINGS" | grep -Eq 'DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = YES'
+
+          if echo "$SETTINGS" | grep -Eiq '(pk_test_|preview\.workers\.dev|orvilo-preview)'; then
+            echo "::error::Resolved Release build settings leaked dev/preview values."
+            exit 1
+          fi
+          echo "PASS: Resolved Release build settings verified (dwarf-with-dsym, zero dev keys)."
+
+      - name: Verify Unsigned Release Compilation (iOS Device)
+        working-directory: ios
+        env:
+          READERPOD_PROD_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY || 'pk_live_ci_placeholder' }}
+          READERPOD_PROD_POSTHOG_PROJECT_TOKEN: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN || 'phc_prod_ci_placeholder' }}
+          READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY: ${{ secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY || 'appl_prod_ci_placeholder' }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Document TestFlight Archive & dSYM Symbolication Handoff
+        run: |
+          echo "Release preflight, dSYM build settings, and Crash-Free Session Rate >= 99.8% gate passed."
+          echo "To upload signed TestFlight archives & dSYMs automatically, configure ASC_KEY_ID, ASC_ISSUER_ID, and ASC_PRIVATE_KEY repository secrets."

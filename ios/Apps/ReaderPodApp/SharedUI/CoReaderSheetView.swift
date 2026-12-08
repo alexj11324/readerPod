@@ -1,3 +1,4 @@
+import MarkdownUI
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -5,14 +6,14 @@ import UIKit
 #endif
 
 /// Unified Folio AI Sheet — single source of truth for Article Summary, AI Key Entities,
-/// Related Questions, and grounded multi-turn Q&A with passage citations.
+/// Related Questions, and calm ElevenLabs-inspired multi-turn Q&A.
 ///
 /// Architectural guarantees (Nielsen H1–H10 + Apple iOS 26 HIG):
-/// - Single `NavigationStack` sheet with native Close / Regenerate / Clear toolbar chrome
-/// - Pure semantic `.systemGroupedBackground` & `.secondarySystemGroupedBackground` (zero content-layer glass)
-/// - Unified `ArticleAISummaryCache` shared across all AI entry points (Summary pill, Menu, Highlight)
-/// - Block-level Markdown renderer (headings, hanging-indent bullets, inline bold/italic)
-/// - Context-preserving Retry & Stop, working citation jumps, and localized EN/ZH starter prompts
+/// - Single `NavigationStack` sheet with native Close / Article Title / `...` Menu toolbar chrome
+/// - Pure semantic `.systemGroupedBackground` & `.secondarySystemFill` bubbles (zero content-layer glass)
+/// - Unified disk-persisted `ArticleAISummaryCache` shared across all AI entry points
+/// - Block-level Markdown renderer with native `.textSelection(.enabled)` long-press copy
+/// - Calm conversational bubbles with error-only retry and localized EN/ZH starter prompts
 public struct CoReaderSheetView: View {
     public let item: LibraryItemViewModel
     @Bindable var store: ReaderPodAppStore
@@ -21,6 +22,7 @@ public struct CoReaderSheetView: View {
     public let onJumpToLocator: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var activeSelectedBlock: ContentBlock?
     @State private var lastSubmittedBlock: ContentBlock?
     @State private var promptText: String = ""
@@ -29,8 +31,6 @@ public struct CoReaderSheetView: View {
 
     // Live Q&A State
     @State private var isSending: Bool = false
-    @State private var sendingStatusText: String = "Reading article…"
-    @State private var copiedMessageID: String? = nil
     @State private var activeSendTask: Task<Void, Never>? = nil
     @State private var activeRequestID: UUID? = nil
     @State private var activeBackendThreadID: String? = nil
@@ -38,14 +38,14 @@ public struct CoReaderSheetView: View {
     @State private var failedPrompt: String? = nil
 
     // Unified AI Summary + Key Entities + Related Questions State
-    @State private var aiSummaryText: String? = nil
-    @State private var aiEntities: [String] = []
-    @State private var aiFollowUps: [String] = []
+    @State private var aiSummaryText: String?
+    @State private var aiEntities: [String]
+    @State private var aiFollowUps: [String]
+    @State private var fallbackSummary: ArticleAISummaryCache.CachedSummary? = nil
     @State private var isGeneratingSummary: Bool = false
     @State private var summaryError: String? = nil
     @State private var summaryTask: Task<Void, Never>? = nil
     @State private var summaryRequestID: UUID? = nil
-    @State private var isSummaryExpandedInChat: Bool = true
 
     public init(
         item: LibraryItemViewModel,
@@ -60,6 +60,24 @@ public struct CoReaderSheetView: View {
         self._activeSelectedBlock = State(initialValue: selectedBlock)
         self.initialPrompt = initialPrompt
         self.onJumpToLocator = onJumpToLocator
+        let cached = ArticleAISummaryCache.shared.get(
+            for: item,
+            language: store.languagePreferences.preferredReadLanguage
+        )
+        self._aiSummaryText = State(initialValue: cached?.text)
+        self._aiEntities = State(initialValue: cached?.entities ?? [])
+        self._aiFollowUps = State(initialValue: cached?.followUps ?? [])
+    }
+
+    private var navigationHeaderTitle: String {
+        let trimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Folio" : trimmed
+    }
+
+    private var userBubbleFill: Color {
+        colorScheme == .dark
+            ? Color(red: 0.173, green: 0.173, blue: 0.18)
+            : Color(red: 0.11, green: 0.11, blue: 0.118)
     }
 
     private var targetLanguage: SupportedLanguage {
@@ -118,10 +136,15 @@ public struct CoReaderSheetView: View {
                             selectedPassageBanner(activeSelectedBlock)
                         }
 
-                        // Unified AI Summary Section (single source of truth)
+                        // Unified AI Summary Section (always visible at the top of the continuous canvas)
                         summarySection
 
-                        // AI Key Entities + Related Questions (shown before first question, or expandable)
+                        // AI Key Entities (always visible below summary when available)
+                        if !aiEntities.isEmpty {
+                            keyEntitiesSection
+                        }
+
+                        // Related Questions (shown before first question)
                         if messages.isEmpty {
                             relatedQuestionsSection
                         }
@@ -132,8 +155,8 @@ public struct CoReaderSheetView: View {
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    .padding(.bottom, 20)
+                    .padding(.top, 12)
+                    .padding(.bottom, 48)
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .background(Color(uiColor: .systemGroupedBackground))
@@ -159,7 +182,6 @@ public struct CoReaderSheetView: View {
                     }
                 }
             }
-            .navigationTitle("Folio")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -170,32 +192,42 @@ public struct CoReaderSheetView: View {
                     }
                     .accessibilityLabel("Close")
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !messages.isEmpty {
+                ToolbarItem(placement: .principal) {
+                    Text(navigationHeaderTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
                         Button {
-                            isConfirmingClearConversation = true
+                            if isGeneratingSummary {
+                                cancelSummaryGeneration()
+                            } else {
+                                startSummaryGeneration(force: true)
+                            }
                         } label: {
-                            Image(systemName: "trash")
+                            Label(
+                                isGeneratingSummary ? "Stop Summary" : "Regenerate Summary",
+                                systemImage: isGeneratingSummary ? "stop.circle" : "arrow.clockwise"
+                            )
                         }
-                        .disabled(isSending)
-                        .accessibilityLabel("Clear conversation")
-                    }
-                    Button {
-                        if isGeneratingSummary {
-                            cancelSummaryGeneration()
-                        } else {
-                            startSummaryGeneration(force: true)
+                        .disabled(store.isOfflineMode && !isGeneratingSummary)
+
+                        if !messages.isEmpty {
+                            Divider()
+                            Button(role: .destructive) {
+                                isConfirmingClearConversation = true
+                            } label: {
+                                Label("Clear Conversation", systemImage: "trash")
+                            }
+                            .disabled(isSending)
                         }
                     } label: {
-                        if isGeneratingSummary {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
+                        Image(systemName: "ellipsis")
                     }
-                    .disabled(store.isOfflineMode && !isGeneratingSummary)
-                    .accessibilityLabel(isGeneratingSummary ? "Stop summary" : "Regenerate summary")
+                    .accessibilityLabel("Folio options")
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -207,7 +239,7 @@ public struct CoReaderSheetView: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
-        .task(id: "\(item.id)::\(targetLanguage.rawValue)") {
+        .task(id: ArticleAISummaryCache.cacheKey(for: item, language: targetLanguage)) {
             startSummaryGeneration(force: false)
         }
         .task(id: initialPrompt) {
@@ -243,7 +275,6 @@ public struct CoReaderSheetView: View {
                 activeBackendThreadID = nil
                 errorMessage = nil
                 failedPrompt = nil
-                isSummaryExpandedInChat = true
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -286,112 +317,93 @@ public struct CoReaderSheetView: View {
 
     private var summarySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Summary")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(.primary)
-                Spacer()
-                if !messages.isEmpty, aiSummaryText != nil {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            isSummaryExpandedInChat.toggle()
-                        }
-                    } label: {
-                        Text(isSummaryExpandedInChat ? "Hide" : "Show")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(Color(uiColor: .systemBlue))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            Text("Summary")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(.primary)
 
-            if isSummaryExpandedInChat || messages.isEmpty {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let summaryError {
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(summaryError)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Spacer(minLength: 6)
-                            Button {
-                                startSummaryGeneration(force: true)
-                            } label: {
-                                Text("Try Again")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBlue))
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.isOfflineMode)
-                        }
-                    }
-
-                    if let prose = aiSummaryText, !prose.isEmpty {
-                        formattedMarkdownBlocks(prose)
-                            .opacity(isGeneratingSummary ? 0.55 : 1.0)
-                    } else if isGeneratingSummary {
-                        FolioSkeletonLines(lineCount: 4)
-                    } else if summaryError == nil {
+            VStack(alignment: .leading, spacing: 12) {
+                if let summaryError {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(summaryError)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
                         Button {
                             startSummaryGeneration(force: true)
                         } label: {
-                            Label(isChineseOutput ? "生成本文摘要" : "Generate Summary", systemImage: "sparkles")
+                            Text("Try Again")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBlue))
-                                .frame(minHeight: 44, alignment: .leading)
+                                .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(store.isOfflineMode)
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                if isGeneratingSummary {
+                    FolioSkeletonLines(lineCount: 4)
+                } else if let prose = aiSummaryText, !prose.isEmpty {
+                    formattedMarkdownBlocks(prose)
+                        .textSelection(.enabled)
+                } else if summaryError == nil {
+                    Button {
+                        startSummaryGeneration(force: true)
+                    } label: {
+                        Label(isChineseOutput ? "生成本文摘要" : "Generate Summary", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBlue))
+                            .frame(minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isOfflineMode)
+                }
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
     }
 
     // MARK: - AI Key Entities + Related Questions
+
+    private var keyEntitiesSection: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(aiEntities.prefix(5), id: \.self) { entity in
+                    Button {
+                        let prompt = isChineseOutput
+                            ? "结合这篇文章，详细介绍一下「\(entity)」。"
+                            : "Tell me more about \"\(entity)\" in the context of this article."
+                        submit(prompt)
+                    } label: {
+                        Text(entity)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isOfflineMode || isSending)
+                    .opacity((store.isOfflineMode || isSending) ? 0.45 : 1.0)
+                }
+            }
+        }
+    }
 
     private var relatedQuestionsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Related questions")
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.primary)
-
-            if !aiEntities.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(aiEntities.prefix(5), id: \.self) { entity in
-                            Button {
-                                let prompt = isChineseOutput
-                                    ? "结合这篇文章，详细介绍一下「\(entity)」。"
-                                    : "Tell me more about \"\(entity)\" in the context of this article."
-                                submit(prompt)
-                            } label: {
-                                Text(entity)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 14)
-                                    .frame(minHeight: 44)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.isOfflineMode || isSending)
-                            .opacity((store.isOfflineMode || isSending) ? 0.45 : 1.0)
-                        }
-                    }
-                }
-            }
 
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(suggestedQuestions.enumerated()), id: \.offset) { index, question in
@@ -427,94 +439,74 @@ public struct CoReaderSheetView: View {
         }
     }
 
-    // MARK: - Editorial Q&A Conversation Feed
+    // MARK: - ElevenLabs-Style Minimal Conversation Feed
 
     private var editorialAnswerFeed: some View {
-        let latestAssistantID = messages.last(where: { !$0.isUser })?.id
-        return VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 12) {
             ForEach(messages) { message in
                 Group {
                     if message.isUser {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let quote = message.selectedQuote, !quote.isEmpty {
-                                Text("“\(quote)”")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                        HStack(alignment: .top, spacing: 0) {
+                            Spacer(minLength: 56)
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let quote = message.selectedQuote, !quote.isEmpty {
+                                    Text("“\(quote)”")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.white.opacity(0.72))
+                                        .lineLimit(2)
+                                }
+                                Text(message.text)
+                                    .font(.system(size: 15.5, weight: .regular))
+                                    .foregroundStyle(.white)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
                             }
-                            Text(message.text)
-                                .font(.title3.weight(.bold))
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(userBubbleFill, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         }
-                        .padding(.top, 4)
                     } else {
-                        VStack(alignment: .leading, spacing: 12) {
-                            formattedMarkdownBlocks(message.text)
+                        HStack(alignment: .top, spacing: 0) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                formattedMarkdownBlocks(message.text, fontSize: 15.5)
+                                    .textSelection(.enabled)
 
-                            if !message.citations.isEmpty {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(message.citations) { citation in
-                                            Button {
-                                                dismiss()
-                                                onJumpToLocator(citation.locatorID)
-                                            } label: {
-                                                HStack(spacing: 5) {
-                                                    Image(systemName: "text.quote")
-                                                        .font(.caption2.weight(.semibold))
-                                                    Text("Passage \(citation.index)")
-                                                        .font(.caption.weight(.semibold))
+                                if !message.externalSources.isEmpty {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("External context")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                        ForEach(message.externalSources) { source in
+                                            if let url = URL(string: source.url) {
+                                                Link(destination: url) {
+                                                    externalSourceRow(source, isLink: true)
                                                 }
-                                                .foregroundStyle(.primary)
-                                                .padding(.horizontal, 12)
-                                                .frame(minHeight: 44)
-                                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                                                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
-                                                .contentShape(Capsule())
+                                                .buttonStyle(.plain)
+                                            } else {
+                                                externalSourceRow(source, isLink: false)
                                             }
-                                            .buttonStyle(.plain)
-                                            .accessibilityLabel("Jump to passage \(citation.index)")
                                         }
                                     }
                                 }
                             }
-
-                            if !message.externalSources.isEmpty {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("External context")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                    ForEach(message.externalSources) { source in
-                                        if let url = URL(string: source.url) {
-                                            Link(destination: url) {
-                                                externalSourceRow(source, isLink: true)
-                                            }
-                                            .buttonStyle(.plain)
-                                        } else {
-                                            externalSourceRow(source, isLink: false)
-                                        }
-                                    }
-                                }
-                            }
-
-                            if !isSending && message.id == latestAssistantID {
-                                assistantFooterActions(for: message)
-                            }
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 12)
+                            .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            Spacer(minLength: 32)
                         }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     }
                 }
                 .id(message.id)
             }
 
             if isSending {
-                FolioSkeletonLines(lineCount: 3)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                HStack(alignment: .top, spacing: 0) {
+                    FolioThinkingDots()
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                        .background(Color(uiColor: .secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    Spacer(minLength: 32)
+                }
             } else if let errorMessage {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -551,51 +543,6 @@ public struct CoReaderSheetView: View {
         }
     }
 
-    private func assistantFooterActions(for message: CoReaderMessage) -> some View {
-        let isCopied = copiedMessageID == message.id
-        return HStack(spacing: 12) {
-            Button {
-                #if canImport(UIKit)
-                UIPasteboard.general.string = message.text
-                #endif
-                copiedMessageID = message.id
-                Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(1.8))
-                    if copiedMessageID == message.id {
-                        copiedMessageID = nil
-                    }
-                }
-            } label: {
-                Label(isCopied ? "Copied" : "Copy", systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Copy answer")
-
-            Button {
-                retryAssistantMessage(message)
-            } label: {
-                Label("Retry", systemImage: "arrow.clockwise")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(store.isOfflineMode || isSending)
-            .opacity(store.isOfflineMode ? 0.45 : 1.0)
-            .accessibilityLabel("Retry answer")
-
-            Spacer(minLength: 0)
-        }
-        .padding(.top, -6)
-    }
-
     private func externalSourceRow(_ source: CoReaderExternalSource, isLink: Bool) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
@@ -620,52 +567,92 @@ public struct CoReaderSheetView: View {
         .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    // MARK: - Shared Block-Level Markdown Renderer
+    // MARK: - MarkdownUI Renderer (CommonMark + GFM + CJK Flanking Fix)
 
     @ViewBuilder
-    private func formattedMarkdownBlocks(_ markdown: String) -> some View {
-        let lines = markdown
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                if let headingMatch = line.firstMatch(of: /^#{1,4}\s+(.+)$/) {
-                    formattedInlineMarkdown(String(headingMatch.output.1))
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if let bulletMatch = line.firstMatch(of: /^(?:[-*•]\s+|\d+[\.\)]\s+)(.+)$/) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("•")
-                            .font(.body.weight(.bold))
-                            .foregroundStyle(.secondary)
-                        formattedInlineMarkdown(String(bulletMatch.output.1).trimmingCharacters(in: .whitespacesAndNewlines))
-                            .font(.body)
-                            .lineSpacing(4)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                } else {
-                    formattedInlineMarkdown(line)
-                        .font(.body)
-                        .lineSpacing(5)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
+    private func formattedMarkdownBlocks(_ markdown: String, fontSize: CGFloat? = nil) -> some View {
+        let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(markdown)
+        Markdown(normalized)
+            .markdownTheme(folioMarkdownTheme(fontSize: fontSize ?? 16))
     }
 
-    private func formattedInlineMarkdown(_ markdown: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: markdown,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attributed)
-        }
-        return Text(markdown)
+    private func folioMarkdownTheme(fontSize: CGFloat) -> MarkdownUI.Theme {
+        MarkdownUI.Theme()
+            .text {
+                ForegroundColor(.primary)
+                FontSize(fontSize)
+            }
+            .strong {
+                FontWeight(.semibold)
+            }
+            .code {
+                FontFamilyVariant(.monospaced)
+                FontSize(.em(0.9))
+                BackgroundColor(Color(uiColor: .tertiarySystemFill))
+            }
+            .link {
+                ForegroundColor(Color(uiColor: .systemBlue))
+            }
+            .heading1 { configuration in
+                configuration.label
+                    .markdownMargin(top: 10, bottom: 5)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(fontSize + 2)
+                    }
+            }
+            .heading2 { configuration in
+                configuration.label
+                    .markdownMargin(top: 8, bottom: 4)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(fontSize + 1)
+                    }
+            }
+            .heading3 { configuration in
+                configuration.label
+                    .markdownMargin(top: 6, bottom: 4)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(fontSize)
+                    }
+            }
+            .paragraph { configuration in
+                configuration.label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .relativeLineSpacing(.em(0.28))
+                    .markdownMargin(top: 0, bottom: 8)
+            }
+            .listItem { configuration in
+                configuration.label
+                    .markdownMargin(top: .em(0.22))
+            }
+            .blockquote { configuration in
+                HStack(spacing: 0) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(Color.secondary.opacity(0.35))
+                        .frame(width: 3)
+                    configuration.label
+                        .markdownTextStyle {
+                            ForegroundColor(.secondary)
+                        }
+                        .padding(.leading, 10)
+                }
+                .markdownMargin(top: 4, bottom: 8)
+            }
+            .codeBlock { configuration in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    configuration.label
+                        .relativeLineSpacing(.em(0.2))
+                        .markdownTextStyle {
+                            FontFamilyVariant(.monospaced)
+                            FontSize(.em(0.85))
+                        }
+                        .padding(10)
+                }
+                .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .markdownMargin(top: 4, bottom: 8)
+            }
     }
 
     // MARK: - Unified Bottom Input Pill ("Ask Folio...")
@@ -724,14 +711,22 @@ public struct CoReaderSheetView: View {
         summaryTask?.cancel()
         summaryTask = nil
         isGeneratingSummary = false
+        if aiSummaryText == nil, let fallback = fallbackSummary {
+            aiSummaryText = fallback.text
+            aiEntities = fallback.entities
+            aiFollowUps = fallback.followUps
+        }
+        fallbackSummary = nil
     }
 
     private func startSummaryGeneration(force: Bool) {
-        if !force, let cached = ArticleAISummaryCache.shared.get(itemID: item.id, language: targetLanguage) {
+        if !force, let cached = ArticleAISummaryCache.shared.get(for: item, language: targetLanguage) {
             aiSummaryText = cached.text
             aiEntities = cached.entities
             aiFollowUps = cached.followUps
+            fallbackSummary = nil
             summaryError = nil
+            isGeneratingSummary = false
             return
         }
         if store.isOfflineMode {
@@ -739,9 +734,24 @@ public struct CoReaderSheetView: View {
             return
         }
 
+        let previousSummary: ArticleAISummaryCache.CachedSummary? = {
+            if let existingText = aiSummaryText, !existingText.isEmpty {
+                return ArticleAISummaryCache.CachedSummary(
+                    text: existingText,
+                    entities: aiEntities,
+                    followUps: aiFollowUps
+                )
+            }
+            return ArticleAISummaryCache.shared.get(for: item, language: targetLanguage)
+        }()
+
         summaryTask?.cancel()
         let reqID = UUID()
         summaryRequestID = reqID
+        fallbackSummary = force ? previousSummary : nil
+        aiSummaryText = nil
+        aiEntities = []
+        aiFollowUps = []
         isGeneratingSummary = true
         summaryError = nil
         let targetItem = item
@@ -773,18 +783,31 @@ public struct CoReaderSheetView: View {
                 let raw = live.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !raw.isEmpty {
                     let parsed = parseSummaryEntitiesAndQuestions(from: raw)
+                    fallbackSummary = nil
                     aiSummaryText = parsed.summary
                     aiEntities = parsed.entities
                     aiFollowUps = parsed.questions
                     ArticleAISummaryCache.shared.set(
                         .init(text: parsed.summary, entities: parsed.entities, followUps: parsed.questions),
-                        itemID: targetItem.id,
+                        for: targetItem,
                         language: lang
                     )
                 } else {
+                    if let fallback = fallbackSummary {
+                        aiSummaryText = fallback.text
+                        aiEntities = fallback.entities
+                        aiFollowUps = fallback.followUps
+                    }
+                    fallbackSummary = nil
                     summaryError = isChineseOutput ? "暂时无法生成摘要，请重试。" : "Could not generate summary right now."
                 }
             case .failure(let error):
+                if let fallback = fallbackSummary {
+                    aiSummaryText = fallback.text
+                    aiEntities = fallback.entities
+                    aiFollowUps = fallback.followUps
+                }
+                fallbackSummary = nil
                 if error != .cancelled {
                     summaryError = error.userFacingMessage
                 }
@@ -855,7 +878,6 @@ public struct CoReaderSheetView: View {
         )
         store.coReaderThreads[item.id] = history
         activeSelectedBlock = nil
-        isSummaryExpandedInChat = false
         sendToBackend(prompt: clean, priorHistory: priorHistory, selectedBlock: submittedBlock)
     }
 
@@ -865,21 +887,6 @@ public struct CoReaderSheetView: View {
         failedPrompt = nil
         let existing = store.coReaderThreads[item.id] ?? []
         let priorHistory = existing.last?.isUser == true ? Array(existing.dropLast()) : existing
-        sendToBackend(prompt: prompt, priorHistory: priorHistory, selectedBlock: lastSubmittedBlock ?? activeSelectedBlock)
-    }
-
-    private func retryAssistantMessage(_ message: CoReaderMessage) {
-        guard !store.isOfflineMode, !isSending else { return }
-        let existing = store.coReaderThreads[item.id] ?? []
-        guard let assistantIndex = existing.lastIndex(where: { $0.id == message.id }),
-              let userIndex = existing[..<assistantIndex].lastIndex(where: { $0.isUser }) else {
-            return
-        }
-        let prompt = existing[userIndex].text
-        errorMessage = nil
-        failedPrompt = nil
-        store.coReaderThreads[item.id] = Array(existing.prefix(userIndex + 1))
-        let priorHistory = Array(existing.prefix(userIndex))
         sendToBackend(prompt: prompt, priorHistory: priorHistory, selectedBlock: lastSubmittedBlock ?? activeSelectedBlock)
     }
 
@@ -949,8 +956,7 @@ public struct CoReaderSheetView: View {
     }
 }
 
-/// Clean Apple-style breathing skeleton placeholder for Folio Summary & Q&A loading states
-/// (zero clunky inline status text or tiny Stop buttons).
+/// Clean Apple-style breathing skeleton placeholder for Folio Summary loading states.
 private struct FolioSkeletonLines: View {
     let lineCount: Int
     @State private var isPulsing: Bool = false
@@ -968,5 +974,25 @@ private struct FolioSkeletonLines: View {
         .animation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true), value: isPulsing)
         .onAppear { isPulsing = true }
         .accessibilityHidden(true)
+    }
+}
+
+/// Subtle 3-dot pulsing indicator inside an assistant chat bubble while waiting for a reply.
+private struct FolioThinkingDots: View {
+    @State private var isAnimating: Bool = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<3, id: \.self) { idx in
+                Circle()
+                    .fill(Color.secondary)
+                    .frame(width: 6.5, height: 6.5)
+                    .scaleEffect(isAnimating ? 1.0 : 0.65)
+                    .opacity(isAnimating ? 0.85 : 0.3)
+                    .animation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true).delay(Double(idx) * 0.16), value: isAnimating)
+            }
+        }
+        .onAppear { isAnimating = true }
+        .accessibilityLabel("Folio is thinking")
     }
 }

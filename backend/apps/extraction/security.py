@@ -1,15 +1,21 @@
 import hashlib
 import ipaddress
-import os
 import socket
-from collections.abc import Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS: frozenset[str] = frozenset(
-    {
-        "washingtonpost.com",
-        "wsj.com",
-    }
+from apps.extraction.policy import (
+    DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS,
+    DEFAULT_PAYWALL_ALLOWLIST_DOMAINS,
+    KNOWN_PAYWALLED_DOMAINS,
+    PAYWALL_ALLOWLIST_DOMAINS,
+    ExtractionPolicyDecision,
+    evaluate_extraction_policy,
+    get_extraction_blocklist_domains,
+    get_paywall_allowlist_domains,
+    is_blocklisted_extraction_domain,
+    is_known_paywalled_domain,
+    is_paywall_allowlisted_domain,
+    normalize_domain_or_host as _normalize_domain_or_host,
 )
 
 TRACKING_PARAMS = {
@@ -120,50 +126,21 @@ def detect_source_type(canonical_url: str) -> str:
     return "web"
 
 
-def _normalize_domain_or_host(url_or_host: str) -> str:
-    """Extract a normalized lowercase hostname without trailing dot from a URL or bare host."""
-    raw = (url_or_host or "").strip()
-    if not raw:
-        return ""
-    if "://" in raw:
-        host = urlsplit(raw).hostname or ""
-    else:
-        host = urlsplit(f"https://{raw.lstrip('.')}").hostname or ""
-    return host.rstrip(".").lower()
-
-
-def get_extraction_blocklist_domains(extra_domains: Iterable[str] | None = None) -> frozenset[str]:
-    """Return the active set of blocklisted apex domains (defaults + EXTRACTION_BLOCKLIST_EXTRA + extra_domains)."""
-    domains = set(DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS)
-
-    env_extra = os.environ.get("EXTRACTION_BLOCKLIST_EXTRA", "")
-    if env_extra:
-        for entry in env_extra.split(","):
-            normalized = _normalize_domain_or_host(entry)
-            if normalized:
-                domains.add(normalized)
-
-    if extra_domains:
-        for entry in extra_domains:
-            normalized = _normalize_domain_or_host(entry)
-            if normalized:
-                domains.add(normalized)
-
-    return frozenset(domains)
-
-
-def is_blocklisted_extraction_domain(
-    url_or_host: str,
-    extra_domains: set[str] | None = None,
-) -> bool:
-    """Return True if url_or_host matches any blocklisted domain (apex or subdomain).
-
-    Matches exact apex (e.g. ``wsj.com``) and subdomains (e.g. ``www.wsj.com``,
-    ``blogs.wsj.com``), while rejecting suffix collisions like ``notwsj.com``.
-    """
-    host = _normalize_domain_or_host(url_or_host)
-    if not host:
-        return False
-
-    blocklist = get_extraction_blocklist_domains(extra_domains=extra_domains)
-    return any(host == domain or host.endswith(f".{domain}") for domain in blocklist)
+__all__ = [
+    "DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS",
+    "DEFAULT_PAYWALL_ALLOWLIST_DOMAINS",
+    "ExtractionPolicyDecision",
+    "KNOWN_PAYWALLED_DOMAINS",
+    "PAYWALL_ALLOWLIST_DOMAINS",
+    "TRACKING_PARAMS",
+    "UnsafeURLError",
+    "assert_safe_public_url",
+    "canonicalize_url",
+    "detect_source_type",
+    "evaluate_extraction_policy",
+    "get_extraction_blocklist_domains",
+    "get_paywall_allowlist_domains",
+    "is_blocklisted_extraction_domain",
+    "is_known_paywalled_domain",
+    "is_paywall_allowlisted_domain",
+]

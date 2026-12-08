@@ -781,12 +781,32 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
 public final class LiveTranslationCache {
     public static let shared = LiveTranslationCache()
 
-    private static let storageKey = "readerpod.liveTranslationCache.v1"
+    private static let legacyStorageKey = "readerpod.liveTranslationCache.v1"
+    private static let maxCachedArticles = 100
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
+
+    private struct ArticleTranslationBucket: Codable {
+        var lastAccessedAt: Date
+        var blocks: [String: String]
+    }
+
+    private struct DiskTranslationEnvelope: Codable {
+        var schemaVersion: Int
+        var articles: [String: ArticleTranslationBucket]
+    }
 
     public private(set) var translations: [String: String]
     public private(set) var inFlightArticleKeys: Set<String> = []
     public private(set) var failedArticleKeys: Set<String> = []
+    private var articleBuckets: [String: ArticleTranslationBucket] = [:]
+
+    private static var cacheFileURL: URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent("translations_v1.json", isDirectory: false)
+    }
 
     private struct ArticleTranslationResponseDTO: Decodable {
         struct BlockDTO: Decodable {
@@ -801,10 +821,64 @@ public final class LiveTranslationCache {
     }
 
     public init() {
-        if let saved = UserDefaults.standard.dictionary(forKey: Self.storageKey) as? [String: String] {
+        let fileURL = Self.cacheFileURL
+        if let data = try? Data(contentsOf: fileURL),
+           let envelope = try? JSONDecoder().decode(DiskTranslationEnvelope.self, from: data) {
+            let pruned = Self.pruneBuckets(envelope.articles)
+            self.articleBuckets = pruned
+            self.translations = Self.flattenBuckets(pruned)
+        } else if let saved = UserDefaults.standard.dictionary(forKey: Self.legacyStorageKey) as? [String: String],
+                  !saved.isEmpty {
+            let migrated: [String: ArticleTranslationBucket] = [
+                "legacy": ArticleTranslationBucket(lastAccessedAt: Date(), blocks: saved)
+            ]
+            self.articleBuckets = migrated
             self.translations = saved
+            Self.persistBuckets(migrated)
+            UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
         } else {
+            self.articleBuckets = [:]
             self.translations = [:]
+        }
+    }
+
+    private static func pruneBuckets(
+        _ buckets: [String: ArticleTranslationBucket]
+    ) -> [String: ArticleTranslationBucket] {
+        guard buckets.count > maxCachedArticles else { return buckets }
+        let kept = buckets
+            .sorted { $0.value.lastAccessedAt > $1.value.lastAccessedAt }
+            .prefix(maxCachedArticles)
+        var result: [String: ArticleTranslationBucket] = [:]
+        result.reserveCapacity(maxCachedArticles)
+        for (key, value) in kept {
+            result[key] = value
+        }
+        return result
+    }
+
+    private static func flattenBuckets(_ buckets: [String: ArticleTranslationBucket]) -> [String: String] {
+        var flat: [String: String] = [:]
+        for bucket in buckets.values {
+            for (key, value) in bucket.blocks {
+                flat[key] = value
+            }
+        }
+        return flat
+    }
+
+    private static func persistBuckets(_ buckets: [String: ArticleTranslationBucket]) {
+        let fileURL = cacheFileURL
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let envelope = DiskTranslationEnvelope(schemaVersion: 1, articles: buckets)
+            let data = try JSONEncoder().encode(envelope)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            logger.error("Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -962,7 +1036,7 @@ public final class LiveTranslationCache {
             request.httpBody = bodyData
 
             do {
-                let (data, response) = try await URLSession.shared.data(for: request)
+                let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     return ([], !Task.isCancelled)
                 }
@@ -1008,6 +1082,7 @@ public final class LiveTranslationCache {
                 }
                 if !pairs.isEmpty {
                     var updated = translations
+                    var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
                     var didAdd = false
                     for (locatorID, rawText) in pairs {
                         let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
@@ -1015,7 +1090,10 @@ public final class LiveTranslationCache {
                             updated[key] = rawText
                             didAdd = true
                         }
+                        bucket.blocks[key] = rawText
                     }
+                    bucket.lastAccessedAt = Date()
+                    articleBuckets[flightKey] = bucket
                     if didAdd {
                         translations = updated
                         didModifyAny = true
@@ -1038,7 +1116,12 @@ public final class LiveTranslationCache {
         }
 
         if didModifyAny {
-            UserDefaults.standard.set(translations, forKey: Self.storageKey)
+            let pruned = Self.pruneBuckets(articleBuckets)
+            if pruned.count != articleBuckets.count {
+                articleBuckets = pruned
+                translations = Self.flattenBuckets(pruned)
+            }
+            Self.persistBuckets(articleBuckets)
         }
     }
 }
