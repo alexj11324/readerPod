@@ -667,6 +667,7 @@ public final class LiveTranslationCache {
                   block.blockType != "formula",
                   block.blockType != "divider",
                   block.blockType != "image",
+                  block.blockType != "video",
                   !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return false
             }
@@ -683,38 +684,71 @@ public final class LiveTranslationCache {
         defer { inFlightArticleKeys.remove(flightKey) }
 
         // Build compact article context (opening 2 paragraphs, <=600 chars) for cross-batch terminology consistency.
-        let articleContext = blocks
-            .filter { $0.blockType != "code" && $0.blockType != "formula" && $0.blockType != "divider" && $0.blockType != "image" }
-            .prefix(2)
-            .map(\.plainText)
-            .joined(separator: " ")
-            .prefix(600)
+        let articleContext = String(
+            blocks
+                .filter {
+                    $0.blockType != "code" && $0.blockType != "formula"
+                        && $0.blockType != "divider" && $0.blockType != "image" && $0.blockType != "video"
+                }
+                .prefix(2)
+                .map(\.plainText)
+                .joined(separator: " ")
+                .prefix(600)
+        )
 
-        // Direct Cloudflare Edge -> Vertex AI gemini-3.8-flash progressive block translation
-        // Batch in chunks of 6 paragraphs so the visible screenful renders in ~2-3s and long essays never time out.
+        // ReadFrog / Immersive-Translate style parallel batch pipeline:
+        // - Batch 1 is compact (<=4 blocks / 1000 chars) for ~1s first-viewport render.
+        // - Up to 4 batches run concurrently via Swift 6 TaskGroup, streaming results onto the UI as each lands.
         let url = LiveServicesManager.apiBaseURL
-            .appendingPathComponent("translations")
-            .appendingPathComponent("blocks")
+            .appending(path: "translations/blocks")
         let bearerToken = try? await ClerkAuthTokenProvider().bearerToken()
 
-        struct EdgeBlockTranslationDTO: Decodable {
+        struct EdgeBlockInputDTO: Encodable, Sendable {
+            let locator_id: String
+            let text: String
+        }
+        struct EdgeTranslationRequestDTO: Encodable, Sendable {
+            let target_lang: String
+            let article_title: String
+            let article_context: String
+            let blocks: [EdgeBlockInputDTO]
+        }
+        struct EdgeBlockTranslationDTO: Decodable, Sendable {
             let locator_id: String
             let translated_text: String?
         }
-        struct EdgeTranslationResponseDTO: Decodable {
+        struct EdgeTranslationResponseDTO: Decodable, Sendable {
             let blocks: [EdgeBlockTranslationDTO]
         }
 
-        let batchSize = 6
-        let fallbackPrefix = "[\(targetLanguage.rawValue)] "
-        let targetBlocks = Array(untranslatedBlocks.prefix(60))
+        let targetBlocks = Array(untranslatedBlocks.prefix(180))
+        var batches: [[EdgeBlockInputDTO]] = []
+        var currentBatch: [EdgeBlockInputDTO] = []
+        var currentChars = 0
 
-        var startIndex = 0
-        while startIndex < targetBlocks.count {
-            let endIndex = min(startIndex + batchSize, targetBlocks.count)
-            let chunk = targetBlocks[startIndex..<endIndex]
-            startIndex = endIndex
+        for block in targetBlocks {
+            let isFirstBatch = batches.isEmpty
+            let maxBlocks = isFirstBatch ? 4 : 6
+            let maxChars = isFirstBatch ? 1000 : 1800
+            let len = block.plainText.count
+            if !currentBatch.isEmpty && (currentBatch.count >= maxBlocks || currentChars + len > maxChars) {
+                batches.append(currentBatch)
+                currentBatch = []
+                currentChars = 0
+            }
+            currentBatch.append(EdgeBlockInputDTO(locator_id: block.locatorID, text: block.plainText))
+            currentChars += len
+        }
+        if !currentBatch.isEmpty {
+            batches.append(currentBatch)
+        }
 
+        let targetLangCode = targetLanguage.rawValue
+        let fallbackPrefix = "[\(targetLangCode)] "
+        let maxConcurrency = 4
+        let logger = Self.logger
+
+        @Sendable func translateBatch(_ batch: [EdgeBlockInputDTO]) async -> [(String, String)] {
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.timeoutInterval = 30
@@ -723,51 +757,76 @@ public final class LiveTranslationCache {
             if let bearerToken, !bearerToken.isEmpty {
                 request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
             }
-
-            let blockPayload = chunk.map { block in
-                [
-                    "locator_id": block.locatorID,
-                    "text": block.plainText
-                ]
-            }
-            let payload: [String: Any] = [
-                "target_lang": targetLanguage.rawValue,
-                "article_title": articleTitle,
-                "article_context": String(articleContext),
-                "blocks": blockPayload
-            ]
-            guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
-                continue
-            }
+            let payload = EdgeTranslationRequestDTO(
+                target_lang: targetLangCode,
+                article_title: articleTitle,
+                article_context: articleContext,
+                blocks: batch
+            )
+            guard let bodyData = try? JSONEncoder().encode(payload) else { return [] }
             request.httpBody = bodyData
 
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    continue
+                    return []
                 }
                 let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
-                var updated = translations
-                var didAdd = false
-                for block in decoded.blocks {
+                return decoded.blocks.compactMap { block in
                     guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !rawText.isEmpty,
                           !rawText.hasPrefix(fallbackPrefix) else {
-                        continue
+                        return nil
                     }
-                    let key = cacheKey(locatorID: block.locator_id, targetLanguage: targetLanguage)
-                    if updated[key] != rawText {
-                        updated[key] = rawText
-                        didAdd = true
-                    }
-                }
-                if didAdd {
-                    translations = updated
-                    UserDefaults.standard.set(updated, forKey: Self.storageKey)
+                    return (block.locator_id, rawText)
                 }
             } catch {
-                Self.logger.error("Edge block translation batch failed for \(articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                logger.error("Edge block translation batch failed for \(articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return []
             }
+        }
+
+        var nextBatchIndex = 0
+        var didModifyAny = false
+
+        await withTaskGroup(of: [(String, String)].self) { group in
+            let initialCount = min(maxConcurrency, batches.count)
+            for _ in 0..<initialCount {
+                let batch = batches[nextBatchIndex]
+                nextBatchIndex += 1
+                group.addTask {
+                    await translateBatch(batch)
+                }
+            }
+
+            for await pairs in group {
+                if !pairs.isEmpty {
+                    var updated = translations
+                    var didAdd = false
+                    for (locatorID, rawText) in pairs {
+                        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+                        if updated[key] != rawText {
+                            updated[key] = rawText
+                            didAdd = true
+                        }
+                    }
+                    if didAdd {
+                        translations = updated
+                        didModifyAny = true
+                    }
+                }
+                if nextBatchIndex < batches.count {
+                    let batch = batches[nextBatchIndex]
+                    nextBatchIndex += 1
+                    group.addTask {
+                        await translateBatch(batch)
+                    }
+                }
+            }
+        }
+
+        if didModifyAny {
+            UserDefaults.standard.set(translations, forKey: Self.storageKey)
         }
     }
 }
