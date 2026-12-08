@@ -171,41 +171,38 @@ public struct ArticleReaderView: View {
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
-                let heroBannerURL = ArticleEditorialMetadata.heroImageURL(for: liveItem)
+                let isWeChatArticle = liveItem.sourceDomain.lowercased().contains("weixin.qq.com")
+                let isAwaitingExtraction = displayBlocks.isEmpty && (isExtractingContent || liveItem.importStatus == "queued" || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock))
+                let heroBannerURL: URL? = (isWeChatArticle || isAwaitingExtraction) ? nil : ArticleEditorialMetadata.heroImageURL(for: liveItem)
                 ScrollView {
                     VStack(spacing: 0) {
                         if let heroBannerURL {
                             ArticleHeroBannerView(url: heroBannerURL, caption: ArticleEditorialMetadata.heroCaption(for: liveItem), theme: theme, horizontalPadding: store.appearance.marginWidth.horizontalPadding)
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
-                            articleHeader
+                            if isAwaitingExtraction {
+                                ArticleLoadingSkeletonView(theme: theme)
+                            } else {
+                                articleHeader
 
-                        if languageMode != .original && targetLanguage != .en {
-                            mtDisclosureBanner(proxy: proxy)
-                        }
+                                if languageMode != .original && targetLanguage != .en {
+                                    mtDisclosureBanner(proxy: proxy)
+                                }
 
-                        let hasSubstantialBody = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count >= 5
-                        let showsAccessBanner = !liveItem.isTranscriptItem && !hasSubstantialBody
-                            && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull
-                        if showsAccessBanner {
-                            AccessStateBannerView(
-                                accessState: liveItem.accessState,
-                                fallbackReason: liveItem.fallbackReason,
-                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
-                                onOpenOriginal: { presentWebView() },
-                                onRetry: { retryExtraction() }
-                            )
-                        }
+                                let hasSubstantialBody = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count >= 5
+                                let showsAccessBanner = !liveItem.isTranscriptItem && !hasSubstantialBody
+                                    && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull
+                                if showsAccessBanner {
+                                    AccessStateBannerView(
+                                        accessState: liveItem.accessState,
+                                        fallbackReason: liveItem.fallbackReason,
+                                        surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                                        onOpenOriginal: { presentWebView() },
+                                        onRetry: { retryExtraction() }
+                                    )
+                                }
 
-                        if displayBlocks.isEmpty && (isExtractingContent || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock)) {
-                            VStack(spacing: 12) {
-                                ProgressView("Loading content…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 60)
-                        } else if displayBlocks.isEmpty && !showsAccessBanner {
+                                if displayBlocks.isEmpty && !showsAccessBanner {
                             ContentUnavailableView {
                                 Label("Original Page Available", systemImage: "safari")
                             } description: {
@@ -308,6 +305,7 @@ public struct ArticleReaderView: View {
                                     scrollMetrics.blockMidYs.removeValue(forKey: block.locatorID)
                                     recomputeCenteredBlock()
                                 }
+                            }
                             }
                         }
                         }

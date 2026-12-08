@@ -134,6 +134,62 @@ public struct AccessStateBannerView: View {
 
 // MARK: - Article Reader Header & Hero Artwork
 
+struct ArticleLoadingSkeletonView: View {
+    let theme: ReaderTheme
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(spacing: 12) {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                    .frame(width: 48, height: 48)
+                VStack(alignment: .leading, spacing: 6) {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(width: 140, height: 14)
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(width: 100, height: 12)
+                }
+            }
+
+            VStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                    .frame(height: 28)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                    .frame(width: 220, height: 28)
+            }
+            .frame(maxWidth: .infinity)
+
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(0..<6, id: \.self) { idx in
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(maxWidth: idx % 3 == 2 ? 230 : .infinity)
+                        .frame(height: 15)
+                }
+            }
+            .padding(.top, 8)
+
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading article…")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
+        }
+        .redacted(reason: .placeholder)
+        .padding(.top, 12)
+    }
+}
+
 struct ArticleHeroBannerView: View {
     let url: URL
     let caption: String?

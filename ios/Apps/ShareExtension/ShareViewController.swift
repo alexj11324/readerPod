@@ -577,16 +577,6 @@ private struct InstantShareSheetView: View {
                     statusHeader
                         .allowsHitTesting(false)
 
-                    if !model.displaySubtitle.isEmpty {
-                        Text(model.displaySubtitle)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 28)
-                            .allowsHitTesting(false)
-                    }
-
                     if let feedback = model.statusFeedback {
                         Text(feedback)
                             .font(.caption.weight(.medium))

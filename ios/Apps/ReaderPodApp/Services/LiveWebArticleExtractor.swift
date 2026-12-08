@@ -2440,7 +2440,12 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func stripHTMLTags(_ input: String) -> String {
-        regexReplace(#"<[^>]+>"#, in: input, with: " ")
+        let withoutInline = regexReplace(
+            #"</?(?:span|strong|b|em|i|a|font|u|small|sub|sup|mark|code|label|abbr|cite|time|ins|del|s|strike)\b[^>]*>"#,
+            in: input,
+            with: ""
+        )
+        return regexReplace(#"<[^>]+>"#, in: withoutInline, with: " ")
     }
 
     private static func regexReplace(_ pattern: String, in input: String, with replacement: String) -> String {
@@ -2492,10 +2497,18 @@ public enum LiveWebArticleExtractor {
     }
 
     fileprivate static func normalizeWhitespace(_ input: String) -> String {
-        input
+        var cleaned = input
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Collapse erroneous spaces between CJK characters, CJK punctuation, and Chinese date/age units
+        // (common in WeChat `mp.weixin.qq.com` HTML where phrases are split across adjacent <span> elements).
+        let cjkSpace = /([\p{Han}，。！？；：、（）《》「」【】“”‘’])\s+([\p{Han}，。！？；：、（）《》「」【】“”‘’])/
+        cleaned = cleaned.replacing(cjkSpace) { "\($0.output.1)\($0.output.2)" }
+        cleaned = cleaned.replacing(cjkSpace) { "\($0.output.1)\($0.output.2)" }
+        cleaned = cleaned.replacing(/(\d)\s+([年月日点分秒岁位名条次个家])/) { "\($0.output.1)\($0.output.2)" }
+        cleaned = cleaned.replacing(/([\p{Han}])\s+(\d)/) { "\($0.output.1)\($0.output.2)" }
+        return cleaned
     }
 
     private static func decodeText(from data: Data) -> String {
