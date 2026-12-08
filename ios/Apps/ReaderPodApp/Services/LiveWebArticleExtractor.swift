@@ -432,7 +432,7 @@ public enum LiveWebArticleExtractor {
             }
 
             if let coverURLString, !coverURLString.isEmpty {
-                appendBlock(type: "image", text: "", mediaRef: coverURLString)
+                appendBlock(type: "cover", text: "", mediaRef: coverURLString)
             }
 
             for draft in article.content?.blocks ?? [] {
@@ -1822,15 +1822,20 @@ public enum LiveWebArticleExtractor {
         // Prefer <article> or <main> container when it has substantial content
         let contentScope = selectPrimaryContentContainer(from: cleanedHTML)
 
+        // Universal cover-banner detection (zero domain hardcoding):
+        // Only promote an image to a top full-bleed `cover` block when the page itself renders it
+        // as an editorial lead/hero image before body prose (e.g., matching `og:image` in HTML `<header>`
+        // or hero container, or leading `<img>` matching `og:image`). Never fabricate a top banner from a
+        // hidden social-share-only `<meta property="og:image">` (like WeChat/GitHub/arXiv share cards).
         var parsedBlocks = extractStructuredBlocks(
             from: contentScope,
             baseURL: baseURL,
-            heroImageURL: heroImageURL
+            heroImageURL: nil
         )
 
         // Fallback for simple/classic HTML pages (e.g. Paul Graham essays using <br><br> inside <td>)
-        let extractedCharCount = parsedBlocks.filter { $0.type != "image" }.reduce(0) { $0 + $1.text.count }
-        if parsedBlocks.filter({ $0.type != "image" }).count < 2 || extractedCharCount < 160 {
+        let extractedCharCount = parsedBlocks.filter { $0.type != "image" && $0.type != "cover" }.reduce(0) { $0 + $1.text.count }
+        if parsedBlocks.filter({ $0.type != "image" && $0.type != "cover" }).count < 2 || extractedCharCount < 160 {
             let brBlocks = extractBreakDelimitedParagraphs(from: contentScope)
             if brBlocks.reduce(0, { $0 + $1.text.count }) > extractedCharCount {
                 parsedBlocks = brBlocks.map { ($0.type, $0.level, $0.text, nil) }
@@ -1854,7 +1859,22 @@ public enum LiveWebArticleExtractor {
 
         var rawBlocks: [(type: String, level: Int?, text: String, mediaRef: String?)] = []
         if let heroImageURL {
-            rawBlocks.append(("image", nil, "", heroImageURL.absoluteString))
+            let heroKey = normalizedImageDedupKey(heroImageURL)
+            // Check if the publisher's `og:image` actually appears as the leading image before prose
+            // or inside an explicit hero/cover/featured container in the document HTML.
+            let firstIsMatchingHero = parsedBlocks.first?.type == "image"
+                && parsedBlocks.first?.mediaRef.flatMap(URL.init(string:)).map(normalizedImageDedupKey) == heroKey
+            let hasExplicitHeroContainer = htmlContainsExplicitHeroImage(html, matchingKey: heroKey, baseURL: baseURL)
+            if firstIsMatchingHero {
+                let lead = parsedBlocks.removeFirst()
+                rawBlocks.append(("cover", nil, lead.text, lead.mediaRef))
+            } else if hasExplicitHeroContainer {
+                rawBlocks.append(("cover", nil, "", heroImageURL.absoluteString))
+                parsedBlocks.removeAll { block in
+                    block.type == "image"
+                        && block.mediaRef.flatMap(URL.init(string:)).map(normalizedImageDedupKey) == heroKey
+                }
+            }
         }
         for item in parsedBlocks {
             rawBlocks.append(item)
@@ -2134,6 +2154,29 @@ public enum LiveWebArticleExtractor {
             return String(match.output.1)
         }
         return cleanedHTML
+    }
+
+    /// Detects whether the document HTML explicitly renders an image matching `matchingKey` inside a
+    /// structural hero/cover/featured/lead container (e.g., `<header>`, `.hero`, `.cover`, `.featured`,
+    /// `.wp-post-image`) rather than only hiding it in `<meta property="og:image">`.
+    private static func htmlContainsExplicitHeroImage(_ html: String, matchingKey: String, baseURL: URL) -> Bool {
+        let heroContainerRegex = #/<(?:header|figure|div)\b[^>]*(?:class|id)\s*=\s*["'][^"']*(?:hero|cover|featured|lead[-_]?image|post[-_]?image|article[-_]?image|banner)[^"']*["'][^>]*>([\s\S]{0,4000}?)</(?:header|figure|div)>/#.ignoresCase()
+        for match in html.matches(of: heroContainerRegex) {
+            let inner = String(match.output.1)
+            if let imgURL = extractBestImageURL(from: inner, baseURL: baseURL),
+               normalizedImageDedupKey(imgURL) == matchingKey {
+                return true
+            }
+        }
+        let headerRegex = #/<header\b[^>]*>([\s\S]{0,6000}?)</header>/#.ignoresCase()
+        for match in html.matches(of: headerRegex) {
+            let inner = String(match.output.1)
+            if let imgURL = extractBestImageURL(from: inner, baseURL: baseURL),
+               normalizedImageDedupKey(imgURL) == matchingKey {
+                return true
+            }
+        }
+        return false
     }
 
     private static func extractStructuredBlocks(

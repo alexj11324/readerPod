@@ -335,6 +335,9 @@ struct ReaderContentBlockView: View {
                 #endif
             }
 
+        case "cover":
+            EmptyView()
+
         case "divider":
             Divider()
                 .padding(.vertical, 6)

@@ -171,9 +171,8 @@ public struct ArticleReaderView: View {
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
-                let isWeChatArticle = liveItem.sourceDomain.lowercased().contains("weixin.qq.com")
                 let isAwaitingExtraction = displayBlocks.isEmpty && (isExtractingContent || liveItem.importStatus == "queued" || (!hasCompletedExtractionCheck && hasQueuedPlaceholderBlock))
-                let heroBannerURL: URL? = (isWeChatArticle || isAwaitingExtraction) ? nil : ArticleEditorialMetadata.heroImageURL(for: liveItem)
+                let heroBannerURL: URL? = isAwaitingExtraction ? nil : ArticleEditorialMetadata.heroBannerURL(for: liveItem)
                 ScrollView {
                     VStack(spacing: 0) {
                         if let heroBannerURL {

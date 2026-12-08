@@ -540,10 +540,22 @@ public enum DiscoverCuratedCatalog {
 }
 
 public enum ArticleEditorialMetadata {
-    /// Returns a hero image URL ONLY if the article itself actually contains an extracted image
-    /// block (`mediaRef`). Never fabricates or substitutes unrelated stock photography for
-    /// text-only essays (e.g., andymatuschak.org/books/).
+    /// Returns a full-bleed top cover banner URL ONLY when the source document explicitly has a
+    /// structural cover/hero image (`blockType == "cover"`), never promoting arbitrary inline body images.
+    public static func heroBannerURL(for item: LibraryItemViewModel) -> URL? {
+        if let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }),
+           let mediaRef = coverBlock.mediaRef,
+           let url = URL(string: mediaRef) {
+            return url
+        }
+        return nil
+    }
+
+    /// Returns a thumbnail/artwork URL for list rows (prefers `cover`, then falls back to first inline `image`).
     public static func heroImageURL(for item: LibraryItemViewModel) -> URL? {
+        if let coverURL = heroBannerURL(for: item) {
+            return coverURL
+        }
         if let imageBlock = item.blocks.first(where: { $0.blockType == "image" }),
            let mediaRef = imageBlock.mediaRef,
            let url = URL(string: mediaRef) {
@@ -560,10 +572,10 @@ public enum ArticleEditorialMetadata {
     }
 
     public static func heroCaption(for item: LibraryItemViewModel) -> String? {
-        guard let imageBlock = item.blocks.first(where: { $0.blockType == "image" }) else {
+        guard let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }) else {
             return nil
         }
-        let caption = imageBlock.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let caption = coverBlock.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         return caption.isEmpty ? nil : caption
     }
 
