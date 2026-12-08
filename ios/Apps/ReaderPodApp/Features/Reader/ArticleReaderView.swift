@@ -171,9 +171,14 @@ public struct ArticleReaderView: View {
             ZStack(alignment: .bottom) {
                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
+                let heroBannerURL = ArticleEditorialMetadata.heroImageURL(for: liveItem)
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        articleHeader
+                    VStack(spacing: 0) {
+                        if let heroBannerURL {
+                            ArticleHeroBannerView(url: heroBannerURL, caption: ArticleEditorialMetadata.heroCaption(for: liveItem), theme: theme, horizontalPadding: store.appearance.marginWidth.horizontalPadding)
+                        }
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            articleHeader
 
                         if languageMode != .original && targetLanguage != .en {
                             mtDisclosureBanner(proxy: proxy)
@@ -305,13 +310,15 @@ public struct ArticleReaderView: View {
                                 }
                             }
                         }
+                        }
+                        .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
+                        .padding(.top, heroBannerURL != nil ? 12 : 10)
+                        .padding(.bottom, 120)
+                        .frame(maxWidth: 740, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                     }
-                    .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
-                    .padding(.top, 10)
-                    .padding(.bottom, 120)
-                    .frame(maxWidth: 740, alignment: .leading)
-                    .frame(maxWidth: .infinity)
                 }
+                .ignoresSafeArea(edges: heroBannerURL != nil ? .top : [])
                 .coordinateSpace(name: "readerScroll")
                 .readerPodSoftScrollEdges()
                 .onGeometryChange(for: CGFloat.self) { geo in

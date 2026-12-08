@@ -134,6 +134,45 @@ public struct AccessStateBannerView: View {
 
 // MARK: - Article Reader Header & Hero Artwork
 
+struct ArticleHeroBannerView: View {
+    let url: URL
+    let caption: String?
+    let theme: ReaderTheme
+    let horizontalPadding: CGFloat
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            FixedAspectImage(
+                url: url,
+                height: 230,
+                cornerRadius: 0,
+                contentMode: .fill,
+                placeholder: {
+                    ZStack {
+                        theme.secondarySurfaceColor(for: systemColorScheme)
+                        ProgressView()
+                    }
+                },
+                failure: {
+                    EmptyView()
+                }
+            )
+            .frame(maxWidth: .infinity)
+            .clipped()
+
+            if let caption, !caption.isEmpty {
+                Text(caption)
+                    .font(.system(size: 13, weight: .regular, design: .serif).italic())
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, horizontalPadding)
+            }
+        }
+    }
+}
+
 struct ArticleReaderHeaderView: View {
     let item: LibraryItemViewModel
     let languageMode: ReaderLanguageMode
@@ -150,34 +189,7 @@ struct ArticleReaderHeaderView: View {
     private var theme: ReaderTheme { appearance.theme }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
-                VStack(alignment: .leading, spacing: 8) {
-                    FixedAspectImage(
-                        url: heroURL,
-                        height: 210,
-                        cornerRadius: 14,
-                        contentMode: .fill,
-                        placeholder: {
-                            ZStack {
-                                theme.secondarySurfaceColor(for: systemColorScheme)
-                                ProgressView()
-                            }
-                        },
-                        failure: {
-                            EmptyView()
-                        }
-                    )
-
-                    if let caption = ArticleEditorialMetadata.heroCaption(for: item) {
-                        Text(caption)
-                            .font(.system(size: 13, weight: .regular, design: .serif).italic())
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
+        VStack(alignment: .leading, spacing: 14) {
             Button(action: onTapAuthor) {
                 HStack(spacing: 12) {
                     let resolvedAvatarURL = AuthorAvatarCache.url(
@@ -257,10 +269,7 @@ struct ArticleReaderHeaderView: View {
                     .accessibilityLabel("Article Summary")
                 }
             }
-            .padding(.top, 4)
-
-            Divider()
-                .padding(.top, 2)
+            .padding(.top, 2)
         }
     }
 }
