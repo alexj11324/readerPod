@@ -149,6 +149,7 @@ struct ArticleHeroBannerView: View {
                 height: 230,
                 cornerRadius: 0,
                 contentMode: .fill,
+                enableFullScreenTap: true,
                 placeholder: {
                     ZStack {
                         theme.secondarySurfaceColor(for: systemColorScheme)
@@ -335,8 +336,8 @@ struct EmbeddedTweetCardView: View {
                     }
                 } label: {
                     Text("𝕏")
-                        .font(.headline.weight(.bold))
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme).opacity(0.85))
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
@@ -378,18 +379,11 @@ struct EmbeddedTweetCardView: View {
                 VStack(spacing: 8) {
                     ForEach(payload.imageURLs.prefix(4), id: \.self) { imgStr in
                         if let imgURL = URL(string: imgStr) {
-                            FixedAspectImage(
+                            NaturalFitRemoteImage(
                                 url: imgURL,
-                                height: 200,
                                 cornerRadius: 10,
-                                contentMode: .fill,
-                                placeholder: {
-                                    ZStack {
-                                        theme.secondarySurfaceColor(for: systemColorScheme)
-                                        ProgressView()
-                                    }
-                                },
-                                failure: { EmptyView() }
+                                maxHeight: 420,
+                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
                             )
                         }
                     }

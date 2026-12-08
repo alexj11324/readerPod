@@ -363,25 +363,11 @@ struct ReaderContentBlockView: View {
         case "image":
             VStack(alignment: .leading, spacing: 6) {
                 if let mediaRef = block.mediaRef, let url = URL(string: mediaRef) {
-                    FixedAspectImage(
+                    NaturalFitRemoteImage(
                         url: url,
-                        height: 210,
                         cornerRadius: 10,
-                        contentMode: .fill,
-                        placeholder: {
-                            ZStack {
-                                theme.secondarySurfaceColor(for: systemColorScheme)
-                                ProgressView()
-                            }
-                        },
-                        failure: {
-                            ZStack {
-                                theme.secondarySurfaceColor(for: systemColorScheme)
-                                Label("Image unavailable offline", systemImage: "photo")
-                                    .font(.footnote)
-                                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            }
-                        }
+                        maxHeight: 460,
+                        surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
                     )
                 }
                 if !displayText.isEmpty {
