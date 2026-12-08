@@ -14,13 +14,19 @@ public struct BorderlessTabBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var barWidth: CGFloat = 344
-    @State private var dragCenterX: CGFloat?
+    @State private var pillCenterX: CGFloat = 0
+    @State private var hasInitializedPosition: Bool = false
+    @State private var hoveredDestination: PrimaryDestination? = nil
     @State private var isDragging: Bool = false
     @State private var isTapGliding: Bool = false
     @State private var tapGlideTask: Task<Void, Never>?
 
     private var isGlassLensActive: Bool {
         isDragging || isTapGliding
+    }
+
+    private var activeVisualDestination: PrimaryDestination {
+        hoveredDestination ?? selection
     }
 
     private struct TabSpec: Identifiable {
@@ -49,12 +55,13 @@ public struct BorderlessTabBar: View {
         max(barWidth / CGFloat(Self.tabs.count), 44)
     }
 
-    private var restingCenterX: CGFloat {
-        slotWidth * (CGFloat(selectedIndex) + 0.5)
+    private func centerX(for destination: PrimaryDestination) -> CGFloat {
+        let idx = Self.tabs.firstIndex(where: { $0.destination == destination }) ?? 0
+        return slotWidth * (CGFloat(idx) + 0.5)
     }
 
-    private var currentPillCenterX: CGFloat {
-        dragCenterX ?? restingCenterX
+    private var resolvedPillCenterX: CGFloat {
+        hasInitializedPosition ? pillCenterX : centerX(for: selection)
     }
 
     private var restingPillTint: Color {
@@ -77,15 +84,14 @@ public struct BorderlessTabBar: View {
 
     public var body: some View {
         ZStack(alignment: .leading) {
-            // Resting flat matte pill behind the active icon
-            if !isGlassLensActive {
-                Color.clear
-                    .frame(width: 64, height: 40)
-                    .readerPodTabPillGlass(isDragging: false, restingTint: restingPillTint)
-                    .offset(x: restingCenterX - 32)
-                    .zIndex(0)
-                    .allowsHitTesting(false)
-            }
+            // Persistent flat matte pill behind the active icon (fades out cleanly while lens glides)
+            Color.clear
+                .frame(width: 64, height: 40)
+                .readerPodTabPillGlass(isDragging: false, restingTint: restingPillTint)
+                .offset(x: resolvedPillCenterX - 32)
+                .opacity(isGlassLensActive ? 0 : 1)
+                .zIndex(0)
+                .allowsHitTesting(false)
 
             HStack(spacing: 0) {
                 ForEach(Array(Self.tabs.enumerated()), id: \.element.id) { index, tab in
@@ -94,16 +100,16 @@ public struct BorderlessTabBar: View {
             }
             .zIndex(1)
 
-            // Active moving refractive Liquid Glass lens above icons (fires on BOTH drag AND tap-to-switch glide!)
-            if isGlassLensActive {
-                Color.clear
-                    .frame(width: 78, height: 48)
-                    .readerPodTabPillGlass(isDragging: true, restingTint: .clear)
-                    .offset(x: currentPillCenterX - 39)
-                    .zIndex(2)
-                    .allowsHitTesting(false)
-                    .animation(reduceMotion || isDragging ? nil : .spring(response: 0.34, dampingFraction: 0.78), value: selectedIndex)
-            }
+            // Persistent clear refractive Liquid Glass lens above icons (never destroyed mid-flight,
+            // so tap-to-switch & drag both glide smoothly across intermediate icons at 120fps)
+            Color.clear
+                .frame(width: 78, height: 48)
+                .readerPodTabPillGlass(isDragging: true, restingTint: .clear)
+                .scaleEffect(isGlassLensActive ? 1.0 : 0.84)
+                .offset(x: resolvedPillCenterX - 39)
+                .opacity(isGlassLensActive ? 1 : 0)
+                .zIndex(2)
+                .allowsHitTesting(false)
         }
         .frame(maxWidth: 344)
         .frame(height: 52)
@@ -111,8 +117,19 @@ public struct BorderlessTabBar: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { newWidth in
-            if newWidth > 0 {
-                barWidth = newWidth
+            guard newWidth > 0 else { return }
+            barWidth = newWidth
+            if !isDragging && !isTapGliding {
+                pillCenterX = centerX(for: selection)
+                hasInitializedPosition = true
+            }
+        }
+        .onChange(of: selection) { _, newSelection in
+            if !isDragging && !isTapGliding {
+                withAnimation(reduceMotion ? nil : .spring(duration: 0.44, bounce: 0.14)) {
+                    pillCenterX = centerX(for: newSelection)
+                    hasInitializedPosition = true
+                }
             }
         }
         .gesture(scrubGesture)
@@ -125,41 +142,58 @@ public struct BorderlessTabBar: View {
             .onChanged { value in
                 let distance = hypot(value.translation.width, value.translation.height)
                 if distance > 6 && !isDragging {
-                    isDragging = true
+                    tapGlideTask?.cancel()
+                    isTapGliding = false
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                        isDragging = true
+                    }
                 }
                 if isDragging {
-                    dragCenterX = rubberBandedCenterX(for: value.location.x)
-                    let target = targetDestination(for: value.location.x)
-                    if selection != target {
-                        selection = target
-                    }
+                    // Track finger at 120fps without triggering heavy TabView page swaps mid-drag
+                    pillCenterX = rubberBandedCenterX(for: value.location.x)
+                    hasInitializedPosition = true
+                    hoveredDestination = targetDestination(for: value.location.x)
                 }
             }
             .onEnded { value in
                 let target = targetDestination(for: value.location.x)
+                let targetX = centerX(for: target)
                 let wasDragging = isDragging
                 let didChangeTab = (selection != target)
+
                 if wasDragging {
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
-                        selection = target
+                    // Commit TabView page switch once on release (zero mid-drag jank)
+                    hoveredDestination = nil
+                    selection = target
+                    withAnimation(reduceMotion ? nil : .spring(duration: 0.38, bounce: 0.14)) {
+                        pillCenterX = targetX
                         isDragging = false
-                        dragCenterX = nil
                     }
                 } else if didChangeTab && !reduceMotion {
-                    // Tap-to-switch: morph into refractive Liquid Glass lens while gliding to target tab,
+                    // Tap-to-switch: smoothly glide persistent Liquid Glass lens from current tab -> target tab,
                     // then settle cleanly back to flat matte pill on arrival.
                     tapGlideTask?.cancel()
-                    isTapGliding = true
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                        selection = target
+                    if !hasInitializedPosition {
+                        pillCenterX = centerX(for: selection)
+                        hasInitializedPosition = true
+                    }
+                    withAnimation(.easeOut(duration: 0.10)) {
+                        isTapGliding = true
+                    }
+                    selection = target
+                    withAnimation(.spring(duration: 0.46, bounce: 0.15)) {
+                        pillCenterX = targetX
                     }
                     tapGlideTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(360))
+                        try? await Task.sleep(for: .milliseconds(420))
                         guard !Task.isCancelled else { return }
-                        isTapGliding = false
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            isTapGliding = false
+                        }
                     }
                 } else {
                     selection = target
+                    pillCenterX = targetX
                 }
             }
     }
@@ -182,7 +216,7 @@ public struct BorderlessTabBar: View {
 
     @ViewBuilder
     private func tabSlot(for tab: TabSpec, index: Int) -> some View {
-        let isSelected = selection == tab.destination
+        let isSelected = activeVisualDestination == tab.destination
         Image(systemName: isSelected ? tab.selectedIcon : tab.icon)
             .font(.system(size: 21, weight: .medium))
             .foregroundStyle(isSelected ? selectedIconColor : unselectedIconColor)
