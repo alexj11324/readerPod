@@ -445,9 +445,11 @@ public struct ArticleReaderView: View {
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
                     jumpAndFlash(locatorID: pending, proxy: proxy)
-                } else if let savedLocator = liveItem.progressLocatorID {
+                } else if let savedLocator = liveItem.progressLocatorID,
+                          let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
+                          savedIdx >= 4 {
                     activeLocatorID = savedLocator
-                    proxy.scrollTo(savedLocator, anchor: .top)
+                    proxy.scrollTo(savedLocator, anchor: .center)
                 }
             }
             .onDisappear {
@@ -1174,8 +1176,10 @@ public struct ArticleReaderView: View {
         guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube,
               !displayBlocks.isEmpty, !hasQueuedPlaceholderBlock,
               let idx = displayBlocks.firstIndex(where: { $0.id == block.id }) else { return }
+        // Don't record a mid-page resume locator while the reader is still on the opening screen.
+        guard idx >= 4 else { return }
         let ratio = min(1.0, Double(idx + 1) / Double(displayBlocks.count))
-        if ratio > liveItem.progressRatio && (ratio - lastPersistedProgressRatio >= 0.08 || idx == displayBlocks.count - 1) {
+        if abs(ratio - lastPersistedProgressRatio) >= 0.08 || idx == displayBlocks.count - 1 {
             lastPersistedProgressRatio = ratio
             store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
         }
