@@ -142,6 +142,7 @@ private final class ArticleAISummaryCache {
 
     struct CachedSummary {
         let text: String
+        let entities: [String]
         let followUps: [String]
     }
 
@@ -167,6 +168,7 @@ struct SummarySheetView: View {
     @State private var isExpandedSummary: Bool = false
     @State private var quickPrompt: String = ""
     @State private var aiSummaryText: String? = nil
+    @State private var aiEntities: [String] = []
     @State private var aiFollowUps: [String] = []
     @State private var isGeneratingSummary: Bool = false
     @State private var summaryError: String? = nil
@@ -188,28 +190,7 @@ struct SummarySheetView: View {
     }
 
     private var entityChips: [String] {
-        let genericHostDomains: Set<String> = [
-            "mp.weixin.qq.com", "weixin.qq.com", "x.com", "twitter.com",
-            "medium.com", "substack.com", "youtube.com", "youtu.be",
-            "github.com", "arxiv.org", "reddit.com", "t.co"
-        ]
-        var chips: [String] = []
-        for author in item.authors {
-            for part in author.components(separatedBy: " · ") {
-                let clean = part.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty && !chips.contains(clean) {
-                    chips.append(clean)
-                }
-            }
-        }
-        let source = item.sourceDomain.replacingOccurrences(of: "www.", with: "").lowercased()
-        if !source.isEmpty && !genericHostDomains.contains(source) && !chips.contains(source) {
-            chips.append(source)
-        }
-        for tag in item.tags.prefix(3) where !chips.contains(tag) {
-            chips.append(tag)
-        }
-        return Array(chips.prefix(5))
+        Array(aiEntities.prefix(5))
     }
 
     var body: some View {
@@ -271,22 +252,24 @@ struct SummarySheetView: View {
                             .font(.title3.weight(.bold))
                             .foregroundStyle(.primary)
 
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(entityChips, id: \.self) { chip in
-                                    Button {
-                                        onAskQuestion("Tell me more about \(chip) in \"\(item.title)\".")
-                                    } label: {
-                                        Text(chip)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .padding(.horizontal, 14)
-                                            .frame(minHeight: 44)
-                                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                                            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
-                                            .contentShape(Capsule())
+                        if !entityChips.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(entityChips, id: \.self) { chip in
+                                        Button {
+                                            onAskQuestion("Tell me more about \"\(chip)\" in the context of this article.")
+                                        } label: {
+                                            Text(chip)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundStyle(.primary)
+                                                .padding(.horizontal, 14)
+                                                .frame(minHeight: 44)
+                                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 1))
+                                                .contentShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         }
@@ -511,6 +494,7 @@ struct SummarySheetView: View {
     private func generateLiveSummary(force: Bool) async {
         if !force, let cached = ArticleAISummaryCache.shared.get(itemID: item.id, language: targetLanguage) {
             aiSummaryText = cached.text
+            aiEntities = cached.entities
             aiFollowUps = cached.followUps
             summaryError = nil
             return
@@ -523,7 +507,10 @@ struct SummarySheetView: View {
         isGeneratingSummary = true
         summaryError = nil
         let prompt = """
-        Summarize this article clearly and concisely in 1 short overview paragraph followed by 3 to 5 concise bullet points of the most important takeaways. Then add a heading "### Related Questions" followed by 3 short, specific follow-up questions about this article (one per line starting with "- "). Respond in \(targetLanguage.humanName). Do not add preamble.
+        Summarize this article clearly and concisely in 1 short overview paragraph followed by 3 to 5 concise bullet points of the most important takeaways.
+        Then add a heading "### Key Entities" followed by 3 to 5 key people, events, organizations, or concepts mentioned in the article (one short phrase per line starting with "- ", do NOT list the website domain or author name unless they are the subject).
+        Then add a heading "### Related Questions" followed by 3 short, specific follow-up questions about this article (one per line starting with "- ").
+        Respond in \(targetLanguage.humanName). Do not add preamble.
         """
         let result = await CoReaderLiveClient.sendPrompt(
             prompt: prompt,
@@ -539,11 +526,12 @@ struct SummarySheetView: View {
         case .success(let live):
             let raw = live.message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !raw.isEmpty {
-                let parsed = parseSummaryAndQuestions(from: raw)
+                let parsed = parseSummaryEntitiesAndQuestions(from: raw)
                 aiSummaryText = parsed.summary
+                aiEntities = parsed.entities
                 aiFollowUps = parsed.questions
                 ArticleAISummaryCache.shared.set(
-                    .init(text: parsed.summary, followUps: parsed.questions),
+                    .init(text: parsed.summary, entities: parsed.entities, followUps: parsed.questions),
                     itemID: item.id,
                     language: targetLanguage
                 )
@@ -557,22 +545,41 @@ struct SummarySheetView: View {
         }
     }
 
-    private func parseSummaryAndQuestions(from raw: String) -> (summary: String, questions: [String]) {
-        let marker = "### Related Questions"
-        guard let range = raw.range(of: marker, options: [.caseInsensitive]) else {
-            return (raw, [])
+    private func parseSummaryEntitiesAndQuestions(from raw: String) -> (summary: String, entities: [String], questions: [String]) {
+        let entitiesMarker = "### Key Entities"
+        let questionsMarker = "### Related Questions"
+
+        let summaryEnd = raw.range(of: entitiesMarker, options: [.caseInsensitive])?.lowerBound
+            ?? raw.range(of: questionsMarker, options: [.caseInsensitive])?.lowerBound
+            ?? raw.endIndex
+        let summaryPart = String(raw[..<summaryEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func parseBulletLines(_ slice: String, minLength: Int, limit: Int) -> [String] {
+            Array(
+                slice
+                    .components(separatedBy: .newlines)
+                    .map { line in
+                        line.trimmingCharacters(in: .whitespacesAndNewlines)
+                            .replacingOccurrences(of: #"^(?:[-*•]\s+|\d+[\.\)]\s+)"#, with: "", options: .regularExpression)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    .filter { $0.count >= minLength && !$0.hasPrefix("#") }
+                    .prefix(limit)
+            )
         }
-        let summaryPart = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        let questionsPart = String(raw[range.upperBound...])
-        let questions = questionsPart
-            .components(separatedBy: .newlines)
-            .map { line in
-                line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: #"^(?:[-*•]\s+|\d+[\.\)]\s+)"#, with: "", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            .filter { $0.count >= 8 }
-        return (summaryPart.isEmpty ? raw : summaryPart, Array(questions.prefix(4)))
+
+        var entities: [String] = []
+        if let eRange = raw.range(of: entitiesMarker, options: [.caseInsensitive]) {
+            let eEnd = raw.range(of: questionsMarker, options: [.caseInsensitive], range: eRange.upperBound..<raw.endIndex)?.lowerBound ?? raw.endIndex
+            entities = parseBulletLines(String(raw[eRange.upperBound..<eEnd]), minLength: 2, limit: 5)
+        }
+
+        var questions: [String] = []
+        if let qRange = raw.range(of: questionsMarker, options: [.caseInsensitive]) {
+            questions = parseBulletLines(String(raw[qRange.upperBound...]), minLength: 8, limit: 4)
+        }
+
+        return (summaryPart.isEmpty ? raw : summaryPart, entities, questions)
     }
 }
 
