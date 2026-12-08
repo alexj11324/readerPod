@@ -62,6 +62,27 @@ public struct MatterOverflowMenu: View {
 
     public var body: some View {
         Menu {
+            Menu {
+                ForEach(ListPreviewStyle.allCases) { style in
+                    Button {
+                        store.previewStyle = style
+                    } label: {
+                        if store.previewStyle == style {
+                            Label(style.label, systemImage: "checkmark")
+                        } else {
+                            Text(style.label)
+                        }
+                    }
+                }
+            } label: {
+                Label {
+                    Text("View as")
+                    Text(store.previewStyle.label)
+                } icon: {
+                    Image(systemName: "list.bullet")
+                }
+            }
+
             Section("Ways to Save") {
                 Button(action: onOpenFromPhone) {
                     Label("From Phone", systemImage: "iphone")
@@ -101,14 +122,11 @@ public struct MatterOverflowMenu: View {
                 }
 
                 Menu {
-                    Picker("Content Type", selection: $filter.sourceType) {
-                        Text("All Types").tag(SourceType?.none)
-                        Text("Web Articles").tag(SourceType?.some(.web))
-                        Text("X Posts").tag(SourceType?.some(.xPost))
-                        Text("X Articles").tag(SourceType?.some(.xArticle))
-                        Text("WeChat").tag(SourceType?.some(.wechat))
-                        Text("YouTube").tag(SourceType?.some(.youtube))
-                        Text("Podcasts").tag(SourceType?.some(.podcast))
+                    Picker("Content Type", selection: $filter.contentCategory) {
+                        Text("All").tag(ContentCategoryFilter?.none)
+                        ForEach(ContentCategoryFilter.allCases) { category in
+                            Text(category.label).tag(ContentCategoryFilter?.some(category))
+                        }
                     }
                 } label: {
                     Label("Content Type", systemImage: "doc.plaintext")
@@ -233,13 +251,12 @@ public struct LibraryRowView: View {
         self.highlightCount = highlightCount
     }
 
-    private var formattedDateLabel: String? {
-        guard let published = item.publishedAt else { return nil }
-        return EditorialDateFormatter.shortLabel(for: published)
+    private var formattedDateLabel: String {
+        EditorialDateFormatter.calendarDateLabel(for: item.savedAt)
     }
 
     private var isInProgress: Bool {
-        item.progressRatio > 0.02 && item.progressRatio < 0.95
+        item.progressRatio > 0.05 && item.progressRatio < 0.95
     }
 
     private var publisherDisplay: String {
@@ -253,11 +270,12 @@ public struct LibraryRowView: View {
     }
 
     private var readingTimeLabel: String {
+        let minutes = max(1, item.estimatedMinutes)
         if isInProgress {
-            let remaining = max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))
+            let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.progressRatio))))
             return "\(remaining) min left"
         }
-        return "\(item.estimatedMinutes) min"
+        return "\(minutes) min"
     }
 
     private func tagColor(for tag: String) -> Color {
@@ -308,7 +326,11 @@ public struct LibraryRowView: View {
                     if item.progressRatio >= 0.95 {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(Color(red: 0.22, green: 0.66, blue: 0.36))
+                            .foregroundStyle(
+                                colorScheme == .dark
+                                    ? Color(red: 0.22, green: 0.66, blue: 0.36)
+                                    : Color(red: 0.14, green: 0.54, blue: 0.27)
+                            )
                         Text("·")
                             .accessibilityHidden(true)
                     } else if isInProgress {
@@ -343,26 +365,22 @@ public struct LibraryRowView: View {
                     if !publisherDisplay.isEmpty {
                         Text(publisherDisplay)
                             .lineLimit(1)
-                    }
-
-                    if let dateLabel = formattedDateLabel {
-                        if !publisherDisplay.isEmpty {
-                            Text("·")
-                                .accessibilityHidden(true)
-                        }
-                        Text(dateLabel)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                    }
-
-                    if !publisherDisplay.isEmpty || formattedDateLabel != nil {
                         Text("·")
                             .accessibilityHidden(true)
                     }
 
+                    Text(formattedDateLabel)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .fixedSize()
+
+                    Text("·")
+                        .accessibilityHidden(true)
+
                     Text(readingTimeLabel)
                         .lineLimit(1)
                         .layoutPriority(1)
+                        .fixedSize()
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
@@ -373,7 +391,11 @@ public struct LibraryRowView: View {
                         if item.isFavorite {
                             Image(systemName: "star.fill")
                                 .font(.system(size: 11))
-                                .foregroundStyle(Color(red: 0.94, green: 0.72, blue: 0.18))
+                                .foregroundStyle(
+                                    colorScheme == .dark
+                                        ? Color(red: 0.94, green: 0.72, blue: 0.18)
+                                        : Color(red: 0.78, green: 0.56, blue: 0.04)
+                                )
                                 .accessibilityLabel("Favorite")
                         }
 
@@ -442,7 +464,8 @@ public struct LibraryRowView: View {
         if !publisherDisplay.isEmpty {
             parts.append(publisherDisplay)
         }
-        parts.append("\(item.estimatedMinutes) minutes")
+        parts.append(formattedDateLabel)
+        parts.append("\(max(1, item.estimatedMinutes)) minutes")
         if item.isPinned { parts.insert("Pinned", at: 0) }
         if item.isFavorite { parts.append("Favorited") }
         if item.progressRatio >= 0.95 {

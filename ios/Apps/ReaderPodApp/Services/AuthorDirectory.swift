@@ -60,7 +60,7 @@ public enum AuthorDirectory {
                 displayName: "Paul Graham",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/paulg",
-                feedURL: "https://paulgraham.com/articles.html"
+                feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss"
             ),
             AuthorEntityProfile(
                 domain: "andymatuschak.org",
@@ -200,7 +200,7 @@ public enum AuthorDirectory {
                 displayName: "Craig Mod",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/craigmod",
-                feedURL: nil
+                feedURL: "https://craigmod.com/index.xml"
             ),
             AuthorEntityProfile(
                 domain: "platformer.news",
@@ -235,21 +235,28 @@ public enum AuthorDirectory {
                 displayName: "Morgan Housel",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/morganhousel",
-                feedURL: nil
+                feedURL: "https://collabfund.com/blog/rss/"
             ),
             AuthorEntityProfile(
                 domain: "avc.com",
                 displayName: "Fred Wilson",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/fredwilson",
-                feedURL: nil
+                feedURL: "https://avc.com/feed/"
             ),
             AuthorEntityProfile(
                 domain: "eladgil.com",
                 displayName: "Elad Gil",
                 isPersonalSite: true,
                 avatarURL: "https://unavatar.io/x/eladgil",
-                feedURL: nil
+                feedURL: "https://blog.eladgil.com/feed"
+            ),
+            AuthorEntityProfile(
+                domain: "blog.eladgil.com",
+                displayName: "Elad Gil",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/eladgil",
+                feedURL: "https://blog.eladgil.com/feed"
             )
         ]
         var dict: [String: AuthorEntityProfile] = [:]
@@ -401,27 +408,31 @@ public enum AuthorDirectory {
         let normalized = normalizedDomain(from: rawDomain)
         guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return nil }
 
-        let endpoint = LiveServicesManager.apiBaseURL
-            .appendingPathComponent("entities")
-            .appendingPathComponent("resolve")
+        var components = URLComponents(
+            url: LiveServicesManager.apiBaseURL
+                .appendingPathComponent("authors")
+                .appendingPathComponent("resolve"),
+            resolvingAgainstBaseURL: false
+        )
+        var queryItems = [URLQueryItem(name: "domain", value: normalized)]
+        if let sampleTitle, !sampleTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            queryItems.append(URLQueryItem(name: "author", value: sampleTitle))
+        }
+        components?.queryItems = queryItems
+        guard let endpoint = components?.url else {
+            return profile(forDomain: normalized)
+        }
 
         var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 10
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let payload = ResolveEntityRequest(
-            domain: normalized,
-            sample_title: sampleTitle ?? ""
-        )
-
         do {
-            request.httpBody = try JSONEncoder().encode(payload)
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                logger.warning("Remote entity resolve returned HTTP \(status) for \(normalized, privacy: .public)")
+                logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .public)")
                 return profile(forDomain: normalized)
             }
 
@@ -433,9 +444,15 @@ public enum AuthorDirectory {
                 feedURL: decoded.feed_url,
                 isPersonalSite: decoded.is_personal_site ?? false
             )
+            if decoded.is_personal_site == true,
+               let rawAvatar = decoded.avatar_url,
+               let avatarURL = URL(string: rawAvatar),
+               let name = decoded.display_name, !name.isEmpty {
+                AuthorAvatarCache.store(url: avatarURL, itemID: "", authorName: name)
+            }
             return profile(forDomain: normalized)
         } catch {
-            logger.warning("Remote entity resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.warning("Remote author resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return profile(forDomain: normalized)
         }
     }

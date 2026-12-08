@@ -202,76 +202,86 @@ struct ForwardNewslettersView: View {
     @State private var isShowingInstructions: Bool = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Top visual half
-            ZStack(alignment: .topLeading) {
-                ReaderPodPalette.surfaceBackground(for: colorScheme)
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 44, height: 44)
-                        .readerPodGlassCircle()
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, 16)
-                .padding(.top, 16)
-                .accessibilityLabel("Back")
-
-                VStack {
-                    Spacer()
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .fill(Color(red: 0.30, green: 0.54, blue: 0.43))
-                            .frame(width: 88, height: 88)
-                            .shadow(color: Color(red: 0.30, green: 0.54, blue: 0.43).opacity(0.28), radius: 14, y: 6)
-
-                        Image(systemName: "envelope.arrow.triangle.branch")
-                            .font(.system(size: 34, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .frame(maxHeight: .infinity)
-
-            // Bottom card half
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Forward newsletters to your ReaderPod email")
-                    .font(.system(size: 26, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text("It takes about five minutes to set up forwarding rules")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                VStack(spacing: 10) {
-                    Text(copiedAddress ? "Copied to clipboard!" : "Tap to copy your ReaderPod email")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.blue)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                // Top visual half
+                ZStack(alignment: .topLeading) {
+                    ReaderPodPalette.surfaceBackground(for: colorScheme)
 
                     Button {
-                        UIPasteboard.general.string = forwardingAddress
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            copiedAddress = true
-                        }
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(2.0))
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                copiedAddress = false
-                            }
-                        }
+                        dismiss()
                     } label: {
-                        Text(forwardingAddress)
-                            .font(.subheadline.weight(.medium))
+                        Image(systemName: "xmark")
+                            .font(.body.weight(.semibold))
                             .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 16)
+                            .frame(width: 44, height: 44)
+                            .readerPodGlassCircle()
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 16)
+                    .padding(.top, 16)
+                    .accessibilityLabel("Close")
+
+                    VStack {
+                        Spacer(minLength: 56)
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                .fill(Color(red: 0.30, green: 0.54, blue: 0.43))
+                                .frame(width: 88, height: 88)
+                                .shadow(color: Color(red: 0.30, green: 0.54, blue: 0.43).opacity(0.28), radius: 14, y: 6)
+
+                            Image(systemName: "envelope.arrow.triangle.branch")
+                                .font(.system(size: 34, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        Spacer(minLength: 40)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .frame(minHeight: 220)
+
+                // Bottom card half
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Forward newsletters to your ReaderPod email")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("It takes about five minutes to set up forwarding rules")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+
+                    VStack(spacing: 10) {
+                        Text(copiedAddress ? "Copied to clipboard!" : "Tap to copy your ReaderPod email")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.blue)
+
+                        Button {
+                            UIPasteboard.general.string = forwardingAddress
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                copiedAddress = true
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(2.0))
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    copiedAddress = false
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Text(forwardingAddress)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Image(systemName: copiedAddress ? "checkmark" : "doc.on.doc")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.blue)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
                             .background(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                                     .fill(Color.blue.opacity(0.04))
@@ -283,38 +293,44 @@ struct ForwardNewslettersView: View {
                                         style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
                                     )
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                }
-                .padding(.top, 6)
-
-                Text("Follow the instructions from your desktop")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.top, 6)
 
-                Button {
-                    isShowingInstructions = true
-                } label: {
-                    Text("View instructions")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
+                    Text("Follow the instructions from your desktop")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 6)
+
+                    Button {
+                        isShowingInstructions = true
+                    } label: {
+                        Text("View instructions")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule(prominent: true)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 4)
                 }
-                .buttonStyle(.plain)
-                .padding(.top, 4)
+                .padding(.horizontal, 24)
+                .padding(.top, 28)
+                .padding(.bottom, 24)
+                .background(
+                    (colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
+                        .ignoresSafeArea(edges: .bottom)
+                )
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 28)
-            .padding(.bottom, 24)
-            .background(
-                (colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
-                    .ignoresSafeArea(edges: .bottom)
-            )
         }
+        .background(
+            (colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
+                .ignoresSafeArea()
+        )
         .sheet(isPresented: $isShowingInstructions) {
             NavigationStack {
                 List {

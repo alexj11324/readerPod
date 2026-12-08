@@ -47,7 +47,6 @@ public struct ArticleReaderView: View {
     @State private var currentSearchMatchIndex: Int = 0
     @FocusState private var isSearchFieldFocused: Bool
 
-    @State private var suppressAutoExpandAudio: Bool = false
     @State private var toastState: ReaderToastState? = nil
     @State private var scrollMetrics = ReaderScrollMetrics()
     @State private var centeredBlockLocatorID: String? = nil
@@ -187,6 +186,7 @@ public struct ArticleReaderView: View {
                             AccessStateBannerView(
                                 accessState: liveItem.accessState,
                                 fallbackReason: liveItem.fallbackReason,
+                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
                                 onOpenOriginal: { presentWebView() },
                                 onRetry: { retryExtraction() }
                             )
@@ -354,6 +354,11 @@ public struct ArticleReaderView: View {
                     }
                 }
 
+                Color.black
+                    .opacity(max(0, min(0.75, (1.0 - store.appearance.brightness) * 0.75)))
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+
                 // Bottom Overlay: Toast / Mini Player / Floating Pills
                 VStack(spacing: 10) {
                     if let toast = toastState {
@@ -391,11 +396,6 @@ public struct ArticleReaderView: View {
                     }
                 }
                 .padding(.bottom, 10)
-
-                Color.black
-                    .opacity(max(0, min(0.75, (1.0 - store.appearance.brightness) * 0.75)))
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isShowingSearchBar {
@@ -439,15 +439,6 @@ public struct ArticleReaderView: View {
                 } else if let savedLocator = liveItem.progressLocatorID {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(80))
-                    if store.audioPlayer.isPlaying && store.audioPlayer.activeItem?.id == item.id
-                        && !suppressAutoExpandAudio && !isPresentingAppearance && !isPresentingCoReader {
-                        isPresentingAppearance = false; isPresentingCoReader = false; isPresentingSummary = false
-                        isPresentingAddTags = false; isPresentingNotebook = false
-                        store.audioPlayer.isExpandedPlayerPresented = true
-                    }
                 }
             }
             .onDisappear {
@@ -563,6 +554,7 @@ public struct ArticleReaderView: View {
                         Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(200))
                             coReaderSelectedBlock = nil
+                            coReaderSelectedQuote = nil
                             coReaderInitialPrompt = question
                             isPresentingCoReader = true
                         }
@@ -849,6 +841,7 @@ public struct ArticleReaderView: View {
 
                 Button {
                     coReaderSelectedBlock = nil
+                    coReaderSelectedQuote = nil
                     coReaderInitialPrompt = nil
                     isPresentingCoReader = true
                 } label: {
@@ -987,7 +980,12 @@ public struct ArticleReaderView: View {
 
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {
         let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage)
-        let isUnavailable = !isTranslating && (LiveTranslationCache.shared.hasFailed(articleID: liveItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
+        let hasCachedTranslations = displayBlocks.contains { block in
+            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+        }
+        let isUnavailable = !isTranslating && !hasCachedTranslations
+            && (LiveTranslationCache.shared.hasFailed(articleID: liveItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
         return HStack(spacing: 8) {
             if isTranslating {
                 ProgressView().controlSize(.mini)
@@ -1142,7 +1140,6 @@ public struct ArticleReaderView: View {
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
-        suppressAutoExpandAudio = !expandPlayer
         if liveItem.progressRatio >= 0.95 { store.setReadStatus(itemID: liveItem.id, isRead: false) }
         let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage
             ? (languageMode == .original ? .original : .translated) : store.audioPlayer.audioMode

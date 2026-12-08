@@ -264,8 +264,9 @@ struct SummarySheetView: View {
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
+                                            .frame(minHeight: 44)
                                             .readerPodGlassCapsule()
+                                            .contentShape(Capsule())
                                     }
                                     .buttonStyle(.plain)
                                 }

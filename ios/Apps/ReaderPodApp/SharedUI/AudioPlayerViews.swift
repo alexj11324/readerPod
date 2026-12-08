@@ -6,11 +6,17 @@ import SwiftUI
 
 public struct AudioMiniPlayerView: View {
     @Bindable var controller: AudioPlayerController
+    public let usesNativeAccessoryChrome: Bool
     public let onExpand: () -> Void
     @State private var isPresentingVoicePicker: Bool = false
 
-    public init(controller: AudioPlayerController, onExpand: @escaping () -> Void) {
+    public init(
+        controller: AudioPlayerController,
+        usesNativeAccessoryChrome: Bool = false,
+        onExpand: @escaping () -> Void
+    ) {
         self.controller = controller
+        self.usesNativeAccessoryChrome = usesNativeAccessoryChrome
         self.onExpand = onExpand
     }
 
@@ -18,31 +24,82 @@ public struct AudioMiniPlayerView: View {
         TTSVoiceCatalog.voice(named: controller.selectedVoiceName)
     }
 
-    private var progressRatio: Double {
-        guard controller.totalSeconds > 0 else { return 0 }
-        return min(max(controller.elapsedSeconds / controller.totalSeconds, 0), 1)
-    }
-
     public var body: some View {
         if let item = controller.activeItem {
-            HStack(spacing: 8) {
-                Button {
-                    onExpand()
-                } label: {
-                    HStack(spacing: 10) {
-                        SourceFaviconView(
-                            domain: item.sourceDomain,
-                            fallbackTitle: item.title,
-                            size: 36,
-                            cornerRadius: 8
-                        )
+            Group {
+                if usesNativeAccessoryChrome, #available(iOS 26.0, *) {
+                    NativeAccessoryMiniPlayerBody(
+                        item: item,
+                        controller: controller,
+                        activeVoice: activeVoice,
+                        onExpand: onExpand,
+                        onOpenVoicePicker: { isPresentingVoicePicker = true }
+                    )
+                } else {
+                    MiniPlayerRow(
+                        item: item,
+                        controller: controller,
+                        activeVoice: activeVoice,
+                        isInline: false,
+                        onExpand: onExpand,
+                        onOpenVoicePicker: { isPresentingVoicePicker = true }
+                    )
+                    .readerPodGlassCapsule()
+                }
+            }
+            .sheet(isPresented: $isPresentingVoicePicker) {
+                VoicePickerSheet(controller: controller)
+            }
+        }
+    }
+}
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title)
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
+@available(iOS 26.0, *)
+private struct NativeAccessoryMiniPlayerBody: View {
+    let item: LibraryItemViewModel
+    let controller: AudioPlayerController
+    let activeVoice: TTSVoiceOption
+    let onExpand: () -> Void
+    let onOpenVoicePicker: () -> Void
+    @Environment(\.tabViewBottomAccessoryPlacement) private var accessoryPlacement
 
+    var body: some View {
+        MiniPlayerRow(
+            item: item,
+            controller: controller,
+            activeVoice: activeVoice,
+            isInline: accessoryPlacement == .inline,
+            onExpand: onExpand,
+            onOpenVoicePicker: onOpenVoicePicker
+        )
+    }
+}
+
+private struct MiniPlayerRow: View {
+    let item: LibraryItemViewModel
+    let controller: AudioPlayerController
+    let activeVoice: TTSVoiceOption
+    let isInline: Bool
+    let onExpand: () -> Void
+    let onOpenVoicePicker: () -> Void
+
+    var body: some View {
+        HStack(spacing: isInline ? 6 : 8) {
+            Button(action: onExpand) {
+                HStack(spacing: isInline ? 8 : 10) {
+                    SourceFaviconView(
+                        domain: item.sourceDomain,
+                        fallbackTitle: item.title,
+                        size: isInline ? 28 : 34,
+                        cornerRadius: isInline ? 6 : 8
+                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title)
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        if !isInline {
                             if controller.playbackErrorMessage != nil {
                                 HStack(spacing: 4) {
                                     Image(systemName: "exclamationmark.triangle.fill")
@@ -62,81 +119,87 @@ public struct AudioMiniPlayerView: View {
                         }
                     }
                 }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                Spacer(minLength: 4)
-
-                // Play / Pause shifted left to make room for Voice Orb selector
-                Button {
-                    controller.togglePlayPause()
-                } label: {
-                    Group {
-                        if controller.isBuffering {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
-                        }
+            Button {
+                controller.togglePlayPause()
+            } label: {
+                Group {
+                    if controller.isBuffering {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.primary)
                     }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                controller.isBuffering
+                    ? "Loading audio"
+                    : (controller.isPlaying ? "Pause audio" : "Play audio")
+            )
+
+            if !isInline, !controller.isPlayingRemoteStream {
+                Button(action: onOpenVoicePicker) {
+                    VoiceOrbView(
+                        voiceID: activeVoice.id,
+                        primaryColor: activeVoice.primaryColor,
+                        secondaryColor: activeVoice.secondaryColor,
+                        accentColor: activeVoice.accentColor,
+                        size: 28,
+                        isAnimating: controller.isPlaying
+                    )
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(
-                    controller.isBuffering
-                        ? "Loading audio"
-                        : (controller.isPlaying ? "Pause audio" : "Play audio")
-                )
-
-                // Animated Voice Orb Selector (Fish Audio / Xiaomi MiMo / Edge TTS) — hidden for direct podcast streams
-                if !controller.isPlayingRemoteStream {
-                    Button {
-                        isPresentingVoicePicker = true
-                    } label: {
-                        VoiceOrbView(
-                            voiceID: activeVoice.id,
-                            primaryColor: activeVoice.primaryColor,
-                            secondaryColor: activeVoice.secondaryColor,
-                            accentColor: activeVoice.accentColor,
-                            size: 28,
-                            isAnimating: controller.isPlaying
-                        )
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Choose voice: \(activeVoice.displayName)")
-                }
-
-                Button {
-                    controller.stop()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close mini player")
+                .accessibilityLabel("Choose voice: \(activeVoice.displayName)")
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 8)
-            .padding(.vertical, 6)
-            .overlay(alignment: .bottom) {
-                Capsule()
-                    .fill(Color.primary)
-                    .frame(height: 2)
-                    .scaleEffect(x: progressRatio, y: 1, anchor: .leading)
-                    .padding(.horizontal, 16)
+
+            Button {
+                controller.stop()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .readerPodGlassCapsule()
-            .sheet(isPresented: $isPresentingVoicePicker) {
-                VoicePickerSheet(controller: controller)
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close mini player")
+        }
+        .padding(.leading, isInline ? 10 : 12)
+        .padding(.trailing, isInline ? 4 : 8)
+        .padding(.vertical, isInline ? 0 : 6)
+        .overlay(alignment: .bottom) {
+            if !isInline {
+                MiniPlayerProgressBar(controller: controller)
             }
         }
+    }
+}
+
+private struct MiniPlayerProgressBar: View {
+    let controller: AudioPlayerController
+
+    private var progressRatio: Double {
+        guard controller.totalSeconds > 0 else { return 0 }
+        return min(max(controller.elapsedSeconds / controller.totalSeconds, 0), 1)
+    }
+
+    var body: some View {
+        Capsule()
+            .fill(Color.primary)
+            .frame(height: 2)
+            .scaleEffect(x: progressRatio, y: 1, anchor: .leading)
+            .padding(.horizontal, 16)
     }
 }
 
@@ -149,7 +212,6 @@ public struct FullAudioPlayerSheet: View {
     public let onSelectLocator: ((String) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
     @State private var isShowingLiveTranscript: Bool = false
@@ -782,7 +844,9 @@ public struct FullAudioPlayerSheet: View {
     }
 
     private func compactTranscriptHeader(for item: LibraryItemViewModel) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            collapsePlayerButton
+
             if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
                 FixedAspectImage(
                     url: heroURL,
@@ -940,6 +1004,7 @@ public struct FullAudioPlayerSheet: View {
                                             .multilineTextAlignment(.leading)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                     .contentShape(Rectangle())
                                     .animation(.easeInOut(duration: 0.2), value: isCurrent)
                                 }
@@ -999,7 +1064,7 @@ public struct FullAudioPlayerSheet: View {
                                 .font(.system(size: 22, weight: .semibold, design: .serif))
                                 .lineSpacing(6)
                                 .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                                 .animation(.easeInOut(duration: 0.2), value: isCurrent)
                             }
@@ -1060,14 +1125,14 @@ public struct FullAudioPlayerSheet: View {
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.5)
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
         )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 20, y: 10)
+        .shadow(color: Color.black.opacity(0.36), radius: 20, y: 10)
     }
 
     private func typographicCoverCard(for item: LibraryItemViewModel) -> some View {
         ZStack(alignment: .bottomLeading) {
-            (colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white)
+            Color(red: 0.14, green: 0.14, blue: 0.16)
 
             VStack(alignment: .leading, spacing: 14) {
                 SourceFaviconView(

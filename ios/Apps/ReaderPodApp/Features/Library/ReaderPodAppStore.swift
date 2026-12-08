@@ -232,9 +232,13 @@ public final class ReaderPodAppStore {
             }
             return 5
         }()
-        let summaryText = blocks.first(where: { $0.blockType == "paragraph" })?.plainText
+        let rawSummaryText = blocks.first(where: { $0.blockType == "paragraph" })?.plainText
             ?? fallbackSummary
             ?? art.sourceDomain
+        let cleanedSummary = rawSummaryText
+            .replacing(/^\[[\d:]+\]\s*/, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryText = cleanedSummary.isEmpty ? (fallbackSummary ?? art.sourceDomain) : cleanedSummary
         let vm = LibraryItemViewModel(
             id: dto.id,
             articleID: dto.articleID,
@@ -491,7 +495,7 @@ public final class ReaderPodAppStore {
         let matching = items.filter { item in
             guard item.state == state else { return false }
             if filter.favoritesOnly && !item.isFavorite { return false }
-            if let source = filter.sourceType, item.sourceType != source { return false }
+            if let category = filter.contentCategory, !category.matches(item) { return false }
             if let maxMinutes = filter.maxMinutes, item.estimatedMinutes > maxMinutes { return false }
             if filter.oldieOnly {
                 let referenceDate = item.publishedAt ?? item.savedAt
@@ -728,13 +732,14 @@ public final class ReaderPodAppStore {
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
                     let safariTextCount = safariExtracted?.blocks.filter { $0.blockType != "image" }.count ?? 0
                     let useSafariCapture = safariExtracted != nil && safariTextCount >= backendTextCount
+                    let existingIdx = self.items.firstIndex(where: { $0.id == localID || $0.id == dto.id })
+                    let existingItem = existingIdx.map { self.items[$0] }
                     var synced = self.makeViewModel(
                         from: dto,
-                        blocks: backendBlocks.isEmpty ? newItem.blocks : backendBlocks,
-                        fallbackSummary: newItem.summary
+                        blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
+                        fallbackSummary: existingItem?.summary ?? newItem.summary
                     )
-                    if let idx = self.items.firstIndex(where: { $0.id == localID || $0.id == synced.id }) {
-                        let existing = self.items[idx]
+                    if let idx = existingIdx, let existing = existingItem {
                         synced.isFavorite = synced.isFavorite || existing.isFavorite
                         synced.isPinned = synced.isPinned || existing.isPinned
                         synced.state = existing.state == .archive ? .archive : synced.state
@@ -1316,7 +1321,8 @@ public final class ReaderPodAppStore {
 
     public func bulkArchive(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        recordUndo(actionLabel: "Archived \(ids.count) item(s)")
+        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
+        recordUndo(actionLabel: "Archived \(label)")
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].state = .archive
         }
@@ -1325,7 +1331,8 @@ public final class ReaderPodAppStore {
 
     public func bulkMoveToQueue(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        recordUndo(actionLabel: "Queued \(ids.count) item(s)")
+        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
+        recordUndo(actionLabel: "Queued \(label)")
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].state = .queue
         }
@@ -1335,7 +1342,8 @@ public final class ReaderPodAppStore {
     public func bulkAddTag(_ tag: String, to ids: Set<String>) {
         let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !ids.isEmpty, !normalized.isEmpty else { return }
-        recordUndo(actionLabel: "Tagged \(ids.count) item(s) with #\(normalized)")
+        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
+        recordUndo(actionLabel: "Tagged \(label) with #\(normalized)")
         for idx in items.indices where ids.contains(items[idx].id) {
             if !items[idx].tags.contains(normalized) {
                 items[idx].tags.append(normalized)
@@ -1346,7 +1354,8 @@ public final class ReaderPodAppStore {
 
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        recordUndo(actionLabel: "Deleted \(ids.count) item(s)")
+        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
+        recordUndo(actionLabel: "Deleted \(label)")
         let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
         items.removeAll { ids.contains($0.id) }
         annotations.removeAll { ids.contains($0.itemID) || removedArticleIDs.contains($0.articleID) }

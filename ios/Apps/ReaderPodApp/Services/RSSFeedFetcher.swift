@@ -90,7 +90,8 @@ public final class RSSFeedFetcher: Sendable {
     }
 
     public func parse(data: Data, baseURL: URL? = nil, maxEntries: Int = 15) throws -> ParsedRSSFeed {
-        let delegate = FeedXMLParserDelegate(baseURL: baseURL, maxEntries: maxEntries)
+        let parseLimit = max(maxEntries * 3, 60)
+        let delegate = FeedXMLParserDelegate(baseURL: baseURL, maxEntries: parseLimit)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldResolveExternalEntities = false
@@ -99,9 +100,11 @@ public final class RSSFeedFetcher: Sendable {
             let reason = parser.parserError?.localizedDescription ?? "Malformed XML"
             throw RSSFeedFetcherError.parseFailed(reason)
         }
-        let sortedEntries = delegate.entries.sorted {
-            ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast)
-        }
+        let sortedEntries = Array(
+            delegate.entries
+                .sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+                .prefix(maxEntries)
+        )
         return ParsedRSSFeed(
             feedTitle: delegate.feedTitle,
             siteURL: delegate.siteURL,
@@ -389,6 +392,13 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         // Decode decimal numeric entities like &#8217;
         text = text.replacing(/&#(\d+);/) { match in
             if let code = UInt32(match.output.1), let scalar = UnicodeScalar(code) {
+                return String(scalar)
+            }
+            return String(match.output.0)
+        }
+        // Decode hexadecimal numeric entities like &#x2019;
+        text = text.replacing(/&#[xX]([0-9a-fA-F]+);/) { match in
+            if let code = UInt32(match.output.1, radix: 16), let scalar = UnicodeScalar(code) {
                 return String(scalar)
             }
             return String(match.output.0)

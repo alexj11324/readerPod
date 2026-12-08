@@ -50,7 +50,7 @@ public struct InboxListView: View {
     private var groupedBuckets: [DateBucket] {
         let calendar = Calendar.current
         let now = Date()
-        let sevenDaysAgo = calendar.date(byAdding: .day, value: -7, to: now) ?? now.addingTimeInterval(-7 * 86_400)
+        let startOfToday = calendar.startOfDay(for: now)
 
         var today: [LibraryItemViewModel] = []
         var yesterday: [LibraryItemViewModel] = []
@@ -59,11 +59,13 @@ public struct InboxListView: View {
 
         for item in visibleItems {
             let referenceDate = item.publishedAt ?? item.savedAt
+            let startOfRef = calendar.startOfDay(for: referenceDate)
+            let calendarDays = calendar.dateComponents([.day], from: startOfRef, to: startOfToday).day ?? 0
             if calendar.isDateInToday(referenceDate) {
                 today.append(item)
             } else if calendar.isDateInYesterday(referenceDate) {
                 yesterday.append(item)
-            } else if referenceDate >= sevenDaysAgo {
+            } else if calendarDays >= 2 && calendarDays <= 6 {
                 thisWeek.append(item)
             } else {
                 earlier.append(item)
@@ -130,6 +132,12 @@ public struct InboxListView: View {
                         } else {
                             ForEach(groupedBuckets) { bucket in
                                 Section {
+                                    sectionHeader(for: bucket)
+                                        .listRowBackground(surfaceBackground)
+                                        .listRowSeparator(.hidden)
+                                        .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 4, trailing: 16))
+                                        .selectionDisabled(true)
+
                                     ForEach(bucket.items) { item in
                                         let isRead = item.progressRatio >= 0.95
                                         rowContainer(for: item)
@@ -184,8 +192,6 @@ public struct InboxListView: View {
                                                 }
                                             }
                                     }
-                                } header: {
-                                    sectionHeader(for: bucket)
                                 }
                                 .listSectionSeparator(.hidden)
                             }
@@ -470,9 +476,9 @@ public struct InboxListView: View {
                         store.inboxFilter.tag = nil
                     }
                 }
-                if let sourceType = store.inboxFilter.sourceType {
-                    removableFilterChip(sourceTypeChipLabel(for: sourceType)) {
-                        store.inboxFilter.sourceType = nil
+                if let category = store.inboxFilter.contentCategory {
+                    removableFilterChip(category.label) {
+                        store.inboxFilter.contentCategory = nil
                     }
                 }
                 if store.inboxFilter.favoritesOnly {
@@ -553,7 +559,7 @@ public struct InboxListView: View {
 
                 Text("\(bucket.items.count)")
                     .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .textCase(nil)
             }
@@ -599,7 +605,7 @@ public struct InboxListView: View {
                 .accessibilityLabel("\(bucket.title) options")
             }
         }
-        .padding(.vertical, 4)
+        .frame(minHeight: 44)
         .background(surfaceBackground)
     }
 
@@ -705,7 +711,7 @@ private struct InboxArticleRowView: View {
     let previewStyle: ListPreviewStyle
 
     private var isInProgress: Bool {
-        item.progressRatio > 0.02 && item.progressRatio < 0.95
+        item.progressRatio > 0.05 && item.progressRatio < 0.95
     }
 
     private var publisherDisplay: String {
@@ -719,11 +725,12 @@ private struct InboxArticleRowView: View {
     }
 
     private var readingTimeLabel: String {
+        let minutes = max(1, item.estimatedMinutes)
         if isInProgress {
-            let remaining = max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))
+            let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.progressRatio))))
             return "\(remaining) min left"
         }
-        return "\(item.estimatedMinutes) min"
+        return "\(minutes) min"
     }
 
     var body: some View {
@@ -735,14 +742,15 @@ private struct InboxArticleRowView: View {
                 fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
                 artworkURL: artwork.url,
                 size: 40,
-                cornerRadius: 10,
-                isCircular: artwork.isCircular
+                cornerRadius: 8,
+                isCircular: false
             )
+            .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(item.title)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -754,6 +762,14 @@ private struct InboxArticleRowView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityLabel("Preview only")
                     }
+                }
+
+                if previewStyle == .summary && !excerpt.isEmpty {
+                    Text(excerpt)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                 }
 
                 HStack(spacing: 5) {
@@ -793,23 +809,20 @@ private struct InboxArticleRowView: View {
                         Text("·")
                             .accessibilityHidden(true)
                     }
-                    Text(EditorialDateFormatter.shortLabel(for: item.publishedAt ?? item.savedAt))
+                    Text(EditorialDateFormatter.inboxBucketLabel(for: item.publishedAt ?? item.savedAt))
+                        .lineLimit(1)
+                        .layoutPriority(1)
                         .fixedSize()
                     Text("·")
                         .accessibilityHidden(true)
                     Text(readingTimeLabel)
+                        .lineLimit(1)
+                        .layoutPriority(1)
                         .fixedSize()
                 }
-                .font(.system(size: 14))
+                .font(.system(size: 13))
                 .foregroundStyle(.secondary)
-
-                if previewStyle == .summary && !excerpt.isEmpty {
-                    Text(excerpt)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .padding(.top, 2)
-                }
+                .padding(.top, 1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }

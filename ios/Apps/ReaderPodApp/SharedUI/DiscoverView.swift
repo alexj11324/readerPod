@@ -13,33 +13,19 @@ public struct DiscoverView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-
-    private var shouldTranslate: Bool {
-        store.languagePreferences.translateDiscoverCards
-            && store.languagePreferences.preferredReadLanguage != .en
-    }
-
-    private func displayedTitle(for card: DiscoverCardItem) -> String {
-        let targetLanguage = store.languagePreferences.preferredReadLanguage
-        let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-        guard shouldTranslate && hasTranslation else { return card.title }
-        if targetLanguage == .zhHans, let zh = card.translatedTitle {
-            return zh
-        }
-        return ArticleTranslationHelper.translatedTitle(card.title, targetLanguage: targetLanguage)
-    }
-
-    private func displayedSummary(for card: DiscoverCardItem) -> String {
-        let targetLanguage = store.languagePreferences.preferredReadLanguage
-        let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
-            && (card.translatedTitle != nil || targetLanguage != .en)
-        if shouldTranslate && hasTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            return zh
-        }
-        return card.summary
-    }
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    fileprivate static func nonDuplicatedSummary(_ summary: String, title: String) -> String {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSummary.isEmpty else { return "" }
+        let lowerSummary = trimmedSummary.lowercased()
+        let lowerTitle = trimmedTitle.lowercased()
+        if lowerSummary == lowerTitle || lowerTitle.hasPrefix(lowerSummary) {
+            return ""
+        }
+        return trimmedSummary
+    }
     @State private var revealedOriginalCardIDs: Set<String> = []
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
@@ -133,20 +119,9 @@ public struct DiscoverView: View {
                         } description: {
                             Text(errorMessage)
                         } actions: {
-                            Button {
-                                Task {
-                                    await store.fetchDiscoverFromCloud()
-                                }
-                            } label: {
-                                Text("Try Again")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBackground))
-                                    .padding(.horizontal, 22)
-                                    .frame(minHeight: 44)
-                                    .background(Color.primary, in: Capsule())
-                                    .contentShape(Capsule())
+                            primaryCapsuleButton("Try Again") {
+                                Task { await store.fetchDiscoverFromCloud() }
                             }
-                            .buttonStyle(.plain)
                         }
                         .padding(.top, 48)
                     } else if allVisibleCards.isEmpty {
@@ -160,33 +135,13 @@ public struct DiscoverView: View {
                             )
                         } actions: {
                             if store.discoverCatalog.isEmpty {
-                                Button {
-                                    Task {
-                                        await store.fetchDiscoverFromCloud()
-                                    }
-                                } label: {
-                                    Text("Try Again")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 22)
-                                        .frame(minHeight: 44)
-                                        .background(Color.primary, in: Capsule())
-                                        .contentShape(Capsule())
+                                primaryCapsuleButton("Try Again") {
+                                    Task { await store.fetchDiscoverFromCloud() }
                                 }
-                                .buttonStyle(.plain)
                             } else {
-                                Button {
+                                primaryCapsuleButton("Reset Feed") {
                                     store.resetPersonalization()
-                                } label: {
-                                    Text("Reset Feed")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 22)
-                                        .frame(minHeight: 44)
-                                        .background(Color.primary, in: Capsule())
-                                        .contentShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.top, 48)
@@ -364,10 +319,13 @@ public struct DiscoverView: View {
             return card.title
         }()
         let staffDisplayedSummary: String = {
+            let raw: String
             if showStaffTranslation && hasStaffTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-                return zh
+                raw = zh
+            } else {
+                raw = card.summary
             }
-            return card.summary
+            return Self.nonDuplicatedSummary(raw, title: staffDisplayedTitle)
         }()
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -514,12 +472,14 @@ public struct DiscoverView: View {
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Text(staffDisplayedSummary)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if !staffDisplayedSummary.isEmpty {
+                            Text(staffDisplayedSummary)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 16)
@@ -618,6 +578,19 @@ public struct DiscoverView: View {
         }
     }
 
+    private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .padding(.horizontal, 22)
+                .frame(minHeight: 44)
+                .background(Color.primary, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private func openCard(_ card: DiscoverCardItem) {
         let item = store.saveDiscoverCard(card)
         if usesSplitDetailSelection {
@@ -685,10 +658,13 @@ public struct DiscoverEditorialCardView: View {
     }
 
     private var displayedSummary: String {
+        let raw: String
         if showTranslation && hasTranslationAvailable, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            return zh
+            raw = zh
+        } else {
+            raw = card.summary
         }
-        return card.summary
+        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
     }
 
     public var body: some View {
@@ -727,10 +703,24 @@ public struct DiscoverEditorialCardView: View {
                         )
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text("\(card.primaryAuthor) · \(EditorialDateFormatter.shortLabel(for: card.publishedAt)) · \(card.readingTimeMinutes) min")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(Color.white.opacity(0.86))
-                                .lineLimit(1)
+                            HStack(spacing: 4) {
+                                Text(card.primaryAuthor)
+                                    .lineLimit(1)
+                                Text("·")
+                                    .accessibilityHidden(true)
+                                Text(EditorialDateFormatter.shortLabel(for: card.publishedAt))
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+                                    .fixedSize()
+                                Text("·")
+                                    .accessibilityHidden(true)
+                                Text("\(max(1, card.readingTimeMinutes)) min")
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+                                    .fixedSize()
+                            }
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(Color.white.opacity(0.86))
 
                             Text(displayedTitle)
                                 .font(.system(size: 19, weight: .bold))
@@ -739,13 +729,15 @@ public struct DiscoverEditorialCardView: View {
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
 
-                            Text(displayedSummary)
-                                .font(.footnote)
-                                .foregroundStyle(Color.white.opacity(0.84))
-                                .lineLimit(3)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.top, 1)
+                            if !displayedSummary.isEmpty {
+                                Text(displayedSummary)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color.white.opacity(0.84))
+                                    .lineLimit(3)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.top, 1)
+                            }
                         }
                         .padding(16)
                     }
@@ -763,7 +755,7 @@ public struct DiscoverEditorialCardView: View {
                     cardMenuItems
                 }
 
-                HStack(spacing: 0) {
+                HStack(spacing: 6) {
                     Spacer(minLength: 0)
 
                     Button(action: onSave) {
@@ -771,7 +763,8 @@ public struct DiscoverEditorialCardView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
-                            .background(Color.black.opacity(0.42), in: Circle())
+                            .background(Color.black.opacity(0.62), in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -785,7 +778,8 @@ public struct DiscoverEditorialCardView: View {
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
-                            .background(Color.black.opacity(0.42), in: Circle())
+                            .background(Color.black.opacity(0.62), in: Circle())
+                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -1009,10 +1003,13 @@ public struct SimilarArticlesSheet: View {
         let targetLanguage = store.languagePreferences.preferredReadLanguage
         let hasTranslation = card.detectedLanguage != targetLanguage.rawValue
             && (card.translatedTitle != nil || targetLanguage != .en)
+        let raw: String
         if shouldTranslate && hasTranslation, targetLanguage == .zhHans, let zh = card.translatedSummary {
-            return zh
+            raw = zh
+        } else {
+            raw = card.summary
         }
-        return card.summary
+        return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle(for: card))
     }
 
     public init(
@@ -1102,7 +1099,8 @@ public struct SimilarArticlesSheet: View {
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
 
-                                        Text("\(card.readingTimeMinutes) min · \(displayedSummary(for: card))")
+                                        let summary = displayedSummary(for: card)
+                                        Text(summary.isEmpty ? "\(max(1, card.readingTimeMinutes)) min" : "\(max(1, card.readingTimeMinutes)) min · \(summary)")
                                             .font(.caption)
                                             .foregroundStyle(Color.white.opacity(0.82))
                                             .lineLimit(3)
@@ -1172,12 +1170,15 @@ public struct DiscoverDarkToastBar: View {
             Spacer(minLength: 8)
 
             if let undoTitle, let onUndo {
-                Button(undoTitle) {
-                    onUndo()
+                Button(action: onUndo) {
+                    Text(undoTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(Color(red: 0.42, green: 0.72, blue: 1.0))
                 .buttonStyle(.plain)
+                .padding(.vertical, -10)
             }
         }
         .padding(.horizontal, 16)

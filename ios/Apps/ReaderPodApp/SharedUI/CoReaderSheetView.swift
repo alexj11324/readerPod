@@ -120,8 +120,9 @@ public struct CoReaderSheetView: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
+                                    .frame(minHeight: 44)
                                     .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
                             .disabled(store.isOfflineMode || isSending)
@@ -191,6 +192,7 @@ public struct CoReaderSheetView: View {
                     .padding(.top, 6)
                     .padding(.bottom, 14)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .onChange(of: messages.count) { _, _ in
                     if let lastID = messages.last?.id {
                         withAnimation(.easeOut(duration: 0.25)) {
@@ -464,6 +466,8 @@ public struct CoReaderSheetView: View {
                 }
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
             .padding(.top, 4)
         }
@@ -576,17 +580,19 @@ public struct CoReaderSheetView: View {
         errorMessage = nil
         failedPrompt = nil
 
+        let submittedBlock = activeSelectedBlock
         let priorHistory = store.coReaderThreads[item.id] ?? []
         var history = priorHistory
         history.append(
             CoReaderMessage(
                 isUser: true,
                 text: clean,
-                selectedQuote: activeSelectedBlock.map { String($0.plainText.prefix(120)) }
+                selectedQuote: submittedBlock.map { String($0.plainText.prefix(120)) }
             )
         )
         store.coReaderThreads[item.id] = history
-        sendToBackend(prompt: clean, priorHistory: priorHistory)
+        activeSelectedBlock = nil
+        sendToBackend(prompt: clean, priorHistory: priorHistory, selectedBlock: submittedBlock)
     }
 
     private func retryFailedPrompt() {
@@ -595,7 +601,7 @@ public struct CoReaderSheetView: View {
         failedPrompt = nil
         let existing = store.coReaderThreads[item.id] ?? []
         let priorHistory = existing.last?.isUser == true ? Array(existing.dropLast()) : existing
-        sendToBackend(prompt: prompt, priorHistory: priorHistory)
+        sendToBackend(prompt: prompt, priorHistory: priorHistory, selectedBlock: activeSelectedBlock)
     }
 
     private func cancelActiveSend(preserveFailedPrompt: Bool = false) {
@@ -611,13 +617,17 @@ public struct CoReaderSheetView: View {
         }
     }
 
-    private func sendToBackend(prompt: String, priorHistory: [CoReaderMessage]) {
+    private func sendToBackend(
+        prompt: String,
+        priorHistory: [CoReaderMessage],
+        selectedBlock: ContentBlock?
+    ) {
         activeSendTask?.cancel()
         let requestID = UUID()
         activeRequestID = requestID
         isSending = true
         let targetItem = item
-        let targetBlock = activeSelectedBlock
+        let targetBlock = selectedBlock
         let responseLanguage = store.languagePreferences.preferredReadLanguage
         let existingThreadID = activeBackendThreadID
 

@@ -92,7 +92,7 @@ public final class AudioPlayerController: NSObject {
     public var currentBlockIndex: Int = 0
     public var activeLocatorID: String?
     public var totalSeconds: Double = 0
-    public var isOfflinePreviewFallback: Bool = true
+    public var isOfflinePreviewFallback: Bool = false
     public var isExpandedPlayerPresented: Bool = false
     public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
     public var previewState: VoicePreviewState = .idle
@@ -152,7 +152,11 @@ public final class AudioPlayerController: NSObject {
     }
 
     public var remainingMinutesLabel: String {
-        let mins = max(1, Int(ceil(remainingSeconds / 60.0)))
+        if remainingSeconds <= 1 {
+            return "Done"
+        }
+        let adjustedSeconds = remainingSeconds / max(playbackRate, 0.5)
+        let mins = max(1, Int(ceil(adjustedSeconds / 60.0)))
         return "\(mins) min left"
     }
 
@@ -506,6 +510,16 @@ public final class AudioPlayerController: NSObject {
         previewState = .idle
     }
 
+    public func finishVoicePreviewAndResumeIfNeeded() {
+        stopVoicePreview()
+        if wasPlayingBeforePreview {
+            wasPlayingBeforePreview = false
+            if !isPlaying, activeItem != nil {
+                togglePlayPause()
+            }
+        }
+    }
+
     public func selectVoice(_ voice: TTSVoiceOption) {
         stopVoicePreview()
         let shouldResume = isPlaying || wasPlayingBeforePreview
@@ -706,10 +720,16 @@ public final class AudioPlayerController: NSObject {
             running += dur
             targetIndex = idx
         }
-        if delta > 0 && targetIndex == currentBlockIndex && currentBlockIndex + 1 < spokenBlocks.count {
-            let nextIndex = currentBlockIndex + 1
-            seek(to: cumulativeDuration(before: nextIndex))
-            return
+        if delta > 0 && targetIndex == currentBlockIndex {
+            if let player = cloudAudioPlayer, player.currentTime + delta < player.duration - 0.5 {
+                seek(to: targetTime)
+                return
+            }
+            if currentBlockIndex + 1 < spokenBlocks.count {
+                let nextIndex = currentBlockIndex + 1
+                seek(to: cumulativeDuration(before: nextIndex))
+                return
+            }
         }
         seek(to: targetTime)
     }
@@ -1000,11 +1020,26 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    private func containsCJKCharacters(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x4E00...0x9FFF,
+                 0x3400...0x4DBF,
+                 0x3040...0x309F,
+                 0x30A0...0x30FF,
+                 0xAC00...0xD7AF:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     private func recalculateDurations() {
-        let isCJK = audioMode == .translated && (targetLanguage == .zhHans || targetLanguage == .ja || targetLanguage == .ko)
-        let charsPerSecond: Double = isCJK ? 4.5 : 14.0
+        let translatedIsCJK = audioMode == .translated && (targetLanguage == .zhHans || targetLanguage == .ja || targetLanguage == .ko)
         blockDurations = spokenBlocks.map { block in
             let text = textToSpeak(for: block)
+            let charsPerSecond: Double = (translatedIsCJK || containsCJKCharacters(text)) ? 4.5 : 14.0
             let wordEstimate = max(4.0, Double(text.count) / charsPerSecond)
             return wordEstimate
         }
@@ -1433,8 +1468,7 @@ public final class AudioPlayerController: NSObject {
         let doubleAction = UserDefaults.standard.string(forKey: Self.headphoneDoubleDefaultsKey) ?? "Highlight text"
         let tripleAction = UserDefaults.standard.string(forKey: Self.headphoneTripleDefaultsKey) ?? "Jump back"
 
-        let useLongForwardSkip = (doubleAction == "Jump forward" || tripleAction == "Jump forward")
-        center.skipForwardCommand.preferredIntervals = useLongForwardSkip ? [30] : [15]
+        center.skipForwardCommand.preferredIntervals = [30]
         center.skipBackwardCommand.preferredIntervals = [15]
         center.nextTrackCommand.isEnabled = (doubleAction != "None")
         center.previousTrackCommand.isEnabled = (tripleAction != "None")
@@ -1496,6 +1530,15 @@ public final class AudioPlayerController: NSObject {
         center.previousTrackCommand.addTarget { [weak self] _ in
             let action = UserDefaults.standard.string(forKey: Self.headphoneTripleDefaultsKey) ?? "Jump back"
             Task { @MainActor in self?.performHeadphoneGestureAction(action) }
+            return .success
+        }
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let target = positionEvent.positionTime
+            Task { @MainActor in self?.seek(to: target) }
             return .success
         }
     }

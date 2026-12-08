@@ -1167,7 +1167,21 @@ public enum LiveWebArticleExtractor {
             let wc = totalWordCount(in: blocks)
             return max(1, Int(ceil(Double(wc) / 225.0)))
         }()
-        let summary = firstParagraphSummary(in: blocks) ?? (shortDescription.isEmpty ? title : String(shortDescription.prefix(260)))
+        let cleanShortDescription: String? = {
+            let firstLine = shortDescription
+                .components(separatedBy: CharacterSet.newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty && !$0.lowercased().hasPrefix("http://") && !$0.lowercased().hasPrefix("https://") })
+            guard let firstLine, !firstLine.isEmpty else { return nil }
+            let stripped = firstLine
+                .replacing(/^\[[\d:]+\]\s*/, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !stripped.isEmpty else { return nil }
+            if stripped.count <= 260 { return stripped }
+            let endIdx = stripped.index(stripped.startIndex, offsetBy: 257)
+            return String(stripped[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }()
+        let summary = cleanShortDescription ?? firstParagraphSummary(in: blocks) ?? title
 
         return ExtractedWebArticle(
             title: title,
@@ -1600,6 +1614,14 @@ public enum LiveWebArticleExtractor {
             parsedBlocks.removeFirst()
         }
 
+        // Strip leading title prefix and standalone Month YYYY / Month DD, YYYY dateline from first paragraph
+        if !parsedBlocks.isEmpty, parsedBlocks[0].type == "paragraph" {
+            let cleanedFirst = stripLeadingTitleAndDateline(from: parsedBlocks[0].text, title: resolvedTitle)
+            if !cleanedFirst.isEmpty {
+                parsedBlocks[0].text = cleanedFirst
+            }
+        }
+
         var rawBlocks: [(type: String, level: Int?, text: String, mediaRef: String?)] = []
         if let heroImageURL {
             rawBlocks.append(("image", nil, "", heroImageURL.absoluteString))
@@ -1803,14 +1825,40 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func firstParagraphSummary(in blocks: [ContentBlock]) -> String? {
-        guard let text = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText else {
+        guard let rawText = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText else {
             return nil
         }
+        let text = rawText
+            .replacing(/^\[[\d:]+\]\s*/, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
         if text.count <= 260 {
             return text
         }
         let endIdx = text.index(text.startIndex, offsetBy: 257)
         return String(text[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    private static func stripLeadingTitleAndDateline(from text: String, title: String) -> String {
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTitle.isEmpty,
+           result.count > cleanTitle.count,
+           result.lowercased().hasPrefix(cleanTitle.lowercased()) {
+            let afterTitle = result.dropFirst(cleanTitle.count)
+            if let nextChar = afterTitle.first,
+               nextChar.isWhitespace || nextChar == ":" || nextChar == "-" || nextChar == "—" || nextChar == "–" {
+                result = String(afterTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        let datelinePattern = #"^(?:(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?\s+(?:\d{1,2},?\s+)?\d{4})\b[\s—–:\-]*"#
+        if let regex = try? Regex(datelinePattern).ignoresCase() {
+            let stripped = result.replacing(regex, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                result = stripped
+            }
+        }
+        return result
     }
 
     private static func stripNoiseElements(from html: String) -> String {

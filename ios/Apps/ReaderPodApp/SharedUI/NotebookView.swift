@@ -140,7 +140,8 @@ private struct ArticleNotebookContentView: View {
         guard let target = liveItem else {
             return []
         }
-        return store.annotations.filter { $0.itemID == target.id || $0.articleID == target.articleID }
+        let matching = store.annotations.filter { $0.itemID == target.id || $0.articleID == target.articleID }
+        return sortedInDocumentOrder(matching, for: target)
     }
 
     private var groupedAnnotations: [ArticleHighlightGroup] {
@@ -165,24 +166,45 @@ private struct ArticleNotebookContentView: View {
                 articleTitle: title,
                 sourceDomain: domain,
                 item: matchedItem,
-                annotations: groupAnns
+                annotations: sortedInDocumentOrder(groupAnns, for: matchedItem)
             )
         }
     }
 
-    private func readingPercent(for ann: ReaderAnnotation, in articleItem: LibraryItemViewModel?, index: Int) -> Int {
-        if let articleItem {
-            let blocks = ArticleEditorialMetadata.enrichedBlocks(for: articleItem)
-            if let pos = blocks.firstIndex(where: { $0.locatorID == ann.locatorID }) {
-                let pct = Int(round((Double(pos + 1) / Double(max(blocks.count, 1))) * 100.0))
-                return max(1, min(99, pct))
-            }
+    private func blockIndex(for ann: ReaderAnnotation, in blocks: [ContentBlock]) -> Int {
+        if let pos = blocks.firstIndex(where: { $0.locatorID == ann.locatorID }) {
+            return pos
         }
         let parts = ann.locatorID.split(separator: "_")
-        if parts.count >= 3, let idx = Int(parts[2]) {
-            return max(1, min(99, (idx + 1) * 12))
+        if let last = parts.last, let numeric = Int(last) {
+            return numeric
         }
-        return max(1, (index + 1) * 8)
+        return Int.max
+    }
+
+    private func sortedInDocumentOrder(
+        _ annotations: [ReaderAnnotation],
+        for articleItem: LibraryItemViewModel?
+    ) -> [ReaderAnnotation] {
+        let blocks = articleItem.map { ArticleEditorialMetadata.enrichedBlocks(for: $0) } ?? []
+        return annotations.sorted { lhs, rhs in
+            let leftIdx = blockIndex(for: lhs, in: blocks)
+            let rightIdx = blockIndex(for: rhs, in: blocks)
+            if leftIdx != rightIdx {
+                return leftIdx < rightIdx
+            }
+            return lhs.createdAt < rhs.createdAt
+        }
+    }
+
+    private func readingPercent(for ann: ReaderAnnotation, in articleItem: LibraryItemViewModel?, index: Int) -> Int? {
+        guard let articleItem else { return nil }
+        let blocks = ArticleEditorialMetadata.enrichedBlocks(for: articleItem)
+        guard let pos = blocks.firstIndex(where: { $0.locatorID == ann.locatorID }) else {
+            return nil
+        }
+        let pct = Int(round((Double(pos + 1) / Double(max(blocks.count, 1))) * 100.0))
+        return max(1, min(99, pct))
     }
 
     var body: some View {
@@ -245,6 +267,7 @@ private struct ArticleNotebookContentView: View {
                                     .lineLimit(1...4)
                                     .focused($isArticleNoteFocused)
                             }
+                            .frame(minHeight: 44)
 
                             if scopedAnnotations.isEmpty {
                                 ContentUnavailableView(
@@ -438,13 +461,15 @@ private struct ArticleNotebookContentView: View {
         .accessibilityLabel("Notebook options")
     }
 
-    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int, canJump: Bool) -> some View {
+    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int?, canJump: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // Percentage + 6-item Context Menu (`...`)
             HStack {
-                Text("\(percent)%")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                if let percent {
+                    Text("\(percent)%")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
 
                 Spacer()
 
@@ -526,14 +551,22 @@ private struct ArticleNotebookContentView: View {
                 Button {
                     onJumpToHighlight(ann)
                 } label: {
-                    Text(ann.quotedText)
-                        .font(.body)
-                        .lineSpacing(3)
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .contentShape(Rectangle())
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(ann.quotedText)
+                            .font(.body)
+                            .lineSpacing(3)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if canJump {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canJump)
@@ -556,7 +589,7 @@ private struct ArticleNotebookContentView: View {
 
                     Spacer(minLength: 0)
                 }
-                .padding(.top, 2)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

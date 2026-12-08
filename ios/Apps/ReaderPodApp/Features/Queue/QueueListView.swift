@@ -500,9 +500,9 @@ public struct QueueListView: View {
                         store.queueFilter.tag = nil
                     }
                 }
-                if let sourceType = store.queueFilter.sourceType {
-                    removableChip(sourceTypeChipLabel(for: sourceType)) {
-                        store.queueFilter.sourceType = nil
+                if let category = store.queueFilter.contentCategory {
+                    removableChip(category.label) {
+                        store.queueFilter.contentCategory = nil
                     }
                 }
                 if store.queueFilter.favoritesOnly {
@@ -559,6 +559,8 @@ public struct QueueListView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .readerPodGlassCapsule(prominent: false)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

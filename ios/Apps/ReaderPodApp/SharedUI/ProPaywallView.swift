@@ -62,7 +62,6 @@ public struct ProPaywallView: View {
     @Namespace private var planSlideNamespace
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedPlan: PlanOption = .annual
-    @State private var planTrackWidth: CGFloat = 320
     @State private var purchasingPlan: PlanOption? = nil
     @State private var isRestoring: Bool = false
     @State private var isShowingComparisonSheet: Bool = false
@@ -96,7 +95,7 @@ public struct ProPaywallView: View {
             id: "translate",
             icon: "globe",
             title: "Instant bilingual translation",
-            subtitle: "Read global essays side-by-side in 10+ languages"
+            subtitle: "Read global articles side-by-side in 6 languages"
         ),
         ProBenefit(
             id: "transcripts",
@@ -107,8 +106,8 @@ public struct ProPaywallView: View {
         ProBenefit(
             id: "sync",
             icon: "books.vertical",
-            title: "Unlimited highlights & sync",
-            subtitle: "Export notes to Readwise, Notion, and Obsidian"
+            title: "Unlimited highlights & Markdown/JSON export",
+            subtitle: "Export your highlights and notes anytime in open formats"
         )
     ]
 
@@ -123,7 +122,7 @@ public struct ProPaywallView: View {
         ComparisonRow(feature: "Tailored recommendations", inFree: false, inPro: true),
         ComparisonRow(feature: "Highlights & annotations", inFree: false, inPro: true),
         ComparisonRow(feature: "Newsletter & RSS sync", inFree: false, inPro: true),
-        ComparisonRow(feature: "Readwise / Notion / Obsidian export", inFree: false, inPro: true)
+        ComparisonRow(feature: "Markdown & JSON highlight export", inFree: false, inPro: true)
     ]
 
     public init(
@@ -379,8 +378,9 @@ public struct ProPaywallView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 20)
-                        .frame(minHeight: 40)
+                        .frame(minHeight: 44)
                         .background(Color.white.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -419,21 +419,6 @@ public struct ProPaywallView: View {
                             ),
                             lineWidth: 1
                         )
-                )
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { w in
-                    if w > 1 { planTrackWidth = w }
-                }
-                .simultaneousGesture(
-                    DragGesture(minimumDistance: 10)
-                        .onChanged { value in
-                            guard purchasingPlan == nil, !isRestoring, plans.count == 2 else { return }
-                            let target: PlanOption = value.location.x < (planTrackWidth / 2.0) ? plans[0].option : plans[1].option
-                            if selectedPlan != target {
-                                withAnimation(.spring(duration: 0.34, bounce: 0.18)) {
-                                    selectedPlan = target
-                                }
-                            }
-                        }
                 )
                 .sensoryFeedback(.selection, trigger: selectedPlan)
 
@@ -517,7 +502,7 @@ public struct ProPaywallView: View {
 
                 Text(plan.subCaption)
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.48))
+                    .foregroundStyle(.white.opacity(0.72))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
@@ -557,12 +542,12 @@ public struct ProPaywallView: View {
             if let plan = activeLoadedPlan {
                 Text("Renews at \(plan.headlinePrice) \(plan.periodSuffix) unless canceled at least 24 hours before the end of the current period. Manage anytime in App Store Settings.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.46))
+                    .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
             } else {
                 Text("Subscriptions automatically renew unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in App Store Account Settings.")
                     .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.46))
+                    .foregroundStyle(.white.opacity(0.72))
                     .multilineTextAlignment(.center)
             }
 
@@ -605,10 +590,11 @@ public struct ProPaywallView: View {
             } label: {
                 Text("Compare Free vs Pro")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.62))
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 32)
+                    .foregroundStyle(.white.opacity(0.74))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
                     .background(Color.white.opacity(0.08), in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
         }

@@ -1022,7 +1022,7 @@ public struct VoicePickerSheet: View {
                 await remoteCatalog.loadIfNeeded(forLanguageCode: activeLanguageCode)
             }
             .onDisappear {
-                controller.stopVoicePreview()
+                controller.finishVoicePreviewAndResumeIfNeeded()
             }
             .alert(
                 "Voice Preview Unavailable",
@@ -1053,12 +1053,13 @@ public struct VoicePickerSheet: View {
             Text(title)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : Color.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
                 .background(
                     isSelected ? Color.primary : Color(uiColor: .secondarySystemGroupedBackground),
                     in: Capsule()
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])

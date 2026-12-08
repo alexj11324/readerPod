@@ -1,22 +1,17 @@
 import ReaderPodCore
 import SwiftUI
-#if canImport(UIKit)
-import UIKit
-#endif
 
-/// Root iPhone navigation shell hosting 4 persistent per-tab `NavigationStack`s in a `ZStack`
-/// (completely bypassing `UITabBar` / `_UITabBarPlatterView` so no native glass shell can ever appear)
-/// with a ChatGPT-style progressive vertical blur/fade scrim under `BorderlessTabBar`.
+/// Root iPhone navigation shell using 100% native iOS 26+ Liquid Glass `TabView`
+/// with per-tab `NavigationStack`s and native `tabViewBottomAccessory` mini-player.
 public struct MainTabView: View {
     @Bindable var store: ReaderPodAppStore
-    @Environment(\.colorScheme) private var colorScheme
 
     public init(store: ReaderPodAppStore) {
         self.store = store
     }
 
     public var body: some View {
-        tabViewContent
+        nativeTabContainer
             .safeAreaInset(edge: .top, spacing: 0) {
                 if store.isOfflineMode {
                     HStack(spacing: 6) {
@@ -40,35 +35,6 @@ public struct MainTabView: View {
                 }
             }
             .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
-            .safeAreaPadding(
-                .bottom,
-                store.activeReaderDepth == 0
-                    ? (store.audioPlayer.hasActiveSession ? 114 : 50)
-                    : 0
-            )
-            .overlay(alignment: .bottom) {
-                if store.activeReaderDepth == 0 {
-                    ZStack(alignment: .bottom) {
-                        bottomProgressiveFadeScrim
-                            .allowsHitTesting(false)
-
-                        VStack(spacing: 6) {
-                            if store.audioPlayer.hasActiveSession {
-                                AudioMiniPlayerView(controller: store.audioPlayer) {
-                                    store.isPresentingRootAudioSheet = true
-                                }
-                                .padding(.horizontal, 14)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                            }
-
-                            BorderlessTabBar(selection: $store.selectedPrimaryTab)
-                        }
-                        .padding(.bottom, -6)
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(.smooth(duration: 0.25), value: store.activeReaderDepth == 0)
             .sheet(isPresented: $store.isPresentingRootAudioSheet) {
                 FullAudioPlayerSheet(
                     controller: store.audioPlayer,
@@ -84,57 +50,59 @@ public struct MainTabView: View {
             }
     }
 
-    private var bottomProgressiveFadeScrim: some View {
-        let surface = ReaderPodPalette.surfaceBackground(for: colorScheme)
-        let scrimHeight: CGFloat = store.audioPlayer.hasActiveSession ? 168 : 112
-        return ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: .black.opacity(0.28), location: 0.38),
-                            .init(color: .black.opacity(0.85), location: 0.72),
-                            .init(color: .black, location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-
-            LinearGradient(
-                stops: [
-                    .init(color: surface.opacity(0.0), location: 0.0),
-                    .init(color: surface.opacity(0.24), location: 0.28),
-                    .init(color: surface.opacity(0.72), location: 0.56),
-                    .init(color: surface.opacity(0.95), location: 0.78),
-                    .init(color: surface, location: 1.0)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+    @ViewBuilder
+    private var nativeTabContainer: some View {
+        if #available(iOS 26.1, *) {
+            tabViewContent
+                .tabBarMinimizeBehavior(.onScrollDown)
+                .tabViewBottomAccessory(isEnabled: store.activeReaderDepth == 0 && store.audioPlayer.hasActiveSession) {
+                    AudioMiniPlayerView(controller: store.audioPlayer, usesNativeAccessoryChrome: true) {
+                        store.isPresentingRootAudioSheet = true
+                    }
+                }
+        } else if #available(iOS 26.0, *) {
+            tabViewContent
+                .tabBarMinimizeBehavior(.onScrollDown)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if store.activeReaderDepth == 0 && store.audioPlayer.hasActiveSession {
+                        AudioMiniPlayerView(controller: store.audioPlayer) {
+                            store.isPresentingRootAudioSheet = true
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+        } else {
+            tabViewContent
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if store.activeReaderDepth == 0 && store.audioPlayer.hasActiveSession {
+                        AudioMiniPlayerView(controller: store.audioPlayer) {
+                            store.isPresentingRootAudioSheet = true
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 6)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
         }
-        .frame(height: scrimHeight)
-        .frame(maxWidth: .infinity)
-        .ignoresSafeArea(edges: .bottom)
     }
 
     private var tabViewContent: some View {
-        ZStack {
-            tabLayer(for: .discover) {
+        TabView(selection: $store.selectedPrimaryTab) {
+            Tab(PrimaryDestination.discover.title, systemImage: "safari", value: PrimaryDestination.discover) {
                 NavigationStack {
                     DiscoverView(store: store)
                 }
             }
 
-            tabLayer(for: .inbox) {
+            Tab(PrimaryDestination.inbox.title, systemImage: "tray", value: PrimaryDestination.inbox) {
                 NavigationStack {
                     InboxListView(store: store)
                 }
             }
 
-            tabLayer(for: .queue) {
+            Tab(PrimaryDestination.queue.title, systemImage: "list.bullet", value: PrimaryDestination.queue) {
                 NavigationStack {
                     QueueListView(store: store)
                         .navigationDestination(item: $store.selectedArticleID) { articleID in
@@ -168,25 +136,12 @@ public struct MainTabView: View {
                 }
             }
 
-            tabLayer(for: .search) {
+            Tab(PrimaryDestination.search.title, systemImage: "magnifyingglass", value: PrimaryDestination.search, role: .search) {
                 NavigationStack {
                     LibrarySearchView(store: store)
                 }
             }
         }
         .tint(.primary)
-    }
-
-    @ViewBuilder
-    private func tabLayer<Content: View>(
-        for destination: PrimaryDestination,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        let isSelected = store.selectedPrimaryTab == destination
-        content()
-            .opacity(isSelected ? 1 : 0)
-            .allowsHitTesting(isSelected)
-            .accessibilityHidden(!isSelected)
-            .zIndex(isSelected ? 1 : 0)
     }
 }

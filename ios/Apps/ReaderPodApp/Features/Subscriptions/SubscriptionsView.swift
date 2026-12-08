@@ -117,7 +117,7 @@ public struct SubscriptionsView: View {
                         }
                     }
                     .padding(.horizontal, 14)
-                    .frame(height: 40)
+                    .frame(minHeight: 44)
                     .readerPodGlassCapsule(prominent: false)
                     .padding(.horizontal, 16)
 
@@ -244,6 +244,7 @@ public struct SubscriptionsView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 72)
             }
+            .readerPodSoftScrollEdges()
             .refreshable {
                 if store.isRefreshingFeeds {
                     showToast("Already refreshing feeds…")
@@ -450,6 +451,7 @@ public struct SubscriptionsView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 2)
         }
+        .readerPodSoftScrollEdges()
     }
 
     // MARK: - Helpers
@@ -482,15 +484,15 @@ public struct SubscriptionsView: View {
         let domain = subscription.siteDomain.lowercased()
         let feedURL = subscription.feedURL.lowercased()
         let title = subscription.title.lowercased()
-        if Self.newsletterKeywords.contains(where: { domain.contains($0) || feedURL.contains($0) })
-            || title.contains("newsletter") {
-            return .newsletters
-        }
         if AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
             || feedURL.contains("/author/")
             || feedURL.contains("/column/")
             || Self.personalWriterDomains.contains(where: { domain.contains($0) }) {
             return .writerFeeds
+        }
+        if Self.newsletterKeywords.contains(where: { domain.contains($0) || feedURL.contains($0) })
+            || title.contains("newsletter") {
+            return .newsletters
         }
         return .rssFeeds
     }
@@ -665,8 +667,34 @@ struct FollowingFeedLinkContent: View {
     let unreadCount: Int
     let isCircularAvatar: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
+
     private var hasFeedError: Bool {
         subscription.status == .error || subscription.consecutiveFailures > 0
+    }
+
+    private var errorForeground: Color {
+        colorScheme == .dark
+            ? Color(red: 1.0, green: 0.62, blue: 0.36)
+            : Color(red: 0.72, green: 0.24, blue: 0.04)
+    }
+
+    private var errorBackground: Color {
+        colorScheme == .dark
+            ? Color.orange.opacity(0.20)
+            : Color(red: 0.80, green: 0.30, blue: 0.06).opacity(0.14)
+    }
+
+    private var unreadForeground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.45, green: 0.74, blue: 1.0)
+            : Color(red: 0.04, green: 0.34, blue: 0.72)
+    }
+
+    private var unreadBackground: Color {
+        colorScheme == .dark
+            ? Color.blue.opacity(0.22)
+            : Color(red: 0.04, green: 0.34, blue: 0.72).opacity(0.12)
     }
 
     var body: some View {
@@ -693,18 +721,18 @@ struct FollowingFeedLinkContent: View {
                             Text("Error")
                                 .font(.system(size: 11, weight: .semibold))
                         }
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(errorForeground)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .background(errorBackground, in: Capsule())
                         .accessibilityLabel("Feed refresh error")
                     } else if unreadCount > 0 {
                         Text("\(unreadCount) unread")
                             .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(unreadForeground)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.12), in: Capsule())
+                            .background(unreadBackground, in: Capsule())
                             .fixedSize()
                     }
                 }

@@ -18,10 +18,11 @@ public struct TranscriptReaderView: View {
     @State private var isConfirmingRetranscribe: Bool = false
     @State private var transcriptionErrorMessage: String? = nil
     @State private var invalidURLAlertMessage: String? = nil
+    @State private var isPresentingAudioSheet: Bool = false
 
-    private static let transcribeEndpointURL = URL(
-        string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/reader-audio/audio/transcribe"
-    )!
+    private static var transcribeEndpointURL: URL {
+        LiveServicesManager.apiBaseURL.appendingPathComponent("reader-audio/audio/transcribe")
+    }
 
     private struct TranscriptSafariTarget: Identifiable {
         let id = UUID()
@@ -131,7 +132,7 @@ public struct TranscriptReaderView: View {
                             Text("Generate a timestamped transcript for this episode using Cloud AI Speech-to-Text.")
                         } actions: {
                             VStack(spacing: 12) {
-                                transcribeButton(title: "Transcribe with AI (STT)", prominent: true)
+                                transcribeButton(title: "Transcribe with AI", prominent: true)
 
                                 Button("Open Original in Safari") {
                                     openOriginalInSafari()
@@ -219,6 +220,23 @@ public struct TranscriptReaderView: View {
         .sheet(item: $safariSheetTarget) { target in
             SafariFallbackView(url: target.url)
                 .ignoresSafeArea()
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if store.audioPlayer.hasActiveSession {
+                AudioMiniPlayerView(controller: store.audioPlayer) {
+                    isPresentingAudioSheet = true
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+        }
+        .sheet(isPresented: $isPresentingAudioSheet) {
+            FullAudioPlayerSheet(
+                controller: store.audioPlayer,
+                onSelectLocator: { locatorID in
+                    activeLocatorID = locatorID
+                }
+            )
         }
         .alert(
             "Transcription Unavailable",
@@ -319,14 +337,15 @@ public struct TranscriptReaderView: View {
                             )
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .readerPodGlassCapsule(prominent: isPlayingThisAudioItem)
                     }
 
                     if !displayedSegments.isEmpty {
-                        transcribeButton(title: "Re-transcribe with AI (STT)", prominent: false, requiresConfirmation: true)
+                        transcribeButton(title: "Re-transcribe", prominent: false, requiresConfirmation: true)
                     }
                 }
                 .padding(.top, 4)
@@ -541,6 +560,9 @@ public struct TranscriptReaderView: View {
         if let idx = store.items.firstIndex(where: { $0.id == liveItem.id }) {
             store.items[idx].transcriptSegments = parsedSegments
             store.items[idx].transcriptMetadata = metadata
+            if store.audioPlayer.activeItem?.id == liveItem.id {
+                store.audioPlayer.activeItem = store.items[idx]
+            }
         }
     }
 

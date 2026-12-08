@@ -15,20 +15,8 @@ struct ConnectionsSettingsView: View {
     @State private var copiedSubsAddress: Bool = false
     @State private var isPresentingInboxForwardingInfo: Bool = false
 
-    private var addressPrefix: String {
-        let raw = store.newsletterForwardingAddress
-        if let atIndex = raw.firstIndex(of: "@") {
-            return String(raw[..<atIndex])
-        }
-        return "reader-a7f2"
-    }
-
-    private var saveQueueAddress: String {
-        "\(addressPrefix)@save.getreaderpod.app"
-    }
-
-    private var inboxSubsAddress: String {
-        "\(addressPrefix)@subs.getreaderpod.app"
+    private var forwardingAddress: String {
+        store.newsletterForwardingAddress
     }
 
     private struct HighlightProvider: Identifiable {
@@ -51,7 +39,7 @@ struct ConnectionsSettingsView: View {
             // Section 1: Queue
             Section("Queue") {
                 NavigationLink {
-                    ImportLibraryView(store: store, forwardingAddress: saveQueueAddress)
+                    ImportLibraryView(store: store, forwardingAddress: forwardingAddress)
                 } label: {
                     HStack(spacing: 12) {
                         ConnectionBrandIcon(assetName: "BrandInstapaper", fallbackSymbol: "tray.and.arrow.down")
@@ -63,10 +51,10 @@ struct ConnectionsSettingsView: View {
 
             Section {
                 CopyableAddressRow(
-                    address: saveQueueAddress,
+                    address: forwardingAddress,
                     isCopied: copiedSaveAddress
                 ) {
-                    UIPasteboard.general.string = saveQueueAddress
+                    UIPasteboard.general.string = forwardingAddress
                     copiedSaveAddress = true
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(2))
@@ -80,12 +68,16 @@ struct ConnectionsSettingsView: View {
             // Section 2: Inbox
             Section {
                 NavigationLink {
-                    GmailConnectionDetailView(forwardingAddress: inboxSubsAddress)
+                    GmailConnectionDetailView(forwardingAddress: forwardingAddress)
                 } label: {
                     HStack(spacing: 12) {
                         ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
                         Text("Connect Gmail")
                             .foregroundStyle(.primary)
+                        Spacer()
+                        Text("Coming Soon")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
                     }
                 }
             } header: {
@@ -96,10 +88,10 @@ struct ConnectionsSettingsView: View {
 
             Section {
                 CopyableAddressRow(
-                    address: inboxSubsAddress,
+                    address: forwardingAddress,
                     isCopied: copiedSubsAddress
                 ) {
-                    UIPasteboard.general.string = inboxSubsAddress
+                    UIPasteboard.general.string = forwardingAddress
                     copiedSubsAddress = true
                     Task { @MainActor in
                         try? await Task.sleep(for: .seconds(2))
@@ -109,10 +101,14 @@ struct ConnectionsSettingsView: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("As an alternative to connecting Gmail, you can forward newsletters to this address to sync them to your Inbox.")
-                    Button("Learn More") {
+                    Button {
                         isPresentingInboxForwardingInfo = true
+                    } label: {
+                        Text("Learn More")
+                            .font(.footnote.weight(.medium))
+                            .frame(minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    .font(.footnote.weight(.medium))
                 }
             }
 
@@ -146,6 +142,10 @@ struct ConnectionsSettingsView: View {
                             )
                             Text(provider.name)
                                 .foregroundStyle(.primary)
+                            Spacer()
+                            Text("Manual Export")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -157,11 +157,11 @@ struct ConnectionsSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .alert("Newsletter Forwarding", isPresented: $isPresentingInboxForwardingInfo) {
             Button("Copy Address") {
-                UIPasteboard.general.string = inboxSubsAddress
+                UIPasteboard.general.string = forwardingAddress
             }
             Button("Done", role: .cancel) {}
         } message: {
-            Text("Set up an auto-forwarding rule in your email client to send newsletters to \(inboxSubsAddress). ReaderPod will parse new issues and deliver them directly to your Inbox.")
+            Text("Set up an auto-forwarding rule in your email client to send newsletters to \(forwardingAddress). ReaderPod will parse new issues and deliver them directly to your Inbox.")
         }
     }
 }
@@ -184,6 +184,8 @@ struct CopyableAddressRow: View {
                     .font(.subheadline)
                     .foregroundStyle(isCopied ? .green : .secondary)
             }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Copy \(address)")

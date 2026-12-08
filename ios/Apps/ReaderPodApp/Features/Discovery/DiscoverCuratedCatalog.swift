@@ -591,17 +591,49 @@ public enum ArticleEditorialMetadata {
 
     public static func displayExcerpt(for item: LibraryItemViewModel) -> String {
         let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSummary.isEmpty && trimmedSummary != trimmedTitle {
-            return trimmedSummary
+        let cleanedSummary = cleanExcerptText(item.summary, strippingTitle: trimmedTitle)
+        if !cleanedSummary.isEmpty
+            && cleanedSummary.caseInsensitiveCompare(trimmedTitle) != .orderedSame {
+            return cleanedSummary
         }
         for block in item.blocks where block.blockType == "paragraph" || block.blockType == "blockquote" {
-            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.count >= 25 && trimmed != trimmedTitle {
-                return trimmed
+            let cleaned = cleanExcerptText(block.plainText, strippingTitle: trimmedTitle)
+            if cleaned.count >= 25
+                && cleaned.caseInsensitiveCompare(trimmedTitle) != .orderedSame {
+                return cleaned
             }
         }
         return ""
+    }
+
+    private static func cleanExcerptText(_ raw: String, strippingTitle trimmedTitle: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+
+        while let match = text.prefixMatch(of: /^\[[\d:]+\]\s*/) {
+            text.removeSubrange(match.range)
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !trimmedTitle.isEmpty,
+           let range = text.range(of: trimmedTitle, options: [.anchored, .caseInsensitive]) {
+            let afterTitle = text[range.upperBound...]
+            if afterTitle.isEmpty || afterTitle.first?.isLetter == false {
+                text = String(afterTitle)
+                    .trimmingCharacters(
+                        in: CharacterSet.whitespacesAndNewlines
+                            .union(CharacterSet(charactersIn: "—–-:|•·"))
+                    )
+            }
+        }
+
+        let datelinePattern = /^(?i)(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:\d{1,2},?\s+)?\d{4}(?:\s*[—–\-:|•·]\s*|\s+|$)/
+        if let match = text.prefixMatch(of: datelinePattern) {
+            text.removeSubrange(match.range)
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        return text
     }
 
     /// Returns the article's real extracted content blocks without substituting local hardcoded prose.

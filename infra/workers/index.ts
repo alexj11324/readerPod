@@ -12,6 +12,7 @@ import {
 } from "./email-templates";
 import { handlePublicSiteRoute } from "./legal-pages";
 import { handleEntityResolve } from "./entity-resolver";
+import { handleAuthorResolve } from "./authors";
 import { handleListDynamicVoices } from "./voices";
 
 export interface Env extends IngestionEnv {
@@ -451,7 +452,7 @@ export class DjangoBackendContainer extends Container<Env> {
 export { RssIngestionWorkflow };
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
       return Response.json({
@@ -510,6 +511,9 @@ export default {
       (url.pathname === "/v1/reader-audio/audio/voices" || url.pathname === "/v1/reader-audio/voices")
     ) {
       return handleListDynamicVoices(request);
+    }
+    if (request.method === "GET" && url.pathname === "/v1/authors/resolve") {
+      return handleAuthorResolve(request, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       return handleEntityResolve(request, env, callVertexGemini);

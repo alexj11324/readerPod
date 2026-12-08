@@ -10,17 +10,20 @@ import UIKit
 public struct AccessStateBannerView: View {
     public let accessState: AccessState
     public let fallbackReason: String?
+    public let surfaceColor: Color?
     public let onOpenOriginal: () -> Void
     public let onRetry: (() -> Void)?
 
     public init(
         accessState: AccessState,
         fallbackReason: String? = nil,
+        surfaceColor: Color? = nil,
         onOpenOriginal: @escaping () -> Void,
         onRetry: (() -> Void)? = nil
     ) {
         self.accessState = accessState
         self.fallbackReason = fallbackReason
+        self.surfaceColor = surfaceColor
         self.onOpenOriginal = onOpenOriginal
         self.onRetry = onRetry
     }
@@ -56,6 +59,8 @@ public struct AccessStateBannerView: View {
                 } label: {
                     Label("Open Original in Safari", systemImage: "safari")
                         .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
 
@@ -65,6 +70,8 @@ public struct AccessStateBannerView: View {
                     } label: {
                         Label("Retry", systemImage: "arrow.clockwise")
                             .font(.footnote.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
                 }
@@ -72,7 +79,10 @@ public struct AccessStateBannerView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(
+            surfaceColor ?? Color(.secondarySystemBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
         .accessibilityElement(children: .contain)
     }
 
@@ -163,10 +173,13 @@ struct ArticleReaderHeaderView: View {
             .accessibilityAddTraits(.isHeader)
 
             if languageMode == .bilingual && targetLanguage != .en {
-                Text(ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage))
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .fixedSize(horizontal: false, vertical: true)
+                let translated = ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                if translated != item.title {
+                    Text(translated)
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Button(action: onTapAuthor) {
@@ -186,15 +199,22 @@ struct ArticleReaderHeaderView: View {
                         SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 24, cornerRadius: 6)
                     }
 
-                    Text("\(authorDisplayName) · \(formattedPublishDate) · \(item.estimatedMinutes) min")
-                        .font(.subheadline)
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(authorDisplayName)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                        Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                    }
                 }
+                .frame(minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Author: \(authorDisplayName)")
+            .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minutes")
 
             Divider()
                 .padding(.vertical, 4)

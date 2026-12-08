@@ -336,6 +336,31 @@ private struct AdaptiveRootView: View {
     }
 
     #if DEBUG
+    private func applyDebugTabScreen(_ screen: String) {
+        store.hasCompletedOnboarding = true
+        store.selectedArticleID = nil
+        store.activeReaderDepth = 0
+        store.isPresentingProfileSheet = false
+        switch screen {
+        case "discover":
+            store.selectedPrimaryTab = .discover
+            store.selectedSidebarDestination = .primary(.discover)
+        case "inbox":
+            store.selectedPrimaryTab = .inbox
+            store.selectedSidebarDestination = .primary(.inbox)
+        case "search":
+            store.selectedPrimaryTab = .search
+            store.selectedSidebarDestination = .primary(.search)
+        case "profile":
+            store.selectedPrimaryTab = .queue
+            store.selectedSidebarDestination = .primary(.queue)
+            store.isPresentingProfileSheet = true
+        default:
+            store.selectedPrimaryTab = .queue
+            store.selectedSidebarDestination = .primary(.queue)
+        }
+    }
+
     @ViewBuilder
     private func debugAcceptanceView(for screen: String) -> some View {
         let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first
@@ -355,28 +380,10 @@ private struct AdaptiveRootView: View {
                 }
             }
             .onAppear {
-                store.hasCompletedOnboarding = true
-                switch screen {
-                case "discover":
-                    store.selectedPrimaryTab = .discover
-                    store.selectedSidebarDestination = .primary(.discover)
-                case "inbox":
-                    store.selectedPrimaryTab = .inbox
-                    store.selectedSidebarDestination = .primary(.inbox)
-                case "search":
-                    store.selectedPrimaryTab = .search
-                    store.selectedSidebarDestination = .primary(.search)
-                case "profile":
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    store.isPresentingProfileSheet = true
-                default:
-                    store.selectedPrimaryTab = .queue
-                    store.selectedSidebarDestination = .primary(.queue)
-                    if let firstItem {
-                        store.selectedArticleID = firstItem.id
-                    }
-                }
+                applyDebugTabScreen(screen)
+            }
+            .onChange(of: screen) { _, newScreen in
+                applyDebugTabScreen(newScreen)
             }
         case "reader_original":
             if let firstItem {

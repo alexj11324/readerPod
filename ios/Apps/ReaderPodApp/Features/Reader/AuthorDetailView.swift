@@ -280,6 +280,7 @@ public struct AuthorDetailView: View {
                         .padding(.bottom, 40)
                 }
             }
+            .readerPodSoftScrollEdges()
             .refreshable {
                 await loadAuthorProfileAndFeed()
             }
@@ -563,7 +564,7 @@ public struct AuthorDetailView: View {
                 ForEach(combinedEssays) { essay in
                     let isSaved = store.isDiscoverCardSaved(essay)
                     Button {
-                        pushedArticle = store.saveDiscoverCard(essay)
+                        pushedArticle = saveEssay(essay)
                     } label: {
                         HStack(alignment: .top, spacing: 14) {
                             SourceFaviconView(
@@ -613,7 +614,7 @@ public struct AuthorDetailView: View {
                     .contextMenu {
                         Button {
                             let alreadySaved = store.isDiscoverCardSaved(essay)
-                            _ = store.saveDiscoverCard(essay)
+                            _ = saveEssay(essay)
                             showToast(alreadySaved ? "Already in your Queue" : "Saved to your Queue")
                         } label: {
                             Label(
@@ -768,7 +769,7 @@ public struct AuthorDetailView: View {
                     sourceDomain: fallbackDomain,
                     authors: [fallbackAuthor],
                     title: rawTitle,
-                    summary: "Essay by \(fallbackAuthor) on \(fallbackDomain).",
+                    summary: "",
                     detectedLanguage: "en",
                     translatedTitle: nil,
                     translatedSummary: nil,
@@ -778,7 +779,7 @@ public struct AuthorDetailView: View {
                     topics: [],
                     reasonKind: .favoriteAuthor,
                     reasonLabel: "From \(fallbackAuthor)",
-                    publishedAt: Date(),
+                    publishedAt: .distantPast,
                     blocks: []
                 )
             )
@@ -846,14 +847,29 @@ public struct AuthorDetailView: View {
             topics: [],
             reasonKind: .favoriteAuthor,
             reasonLabel: "From \(entryAuthor)",
-            publishedAt: entry.publishedAt ?? Date(),
+            publishedAt: entry.publishedAt ?? .distantPast,
             blocks: blocks
         )
     }
 
+    private func saveEssay(_ essay: DiscoverCardItem) -> LibraryItemViewModel {
+        var saved = store.saveDiscoverCard(essay)
+        if essay.publishedAt == .distantPast,
+           let itemIdx = store.items.firstIndex(where: { $0.id == saved.id }),
+           store.items[itemIdx].publishedAt == .distantPast {
+            store.items[itemIdx].publishedAt = nil
+            saved.publishedAt = nil
+        }
+        return saved
+    }
+
     private func essayMetadataLine(for essay: DiscoverCardItem) -> String {
-        let dateText = essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year())
-        return "\(essay.primaryAuthor) · \(dateText) · \(essay.readingTimeMinutes) min"
+        var parts: [String] = [essay.primaryAuthor]
+        if essay.publishedAt != .distantPast {
+            parts.append(essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year()))
+        }
+        parts.append("\(essay.readingTimeMinutes) min")
+        return parts.joined(separator: " · ")
     }
 
     private static func cleanDomain(_ raw: String) -> String {

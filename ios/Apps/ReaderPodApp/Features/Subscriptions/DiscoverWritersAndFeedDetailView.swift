@@ -130,6 +130,7 @@ struct DiscoverWritersView: View {
                 .padding(.top, 8)
                 .padding(.bottom, 72)
             }
+            .readerPodSoftScrollEdges()
             .scrollDismissesKeyboard(.interactively)
             .background(surfaceBackground.ignoresSafeArea())
 
@@ -241,6 +242,7 @@ struct DiscoverWritersView: View {
                 }
                 .padding(.horizontal, 16)
             }
+            .readerPodSoftScrollEdges()
         }
     }
 
@@ -376,7 +378,6 @@ struct DiscoverWritersView: View {
     }
 
     private func showLocalToast(_ message: String) {
-        onToast(message)
         withAnimation(.easeInOut(duration: 0.2)) {
             localToastMessage = message
         }
@@ -444,7 +445,8 @@ struct WriterCategoryListView: View {
                                         domain: writer.domain,
                                         fallbackTitle: writer.name,
                                         size: 44,
-                                        cornerRadius: 11
+                                        cornerRadius: 11,
+                                        isCircular: AuthorDirectory.curatedSeedProfile(forDomain: writer.domain)?.isPersonalSite == true
                                     )
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(writer.name)
@@ -482,6 +484,7 @@ struct WriterCategoryListView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 72)
             }
+            .readerPodSoftScrollEdges()
             .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
 
             if let localToastMessage {
@@ -510,7 +513,6 @@ struct WriterCategoryListView: View {
     }
 
     private func showLocalToast(_ message: String) {
-        onToast(message)
         withAnimation(.easeInOut(duration: 0.2)) {
             localToastMessage = message
         }
@@ -709,11 +711,13 @@ struct FeedDetailView: View {
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
                 VStack(spacing: 18) {
+                    let isPersonalSite = AuthorDirectory.curatedSeedProfile(forDomain: target.domain)?.isPersonalSite == true
                     SourceFaviconView(
                         domain: target.domain,
                         fallbackTitle: target.title,
                         size: 88,
-                        cornerRadius: 22
+                        cornerRadius: 22,
+                        isCircular: isPersonalSite
                     )
                     .padding(.top, 24)
 
@@ -756,7 +760,11 @@ struct FeedDetailView: View {
                         let isRetrying = store.isRefreshingFeeds || isLoadingPreview
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(
+                                    colorScheme == .dark
+                                        ? Color(red: 1.0, green: 0.62, blue: 0.36)
+                                        : Color(red: 0.72, green: 0.24, blue: 0.04)
+                                )
                             Text(subError)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
@@ -863,7 +871,8 @@ struct FeedDetailView: View {
                                                     domain: target.domain,
                                                     fallbackTitle: target.title,
                                                     size: 40,
-                                                    cornerRadius: 10
+                                                    cornerRadius: 10,
+                                                    isCircular: isPersonalSite
                                                 )
                                                 VStack(alignment: .leading, spacing: 4) {
                                                     Text(entry.title)
@@ -895,9 +904,12 @@ struct FeedDetailView: View {
                                         Button {
                                             quickSavePreviewEntry(entry, index: idx)
                                         } label: {
+                                            let savedGreen = colorScheme == .dark
+                                                ? Color(red: 0.32, green: 0.82, blue: 0.46)
+                                                : Color(red: 0.08, green: 0.48, blue: 0.20)
                                             Image(systemName: isSaved ? "checkmark" : "plus")
                                                 .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(isSaved ? .green : .primary)
+                                                .foregroundStyle(isSaved ? savedGreen : .primary)
                                                 .frame(width: 30, height: 30)
                                                 .background(
                                                     Color(uiColor: .tertiarySystemFill),
@@ -931,6 +943,7 @@ struct FeedDetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 72)
             }
+            .readerPodSoftScrollEdges()
             .refreshable {
                 await loadLiveFeedPreview()
             }
@@ -1087,28 +1100,38 @@ struct FeedDetailView: View {
             topics: [],
             reasonKind: .favoriteAuthor,
             reasonLabel: "From \(target.title)",
-            publishedAt: entry.publishedAt ?? Date(),
+            publishedAt: entry.publishedAt ?? .distantPast,
             blocks: blocks
         )
+    }
+
+    private func savePreviewEntry(_ entry: RSSFeedEntry, index: Int) -> LibraryItemViewModel {
+        let card = makePreviewCard(for: entry, index: index)
+        var saved = store.saveDiscoverCard(card)
+        if entry.publishedAt == nil,
+           let itemIdx = store.items.firstIndex(where: { $0.id == saved.id }),
+           store.items[itemIdx].publishedAt == .distantPast {
+            store.items[itemIdx].publishedAt = nil
+            saved.publishedAt = nil
+        }
+        return saved
     }
 
     private func quickSavePreviewEntry(_ entry: RSSFeedEntry, index: Int) {
         let key = previewEntryKey(for: entry, index: index)
         let card = makePreviewCard(for: entry, index: index)
         let alreadySaved = isPreviewEntrySaved(entry, key: key) || store.isDiscoverCardSaved(card)
-        _ = store.saveDiscoverCard(card)
+        _ = savePreviewEntry(entry, index: index)
         quickSavedEntryKeys.insert(key)
         showLocalToast(alreadySaved ? "Already in Queue" : "Saved to Queue")
     }
 
     private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {
-        let card = makePreviewCard(for: entry, index: index)
-        let saved = store.saveDiscoverCard(card)
+        let saved = savePreviewEntry(entry, index: index)
         openLibraryItem(saved)
     }
 
     private func showLocalToast(_ message: String) {
-        onToast(message)
         withAnimation(.easeInOut(duration: 0.2)) {
             localToastMessage = message
         }
