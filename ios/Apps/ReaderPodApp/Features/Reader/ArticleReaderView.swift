@@ -289,6 +289,7 @@ public struct ArticleReaderView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .coordinateSpace(name: "readerScroll")
+                .readerPodSoftScrollEdges()
                 .onGeometryChange(for: CGFloat.self) { geo in
                     geo.size.height
                 } action: { newHeight in

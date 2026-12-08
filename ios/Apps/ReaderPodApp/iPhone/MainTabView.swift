@@ -38,6 +38,21 @@ public struct MainTabView: View {
                         ReaderPodPalette.surfaceBackground(for: colorScheme)
                             .ignoresSafeArea(edges: .bottom)
                     )
+                    .overlay(alignment: .top) {
+                        let bg = ReaderPodPalette.surfaceBackground(for: colorScheme)
+                        LinearGradient(
+                            stops: [
+                                .init(color: bg.opacity(0), location: 0.0),
+                                .init(color: bg.opacity(0.55), location: 0.55),
+                                .init(color: bg, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 28)
+                        .offset(y: -28)
+                        .allowsHitTesting(false)
+                    }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }

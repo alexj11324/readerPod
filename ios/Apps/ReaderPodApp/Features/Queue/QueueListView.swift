@@ -386,6 +386,7 @@ public struct QueueListView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(surfaceBackground)
+        .readerPodSoftScrollEdges()
         .environment(\.editMode, $editMode)
     }
 

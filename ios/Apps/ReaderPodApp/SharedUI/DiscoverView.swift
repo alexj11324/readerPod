@@ -188,6 +188,7 @@ public struct DiscoverView: View {
             .refreshable {
                 await store.fetchDiscoverFromCloud()
             }
+            .readerPodSoftScrollEdges()
 
             let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
             if let message = feedbackToastMessage {

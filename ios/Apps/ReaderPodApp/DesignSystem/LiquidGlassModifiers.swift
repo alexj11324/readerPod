@@ -68,6 +68,17 @@ public extension View {
         }
     }
 
+    /// Applies iOS 26's native soft progressive scroll-edge dissolution under floating toolbars
+    /// and navigation headers, eliminating harsh horizontal clip seams.
+    @ViewBuilder
+    func readerPodSoftScrollEdges() -> some View {
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .all)
+        } else {
+            self
+        }
+    }
+
     /// Flat matte capsule for the borderless tab bar's floating resting selection pill
     /// (`#1C1C1C` in dark mode, no glass rim — matches ChatGPT & native resting tab pill).
     func readerPodTabPillGlass(restingTint: Color) -> some View {

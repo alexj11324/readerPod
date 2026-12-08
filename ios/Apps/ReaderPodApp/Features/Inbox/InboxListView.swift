@@ -171,6 +171,7 @@ public struct InboxListView: View {
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
                     .background(surfaceBackground)
+                    .readerPodSoftScrollEdges()
                     .refreshable {
                         let added = await store.refreshAllRSSFeeds()
                         if added > 0 {
