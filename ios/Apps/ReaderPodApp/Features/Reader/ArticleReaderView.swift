@@ -857,7 +857,7 @@ public struct ArticleReaderView: View {
                     coReaderInitialPrompt = nil
                     isPresentingCoReader = true
                 } label: {
-                    Label("Ask Co-Reader", systemImage: "sparkles")
+                    Label("Ask Folio", systemImage: "sparkles")
                 }
 
                 Menu {

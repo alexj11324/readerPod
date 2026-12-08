@@ -261,7 +261,7 @@ public struct CoReaderSheetView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This clears all Co-Reader questions and answers for this article.")
+            Text("This clears all Folio questions and answers for this article.")
         }
     }
 
@@ -584,7 +584,7 @@ public struct CoReaderSheetView: View {
 
         return HStack(alignment: .bottom, spacing: 8) {
             TextField(
-                store.isOfflineMode ? "Offline" : "Ask Co-Reader...",
+                store.isOfflineMode ? "Offline" : "Ask Folio...",
                 text: $promptText,
                 axis: .vertical
             )

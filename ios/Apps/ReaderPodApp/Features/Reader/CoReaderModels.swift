@@ -190,16 +190,16 @@ public enum CoReaderError: Error, Equatable, Sendable {
         case .networkUnavailable:
             return "You appear to be offline. Check your connection and try again."
         case .timedOut:
-            return "Co-Reader timed out waiting for a response. Please try again."
+            return "Folio timed out waiting for a response. Please try again."
         case .rateLimited:
-            return "Co-Reader is temporarily busy. Please wait a moment and try again."
+            return "Folio is temporarily busy. Please wait a moment and try again."
         case .serverError(let code):
             if code > 0 {
-                return "Co-Reader couldn't complete that request (HTTP \(code)). Please try again."
+                return "Folio couldn't complete that request (HTTP \(code)). Please try again."
             }
-            return "Co-Reader couldn't complete that request. Please try again."
+            return "Folio couldn't complete that request. Please try again."
         case .emptyArticle:
-            return "This article has no extracted text for Co-Reader to analyze."
+            return "This article has no extracted text for Folio to analyze."
         case .cancelled:
             return "Request cancelled."
         }

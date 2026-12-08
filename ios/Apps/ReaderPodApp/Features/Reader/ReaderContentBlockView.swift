@@ -169,7 +169,7 @@ struct ReaderContentBlockView: View {
             popoverDivider
             popoverActionButton(title: "Copy", systemImage: "doc.on.doc", action: onCopyText)
             popoverDivider
-            popoverActionButton(title: "Co-Reader", systemImage: "sparkles") { onAskCoReader(annotation?.quotedText) }
+            popoverActionButton(title: "Folio", systemImage: "sparkles") { onAskCoReader(annotation?.quotedText) }
             popoverDivider
             popoverActionButton(title: "Remove", systemImage: "trash", isDestructive: true, action: onRemoveHighlight)
         }

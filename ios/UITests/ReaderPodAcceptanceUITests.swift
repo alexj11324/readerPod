@@ -163,12 +163,12 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
         // Open Co-Reader and ask a question
         let moreMenu = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
-        let coReaderBtn = app.buttons["AI Co-Reader"].firstMatch
+        let coReaderBtn = app.buttons["Folio"].firstMatch
         if coReaderBtn.waitForExistence(timeout: 3) {
             coReaderBtn.tap()
         } else if moreMenu.waitForExistence(timeout: 3) {
             moreMenu.tap()
-            let coReaderMenu = app.buttons["Ask Co-Reader"].firstMatch
+            let coReaderMenu = app.buttons["Ask Folio"].firstMatch
             if coReaderMenu.waitForExistence(timeout: 3) { coReaderMenu.tap() }
         }
         sleep(1)

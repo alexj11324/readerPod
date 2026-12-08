@@ -403,7 +403,7 @@ struct SummarySheetView: View {
             .safeAreaInset(edge: .bottom) {
                 let cleanQuickPrompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
                 HStack(spacing: 8) {
-                    TextField("Ask Co-Reader...", text: $quickPrompt)
+                    TextField("Ask Folio...", text: $quickPrompt)
                         .font(.body)
                         .submitLabel(.send)
                         .onSubmit {

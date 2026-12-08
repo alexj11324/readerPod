@@ -89,13 +89,13 @@ public struct ProPaywallView: View {
             id: "credits",
             icon: "sparkles",
             title: "3,000 Monthly AI Credits",
-            subtitle: "Power Premium AI voices, bilingual translation & Co-Reader"
+            subtitle: "Power Premium AI voices, bilingual translation & Folio"
         ),
         ProBenefit(
             id: "translate",
             icon: "globe",
             title: "Instant bilingual translation",
-            subtitle: "Read global articles side-by-side with grounded AI Co-Reader"
+            subtitle: "Read global articles side-by-side with grounded AI Folio"
         ),
         ProBenefit(
             id: "transcripts",
@@ -117,7 +117,7 @@ public struct ProPaywallView: View {
         ComparisonRow(feature: "Unlimited Enhanced neural voices", inFree: false, inPro: true),
         ComparisonRow(feature: "3,000 monthly AI Credits (Premium voices & AI)", inFree: false, inPro: true),
         ComparisonRow(feature: "Bilingual parallel translation", inFree: false, inPro: true),
-        ComparisonRow(feature: "AI Co-Reader with grounded citations", inFree: false, inPro: true),
+        ComparisonRow(feature: "Folio AI with grounded citations", inFree: false, inPro: true),
         ComparisonRow(feature: "Podcast & YouTube transcripts", inFree: false, inPro: true),
         ComparisonRow(feature: "Unlimited highlights & Markdown/JSON export", inFree: false, inPro: true)
     ]

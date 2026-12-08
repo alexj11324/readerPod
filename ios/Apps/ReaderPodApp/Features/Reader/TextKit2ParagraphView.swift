@@ -148,7 +148,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     })
                 }
                 if let onAsk = onAskCoReaderSelection {
-                    actions.append(UIAction(title: "Co-Reader", image: UIImage(systemName: "sparkles")) { _ in
+                    actions.append(UIAction(title: "Folio", image: UIImage(systemName: "sparkles")) { _ in
                         onAsk(quote)
                     })
                 }
@@ -210,7 +210,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             if let onAsk = onAskCoReaderSelection {
                 customActions.append(
                     UIAction(
-                        title: "Co-Reader",
+                        title: "Folio",
                         image: UIImage(systemName: "sparkles")
                     ) { [weak textView] _ in
                         onAsk(selected)
