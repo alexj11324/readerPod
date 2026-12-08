@@ -284,6 +284,8 @@ public final class ReaderPodAppStore {
                         if updated.authors.isEmpty && !merged[idx].authors.isEmpty {
                             updated.authors = merged[idx].authors
                         }
+                        updated.queueOrder = merged[idx].queueOrder
+                        updated.savedAt = max(updated.savedAt, merged[idx].savedAt)
                         merged[idx] = updated
                     } else {
                         merged.append(remote)
@@ -471,7 +473,12 @@ public final class ReaderPodAppStore {
             }
             switch sort {
             case .manual:
-                return lhs.queueOrder < rhs.queueOrder
+                if UserDefaults.standard.bool(forKey: "readerpod.queue.hasManualOrder") {
+                    if lhs.queueOrder != rhs.queueOrder {
+                        return lhs.queueOrder < rhs.queueOrder
+                    }
+                }
+                return lhs.savedAt > rhs.savedAt
             case .dateAdded:
                 return lhs.savedAt > rhs.savedAt
             case .length:
@@ -1058,6 +1065,7 @@ public final class ReaderPodAppStore {
     }
 
     public func reorderQueueItems(visibleIDs: [String], from source: IndexSet, to destination: Int) {
+        UserDefaults.standard.set(true, forKey: "readerpod.queue.hasManualOrder")
         var reordered = visibleIDs
         reordered.move(fromOffsets: source, toOffset: destination)
         for (offset, id) in reordered.enumerated() {
