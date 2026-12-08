@@ -71,6 +71,7 @@
 		C5DC1F08644E704AC08E5598 /* NotoSerifSC-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 5F9B6433E0570ED08781B765 /* NotoSerifSC-Regular.ttf */; };
 		C77E4A2178EE5A683D99D568 /* ProfileNotificationsAndExportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77956712DE0D7C8220129318 /* ProfileNotificationsAndExportView.swift */; };
 		CA72C7464F1D4684604F2A15 /* LibraryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DBABBC4A45E65E9D33326E /* LibraryModels.swift */; };
+		CEF7A8B4A968CCCFC30D923D /* SafariPagePreprocessor.js in Resources */ = {isa = PBXBuildFile; fileRef = D01B480356BC300F37EE5E82 /* SafariPagePreprocessor.js */; };
 		D1AD28AB8520492AC97944FC /* ArticleReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C506D0ECB6D96D6B1C4EB91 /* ArticleReaderView.swift */; };
 		D8367BBF9D43D7283B4605BF /* LiveWebArticleExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AC62A641DD444E052F8BCA5 /* LiveWebArticleExtractor.swift */; };
 		DBF5633C2AD7D7F8074E53F2 /* ProfileSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B99BAAEC8E483FC2880146DA /* ProfileSheetView.swift */; };
@@ -184,6 +185,7 @@
 		CAF1AE841242EA283199228E /* AppearanceSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceSheetView.swift; sourceTree = "<group>"; };
 		CEDA5C5EB85591FE0AF7E5A0 /* SourceFaviconView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceFaviconView.swift; sourceTree = "<group>"; };
 		CF78FFB51E2FE95B63EAAE85 /* ReaderSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSheets.swift; sourceTree = "<group>"; };
+		D01B480356BC300F37EE5E82 /* SafariPagePreprocessor.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = SafariPagePreprocessor.js; sourceTree = "<group>"; };
 		D3B6E5CD41FCED607654FA2C /* Newsreader-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Newsreader-Regular.ttf"; sourceTree = "<group>"; };
 		D49453931B2EBDC0A99DD527 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		DF86ECE8792AC3F2E37F8366 /* QueueRowComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueRowComponents.swift; sourceTree = "<group>"; };
@@ -259,6 +261,7 @@
 			children = (
 				5C9F066BF5C8DB9E2E0CAEC9 /* Info.plist */,
 				4DC610230C07539598BD6119 /* PrivacyInfo.xcprivacy */,
+				D01B480356BC300F37EE5E82 /* SafariPagePreprocessor.js */,
 				5182E9C0B2B6EB28A98F0A97 /* ShareExtension.entitlements */,
 				0388EC7371834B57F21CDE08 /* ShareViewController.swift */,
 			);
@@ -608,6 +611,7 @@
 			files = (
 				45CE43FBF43E9941D8D4DC20 /* Assets.xcassets in Resources */,
 				4EF55912690896A39F5126AF /* PrivacyInfo.xcprivacy in Resources */,
+				CEF7A8B4A968CCCFC30D923D /* SafariPagePreprocessor.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -121,8 +121,10 @@ targets:
         NSExtension:
           NSExtensionAttributes:
             NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
               NSExtensionActivationSupportsWebURLWithMaxCount: 1
               NSExtensionActivationSupportsText: true
+            NSExtensionJavaScriptPreprocessingFile: SafariPagePreprocessor
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
           NSExtensionPointIdentifier: com.apple.share-services
     settings:

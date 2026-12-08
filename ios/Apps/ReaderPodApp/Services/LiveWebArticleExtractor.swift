@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import OSLog
 import ReaderPodCore
@@ -83,6 +84,14 @@ public enum LiveWebArticleExtractor {
            (host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com")),
            let xArticle = await extractXPostOrArticle(url: url) {
             return xArticle
+        }
+
+        // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
+        // shared this webpage directly from Safari, extract cleanly from the captured page HTML first.
+        if let capturedHTML = consumeCapturedSafariHTML(for: url),
+           let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
+           fromCapture.blocks.count >= 2 {
+            return fromCapture
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
@@ -1404,6 +1413,26 @@ public enum LiveWebArticleExtractor {
     }
 
     // MARK: - HTML Extraction
+
+    private static func consumeCapturedSafariHTML(for url: URL) -> String? {
+        guard let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: "group.app.readerpod.shared"
+        ) else { return nil }
+        let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
+        let normalized = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let digest = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+        let fileURL = capturesDir.appending(path: "\(digest).html")
+        guard let html = try? String(contentsOf: fileURL, encoding: .utf8), !html.isEmpty else {
+            return nil
+        }
+        try? FileManager.default.removeItem(at: fileURL)
+        return html
+    }
+
+    /// Public HTML extractor for captured Safari DOM or offline HTML payloads.
+    public static func extractFromCapturedHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
+        extractHTML(html: html, baseURL: baseURL)
+    }
 
     private static func extractHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
         let cleanHost = AuthorDirectory.normalizedDomain(from: baseURL.host ?? "")
