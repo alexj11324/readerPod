@@ -15,7 +15,6 @@ from apps.extraction.policy import (
     is_blocklisted_extraction_domain,
     is_known_paywalled_domain,
     is_paywall_allowlisted_domain,
-    normalize_domain_or_host as _normalize_domain_or_host,
 )
 
 TRACKING_PARAMS = {

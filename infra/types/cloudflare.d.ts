@@ -1,6 +1,17 @@
 // Minimal Cloudflare Workers, Queues, R2, and Workflows ambient type definitions
 // so `tsc --noEmit -p infra/tsconfig.json` validates strictly without requiring node_modules.
 
+interface RequestInitCfProperties {
+  cacheTtl?: number;
+  cacheEverything?: boolean;
+  cacheKey?: string;
+  [key: string]: unknown;
+}
+
+interface RequestInit {
+  cf?: RequestInitCfProperties;
+}
+
 interface R2Bucket {
   get(key: string): Promise<unknown>;
   put(key: string, value: unknown): Promise<unknown>;
