@@ -293,6 +293,9 @@ public final class ReaderPodAppStore {
                             updated.estimatedMinutes = existing.estimatedMinutes
                             updated.sourceType = existing.sourceType
                             updated.canonicalURL = existing.canonicalURL
+                            updated.accessState = existing.accessState
+                            updated.fallbackReason = existing.fallbackReason
+                            updated.importStatus = existing.importStatus
                         } else {
                             if updated.blocks.isEmpty && !existing.blocks.isEmpty {
                                 updated.blocks = existing.blocks
@@ -306,6 +309,10 @@ public final class ReaderPodAppStore {
                             if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
                                 updated.authors = existing.authors
                             }
+                        }
+                        if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
+                            updated.accessState = .publicFull
+                            updated.fallbackReason = nil
                         }
                         updated.queueOrder = existing.queueOrder
                         updated.savedAt = max(updated.savedAt, existing.savedAt)

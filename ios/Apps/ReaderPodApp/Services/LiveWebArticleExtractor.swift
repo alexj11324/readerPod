@@ -1375,10 +1375,14 @@ public enum LiveWebArticleExtractor {
 
         let bodySource = delegate.episodeContent ?? delegate.episodeDescription ?? ""
         if !bodySource.isEmpty {
-            let extracted = extractStructuredBlocks(from: bodySource)
+            let extracted = extractStructuredBlocks(
+                from: bodySource,
+                baseURL: baseURL,
+                heroImageURL: heroImageURL
+            )
             if !extracted.isEmpty {
                 for item in extracted {
-                    rawBlocks.append((item.type, item.level, item.text, nil))
+                    rawBlocks.append(item)
                 }
             } else {
                 let plain = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(bodySource)))
@@ -1526,14 +1530,18 @@ public enum LiveWebArticleExtractor {
         // Prefer <article> or <main> container when it has substantial content
         let contentScope = selectPrimaryContentContainer(from: cleanedHTML)
 
-        var parsedBlocks = extractStructuredBlocks(from: contentScope)
+        var parsedBlocks = extractStructuredBlocks(
+            from: contentScope,
+            baseURL: baseURL,
+            heroImageURL: heroImageURL
+        )
 
         // Fallback for simple/classic HTML pages (e.g. Paul Graham essays using <br><br> inside <td>)
-        let extractedCharCount = parsedBlocks.reduce(0) { $0 + $1.text.count }
-        if parsedBlocks.count < 2 || extractedCharCount < 160 {
+        let extractedCharCount = parsedBlocks.filter { $0.type != "image" }.reduce(0) { $0 + $1.text.count }
+        if parsedBlocks.filter({ $0.type != "image" }).count < 2 || extractedCharCount < 160 {
             let brBlocks = extractBreakDelimitedParagraphs(from: contentScope)
             if brBlocks.reduce(0, { $0 + $1.text.count }) > extractedCharCount {
-                parsedBlocks = brBlocks
+                parsedBlocks = brBlocks.map { ($0.type, $0.level, $0.text, nil) }
             }
         }
 
@@ -1549,7 +1557,7 @@ public enum LiveWebArticleExtractor {
             rawBlocks.append(("image", nil, "", heroImageURL.absoluteString))
         }
         for item in parsedBlocks {
-            rawBlocks.append((item.type, item.level, item.text, nil))
+            rawBlocks.append(item)
         }
 
         if rawBlocks.filter({ $0.type != "image" }).isEmpty {
@@ -1803,42 +1811,221 @@ public enum LiveWebArticleExtractor {
     }
 
     private static func extractStructuredBlocks(
-        from html: String
-    ) -> [(type: String, level: Int?, text: String)] {
-        let regex = #/<(h[1-3]|p|blockquote|li)\b[^>]*>([\s\S]*?)</\1>/#.ignoresCase()
+        from html: String,
+        baseURL: URL,
+        heroImageURL: URL?
+    ) -> [(type: String, level: Int?, text: String, mediaRef: String?)] {
+        // Match figures, standalone images, and text blocks in exact document order.
+        let regex = #/(?:<figure\b[^>]*>([\s\S]*?)</figure>|<img\b([^>]*)>|<(h[1-3]|p|blockquote|li)\b[^>]*>([\s\S]*?)</\3>)/#.ignoresCase()
 
-        var blocks: [(type: String, level: Int?, text: String)] = []
+        var blocks: [(type: String, level: Int?, text: String, mediaRef: String?)] = []
         var lastText = ""
+        var seenImageKeys: Set<String> = []
+        if let heroImageURL {
+            seenImageKeys.insert(normalizedImageDedupKey(heroImageURL))
+        }
 
         for match in html.matches(of: regex) {
-            let tag = match.output.1.lowercased()
-            let innerHTML = String(match.output.2)
+            // 1. <figure>...</figure>
+            if let figureInner = match.output.1 {
+                let figureHTML = String(figureInner)
+                if let imgURL = extractBestImageURL(from: figureHTML, baseURL: baseURL) {
+                    let key = normalizedImageDedupKey(imgURL)
+                    if !seenImageKeys.contains(key) {
+                        seenImageKeys.insert(key)
+                        let caption = extractFirstTagText(in: figureHTML, tag: "figcaption") ?? ""
+                        blocks.append(("image", nil, caption, imgURL.absoluteString))
+                    }
+                }
+                continue
+            }
+
+            // 2. Standalone <img ...>
+            if let imgAttrs = match.output.2 {
+                let imgTag = "<img \(imgAttrs)>"
+                if let imgURL = extractBestImageURL(from: imgTag, baseURL: baseURL) {
+                    let key = normalizedImageDedupKey(imgURL)
+                    if !seenImageKeys.contains(key) {
+                        seenImageKeys.insert(key)
+                        let alt = extractHTMLAttribute("alt", from: imgTag)
+                            .map { normalizeWhitespace(decodeHTMLEntities($0)) } ?? ""
+                        blocks.append(("image", nil, alt, imgURL.absoluteString))
+                    }
+                }
+                continue
+            }
+
+            // 3. Text block (<h1-h3>, <p>, <blockquote>, <li>)
+            guard let tagSub = match.output.3, let innerSub = match.output.4 else { continue }
+            let tag = tagSub.lowercased()
+            let innerHTML = String(innerSub)
             let text = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(innerHTML)))
             guard !text.isEmpty, text != lastText else { continue }
+
+            // Stop at trailing recirculation headings ("Related Content", "More in ...")
+            if (tag == "h2" || tag == "h3") && isTrailingSectionHeading(text) && blocks.count >= 4 {
+                break
+            }
+            if isBoilerplateChromeLine(text) {
+                continue
+            }
 
             switch tag {
             case "h1":
                 guard text.count >= 2 else { continue }
-                blocks.append(("heading", 1, text))
+                blocks.append(("heading", 1, text, nil))
             case "h2":
                 guard text.count >= 2 else { continue }
-                blocks.append(("heading", 2, text))
+                blocks.append(("heading", 2, text, nil))
             case "h3":
                 guard text.count >= 2 else { continue }
-                blocks.append(("heading", 3, text))
+                blocks.append(("heading", 3, text, nil))
             case "blockquote":
                 guard text.count >= 12 else { continue }
-                blocks.append(("blockquote", nil, text))
+                blocks.append(("blockquote", nil, text, nil))
             case "li":
                 guard text.count >= 12 else { continue }
-                blocks.append(("list_item", nil, text))
+                blocks.append(("list_item", nil, text, nil))
             default:
                 guard text.count >= 20 else { continue }
-                blocks.append(("paragraph", nil, text))
+                blocks.append(("paragraph", nil, text, nil))
             }
             lastText = text
         }
         return blocks
+    }
+
+    private static func isTrailingSectionHeading(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exact: Set<String> = [
+            "related content",
+            "related articles",
+            "related stories",
+            "more coverage",
+            "recommended for you",
+            "most popular",
+            "editors' picks",
+            "editors’ picks",
+            "trending in the times"
+        ]
+        if exact.contains(lower) { return true }
+        return lower.hasPrefix("more in ") || lower.hasPrefix("more on ")
+    }
+
+    private static func isBoilerplateChromeLine(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exact: Set<String> = [
+            "share full article",
+            "gift this article",
+            "give this article",
+            "related content",
+            "advertisement",
+            "supported by",
+            "skip to content",
+            "skip to site index",
+            "continue reading the main story",
+            "read in app",
+            "already a subscriber?",
+            "want all of the times?",
+            "subscribe",
+            "log in",
+            "sign in",
+            "image",
+            "credit...",
+            "credit"
+        ]
+        if exact.contains(lower) { return true }
+        let prefixes = [
+            "share full article",
+            "thank you for your patience while we verify access",
+            "we are having trouble retrieving the article content",
+            "please enable javascript in your browser settings",
+            "already a subscriber? log in",
+            "want all of the times? subscribe"
+        ]
+        return prefixes.contains { lower.hasPrefix($0) }
+    }
+
+    private static func normalizedImageDedupKey(_ url: URL) -> String {
+        let host = (url.host ?? "").lowercased()
+        let last = url.lastPathComponent.lowercased()
+        if !last.isEmpty && last != "/" {
+            // Strip size suffixes like "-articleLarge.jpg" / "-superJumbo.jpg" so hero & inline variants dedupe cleanly
+            let stem = last.split(separator: "-").first.map(String.init) ?? last
+            return "\(host)/\(stem)"
+        }
+        return url.absoluteString.lowercased()
+    }
+
+    private static func extractBestImageURL(from htmlSnippet: String, baseURL: URL) -> URL? {
+        guard let imgMatch = htmlSnippet.firstMatch(of: #/<img\b[^>]*>/#.ignoresCase()) else {
+            return nil
+        }
+        let imgTag = String(imgMatch.output)
+
+        // Skip explicit tiny icons/avatars/trackers
+        if let widthStr = extractHTMLAttribute("width", from: imgTag),
+           let width = Int(widthStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+           width > 0 && width < 120 {
+            return nil
+        }
+
+        let rawCandidate: String? = {
+            if let srcset = extractHTMLAttribute("srcset", from: imgTag) ?? extractHTMLAttribute("data-srcset", from: imgTag),
+               let bestFromSrcset = largestURLFromSrcset(srcset) {
+                return bestFromSrcset
+            }
+            for attr in ["data-src", "data-original", "src"] {
+                if let val = extractHTMLAttribute(attr, from: imgTag),
+                   !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return val
+                }
+            }
+            return nil
+        }()
+
+        guard let rawCandidate,
+              let resolved = resolveHTTPURL(rawCandidate, relativeTo: baseURL) else {
+            return nil
+        }
+        let lower = resolved.absoluteString.lowercased()
+        if lower.hasSuffix(".svg") || lower.contains(".svg?")
+            || lower.contains("favicon")
+            || lower.contains("/avatar")
+            || lower.contains("profile_images")
+            || lower.contains("1x1")
+            || lower.contains("pixel.")
+            || lower.contains("doubleclick")
+            || lower.contains("scorecardresearch") {
+            return nil
+        }
+        return resolved
+    }
+
+    private static func largestURLFromSrcset(_ srcset: String) -> String? {
+        var bestURL: String?
+        var bestWidth = -1
+        for entry in srcset.split(separator: ",") {
+            let parts = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                .split(whereSeparator: \.isWhitespace)
+            guard let urlPart = parts.first else { continue }
+            let urlString = String(urlPart)
+            guard !urlString.hasPrefix("data:") else { continue }
+            var width = 0
+            if parts.count >= 2 {
+                let descriptor = String(parts[1]).lowercased()
+                if descriptor.hasSuffix("w"), let parsed = Int(descriptor.dropLast()) {
+                    width = parsed
+                } else if descriptor.hasSuffix("x"), let scale = Double(descriptor.dropLast()) {
+                    width = Int(scale * 500)
+                }
+            }
+            if width >= bestWidth {
+                bestWidth = width
+                bestURL = urlString
+            }
+        }
+        return bestURL
     }
 
     private static func extractBreakDelimitedParagraphs(

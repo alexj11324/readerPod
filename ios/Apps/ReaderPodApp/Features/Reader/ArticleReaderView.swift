@@ -162,7 +162,11 @@ public struct ArticleReaderView: View {
                             mtDisclosureBanner(proxy: proxy)
                         }
 
-                        if !liveItem.isTranscriptItem && liveItem.accessState != .publicFull && liveItem.accessState != .authorizedFull {
+                        let hasSubstantialBody = displayBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count >= 5
+                        if !liveItem.isTranscriptItem
+                            && !hasSubstantialBody
+                            && liveItem.accessState != .publicFull
+                            && liveItem.accessState != .authorizedFull {
                             AccessStateBannerView(
                                 accessState: liveItem.accessState,
                                 fallbackReason: liveItem.fallbackReason,
