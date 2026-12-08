@@ -100,13 +100,14 @@ public struct BorderlessTabBar: View {
             }
             .zIndex(1)
 
-            // Persistent clear refractive Liquid Glass lens above icons (never destroyed mid-flight,
-            // so tap-to-switch & drag both glide smoothly across intermediate icons at 120fps)
+            // Persistent clear refractive Liquid Glass lens above icons (90×58pt gives ~18.5pt vertical
+            // clearance around the 21pt icon so top/bottom bevels never refract the icon — only horizontal
+            // edges refract as the lens sweeps across icons, matching native iOS 26/27 & ChatGPT).
             Color.clear
-                .frame(width: 78, height: 48)
+                .frame(width: 90, height: 58)
                 .readerPodTabPillGlass(isDragging: true, restingTint: .clear)
-                .scaleEffect(isGlassLensActive ? 1.0 : 0.84)
-                .offset(x: resolvedPillCenterX - 39)
+                .scaleEffect(isGlassLensActive ? 1.0 : 0.78)
+                .offset(x: resolvedPillCenterX - 45)
                 .opacity(isGlassLensActive ? 1 : 0)
                 .zIndex(2)
                 .allowsHitTesting(false)
