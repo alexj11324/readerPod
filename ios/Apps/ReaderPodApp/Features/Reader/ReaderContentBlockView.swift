@@ -92,6 +92,7 @@ struct ReaderContentBlockView: View {
                 && block.blockType != "divider"
                 && block.blockType != "image"
                 && block.blockType != "video"
+                && block.blockType != "tweet"
                 && translatedText != block.plainText {
                 Text(highlightedAttributedString(translatedText))
                     .font(appearance.fontFamily.bodyFont(size: max(14, fontSize - 1)))
@@ -338,6 +339,18 @@ struct ReaderContentBlockView: View {
             Divider()
                 .padding(.vertical, 6)
 
+        case "tweet":
+            if let payload = EmbeddedTweetPayload.decode(from: block.mediaRef) {
+                EmbeddedTweetCardView(
+                    payload: payload,
+                    translatedText: (languageMode != .original && targetLanguage != .en && translatedText != block.plainText)
+                        ? translatedText
+                        : nil,
+                    showBilingual: languageMode == .bilingual && targetLanguage != .en,
+                    theme: theme
+                )
+            }
+
         case "video":
             if let mediaRef = block.mediaRef, let videoURL = URL(string: mediaRef) {
                 InlineVideoBlockView(
@@ -388,14 +401,16 @@ struct ReaderContentBlockView: View {
                 dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
                 searchQuery: searchQuery,
                 isCurrentSearchMatch: isCurrentSearchMatch,
-                noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(annotation!.color.tintColor) : nil,
+                noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(HighlightColor.yellow.tintColor) : nil,
                 highlightedQuote: annotation?.quotedText,
-                highlightFillColor: annotation.map { UIColor($0.color.fillColor) },
+                highlightFillColor: annotation != nil ? UIColor(HighlightColor.yellow.fillColor) : nil,
                 isAudioPlayingBlock: isAudioPlayingBlock,
                 audioTickState: audioTickState,
                 onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-                onNoteSelection: { selected in onEditNote(selected) },
-                onAskCoReaderSelection: { selected in onAskCoReader(selected) },
+                onNoteSelection: { selected in onEditNote(selected.isEmpty ? annotation?.quotedText : selected) },
+                onAskCoReaderSelection: { selected in onAskCoReader(selected.isEmpty ? annotation?.quotedText : selected) },
+                onCopyHighlight: onCopyText,
+                onRemoveHighlight: onRemoveHighlight,
                 onListenFromHere: onListenFromHere,
                 onTap: onToggleHighlightPopover
             )
@@ -413,10 +428,11 @@ struct ReaderContentBlockView: View {
 /// Inline video block renderer (e.g. X Article embedded AmplifyVideo MP4s).
 /// Auto-plays muted in a seamless loop when scrolled into view, pauses on disappear,
 /// and provides a floating bottom-right Mute/Unmute toggle (default muted).
-private struct InlineVideoBlockView: View {
+struct InlineVideoBlockView: View {
     let videoURL: URL
     let posterURL: URL?
     let surfaceColor: Color
+    var height: CGFloat = 220
 
     @State private var player: AVPlayer?
     @State private var isMuted: Bool = true
@@ -426,12 +442,12 @@ private struct InlineVideoBlockView: View {
         ZStack(alignment: .bottomTrailing) {
             if let player {
                 VideoPlayer(player: player)
-                    .frame(height: 220)
+                    .frame(height: height)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if let posterURL {
                 FixedAspectImage(
                     url: posterURL,
-                    height: 220,
+                    height: height,
                     cornerRadius: 12,
                     contentMode: .fill,
                     placeholder: {

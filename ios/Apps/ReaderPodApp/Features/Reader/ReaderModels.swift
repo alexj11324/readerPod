@@ -590,9 +590,9 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
 
     public var horizontalPadding: CGFloat {
         switch self {
-        case .compact: return 14
-        case .standard: return 22
-        case .wide: return 34
+        case .compact: return 16
+        case .standard: return 20
+        case .wide: return 32
         }
     }
 }
@@ -601,8 +601,8 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var theme: ReaderTheme = .matchSystem
     public var brightness: Double = 1.0
     public var fontFamily: ReaderFontFamily = .newsreader
-    public var fontSize: Double = 18
-    public var lineSpacing: Double = 7
+    public var fontSize: Double = 19
+    public var lineSpacing: Double = 8
     public var marginWidth: ReaderMarginWidth = .standard
 }
 
@@ -629,6 +629,53 @@ public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
 
     public var fillColor: Color {
         tintColor.opacity(0.22)
+    }
+}
+
+public struct EmbeddedTweetPayload: Codable, Equatable, Sendable {
+    public let tweetID: String
+    public let authorName: String
+    public let screenName: String
+    public let avatarURL: String?
+    public let text: String
+    public let createdTimestamp: Double?
+    public let imageURLs: [String]
+    public let videoURL: String?
+    public let videoPosterURL: String?
+    public let tweetURL: String
+
+    public init(
+        tweetID: String,
+        authorName: String,
+        screenName: String,
+        avatarURL: String? = nil,
+        text: String,
+        createdTimestamp: Double? = nil,
+        imageURLs: [String] = [],
+        videoURL: String? = nil,
+        videoPosterURL: String? = nil,
+        tweetURL: String
+    ) {
+        self.tweetID = tweetID
+        self.authorName = authorName
+        self.screenName = screenName
+        self.avatarURL = avatarURL
+        self.text = text
+        self.createdTimestamp = createdTimestamp
+        self.imageURLs = imageURLs
+        self.videoURL = videoURL
+        self.videoPosterURL = videoPosterURL
+        self.tweetURL = tweetURL
+    }
+
+    public func encodedJSONString() -> String? {
+        guard let data = try? JSONEncoder().encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    public static func decode(from raw: String?) -> EmbeddedTweetPayload? {
+        guard let raw, let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(EmbeddedTweetPayload.self, from: data)
     }
 }
 

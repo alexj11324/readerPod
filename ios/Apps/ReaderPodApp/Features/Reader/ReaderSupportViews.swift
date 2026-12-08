@@ -189,7 +189,7 @@ struct ArticleReaderHeaderView: View {
     private var theme: ReaderTheme { appearance.theme }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: onTapAuthor) {
                 HStack(spacing: 12) {
                     let resolvedAvatarURL = AuthorAvatarCache.url(
@@ -197,43 +197,44 @@ struct ArticleReaderHeaderView: View {
                         authorName: authorDisplayName
                     ) ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
                     if let avatarURL = resolvedAvatarURL {
-                        FixedAspectImage(url: avatarURL, height: 40, cornerRadius: 9, placeholder: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 40, cornerRadius: 9)
+                        FixedAspectImage(url: avatarURL, height: 48, cornerRadius: 12, placeholder: {
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
                         }, failure: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 40, cornerRadius: 9)
+                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
                         })
-                        .frame(width: 40, height: 40)
+                        .frame(width: 48, height: 48)
                     } else {
-                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 40, cornerRadius: 9)
+                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(authorDisplayName)
-                            .font(.subheadline.weight(.bold))
+                            .font(.headline)
                             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                             .lineLimit(1)
                         Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
-                            .font(.footnote)
+                            .font(.subheadline)
                             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
-                .frame(minHeight: 44, alignment: .leading)
+                .frame(minHeight: 48, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
 
-            VStack(spacing: 10) {
+            VStack(spacing: 12) {
                 Text(
                     languageMode == .fullTranslation
                         ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
                         : item.title
                 )
-                .font(appearance.fontFamily.titleFont(size: 28).bold())
+                .font(appearance.fontFamily.titleFont(size: 32).bold())
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .multilineTextAlignment(.center)
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity)
                 .accessibilityAddTraits(.isHeader)
@@ -254,23 +255,164 @@ struct ArticleReaderHeaderView: View {
                     Button(action: onTapSummary) {
                         HStack(spacing: 6) {
                             Image(systemName: "sparkles")
-                                .font(.caption.weight(.semibold))
+                                .font(.footnote.weight(.semibold))
                             Text("Summary")
                                 .font(.subheadline.weight(.medium))
                         }
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
                         .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .padding(.top, 4)
                     .accessibilityLabel("Article Summary")
                 }
             }
-            .padding(.top, 2)
+            .padding(.top, 20)
         }
+        .padding(.bottom, 8)
+    }
+}
+
+// MARK: - Embedded X / Tweet Card (Readwise-style inline card with text, images & video)
+
+struct EmbeddedTweetCardView: View {
+    let payload: EmbeddedTweetPayload
+    let translatedText: String?
+    let showBilingual: Bool
+    let theme: ReaderTheme
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.openURL) private var openURL
+
+    private var formattedPostedDate: String? {
+        guard let ts = payload.createdTimestamp else { return nil }
+        let date = Date(timeIntervalSince1970: ts)
+        let datePart = date.formatted(date: .abbreviated, time: .omitted)
+        let timePart = date.formatted(date: .omitted, time: .shortened)
+        return "Posted \(datePart) at \(timePart)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                if let avatarStr = payload.avatarURL, let avatarURL = URL(string: avatarStr) {
+                    FixedAspectImage(
+                        url: avatarURL,
+                        height: 40,
+                        cornerRadius: 20,
+                        placeholder: {
+                            SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
+                        },
+                        failure: {
+                            SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
+                        }
+                    )
+                    .frame(width: 40, height: 40)
+                } else {
+                    SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(payload.authorName)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                    Text("@\(payload.screenName)")
+                        .font(.footnote)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                Button {
+                    if let url = URL(string: payload.tweetURL) {
+                        openURL(url)
+                    }
+                } label: {
+                    Text("𝕏")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open post on X")
+            }
+
+            let primaryText = (!showBilingual ? translatedText : nil) ?? payload.text
+            if !primaryText.isEmpty {
+                Text(primaryText)
+                    .font(.body)
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if showBilingual, let translatedText, !translatedText.isEmpty, translatedText != payload.text {
+                Text(translatedText)
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) {
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(Color.accentColor.opacity(0.45))
+                            .frame(width: 2)
+                    }
+            }
+
+            if let videoStr = payload.videoURL, let videoURL = URL(string: videoStr) {
+                InlineVideoBlockView(
+                    videoURL: videoURL,
+                    posterURL: payload.videoPosterURL.flatMap(URL.init(string:)),
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                    height: 200
+                )
+            } else if !payload.imageURLs.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(payload.imageURLs.prefix(4), id: \.self) { imgStr in
+                        if let imgURL = URL(string: imgStr) {
+                            FixedAspectImage(
+                                url: imgURL,
+                                height: 200,
+                                cornerRadius: 10,
+                                contentMode: .fill,
+                                placeholder: {
+                                    ZStack {
+                                        theme.secondarySurfaceColor(for: systemColorScheme)
+                                        ProgressView()
+                                    }
+                                },
+                                failure: { EmptyView() }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if let posted = formattedPostedDate {
+                Text(posted)
+                    .font(.footnote)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .padding(.top, 2)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(theme.secondarySurfaceColor(for: systemColorScheme).opacity(0.45))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.primary.opacity(systemColorScheme == .dark ? 0.16 : 0.12), lineWidth: 1)
+        )
+        .padding(.vertical, 4)
     }
 }
 

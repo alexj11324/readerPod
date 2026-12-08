@@ -237,11 +237,21 @@ public enum LiveWebArticleExtractor {
             let tweet: FXTweet?
         }
         struct FXTweet: Decodable {
+            let id: String?
             let text: String?
             let created_timestamp: Double?
             let author: FXAuthor?
             let media: FXMediaContainer?
             let article: FXArticle?
+            let quote: FXQuotedTweet?
+        }
+        struct FXQuotedTweet: Decodable {
+            let id: String?
+            let url: String?
+            let text: String?
+            let created_timestamp: Double?
+            let author: FXAuthor?
+            let media: FXMediaContainer?
         }
         struct FXAuthor: Decodable {
             let name: String?
@@ -291,6 +301,9 @@ public enum LiveWebArticleExtractor {
         struct FXEntityData: Decodable {
             let mediaItems: [FXMediaItemRef]?
             let markdown: String?
+            let tweetId: String?
+            let tweet_id: String?
+            let url: String?
         }
         struct FXMediaItemRef: Decodable {
             let mediaId: String?
@@ -367,6 +380,41 @@ public enum LiveWebArticleExtractor {
                 }
             }
 
+            func extractEmbeddedTweetID(from data: FXEntityData?) -> String? {
+                if let tid = data?.tweetId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+                    return tid
+                }
+                if let tid = data?.tweet_id?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+                    return tid
+                }
+                if let rawURL = data?.url, let parsed = URL(string: rawURL) {
+                    let parts = parsed.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+                    if let idx = parts.firstIndex(where: { $0.lowercased() == "status" || $0.lowercased() == "statuses" }),
+                       idx + 1 < parts.count,
+                       parts[idx + 1].allSatisfy(\.isNumber) {
+                        return parts[idx + 1]
+                    }
+                }
+                return nil
+            }
+
+            var referencedTweetIDs: [String] = []
+            for draft in article.content?.blocks ?? [] where (draft.type ?? "").lowercased() == "atomic" {
+                for range in draft.entityRanges ?? [] {
+                    guard let key = range.key,
+                          let entity = entityLookup[String(key)],
+                          (entity.type ?? "").uppercased() == "TWEET",
+                          let tid = extractEmbeddedTweetID(from: entity.data),
+                          !referencedTweetIDs.contains(tid) else { continue }
+                    referencedTweetIDs.append(tid)
+                }
+            }
+
+            var resolvedTweets: [String: EmbeddedTweetPayload] = [:]
+            if !referencedTweetIDs.isEmpty {
+                resolvedTweets = await fetchEmbeddedTweets(ids: referencedTweetIDs)
+            }
+
             var blocks: [ContentBlock] = []
             func appendBlock(type: String, level: Int? = nil, text: String, mediaRef: String? = nil) {
                 let pos = blocks.count
@@ -409,6 +457,27 @@ public enum LiveWebArticleExtractor {
                                     appendBlock(type: "image", text: "", mediaRef: imgURL)
                                 }
                             }
+                        } else if entityType == "TWEET",
+                                  let tid = extractEmbeddedTweetID(from: entity.data) {
+                            let payload = resolvedTweets[tid] ?? EmbeddedTweetPayload(
+                                tweetID: tid,
+                                authorName: authorName,
+                                screenName: tweet.author?.screen_name ?? "x",
+                                avatarURL: tweet.author?.avatar_url,
+                                text: "View post on X",
+                                createdTimestamp: nil,
+                                imageURLs: [],
+                                videoURL: nil,
+                                videoPosterURL: nil,
+                                tweetURL: "https://x.com/i/status/\(tid)"
+                            )
+                            appendBlock(
+                                type: "tweet",
+                                text: payload.text,
+                                mediaRef: payload.encodedJSONString()
+                            )
+                        } else if entityType == "DIVIDER" {
+                            appendBlock(type: "divider", text: "")
                         } else if entityType == "MARKDOWN",
                                   let md = entity.data?.markdown?.trimmingCharacters(in: .whitespacesAndNewlines),
                                   !md.isEmpty {
@@ -523,6 +592,32 @@ public enum LiveWebArticleExtractor {
                 )
             )
         }
+        if let quote = tweet.quote, let qText = quote.text?.trimmingCharacters(in: .whitespacesAndNewlines), !qText.isEmpty {
+            let qID = quote.id ?? "\(statusID)-quote"
+            let qHandle = quote.author?.screen_name ?? "x"
+            let qPayload = EmbeddedTweetPayload(
+                tweetID: qID,
+                authorName: quote.author?.name ?? "@\(qHandle)",
+                screenName: qHandle,
+                avatarURL: quote.author?.avatar_url,
+                text: qText,
+                createdTimestamp: quote.created_timestamp,
+                imageURLs: (quote.media?.photos ?? []).compactMap(\.url),
+                videoURL: quote.media?.videos?.first?.url,
+                videoPosterURL: quote.media?.videos?.first?.thumbnail_url,
+                tweetURL: quote.url ?? "https://x.com/\(qHandle)/status/\(qID)"
+            )
+            let pos = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: pos, plainText: qText),
+                    position: pos,
+                    blockType: "tweet",
+                    plainText: qText,
+                    mediaRef: qPayload.encodedJSONString()
+                )
+            )
+        }
         guard !blocks.isEmpty else { return nil }
 
         let titleCandidate = paragraphs.first ?? "Post by \(authorName)"
@@ -543,6 +638,81 @@ public enum LiveWebArticleExtractor {
             authorAvatarURL: authorAvatarURL,
             publishedAt: tweet.created_timestamp.map { Date(timeIntervalSince1970: $0) }
         )
+    }
+
+    private static func fetchEmbeddedTweets(ids: [String]) async -> [String: EmbeddedTweetPayload] {
+        struct MiniFXResponse: Decodable {
+            let tweet: MiniFXTweet?
+        }
+        struct MiniFXTweet: Decodable {
+            let id: String?
+            let url: String?
+            let text: String?
+            let created_timestamp: Double?
+            let author: MiniFXAuthor?
+            let media: MiniFXMedia?
+        }
+        struct MiniFXAuthor: Decodable {
+            let name: String?
+            let screen_name: String?
+            let avatar_url: String?
+        }
+        struct MiniFXMedia: Decodable {
+            let photos: [MiniFXPhoto]?
+            let videos: [MiniFXVideo]?
+        }
+        struct MiniFXPhoto: Decodable {
+            let url: String?
+        }
+        struct MiniFXVideo: Decodable {
+            let url: String?
+            let thumbnail_url: String?
+        }
+
+        return await withTaskGroup(of: (String, EmbeddedTweetPayload?).self) { group in
+            for tid in ids.prefix(24) {
+                group.addTask {
+                    guard let apiURL = URL(string: "https://api.fxtwitter.com/i/status/\(tid)") else {
+                        return (tid, nil)
+                    }
+                    var req = URLRequest(url: apiURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
+                    req.setValue("ReaderPod/1.0", forHTTPHeaderField: "User-Agent")
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
+                          let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                          let decoded = try? JSONDecoder().decode(MiniFXResponse.self, from: data),
+                          let tw = decoded.tweet else {
+                        return (tid, nil)
+                    }
+                    let handle = tw.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
+                    let name = tw.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let displayName = (name?.isEmpty == false) ? name! : "@\(handle)"
+                    let text = tw.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let photos = (tw.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
+                    let firstVideo = tw.media?.videos?.first
+                    let payload = EmbeddedTweetPayload(
+                        tweetID: tw.id ?? tid,
+                        authorName: displayName,
+                        screenName: handle,
+                        avatarURL: tw.author?.avatar_url,
+                        text: text,
+                        createdTimestamp: tw.created_timestamp,
+                        imageURLs: photos,
+                        videoURL: firstVideo?.url,
+                        videoPosterURL: firstVideo?.thumbnail_url,
+                        tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)"
+                    )
+                    return (tid, payload)
+                }
+            }
+            var result: [String: EmbeddedTweetPayload] = [:]
+            for await (tid, payload) in group {
+                if let payload {
+                    result[tid] = payload
+                }
+            }
+            return result
+        }
     }
 
     /// Resolves an Apple Podcasts URL (`podcasts.apple.com/.../id<showID>?i=<episodeID>`) via Apple's

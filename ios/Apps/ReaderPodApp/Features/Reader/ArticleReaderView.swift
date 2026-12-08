@@ -312,7 +312,7 @@ public struct ArticleReaderView: View {
                         }
                         }
                         .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
-                        .padding(.top, heroBannerURL != nil ? 12 : 10)
+                        .padding(.top, heroBannerURL != nil ? 16 : 12)
                         .padding(.bottom, 120)
                         .frame(maxWidth: 740, alignment: .leading)
                         .frame(maxWidth: .infinity)

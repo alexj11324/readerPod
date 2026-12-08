@@ -1036,8 +1036,13 @@ public final class ReaderPodAppStore {
                 || item.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
                 || item.authorsDisplay.lowercased() == "x.com"
                 || item.blocks.first?.mediaRef?.contains("profile_images") == true)
+        let isXArticleMissingEmbeddedTweets = (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
+            && !item.blocks.contains(where: { $0.blockType == "tweet" })
+            && item.blocks.filter({
+                $0.blockType == "paragraph" && $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(":")
+            }).count >= 2
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
-        let needsExtraction = isLegacyXScrape || (!hasSubstantialContent && (
+        let needsExtraction = isLegacyXScrape || isXArticleMissingEmbeddedTweets || (!hasSubstantialContent && (
             item.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
