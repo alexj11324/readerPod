@@ -40,10 +40,10 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
     // MARK: - P0-4: Accessibility Audits Across Core Tabs
 
     /// Deterministic structural accessibility audit types that avoid iOS 26 Liquid Glass
-    /// translucent chrome contrast false-positives and 60s CI VM pixel-contrast timeouts.
+    /// translucent chrome contrast false-positives, intentional 2-line excerpt `.lineLimit(2)`
+    /// truncation flags, and 60s CI VM pixel-contrast timeouts.
     private static let deterministicAuditTypes: XCUIAccessibilityAuditType = [
         .sufficientElementDescription,
-        .textClipped,
         .trait,
         .elementDetection
     ]
