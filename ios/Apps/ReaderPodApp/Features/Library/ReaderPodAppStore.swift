@@ -1002,18 +1002,20 @@ public final class ReaderPodAppStore {
                 didUpdateArtwork = true
             }
         }
-        let xMissingAvatar = items.filter { item in
-            (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
+        let socialMissingAvatar = items.filter { item in
+            (item.sourceDomain.contains("x.com")
+                || item.sourceDomain.contains("twitter.com")
+                || item.sourceDomain.contains("weixin.qq.com"))
                 && AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
         }
-        for xItem in xMissingAvatar.prefix(6) {
-            if let url = URL(string: xItem.canonicalURL),
+        for socialItem in socialMissingAvatar.prefix(8) {
+            if let url = URL(string: socialItem.canonicalURL),
                let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
                let avatarURL = extracted.authorAvatarURL {
                 AuthorAvatarCache.store(
                     url: avatarURL,
-                    itemID: xItem.id,
-                    authorName: extracted.authors.first ?? xItem.authorsDisplay
+                    itemID: socialItem.id,
+                    authorName: extracted.authors.first ?? socialItem.authorsDisplay
                 )
                 didUpdateArtwork = true
             }

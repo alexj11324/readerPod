@@ -24,7 +24,6 @@ public struct ArticleReaderView: View {
     @State private var safariSheetTarget: SafariSheetTarget? = nil
     @State private var isPresentingAppearance: Bool = false
     @State private var isPresentingCoReader: Bool = false
-    @State private var isPresentingSummary: Bool = false
     @State private var isPresentingAddTags: Bool = false
     @State private var isPresentingNotebook: Bool = false
     @State private var isPresentingSimilar: Bool = false
@@ -455,7 +454,7 @@ public struct ArticleReaderView: View {
             .onDisappear {
                 store.activeReaderDepth = max(0, store.activeReaderDepth - 1)
                 isPresentingAppearance = false; isPresentingCoReader = false
-                isPresentingSummary = false; isPresentingAddTags = false
+                isPresentingAddTags = false
                 isPresentingNotebook = false; isPresentingSimilar = false
             }
             .onChange(of: store.pendingJumpLocatorID) { _, newTarget in
@@ -552,28 +551,6 @@ public struct ArticleReaderView: View {
                     store: store,
                     onJumpToLocator: { locatorID in
                         jumpAndFlash(locatorID: locatorID, proxy: proxy)
-                    }
-                )
-            }
-            .sheet(isPresented: $isPresentingSummary) {
-                SummarySheetView(
-                    item: liveItem,
-                    similarCandidates: similarCandidates,
-                    store: store,
-                    onAskQuestion: { question in
-                        isPresentingSummary = false
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(200))
-                            coReaderSelectedBlock = nil
-                            coReaderSelectedQuote = nil
-                            coReaderInitialPrompt = question
-                            isPresentingCoReader = true
-                        }
-                    },
-                    onOpenSimilar: { card in
-                        isPresentingSummary = false
-                        let saved = store.saveDiscoverCard(card)
-                        pushedSimilarArticle = saved
                     }
                 )
             }
@@ -785,9 +762,12 @@ public struct ArticleReaderView: View {
                 }
 
                 Button {
-                    isPresentingSummary = true
+                    coReaderSelectedBlock = nil
+                    coReaderSelectedQuote = nil
+                    coReaderInitialPrompt = nil
+                    isPresentingCoReader = true
                 } label: {
-                    Label("Summarize", systemImage: "text.alignleft")
+                    Label("Summarize", systemImage: "sparkles")
                 }
             }
 
@@ -977,7 +957,9 @@ public struct ArticleReaderView: View {
         return raw.isEmpty ? liveItem.sourceDomain : raw
     }
     private var articleHeader: some View {
-        ArticleReaderHeaderView(item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage, appearance: store.appearance, authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile, formattedPublishDate: formattedPublishDate, onTapAuthor: { isShowingAuthorDetail = true }, onTapSummary: { isPresentingSummary = true })
+        ArticleReaderHeaderView(item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage, appearance: store.appearance, authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile, formattedPublishDate: formattedPublishDate, onTapAuthor: { isShowingAuthorDetail = true }, onTapSummary: {
+            coReaderSelectedBlock = nil; coReaderSelectedQuote = nil; coReaderInitialPrompt = nil; isPresentingCoReader = true
+        })
     }
 
     private func mtDisclosureBanner(proxy: ScrollViewProxy) -> some View {
