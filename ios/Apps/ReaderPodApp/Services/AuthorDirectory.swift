@@ -3,25 +3,77 @@ import OSLog
 
 // MARK: - Author Entity Profile
 
+public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
+    public let title: String
+    public let url: String
+    public let publishedAt: String?
+    public let summary: String?
+    public let sourceName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case url
+        case publishedAt = "published_at"
+        case summary
+        case sourceName = "source_name"
+    }
+
+    public init(
+        title: String,
+        url: String,
+        publishedAt: String? = nil,
+        summary: String? = nil,
+        sourceName: String? = nil
+    ) {
+        self.title = title
+        self.url = url
+        self.publishedAt = publishedAt
+        self.summary = summary
+        self.sourceName = sourceName
+    }
+}
+
 public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let domain: String
     public let displayName: String
     public let isPersonalSite: Bool
     public let avatarURL: String?
     public let feedURL: String?
+    public let articles: [AuthorResolvedArticle]
 
     public init(
         domain: String,
         displayName: String,
         isPersonalSite: Bool,
         avatarURL: String? = nil,
-        feedURL: String? = nil
+        feedURL: String? = nil,
+        articles: [AuthorResolvedArticle] = []
     ) {
         self.domain = domain
         self.displayName = displayName
         self.isPersonalSite = isPersonalSite
         self.avatarURL = avatarURL
         self.feedURL = feedURL
+        self.articles = articles
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case domain
+        case displayName
+        case isPersonalSite
+        case avatarURL
+        case feedURL
+        case articles
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        domain = try container.decode(String.self, forKey: .domain)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        isPersonalSite = try container.decode(Bool.self, forKey: .isPersonalSite)
+        avatarURL = try container.decodeIfPresent(String.self, forKey: .avatarURL)
+        feedURL = try container.decodeIfPresent(String.self, forKey: .feedURL)
+        articles = try container.decodeIfPresent([AuthorResolvedArticle].self, forKey: .articles) ?? []
     }
 }
 
@@ -319,7 +371,8 @@ public enum AuthorDirectory {
                     displayName: cached.displayName.isEmpty ? seed.displayName : cached.displayName,
                     isPersonalSite: seed.isPersonalSite,
                     avatarURL: cached.avatarURL ?? seed.avatarURL,
-                    feedURL: cached.feedURL ?? seed.feedURL
+                    feedURL: cached.feedURL ?? seed.feedURL,
+                    articles: cached.articles
                 )
             }
             return cached
@@ -354,7 +407,8 @@ public enum AuthorDirectory {
         displayName: String?,
         avatarURL: String?,
         feedURL: String?,
-        isPersonalSite: Bool
+        isPersonalSite: Bool,
+        articles: [AuthorResolvedArticle]? = nil
     ) {
         let normalized = normalizedDomain(from: domain)
         guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return }
@@ -377,13 +431,18 @@ public enum AuthorDirectory {
 
         let cleanedAvatarURL = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let cleanedFeedURL = feedURL?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let cleanedArticles = (articles ?? []).filter {
+            !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
 
         let resolvedDisplayName = curated?.displayName ?? cleanedDisplayName ?? existing?.displayName
         let resolvedAvatarURL = cleanedAvatarURL ?? existing?.avatarURL
         let resolvedFeedURL = cleanedFeedURL ?? existing?.feedURL
         let resolvedIsPersonal = curated?.isPersonalSite ?? isPersonalSite
+        let resolvedArticles = cleanedArticles.isEmpty ? (existing?.articles ?? []) : cleanedArticles
 
-        guard resolvedDisplayName != nil || resolvedAvatarURL != nil || resolvedFeedURL != nil else {
+        guard resolvedDisplayName != nil || resolvedAvatarURL != nil || resolvedFeedURL != nil || !resolvedArticles.isEmpty else {
             return
         }
 
@@ -392,7 +451,8 @@ public enum AuthorDirectory {
             displayName: resolvedDisplayName ?? normalized,
             isPersonalSite: resolvedIsPersonal,
             avatarURL: resolvedAvatarURL,
-            feedURL: resolvedFeedURL
+            feedURL: resolvedFeedURL,
+            articles: resolvedArticles
         )
 
         guard cache[normalized] != merged else { return }
@@ -403,10 +463,14 @@ public enum AuthorDirectory {
 
     public static func resolveRemote(
         domain rawDomain: String,
-        sampleTitle: String? = nil
+        sampleTitle: String? = nil,
+        refresh: Bool = false
     ) async -> AuthorEntityProfile? {
         let normalized = normalizedDomain(from: rawDomain)
         guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return nil }
+
+        let cleanedAuthorHint = sampleTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let authorLabel = (cleanedAuthorHint?.isEmpty == false) ? cleanedAuthorHint! : normalized
 
         var components = URLComponents(
             url: LiveServicesManager.apiBaseURL
@@ -415,8 +479,11 @@ public enum AuthorDirectory {
             resolvingAgainstBaseURL: false
         )
         var queryItems = [URLQueryItem(name: "domain", value: normalized)]
-        if let sampleTitle, !sampleTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            queryItems.append(URLQueryItem(name: "author", value: sampleTitle))
+        if let cleanedAuthorHint, !cleanedAuthorHint.isEmpty {
+            queryItems.append(URLQueryItem(name: "author", value: cleanedAuthorHint))
+        }
+        if refresh {
+            queryItems.append(URLQueryItem(name: "refresh", value: "1"))
         }
         components?.queryItems = queryItems
         guard let endpoint = components?.url else {
@@ -425,7 +492,7 @@ public enum AuthorDirectory {
 
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
-        request.timeoutInterval = 8
+        request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
@@ -433,16 +500,24 @@ public enum AuthorDirectory {
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? -1
                 logger.warning("Remote author resolve returned HTTP \(status) for \(normalized, privacy: .public)")
+                LiveServicesManager.trackAuthorFeedLoadFailed(
+                    domain: normalized,
+                    author: authorLabel,
+                    reason: "author_resolve_http_error",
+                    httpStatus: status >= 0 ? status : nil
+                )
                 return profile(forDomain: normalized)
             }
 
             let decoded = try JSONDecoder().decode(ResolveEntityResponse.self, from: data)
+            let decodedArticles = decoded.articles ?? []
             recordDiscovered(
                 domain: normalized,
                 displayName: decoded.display_name,
                 avatarURL: decoded.avatar_url,
                 feedURL: decoded.feed_url,
-                isPersonalSite: decoded.is_personal_site ?? false
+                isPersonalSite: decoded.is_personal_site ?? false,
+                articles: decodedArticles
             )
             if decoded.is_personal_site == true,
                let rawAvatar = decoded.avatar_url,
@@ -453,6 +528,11 @@ public enum AuthorDirectory {
             return profile(forDomain: normalized)
         } catch {
             logger.warning("Remote author resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            LiveServicesManager.trackAuthorFeedLoadFailed(
+                domain: normalized,
+                author: authorLabel,
+                reason: "author_resolve_network_error:\(error.localizedDescription)"
+            )
             return profile(forDomain: normalized)
         }
     }
@@ -501,6 +581,7 @@ private struct ResolveEntityResponse: Decodable {
     let is_personal_site: Bool?
     let avatar_url: String?
     let feed_url: String?
+    let articles: [AuthorResolvedArticle]?
 }
 
 private extension String {

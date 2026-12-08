@@ -123,14 +123,25 @@ public enum LiveWebArticleExtractor {
         }
 
         // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
-        // shared this webpage directly from Safari, extract cleanly from the captured page HTML first.
-        if let capturedHTML = consumeCapturedSafariHTML(for: url),
-           let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
-           fromCapture.blocks.count >= 2 {
-            return .success(fromCapture)
+        // shared this webpage directly from Safari, try the Cloudflare Edge DOM extractor with the
+        // captured HTML first, then fall back to the local extractor.
+        if let capturedHTML = consumeCapturedSafariHTML(for: url) {
+            if let edgeFromCapture = await extractViaEdgeWorker(url: url, html: capturedHTML) {
+                return .success(edgeFromCapture)
+            }
+            if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
+               fromCapture.blocks.count >= 2 {
+                return .success(fromCapture)
+            }
         }
 
-        // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
+        // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
+        // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
+        if let edgeExtracted = await extractViaEdgeWorker(url: url, html: nil) {
+            return .success(edgeExtracted)
+        }
+
+        // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
         request.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
@@ -176,11 +187,103 @@ public enum LiveWebArticleExtractor {
             }
         }
 
-        // 5. Standard HTML webpage extraction.
+        // 5. Standard HTML webpage extraction (local offline fallback).
         if let extracted = extractHTML(html: text, baseURL: effectiveURL) {
             return .success(extracted)
         }
         return .failure(.unreadableContent)
+    }
+
+    /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
+    /// Returns `nil` on network error, non-HTML content (e.g. RSS/audio 422), or empty blocks so callers fall back locally.
+    private static func extractViaEdgeWorker(url: URL, html: String?) async -> ExtractedWebArticle? {
+        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("extract")
+
+        struct EdgeExtractRequest: Encodable {
+            let url: String
+            let html: String?
+        }
+
+        struct EdgeExtractResponse: Decodable {
+            let title: String?
+            let authors: [String]?
+            let author_avatar_url: String?
+            let summary: String?
+            let hero_image_url: String?
+            let published_at: String?
+            let estimated_reading_minutes: Int?
+            let blocks: [ContentBlock]?
+        }
+
+        do {
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.httpBody = try JSONEncoder().encode(
+                EdgeExtractRequest(url: url.absoluteString, html: html)
+            )
+
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+
+            let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
+            guard let blocks = decoded.blocks, !blocks.isEmpty else {
+                return nil
+            }
+
+            let resolvedTitle = decoded.title?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: url)
+            let authors = (decoded.authors ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let summary = decoded.summary?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalSummary = (summary?.isEmpty == false ? summary : nil)
+                ?? firstParagraphSummary(in: blocks)
+                ?? finalTitle
+
+            let heroImageURL = decoded.hero_image_url
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let authorAvatarURL = decoded.author_avatar_url
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let publishedAt = parseEdgeISO8601Date(decoded.published_at)
+            let readingMinutes = max(1, decoded.estimated_reading_minutes ?? max(1, Int(ceil(Double(totalWordCount(in: blocks)) / 225.0))))
+
+            return ExtractedWebArticle(
+                title: finalTitle,
+                authors: authors,
+                summary: finalSummary,
+                heroImageURL: heroImageURL,
+                blocks: blocks,
+                estimatedReadingMinutes: readingMinutes,
+                audioStreamURL: nil,
+                isPodcast: false,
+                discoveredFeedURL: nil,
+                authorAvatarURL: authorAvatarURL,
+                publishedAt: publishedAt
+            )
+        } catch {
+            logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    private static func parseEdgeISO8601Date(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        if let parsed = try? fractionalStyle.parse(trimmed) {
+            return parsed
+        }
+        let standardStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+        return try? standardStyle.parse(trimmed)
     }
 
     /// Produces a clean optimistic title from a URL path before network extraction finishes.

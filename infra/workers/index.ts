@@ -13,6 +13,7 @@ import {
 import { handlePublicSiteRoute } from "./legal-pages";
 import { handleEntityResolve } from "./entity-resolver";
 import { handleAuthorResolve } from "./authors";
+import { handleWebExtract } from "./extract";
 import { handleListDynamicVoices } from "./voices";
 
 export interface Env extends IngestionEnv {
@@ -524,6 +525,9 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       return handleEntityResolve(request, env, callVertexGemini);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/extract") {
+      return handleWebExtract(request);
     }
     if (request.method === "POST" && url.pathname === "/v1/stt/transcribe") {
       const rewrittenUrl = new URL(request.url);

@@ -101,6 +101,24 @@ public enum LiveServicesManager {
         PostHogSDK.shared.capture(event, properties: properties)
     }
 
+    /// Captures structured author feed/profile resolution failures into PostHog for observability.
+    public static func trackAuthorFeedLoadFailed(
+        domain: String,
+        author: String,
+        reason: String,
+        httpStatus: Int? = nil
+    ) {
+        var properties: [String: Any] = [
+            "domain": domain,
+            "author": author,
+            "reason": reason
+        ]
+        if let httpStatus {
+            properties["http_status"] = httpStatus
+        }
+        track("author_feed_load_failed", properties: properties)
+    }
+
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
     public static func syncAuthenticatedIdentity() async {
         if let email = currentUserEmail, !email.isEmpty {
