@@ -155,13 +155,8 @@ public struct iPadRootSplitView: View {
     @ViewBuilder
     private var detailColumn: some View {
         if let selectedItem = store.item(for: store.selectedArticleID) {
-            if selectedItem.isTranscriptItem {
-                TranscriptReaderView(item: selectedItem, store: store)
-                    .id(selectedItem.id)
-            } else {
-                ArticleReaderView(item: selectedItem, store: store)
-                    .id(selectedItem.id)
-            }
+            ArticleReaderView(item: selectedItem, store: store)
+                .id(selectedItem.id)
         } else {
             ContentUnavailableView(
                 "Select an Item to Read",

@@ -493,11 +493,7 @@ public struct LibrarySearchView: View {
             .buttonStyle(.plain)
         } else {
             NavigationLink {
-                if item.isTranscriptItem {
-                    TranscriptReaderView(item: item, store: store)
-                } else {
-                    ArticleReaderView(item: item, store: store)
-                }
+                ArticleReaderView(item: item, store: store)
             } label: {
                 SearchResultRowView(item: item, query: trimmedQuery)
             }
@@ -720,11 +716,7 @@ private struct SearchCollectionListView: View {
                             } else {
                                 ZStack(alignment: .leading) {
                                     NavigationLink {
-                                        if item.isTranscriptItem {
-                                            TranscriptReaderView(item: item, store: store)
-                                        } else {
-                                            ArticleReaderView(item: item, store: store)
-                                        }
+                                        ArticleReaderView(item: item, store: store)
                                     } label: {
                                         EmptyView()
                                     }

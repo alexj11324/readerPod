@@ -602,11 +602,7 @@ struct FeedDetailView: View {
                             ForEach(matchingItems) { item in
                                 let highlightCount = store.annotations(for: item.id).count
                                 NavigationLink {
-                                    if item.isTranscriptItem {
-                                        TranscriptReaderView(item: item, store: store)
-                                    } else {
-                                        ArticleReaderView(item: item, store: store)
-                                    }
+                                    ArticleReaderView(item: item, store: store)
                                 } label: {
                                     LibraryRowView(
                                         item: item,

@@ -471,11 +471,7 @@ public struct QueueListView: View {
         } else {
             ZStack(alignment: .leading) {
                 NavigationLink {
-                    if item.isTranscriptItem {
-                        TranscriptReaderView(item: item, store: store)
-                    } else {
-                        ArticleReaderView(item: item, store: store)
-                    }
+                    ArticleReaderView(item: item, store: store)
                 } label: {
                     EmptyView()
                 }
