@@ -156,7 +156,7 @@ final class ArticleAISummaryCache {
     }
 
     private static let maxEntries = 200
-    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "FolioSummaryCache")
+    nonisolated private static let logger = Logger(subsystem: "app.readerpod.ios", category: "FolioSummaryCache")
 
     private let diskQueue = DispatchQueue(label: "app.readerpod.folioSummaryCache.disk", qos: .utility)
     private let cacheFileURL: URL
