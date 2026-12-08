@@ -301,14 +301,7 @@ public struct ProPaywallView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color(red: 0.082, green: 0.084, blue: 0.095),
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
-        )
+        .readerPodGlassRoundedRect(cornerRadius: 24, interactive: false)
     }
 
     // MARK: - Side-by-Side 2-Column Plan Selector & Primary CTA
@@ -369,21 +362,14 @@ public struct ProPaywallView: View {
 
         case .loaded(let plans):
             VStack(spacing: 14) {
-                // Side-by-side 2-column selector container (Grok layout)
+                // Side-by-side 2-column Liquid Glass selector container (Grok layout)
                 HStack(spacing: 8) {
                     ForEach(plans) { plan in
                         planTile(plan)
                     }
                 }
                 .padding(5)
-                .background(
-                    Color(red: 0.075, green: 0.077, blue: 0.088),
-                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
-                )
+                .readerPodGlassRoundedRect(cornerRadius: 20, interactive: true)
 
                 if let activePlan = activeLoadedPlan {
                     let isPurchasing = purchasingPlan == activePlan.option
@@ -792,7 +778,7 @@ private struct ContinuousPressMarquee: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimated)) { context in
-            let speed: CGFloat = 30.0 // points per second
+            let speed: CGFloat = 32.0 // points per second
             let elapsed = context.date.timeIntervalSinceReferenceDate
             let offset: CGFloat = {
                 guard isAnimated, singleTrackWidth > 1 else { return 0 }
@@ -800,18 +786,23 @@ private struct ContinuousPressMarquee: View {
                 return -raw.truncatingRemainder(dividingBy: singleTrackWidth)
             }()
 
-            HStack(spacing: 0) {
-                wordmarkRow
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-                        if width > 1 { singleTrackWidth = width }
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .overlay(alignment: .leading) {
+                    HStack(spacing: 0) {
+                        wordmarkRow
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                                if width > 1 { singleTrackWidth = width }
+                            }
+                        wordmarkRow
                     }
-                wordmarkRow
-            }
-            .offset(x: offset)
-            .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .offset(x: offset)
+                }
+                .clipped()
         }
         .frame(height: 28)
-        .clipped()
         .mask(
             LinearGradient(
                 stops: [

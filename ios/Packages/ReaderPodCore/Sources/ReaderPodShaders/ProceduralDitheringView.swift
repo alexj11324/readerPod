@@ -156,6 +156,7 @@ public extension View {
 }
 
 /// GPU-native `@paper-design/shaders` Liquid Metal silver chrome pill badge (e.g. `PRO`).
+/// Renders flowing molten chrome around a crisp obsidian core so `PRO` is always razor-sharp.
 public struct LiquidMetalProBadge: View {
     public let label: String
     public let isAnimated: Bool
@@ -179,26 +180,31 @@ public struct LiquidMetalProBadge: View {
                     )
             }
         }
-        .frame(width: 54, height: 24)
+        .frame(width: 56, height: 26)
         .clipShape(Capsule())
         .overlay {
-            Text(label)
-                .font(.system(size: 11, weight: .black, design: .rounded))
-                .tracking(1.1)
-                .foregroundStyle(Color(red: 0.05, green: 0.05, blue: 0.07))
-                .shadow(color: .white.opacity(0.45), radius: 0.5, y: 0.5)
-        }
-        .overlay(
             Capsule()
-                .strokeBorder(
+                .fill(
                     LinearGradient(
-                        colors: [.white.opacity(0.85), .white.opacity(0.20), .white.opacity(0.65)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.75
+                        colors: [Color(red: 0.08, green: 0.08, blue: 0.10), Color(red: 0.04, green: 0.04, blue: 0.05)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 )
-        )
-        .shadow(color: .white.opacity(0.18), radius: 8, y: 2)
+                .padding(2.5)
+        }
+        .overlay {
+            Text(label)
+                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                .tracking(1.3)
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [.white, Color(red: 0.84, green: 0.87, blue: 0.92)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+        }
+        .shadow(color: .white.opacity(0.22), radius: 8, y: 1)
     }
 }
