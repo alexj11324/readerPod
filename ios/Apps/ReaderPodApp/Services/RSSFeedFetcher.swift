@@ -99,10 +99,13 @@ public final class RSSFeedFetcher: Sendable {
             let reason = parser.parserError?.localizedDescription ?? "Malformed XML"
             throw RSSFeedFetcherError.parseFailed(reason)
         }
+        let sortedEntries = delegate.entries.sorted {
+            ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast)
+        }
         return ParsedRSSFeed(
             feedTitle: delegate.feedTitle,
             siteURL: delegate.siteURL,
-            entries: delegate.entries
+            entries: sortedEntries
         )
     }
 }
@@ -135,7 +138,8 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     private var entrySummary: String = ""
     private var entryContent: String = ""
     private var entryAuthor: String = ""
-    private var entryDateString: String = ""
+    private var entryPublishedString: String = ""
+    private var entryUpdatedString: String = ""
 
     init(baseURL: URL?, maxEntries: Int) {
         self.baseURL = baseURL
@@ -169,7 +173,8 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             entrySummary = ""
             entryContent = ""
             entryAuthor = ""
-            entryDateString = ""
+            entryPublishedString = ""
+            entryUpdatedString = ""
             return
         }
 
@@ -235,9 +240,13 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
                 if entryContent.isEmpty && !trimmed.isEmpty {
                     entryContent = trimmed
                 }
-            case "pubdate", "published", "updated", "date":
-                if entryDateString.isEmpty && !trimmed.isEmpty {
-                    entryDateString = trimmed
+            case "pubdate", "published", "date":
+                if entryPublishedString.isEmpty && !trimmed.isEmpty {
+                    entryPublishedString = trimmed
+                }
+            case "updated":
+                if entryUpdatedString.isEmpty && !trimmed.isEmpty {
+                    entryUpdatedString = trimmed
                 }
             case "author":
                 if entryAuthor.isEmpty && !trimmed.isEmpty {
@@ -292,13 +301,14 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             return paragraphs.first ?? cleanTitle
         }()
 
+        let rawDateString = entryPublishedString.isEmpty ? entryUpdatedString : entryPublishedString
         let entry = RSSFeedEntry(
             title: cleanTitle,
             link: cleanLink,
             summary: summaryText,
             paragraphs: paragraphs.isEmpty ? [summaryText] : paragraphs,
             author: entryAuthor.isEmpty ? nil : entryAuthor,
-            publishedAt: Self.parseDate(entryDateString)
+            publishedAt: Self.parseDate(rawDateString)
         )
         entries.append(entry)
     }

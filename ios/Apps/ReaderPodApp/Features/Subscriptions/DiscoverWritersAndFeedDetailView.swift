@@ -197,20 +197,29 @@ struct DiscoverWritersView: View {
                                     onToast: onToast
                                 )
                             } label: {
-                                VStack(spacing: 8) {
+                                VStack(spacing: 6) {
                                     SourceFaviconView(
                                         domain: writer.domain,
                                         fallbackTitle: writer.name,
                                         size: 96,
-                                        cornerRadius: 20
+                                        cornerRadius: 20,
+                                        isCircular: true
                                     )
 
-                                    Text(writer.name)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.center)
-                                        .frame(width: 96, height: 34, alignment: .top)
+                                    VStack(spacing: 2) {
+                                        Text(writer.name)
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                            .multilineTextAlignment(.center)
+
+                                        Text(cleanedDomainSubtitle(for: writer))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    .frame(width: 96, height: 34, alignment: .top)
                                 }
                             }
                             .buttonStyle(.plain)
@@ -304,7 +313,8 @@ struct DiscoverWritersView: View {
                         domain: writer.domain,
                         fallbackTitle: writer.name,
                         size: 44,
-                        cornerRadius: 11
+                        cornerRadius: 11,
+                        isCircular: true
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(writer.name)
@@ -329,6 +339,15 @@ struct DiscoverWritersView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+
+    private func cleanedDomainSubtitle(for writer: SuggestedWriter) -> String {
+        let domain = writer.domain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "www.", with: "")
+        if !domain.isEmpty { return domain }
+        return (URL(string: writer.feedURL)?.host ?? "")
+            .replacingOccurrences(of: "www.", with: "")
     }
 
     private func matchingSubscription(for writer: SuggestedWriter) -> FeedSubscriptionItem? {
@@ -587,6 +606,7 @@ struct FeedDetailView: View {
     @State private var isLoadingPreview: Bool = false
     @State private var previewErrorMessage: String?
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var quickSavedEntryKeys: Set<String> = []
 
     init(
         store: ReaderPodAppStore,
@@ -672,6 +692,7 @@ struct FeedDetailView: View {
             }
             return true
         }
+        .sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
     }
 
     private var activeSubscriptionError: String? {
@@ -831,43 +852,63 @@ struct FeedDetailView: View {
 
                             LazyVStack(spacing: 14) {
                                 ForEach(Array(filteredPreviewEntries.enumerated()), id: \.offset) { idx, entry in
-                                    Button {
-                                        openPreviewEntry(entry, index: idx)
-                                    } label: {
-                                        HStack(alignment: .top, spacing: 12) {
-                                            SourceFaviconView(
-                                                domain: target.domain,
-                                                fallbackTitle: target.title,
-                                                size: 40,
-                                                cornerRadius: 10
-                                            )
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(entry.title)
-                                                    .font(.system(size: 16, weight: .semibold))
-                                                    .foregroundStyle(.primary)
-                                                    .lineLimit(2)
-                                                    .multilineTextAlignment(.leading)
-
-                                                if !entry.summary.isEmpty {
-                                                    Text(entry.summary)
-                                                        .font(.footnote)
-                                                        .foregroundStyle(.secondary)
+                                    let entryKey = previewEntryKey(for: entry, index: idx)
+                                    let isSaved = isPreviewEntrySaved(entry, key: entryKey)
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Button {
+                                            openPreviewEntry(entry, index: idx)
+                                        } label: {
+                                            HStack(alignment: .top, spacing: 12) {
+                                                SourceFaviconView(
+                                                    domain: target.domain,
+                                                    fallbackTitle: target.title,
+                                                    size: 40,
+                                                    cornerRadius: 10
+                                                )
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    Text(entry.title)
+                                                        .font(.system(size: 16, weight: .semibold))
+                                                        .foregroundStyle(.primary)
                                                         .lineLimit(2)
                                                         .multilineTextAlignment(.leading)
-                                                }
 
-                                                if let pubDate = entry.publishedAt {
-                                                    Text(pubDate.formatted(.dateTime.month(.abbreviated).day().year()))
+                                                    if !entry.summary.isEmpty {
+                                                        Text(entry.summary)
+                                                            .font(.footnote)
+                                                            .foregroundStyle(.secondary)
+                                                            .lineLimit(2)
+                                                            .multilineTextAlignment(.leading)
+                                                    }
+
+                                                    Text(previewMetadataLine(for: entry))
                                                         .font(.caption)
                                                         .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
                                                 }
+                                                .frame(maxWidth: .infinity, alignment: .leading)
                                             }
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(.vertical, 2)
+                                            .contentShape(Rectangle())
                                         }
-                                        .padding(.vertical, 2)
-                                        .contentShape(Rectangle())
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            quickSavePreviewEntry(entry, index: idx)
+                                        } label: {
+                                            Image(systemName: isSaved ? "checkmark" : "plus")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(isSaved ? .green : .primary)
+                                                .frame(width: 30, height: 30)
+                                                .background(
+                                                    Color(uiColor: .tertiarySystemFill),
+                                                    in: Circle()
+                                                )
+                                                .frame(minWidth: 44, minHeight: 44)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel(isSaved ? "Saved to Queue" : "Save \(entry.title) to Queue")
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         }
@@ -981,7 +1022,39 @@ struct FeedDetailView: View {
         }
     }
 
-    private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {
+    private func previewEntryKey(for entry: RSSFeedEntry, index: Int) -> String {
+        let normLink = FeedURLMatcher.normalize(entry.link)
+        return normLink.isEmpty ? "feed-\(target.domain)-\(index)" : normLink
+    }
+
+    private func estimatedPreviewMinutes(for entry: RSSFeedEntry) -> Int {
+        let text = entry.paragraphs.isEmpty ? entry.summary : entry.paragraphs.joined(separator: " ")
+        let wordCount = text.split(whereSeparator: \.isWhitespace).count
+        return max(1, wordCount / 220)
+    }
+
+    private func previewMetadataLine(for entry: RSSFeedEntry) -> String {
+        var parts: [String] = []
+        if let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
+            parts.append(author)
+        }
+        if let pubDate = entry.publishedAt {
+            parts.append(EditorialDateFormatter.shortLabel(for: pubDate))
+        }
+        parts.append("\(estimatedPreviewMinutes(for: entry)) min")
+        return parts.joined(separator: " · ")
+    }
+
+    private func isPreviewEntrySaved(_ entry: RSSFeedEntry, key: String) -> Bool {
+        if quickSavedEntryKeys.contains(key) { return true }
+        let normLink = FeedURLMatcher.normalize(entry.link)
+        if !normLink.isEmpty {
+            return store.items.contains { FeedURLMatcher.normalize($0.canonicalURL) == normLink }
+        }
+        return false
+    }
+
+    private func makePreviewCard(for entry: RSSFeedEntry, index: Int) -> DiscoverCardItem {
         let paragraphTexts = entry.paragraphs.isEmpty
             ? (entry.summary.isEmpty ? [] : [entry.summary])
             : entry.paragraphs
@@ -996,7 +1069,7 @@ struct FeedDetailView: View {
         let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedAuthor = (author?.isEmpty == false) ? author! : target.title
         let stableID = entry.link.isEmpty ? "feed-\(target.domain)-\(index)" : "feed-\(entry.link)"
-        let card = DiscoverCardItem(
+        return DiscoverCardItem(
             id: stableID,
             articleID: stableID,
             canonicalURL: entry.link,
@@ -1008,7 +1081,7 @@ struct FeedDetailView: View {
             detectedLanguage: "en",
             translatedTitle: nil,
             translatedSummary: nil,
-            readingTimeMinutes: max(1, min(60, Int(ceil(Double(max(paragraphTexts.joined(separator: " ").split(whereSeparator: \.isWhitespace).count, 220)) / 220.0)))),
+            readingTimeMinutes: max(1, min(60, estimatedPreviewMinutes(for: entry))),
             coverImageURL: nil,
             editorialTone: .slate,
             topics: [],
@@ -1017,6 +1090,19 @@ struct FeedDetailView: View {
             publishedAt: entry.publishedAt ?? Date(),
             blocks: blocks
         )
+    }
+
+    private func quickSavePreviewEntry(_ entry: RSSFeedEntry, index: Int) {
+        let key = previewEntryKey(for: entry, index: index)
+        let card = makePreviewCard(for: entry, index: index)
+        let alreadySaved = isPreviewEntrySaved(entry, key: key) || store.isDiscoverCardSaved(card)
+        _ = store.saveDiscoverCard(card)
+        quickSavedEntryKeys.insert(key)
+        showLocalToast(alreadySaved ? "Already in Queue" : "Saved to Queue")
+    }
+
+    private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {
+        let card = makePreviewCard(for: entry, index: index)
         let saved = store.saveDiscoverCard(card)
         openLibraryItem(saved)
     }

@@ -61,7 +61,7 @@ public final class ReaderPodAppStore {
     /// Incremented whenever background artwork backfill updates `PodcastArtworkCache` so rows refresh immediately.
     public var artworkRevision: Int = 0
 
-    public var previewStyle: ListPreviewStyle = .compact
+    public var previewStyle: ListPreviewStyle = .summary
     public var queueSort: LibrarySortOption = .manual
     public var queueFilter = LibraryFilterCriteria()
     public var inboxFilter = LibraryFilterCriteria()

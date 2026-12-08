@@ -66,7 +66,7 @@ public struct SubscriptionsView: View {
 
     private var filteredFollowing: [FeedSubscriptionItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return cleanSubscriptions.filter { sub in
+        let matching = cleanSubscriptions.filter { sub in
             if let activeFilter, inferKind(for: sub) != activeFilter {
                 return false
             }
@@ -74,6 +74,14 @@ public struct SubscriptionsView: View {
             return sub.title.lowercased().contains(query)
                 || sub.siteDomain.lowercased().contains(query)
                 || sub.feedURL.lowercased().contains(query)
+        }
+        return matching.sorted { lhs, rhs in
+            let lhsDate = latestItemDate(for: lhs) ?? .distantPast
+            let rhsDate = latestItemDate(for: rhs) ?? .distantPast
+            if lhsDate != rhsDate {
+                return lhsDate > rhsDate
+            }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
     }
 
@@ -195,7 +203,9 @@ public struct SubscriptionsView: View {
                                     } label: {
                                         FollowingFeedLinkContent(
                                             subscription: subscription,
-                                            subtitle: rowSubtitle(for: subscription)
+                                            subtitle: rowSubtitle(for: subscription),
+                                            unreadCount: unreadCount(for: subscription),
+                                            isCircularAvatar: AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
                                         )
                                     }
                                     .buttonStyle(.plain)
@@ -457,13 +467,29 @@ public struct SubscriptionsView: View {
         }
     }
 
+    private static let newsletterKeywords: [String] = [
+        "substack", "stratechery", "beehiiv", "buttondown", "ghost",
+        "convertkit", "lennysnewsletter", "platformer", "pragmaticengineer", "oneusefulthing"
+    ]
+
+    private static let personalWriterDomains: [String] = [
+        "paulgraham", "simonwillison", "craigmod", "waitbutwhy", "daringfireball",
+        "andymatuschak", "overreacted", "danluu", "gwern", "patrickcollison",
+        "kalzumeus", "astralcodexten", "marginalrevolution", "collabfund", "avc", "eladgil"
+    ]
+
     private func inferKind(for subscription: FeedSubscriptionItem) -> FeedKindFilter {
         let domain = subscription.siteDomain.lowercased()
+        let feedURL = subscription.feedURL.lowercased()
         let title = subscription.title.lowercased()
-        if domain.contains("substack") || domain.contains("stratechery") || title.contains("newsletter") {
+        if Self.newsletterKeywords.contains(where: { domain.contains($0) || feedURL.contains($0) })
+            || title.contains("newsletter") {
             return .newsletters
         }
-        if domain.contains("paulgraham") || domain.contains("simonwillison") || domain.contains("craigmod") || domain.contains("waitbutwhy") {
+        if AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
+            || feedURL.contains("/author/")
+            || feedURL.contains("/column/")
+            || Self.personalWriterDomains.contains(where: { domain.contains($0) }) {
             return .writerFeeds
         }
         return .rssFeeds
@@ -479,10 +505,10 @@ public struct SubscriptionsView: View {
         guard let latestDate = latestItemDate(for: subscription) else {
             return kindLabel
         }
-        return "\(kindLabel) · \(Self.relativeRecencyString(from: latestDate))"
+        return "\(kindLabel) · \(EditorialDateFormatter.shortLabel(for: latestDate))"
     }
 
-    private func latestItemDate(for subscription: FeedSubscriptionItem) -> Date? {
+    private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
         let subDomain = subscription.siteDomain
             .lowercased()
             .replacingOccurrences(of: "www.", with: "")
@@ -494,7 +520,7 @@ public struct SubscriptionsView: View {
             || subDomain == "nytimes.com"
             || subDomain == "medium.com"
 
-        return store.items.compactMap { item -> Date? in
+        return store.items.filter { item in
             let itemDomain = item.sourceDomain
                 .lowercased()
                 .replacingOccurrences(of: "www.", with: "")
@@ -506,29 +532,22 @@ public struct SubscriptionsView: View {
             let authorMatches = !subTitle.isEmpty && item.authorsDisplay.lowercased().contains(subTitle)
 
             if isMultiAuthorFeed {
-                guard authorMatches else { return nil }
-                return item.publishedAt ?? item.savedAt
+                return authorMatches
             }
-            guard domainMatches || authorMatches else { return nil }
-            return item.publishedAt ?? item.savedAt
-        }.max()
+            return domainMatches || authorMatches
+        }
     }
 
-    private static func relativeRecencyString(from date: Date) -> String {
-        let seconds = max(0, Date().timeIntervalSince(date))
-        if seconds < 3600 {
-            let mins = max(1, Int(seconds / 60))
-            return "\(mins)m ago"
-        } else if seconds < 86_400 {
-            let hours = Int(seconds / 3600)
-            return "\(hours)h ago"
-        } else {
-            let days = Int(seconds / 86_400)
-            if days <= 30 {
-                return "\(days)d ago"
-            }
-            return date.formatted(.dateTime.month(.abbreviated).day(.twoDigits))
-        }
+    private func latestItemDate(for subscription: FeedSubscriptionItem) -> Date? {
+        matchingItems(for: subscription)
+            .map { $0.publishedAt ?? $0.savedAt }
+            .max()
+    }
+
+    private func unreadCount(for subscription: FeedSubscriptionItem) -> Int {
+        matchingItems(for: subscription)
+            .filter { $0.progressRatio < 0.95 && $0.state != .archive }
+            .count
     }
 
     private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {
@@ -643,6 +662,8 @@ enum DiscoverWritersCatalog {
 struct FollowingFeedLinkContent: View {
     let subscription: FeedSubscriptionItem
     let subtitle: String
+    let unreadCount: Int
+    let isCircularAvatar: Bool
 
     private var hasFeedError: Bool {
         subscription.status == .error || subscription.consecutiveFailures > 0
@@ -654,7 +675,8 @@ struct FollowingFeedLinkContent: View {
                 domain: subscription.siteDomain,
                 fallbackTitle: subscription.title,
                 size: 44,
-                cornerRadius: 11
+                cornerRadius: 11,
+                isCircular: isCircularAvatar
             )
 
             VStack(alignment: .leading, spacing: 2) {
@@ -676,6 +698,14 @@ struct FollowingFeedLinkContent: View {
                         .padding(.vertical, 2)
                         .background(Color.orange.opacity(0.14), in: Capsule())
                         .accessibilityLabel("Feed refresh error")
+                    } else if unreadCount > 0 {
+                        Text("\(unreadCount) unread")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.blue)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.12), in: Capsule())
+                            .fixedSize()
                     }
                 }
 

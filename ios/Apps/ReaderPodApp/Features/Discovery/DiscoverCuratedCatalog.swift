@@ -567,6 +567,43 @@ public enum ArticleEditorialMetadata {
         return caption.isEmpty ? nil : caption
     }
 
+    public static func rowArtwork(for item: LibraryItemViewModel) -> (url: URL?, isCircular: Bool) {
+        if let hero = heroImageURL(for: item) {
+            return (hero, false)
+        }
+        if let cached = AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) {
+            return (cached, true)
+        }
+        if let seed = AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain),
+           seed.isPersonalSite,
+           let raw = seed.avatarURL,
+           let url = URL(string: raw) {
+            return (url, true)
+        }
+        if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: item.authorsDisplay),
+           seed.isPersonalSite,
+           let raw = seed.avatarURL,
+           let url = URL(string: raw) {
+            return (url, true)
+        }
+        return (nil, false)
+    }
+
+    public static func displayExcerpt(for item: LibraryItemViewModel) -> String {
+        let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSummary.isEmpty && trimmedSummary != trimmedTitle {
+            return trimmedSummary
+        }
+        for block in item.blocks where block.blockType == "paragraph" || block.blockType == "blockquote" {
+            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count >= 25 && trimmed != trimmedTitle {
+                return trimmed
+            }
+        }
+        return ""
+    }
+
     /// Returns the article's real extracted content blocks without substituting local hardcoded prose.
     public static func enrichedBlocks(for item: LibraryItemViewModel) -> [ContentBlock] {
         item.blocks

@@ -339,6 +339,7 @@ public struct LibrarySearchView: View {
                             usesSplitDetailSelection: usesSplitDetailSelection
                         )
                     } label: {
+                        let count = store.items.filter { bucket.matches($0) }.count
                         HStack(spacing: 14) {
                             Image(systemName: bucket.systemImage)
                                 .font(.system(size: 16, weight: .regular))
@@ -350,6 +351,11 @@ public struct LibrarySearchView: View {
                                 .foregroundStyle(.primary)
 
                             Spacer()
+
+                            Text("\(count)")
+                                .font(.subheadline)
+                                .foregroundStyle(.tertiary)
+                                .monospacedDigit()
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
@@ -417,6 +423,10 @@ public struct LibrarySearchView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 Spacer()
+                                Text("\(entry.count)")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.tertiary)
+                                    .monospacedDigit()
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 14)
@@ -491,83 +501,11 @@ public struct LibrarySearchView: View {
             } else {
                 List {
                     ForEach(scopedResults) { item in
-                        let isRead = item.progressRatio >= 0.95
                         searchResultRowContainer(for: item)
                             .listRowBackground(surfaceBackground)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
-                            .contextMenu {
-                                if item.state != .queue {
-                                    Button {
-                                        store.moveItem(item.id, to: .queue)
-                                    } label: {
-                                        Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
-                                    }
-                                }
-                                if item.state != .archive {
-                                    Button {
-                                        store.moveItem(item.id, to: .archive)
-                                    } label: {
-                                        Label("Archive", systemImage: "archivebox")
-                                    }
-                                }
-                                Button {
-                                    store.setReadStatus(itemID: item.id, isRead: !isRead)
-                                } label: {
-                                    Label(
-                                        isRead ? "Mark as Unread" : "Mark as Read",
-                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
-                                    )
-                                }
-                                Button {
-                                    store.toggleFavorite(item.id)
-                                } label: {
-                                    Label(
-                                        item.isFavorite ? "Unfavorite" : "Favorite",
-                                        systemImage: item.isFavorite ? "star.slash" : "star"
-                                    )
-                                }
-                                Button(role: .destructive) {
-                                    store.deleteItem(item.id)
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                                if item.state != .queue {
-                                    Button {
-                                        store.moveItem(item.id, to: .queue)
-                                    } label: {
-                                        Label("Queue", systemImage: "square.3.layers.3d.top.filled")
-                                    }
-                                    .tint(.blue)
-                                } else {
-                                    Button {
-                                        store.setReadStatus(itemID: item.id, isRead: !isRead)
-                                    } label: {
-                                        Label(
-                                            isRead ? "Unread" : "Read",
-                                            systemImage: isRead ? "envelope.badge" : "checkmark.circle"
-                                        )
-                                    }
-                                    .tint(.blue)
-                                }
-                            }
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if item.state != .archive {
-                                    Button {
-                                        store.moveItem(item.id, to: .archive)
-                                    } label: {
-                                        Label("Archive", systemImage: "archivebox")
-                                    }
-                                    .tint(.indigo)
-                                }
-                                Button(role: .destructive) {
-                                    store.deleteItem(item.id)
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
+                            .modifier(LibraryItemActionsModifier(item: item, store: store))
                     }
                 }
                 .listStyle(.plain)
@@ -595,6 +533,61 @@ public struct LibrarySearchView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+}
+
+private struct LibraryItemActionsModifier: ViewModifier {
+    let item: LibraryItemViewModel
+    let store: ReaderPodAppStore
+
+    func body(content: Content) -> some View {
+        let isRead = item.progressRatio >= 0.95
+        content
+            .contextMenu {
+                if item.state != .queue {
+                    Button { store.moveItem(item.id, to: .queue) } label: {
+                        Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                    }
+                }
+                if item.state != .archive {
+                    Button { store.moveItem(item.id, to: .archive) } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                }
+                Button { store.setReadStatus(itemID: item.id, isRead: !isRead) } label: {
+                    Label(isRead ? "Mark as Unread" : "Mark as Read", systemImage: isRead ? "envelope.badge" : "checkmark.circle")
+                }
+                Button { store.toggleFavorite(item.id) } label: {
+                    Label(item.isFavorite ? "Unfavorite" : "Favorite", systemImage: item.isFavorite ? "star.slash" : "star")
+                }
+                Button(role: .destructive) { store.deleteItem(item.id) } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                if item.state != .queue {
+                    Button { store.moveItem(item.id, to: .queue) } label: {
+                        Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                    }
+                    .tint(.blue)
+                } else {
+                    Button { store.setReadStatus(itemID: item.id, isRead: !isRead) } label: {
+                        Label(isRead ? "Unread" : "Read", systemImage: isRead ? "envelope.badge" : "checkmark.circle")
+                    }
+                    .tint(.blue)
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if item.state != .archive {
+                    Button { store.moveItem(item.id, to: .archive) } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+                    .tint(.indigo)
+                }
+                Button(role: .destructive) { store.deleteItem(item.id) } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+            }
     }
 }
 
@@ -633,14 +626,32 @@ private struct SearchResultRowView: View {
     }
 
     var body: some View {
+        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceLabel = trimmedAuthors.isEmpty
+            ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
+            : trimmedAuthors
+        let isCompleted = item.progressRatio >= 0.95
+        let isInProgress = (0.02..<0.95).contains(item.progressRatio)
+        let readingTimeLabel = isInProgress
+            ? "\(max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))) min left"
+            : "\(item.estimatedMinutes) min"
+
         HStack(alignment: .top, spacing: 12) {
-            PublicationMonogramView(item: item)
+            SourceFaviconView(
+                domain: item.sourceDomain,
+                fallbackTitle: trimmedAuthors.isEmpty ? item.title : trimmedAuthors,
+                artworkURL: artwork.url,
+                size: 40,
+                cornerRadius: 10,
+                isCircular: artwork.isCircular
+            )
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(highlightedText(item.title, matching: query))
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(2)
 
                 if !excerptSource.isEmpty {
                     Text(highlightedText(excerptSource, matching: query))
@@ -650,22 +661,30 @@ private struct SearchResultRowView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
                 HStack(spacing: 5) {
-                    if item.progressRatio >= 0.95 {
+                    if isCompleted {
                         Image(systemName: "checkmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.green)
                             .accessibilityLabel("Read")
-                        Text("·")
-                            .accessibilityHidden(true)
+                        Text("·").accessibilityHidden(true)
+                    } else if isInProgress {
+                        CompactReadingProgressRing(progress: item.progressRatio)
+                        Text("·").accessibilityHidden(true)
                     }
-                    if !trimmedAuthors.isEmpty {
-                        Text(highlightedText(trimmedAuthors, matching: query))
+                    if !sourceLabel.isEmpty {
+                        Text(highlightedText(sourceLabel, matching: query))
                             .lineLimit(1)
-                        Text("·")
-                            .accessibilityHidden(true)
+                        Text("·").accessibilityHidden(true)
                     }
+                    Text(EditorialDateFormatter.shortLabel(for: item.publishedAt ?? item.savedAt))
+                        .fixedSize()
+                        .layoutPriority(1)
+                    Text("·").accessibilityHidden(true)
+                    Text(readingTimeLabel)
+                        .fixedSize()
+                        .layoutPriority(1)
+                    Text("·").accessibilityHidden(true)
                     Text(locationLabel(for: item.state))
                         .lineLimit(1)
                         .layoutPriority(1)
@@ -815,7 +834,7 @@ private struct SearchCollectionListView: View {
         let filtered = favoritesOnly ? liveItems.filter(\.isFavorite) : liveItems
         switch sortMode {
         case .mostRecent:
-            return filtered.sorted { $0.savedAt > $1.savedAt }
+            return filtered.sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
         case .titleAZ:
             return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .readingTime:
@@ -886,21 +905,28 @@ private struct SearchCollectionListView: View {
 
                     ForEach(displayedItems) { item in
                         let highlightCount = store.annotations(for: item.id).count
-                        let isRead = item.progressRatio >= 0.95
                         Group {
                             if usesSplitDetailSelection {
                                 Button {
                                     store.selectedArticleID = item.id
                                 } label: {
-                                    CollectionArticleRowView(item: item, highlightCount: highlightCount)
+                                    CollectionArticleRowView(
+                                        item: item,
+                                        highlightCount: highlightCount,
+                                        previewStyle: store.previewStyle
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             } else {
                                 Button {
                                     activeReaderItem = item
                                 } label: {
-                                    CollectionArticleRowView(item: item, highlightCount: highlightCount)
-                                        .contentShape(Rectangle())
+                                    CollectionArticleRowView(
+                                        item: item,
+                                        highlightCount: highlightCount,
+                                        previewStyle: store.previewStyle
+                                    )
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -908,78 +934,7 @@ private struct SearchCollectionListView: View {
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                        .contextMenu {
-                            if item.state != .queue {
-                                Button {
-                                    store.moveItem(item.id, to: .queue)
-                                } label: {
-                                    Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
-                                }
-                            }
-                            if item.state != .archive {
-                                Button {
-                                    store.moveItem(item.id, to: .archive)
-                                } label: {
-                                    Label("Archive", systemImage: "archivebox")
-                                }
-                            }
-                            Button {
-                                store.setReadStatus(itemID: item.id, isRead: !isRead)
-                            } label: {
-                                Label(
-                                    isRead ? "Mark as Unread" : "Mark as Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
-                                )
-                            }
-                            Button {
-                                store.toggleFavorite(item.id)
-                            } label: {
-                                Label(
-                                    item.isFavorite ? "Unfavorite" : "Favorite",
-                                    systemImage: item.isFavorite ? "star.slash" : "star"
-                                )
-                            }
-                            Button(role: .destructive) {
-                                store.deleteItem(item.id)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
-                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            if item.state != .queue {
-                                Button {
-                                    store.moveItem(item.id, to: .queue)
-                                } label: {
-                                    Label("Queue", systemImage: "square.3.layers.3d.top.filled")
-                                }
-                                .tint(.blue)
-                            } else {
-                                Button {
-                                    store.setReadStatus(itemID: item.id, isRead: !isRead)
-                                } label: {
-                                    Label(
-                                        isRead ? "Unread" : "Read",
-                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
-                                    )
-                                }
-                                .tint(.blue)
-                            }
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if item.state != .archive {
-                                Button {
-                                    store.moveItem(item.id, to: .archive)
-                                } label: {
-                                    Label("Archive", systemImage: "archivebox")
-                                }
-                                .tint(.indigo)
-                            }
-                            Button(role: .destructive) {
-                                store.deleteItem(item.id)
-                            } label: {
-                                Label("Delete", systemImage: "trash")
-                            }
-                        }
+                        .modifier(LibraryItemActionsModifier(item: item, store: store))
                     }
                 }
                 .listStyle(.plain)
@@ -1032,30 +987,37 @@ private struct SearchCollectionListView: View {
     }
 }
 
+private struct CompactReadingProgressRing: View {
+    let progress: Double
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(Color.secondary.opacity(0.25), lineWidth: 1.8)
+            Circle()
+                .trim(from: 0, to: min(max(progress, 0.02), 1.0))
+                .stroke(Color.blue, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 12, height: 12)
+        .accessibilityLabel("\(Int(progress * 100))% read")
+    }
+}
+
 private struct CollectionArticleRowView: View {
     let item: LibraryItemViewModel
     let highlightCount: Int
+    let previewStyle: ListPreviewStyle
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private var dateLabel: String {
-        let reference = item.publishedAt ?? item.savedAt
-        let seconds = max(0, Date().timeIntervalSince(reference))
-        if seconds < 86_400 {
-            return "\(max(1, Int(seconds / 3600)))h ago"
-        } else if seconds < 7 * 86_400 {
-            return "\(Int(seconds / 86_400))d ago"
-        } else {
-            let year = Calendar.current.component(.year, from: reference)
-            return "\(year)"
-        }
-    }
-
-    private var isCompleted: Bool {
-        item.progressRatio >= 0.95
-    }
+    private var isCompleted: Bool { item.progressRatio >= 0.95 }
+    private var isInProgress: Bool { (0.02..<0.95).contains(item.progressRatio) }
 
     private var formattedReadingTime: String {
+        if isInProgress {
+            let remaining = max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))
+            return "\(remaining) min left"
+        }
         let minutes = item.estimatedMinutes
         if minutes >= 60 {
             let hours = minutes / 60
@@ -1066,9 +1028,22 @@ private struct CollectionArticleRowView: View {
     }
 
     var body: some View {
+        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
         let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceLabel = trimmedAuthors.isEmpty
+            ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
+            : trimmedAuthors
+        let excerpt = previewStyle == .summary ? ArticleEditorialMetadata.displayExcerpt(for: item) : ""
+
         HStack(alignment: .top, spacing: 12) {
-            PublicationMonogramView(item: item)
+            SourceFaviconView(
+                domain: item.sourceDomain,
+                fallbackTitle: trimmedAuthors.isEmpty ? item.title : trimmedAuthors,
+                artworkURL: artwork.url,
+                size: 40,
+                cornerRadius: 10,
+                isCircular: artwork.isCircular
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title)
@@ -1081,27 +1056,33 @@ private struct CollectionArticleRowView: View {
                         Image(systemName: "checkmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.green)
-                        Text("·")
-                            .accessibilityHidden(true)
+                        Text("·").accessibilityHidden(true)
+                    } else if isInProgress {
+                        CompactReadingProgressRing(progress: item.progressRatio)
+                        Text("·").accessibilityHidden(true)
                     }
-
-                    if !trimmedAuthors.isEmpty {
-                        Text(trimmedAuthors)
-                            .lineLimit(1)
-                        Text("·")
-                            .accessibilityHidden(true)
+                    if !sourceLabel.isEmpty {
+                        Text(sourceLabel).lineLimit(1)
+                        Text("·").accessibilityHidden(true)
                     }
-                    Text(dateLabel)
+                    Text(EditorialDateFormatter.shortLabel(for: item.publishedAt ?? item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
-                    Text("·")
-                        .accessibilityHidden(true)
+                    Text("·").accessibilityHidden(true)
                     Text(formattedReadingTime)
                         .fixedSize()
                         .layoutPriority(1)
                 }
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
+
+                if !excerpt.isEmpty {
+                    Text(excerpt)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
 
                 if item.isFavorite || highlightCount > 0 || !item.tags.isEmpty {
                     HStack(spacing: 6) {

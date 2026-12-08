@@ -204,12 +204,14 @@ public struct PublicationMonogramView: View {
     public let item: LibraryItemViewModel
 
     public var body: some View {
+        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
         SourceFaviconView(
             domain: item.sourceDomain,
             fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
-            artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
+            artworkURL: artwork.url,
             size: 40,
-            cornerRadius: 10
+            cornerRadius: 10,
+            isCircular: artwork.isCircular
         )
     }
 }
@@ -233,8 +235,29 @@ public struct LibraryRowView: View {
 
     private var formattedDateLabel: String? {
         guard let published = item.publishedAt else { return nil }
-        let year = Calendar.current.component(.year, from: published)
-        return "\(year)"
+        return EditorialDateFormatter.shortLabel(for: published)
+    }
+
+    private var isInProgress: Bool {
+        item.progressRatio > 0.02 && item.progressRatio < 0.95
+    }
+
+    private var publisherDisplay: String {
+        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAuthors.isEmpty {
+            return trimmedAuthors
+        }
+        return item.sourceDomain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "www.", with: "")
+    }
+
+    private var readingTimeLabel: String {
+        if isInProgress {
+            let remaining = max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))
+            return "\(remaining) min left"
+        }
+        return "\(item.estimatedMinutes) min"
     }
 
     private func tagColor(for tag: String) -> Color {
@@ -250,13 +273,16 @@ public struct LibraryRowView: View {
     }
 
     public var body: some View {
+        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let excerpt = ArticleEditorialMetadata.displayExcerpt(for: item)
         HStack(alignment: .top, spacing: 12) {
             SourceFaviconView(
                 domain: item.sourceDomain,
                 fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
-                artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
+                artworkURL: artwork.url,
                 size: 40,
-                cornerRadius: 10
+                cornerRadius: 10,
+                isCircular: artwork.isCircular
             )
             .padding(.top, 2)
 
@@ -277,13 +303,24 @@ public struct LibraryRowView: View {
                     }
                 }
 
-                // Metadata line: optional read checkmark / YouTube icon / pin · author · date · reading time
-                let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                // Metadata line: optional read checkmark / progress ring / YouTube icon / pin · author · date · reading time
                 HStack(spacing: 4) {
                     if item.progressRatio >= 0.95 {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10, weight: .bold))
                             .foregroundStyle(Color(red: 0.22, green: 0.66, blue: 0.36))
+                        Text("·")
+                            .accessibilityHidden(true)
+                    } else if isInProgress {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.secondary.opacity(0.28), lineWidth: 1.75)
+                            Circle()
+                                .trim(from: 0, to: item.progressRatio)
+                                .stroke(Color.primary, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                        }
+                        .frame(width: 12, height: 12)
                         Text("·")
                             .accessibilityHidden(true)
                     }
@@ -303,13 +340,13 @@ public struct LibraryRowView: View {
                             .accessibilityLabel("Pinned")
                     }
 
-                    if !trimmedAuthors.isEmpty {
-                        Text(trimmedAuthors)
+                    if !publisherDisplay.isEmpty {
+                        Text(publisherDisplay)
                             .lineLimit(1)
                     }
 
                     if let dateLabel = formattedDateLabel {
-                        if !trimmedAuthors.isEmpty {
+                        if !publisherDisplay.isEmpty {
                             Text("·")
                                 .accessibilityHidden(true)
                         }
@@ -318,12 +355,12 @@ public struct LibraryRowView: View {
                             .layoutPriority(1)
                     }
 
-                    if !trimmedAuthors.isEmpty || formattedDateLabel != nil {
+                    if !publisherDisplay.isEmpty || formattedDateLabel != nil {
                         Text("·")
                             .accessibilityHidden(true)
                     }
 
-                    Text("\(item.estimatedMinutes) min")
+                    Text(readingTimeLabel)
                         .lineLimit(1)
                         .layoutPriority(1)
                 }
@@ -384,8 +421,8 @@ public struct LibraryRowView: View {
                     .padding(.top, 2)
                 }
 
-                if previewStyle == .summary && !item.summary.isEmpty {
-                    Text(item.summary)
+                if previewStyle == .summary && !excerpt.isEmpty {
+                    Text(excerpt)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -402,14 +439,17 @@ public struct LibraryRowView: View {
 
     private var rowAccessibilityLabel: String {
         var parts = [item.title]
-        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAuthors.isEmpty {
-            parts.append(trimmedAuthors)
+        if !publisherDisplay.isEmpty {
+            parts.append(publisherDisplay)
         }
         parts.append("\(item.estimatedMinutes) minutes")
         if item.isPinned { parts.insert("Pinned", at: 0) }
         if item.isFavorite { parts.append("Favorited") }
-        if item.progressRatio >= 0.95 { parts.append("Read") }
+        if item.progressRatio >= 0.95 {
+            parts.append("Read")
+        } else if isInProgress {
+            parts.append("\(Int(item.progressRatio * 100))% read")
+        }
         return parts.joined(separator: ", ")
     }
 }

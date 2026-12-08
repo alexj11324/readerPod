@@ -89,6 +89,7 @@ public struct SourceFaviconView: View {
     public let artworkURL: URL?
     public let size: CGFloat
     public let cornerRadius: CGFloat
+    public let isCircular: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -113,13 +114,15 @@ public struct SourceFaviconView: View {
         fallbackTitle: String = "",
         artworkURL: URL? = nil,
         size: CGFloat = 40,
-        cornerRadius: CGFloat = 10
+        cornerRadius: CGFloat = 10,
+        isCircular: Bool = false
     ) {
         self.domain = domain
         self.fallbackTitle = fallbackTitle
         self.artworkURL = artworkURL
         self.size = size
         self.cornerRadius = cornerRadius
+        self.isCircular = isCircular
     }
 
     private var cleanDomain: String {
@@ -169,10 +172,48 @@ public struct SourceFaviconView: View {
         return nil
     }
 
+    private var resolvedPersonalPortraitURL: URL? {
+        guard artworkURL == nil else { return nil }
+        if !cleanDomain.isEmpty,
+           let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
+           seed.isPersonalSite,
+           let raw = seed.avatarURL,
+           let url = URL(string: raw) {
+            return url
+        }
+        let trimmedFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFallback.isEmpty {
+            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback) {
+                return cached
+            }
+            if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedFallback),
+               seed.isPersonalSite,
+               let raw = seed.avatarURL,
+               let url = URL(string: raw) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private var effectiveArtworkURL: URL? {
+        artworkURL ?? resolvedPersonalPortraitURL
+    }
+
+    private var effectiveIsCircular: Bool {
+        isCircular || resolvedPersonalPortraitURL != nil
+    }
+
+    private var containerShape: AnyShape {
+        effectiveIsCircular
+            ? AnyShape(Circle())
+            : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+
     public var body: some View {
         ZStack {
-            if let artworkURL {
-                AsyncImage(url: artworkURL) { phase in
+            if let effectiveArtworkURL {
+                AsyncImage(url: effectiveArtworkURL) { phase in
                     switch phase {
                     case .success(let image):
                         image
@@ -190,10 +231,10 @@ public struct SourceFaviconView: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .clipShape(containerShape)
         .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
+            containerShape
+                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
         )
         .accessibilityHidden(true)
     }
@@ -252,5 +293,26 @@ public struct SourceFaviconView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Concise, Matter-style relative and editorial date formatter for Queue, Inbox, and Discovery rows.
+public enum EditorialDateFormatter {
+    public static func shortLabel(for date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 3600 {
+            return "\(max(1, Int(seconds / 60)))m ago"
+        }
+        if seconds < 86_400 {
+            return "\(Int(seconds / 3600))h ago"
+        }
+        if seconds < 7 * 86_400 {
+            return "\(Int(seconds / 86_400))d ago"
+        }
+        let calendar = Calendar.current
+        if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(.dateTime.month(.abbreviated).day().year())
     }
 }

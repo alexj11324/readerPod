@@ -101,49 +101,49 @@ public enum AuthorDirectory {
                 domain: "overreacted.io",
                 displayName: "Dan Abramov",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/dan_abramov",
                 feedURL: "https://overreacted.io/rss.xml"
             ),
             AuthorEntityProfile(
                 domain: "danluu.com",
                 displayName: "Dan Luu",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/danluu",
                 feedURL: "https://danluu.com/atom.xml"
             ),
             AuthorEntityProfile(
                 domain: "gwern.net",
                 displayName: "Gwern Branwen",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/gwern",
                 feedURL: "https://gwern.substack.com/feed"
             ),
             AuthorEntityProfile(
                 domain: "patrickcollison.com",
                 displayName: "Patrick Collison",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/patrickc",
                 feedURL: nil
             ),
             AuthorEntityProfile(
                 domain: "kalzumeus.com",
                 displayName: "Patrick McKenzie",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/patio11",
                 feedURL: "https://www.kalzumeus.com/feed/"
             ),
             AuthorEntityProfile(
                 domain: "astralcodexten.com",
                 displayName: "Scott Alexander",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/slatestarcodex",
                 feedURL: "https://www.astralcodexten.com/feed"
             ),
             AuthorEntityProfile(
                 domain: "waitbutwhy.com",
                 displayName: "Tim Urban",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/waitbutwhy",
                 feedURL: "https://waitbutwhy.com/feed"
             ),
             AuthorEntityProfile(
@@ -171,14 +171,14 @@ public enum AuthorDirectory {
                 domain: "marginalrevolution.com",
                 displayName: "Tyler Cowen",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/tylercowen",
                 feedURL: "https://marginalrevolution.com/feed"
             ),
             AuthorEntityProfile(
                 domain: "paulkrugman.substack.com",
                 displayName: "Paul Krugman",
                 isPersonalSite: true,
-                avatarURL: nil,
+                avatarURL: "https://unavatar.io/x/paulkrugman",
                 feedURL: "https://paulkrugman.substack.com/feed"
             ),
             AuthorEntityProfile(
@@ -194,6 +194,62 @@ public enum AuthorDirectory {
                 isPersonalSite: false,
                 avatarURL: nil,
                 feedURL: "https://worksinprogress.co/feed/"
+            ),
+            AuthorEntityProfile(
+                domain: "craigmod.com",
+                displayName: "Craig Mod",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/craigmod",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "platformer.news",
+                displayName: "Casey Newton",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/caseynewton",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "blog.pragmaticengineer.com",
+                displayName: "Gergely Orosz",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/GergelyOrosz",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "lennysnewsletter.com",
+                displayName: "Lenny Rachitsky",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/lennysan",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "oneusefulthing.org",
+                displayName: "Ethan Mollick",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/emollick",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "collabfund.com",
+                displayName: "Morgan Housel",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/morganhousel",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "avc.com",
+                displayName: "Fred Wilson",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/fredwilson",
+                feedURL: nil
+            ),
+            AuthorEntityProfile(
+                domain: "eladgil.com",
+                displayName: "Elad Gil",
+                isPersonalSite: true,
+                avatarURL: "https://unavatar.io/x/eladgil",
+                feedURL: nil
             )
         ]
         var dict: [String: AuthorEntityProfile] = [:]
@@ -231,6 +287,15 @@ public enum AuthorDirectory {
         let domain = normalizedDomain(from: rawDomain)
         guard !domain.isEmpty, !sharedHostingDomains.contains(domain) else { return nil }
         return curatedSeeds[domain]
+    }
+
+    public nonisolated static func curatedSeedProfile(forAuthorName name: String) -> AuthorEntityProfile? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let needle = trimmed.lowercased()
+        return curatedSeeds.values
+            .sorted(by: { $0.domain.count < $1.domain.count })
+            .first(where: { $0.displayName.lowercased() == needle })
     }
 
     // MARK: - MainActor Directory Lookups & Persistence

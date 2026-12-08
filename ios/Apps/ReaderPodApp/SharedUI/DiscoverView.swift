@@ -371,13 +371,28 @@ public struct DiscoverView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center) {
+            let isStaffSaved = store.isDiscoverCardSaved(card)
+            HStack(alignment: .center, spacing: 0) {
                 Text("Staff Pick")
                     .font(.title2.weight(.bold))
                     .foregroundStyle(.primary)
                     .accessibilityAddTraits(.isHeader)
 
                 Spacer()
+
+                Button {
+                    let alreadySaved = store.isDiscoverCardSaved(card)
+                    _ = store.saveDiscoverCard(card)
+                    showFeedbackToast(alreadySaved ? "Already in your Queue" : "Saved to your Queue")
+                } label: {
+                    Image(systemName: isStaffSaved ? "bookmark.fill" : "bookmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isStaffSaved ? "Saved to Queue" : "Save Staff Pick to Queue")
 
                 Menu {
                     Button {
@@ -485,9 +500,11 @@ public struct DiscoverView: View {
 
                             Spacer()
 
-                            Text("\(card.readingTimeMinutes) min read")
+                            Text("\(EditorialDateFormatter.shortLabel(for: card.publishedAt)) · \(card.readingTimeMinutes) min")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .layoutPriority(1)
                         }
 
                         Text(staffDisplayedTitle)
@@ -710,7 +727,7 @@ public struct DiscoverEditorialCardView: View {
                         )
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(card.primaryAuthor)
+                            Text("\(card.primaryAuthor) · \(EditorialDateFormatter.shortLabel(for: card.publishedAt)) · \(card.readingTimeMinutes) min")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(Color.white.opacity(0.86))
                                 .lineLimit(1)
@@ -746,17 +763,20 @@ public struct DiscoverEditorialCardView: View {
                     cardMenuItems
                 }
 
-                HStack(spacing: 4) {
-                    if isSaved {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(5)
-                            .background(Color.black.opacity(0.42), in: Circle())
-                            .accessibilityLabel("Saved to Queue")
-                    }
-
+                HStack(spacing: 0) {
                     Spacer(minLength: 0)
+
+                    Button(action: onSave) {
+                        Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(Color.black.opacity(0.42), in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isSaved ? "Saved to Queue" : "Save \(card.title) to Queue")
 
                     Menu {
                         cardMenuItems
@@ -766,13 +786,12 @@ public struct DiscoverEditorialCardView: View {
                             .foregroundStyle(.white)
                             .frame(width: 28, height: 28)
                             .background(Color.black.opacity(0.42), in: Circle())
-                            .frame(width: 44, height: 44)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("More options for \(card.title)")
                 }
                 .padding(.top, 4)
-                .padding(.leading, 12)
                 .padding(.trailing, 4)
             }
         }

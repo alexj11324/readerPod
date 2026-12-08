@@ -44,7 +44,7 @@ public struct InboxListView: View {
     }
 
     private var visibleItems: [LibraryItemViewModel] {
-        store.filteredItems(for: .inbox, filter: store.inboxFilter, sort: .dateAdded)
+        store.filteredItems(for: .inbox, filter: store.inboxFilter, sort: .publishDate)
     }
 
     private var groupedBuckets: [DateBucket] {
@@ -393,7 +393,7 @@ public struct InboxListView: View {
         }
         .sheet(isPresented: $isShowingFilterPopover) {
             LibraryFilterPopover(
-                sort: .constant(.dateAdded),
+                sort: .constant(.publishDate),
                 previewStyle: $store.previewStyle,
                 filter: $store.inboxFilter,
                 availableTags: store.allTags,
@@ -545,10 +545,18 @@ public struct InboxListView: View {
 
     private func sectionHeader(for bucket: DateBucket) -> some View {
         HStack {
-            Text(bucket.title)
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(primarySectionColor)
-                .textCase(nil)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(bucket.title)
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(primarySectionColor)
+                    .textCase(nil)
+
+                Text("\(bucket.items.count)")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                    .textCase(nil)
+            }
 
             Spacer()
 
@@ -696,42 +704,58 @@ private struct InboxArticleRowView: View {
     let item: LibraryItemViewModel
     let previewStyle: ListPreviewStyle
 
-    private var relativeAgeString: String {
-        let reference = item.publishedAt ?? item.savedAt
-        let seconds = max(0, Date().timeIntervalSince(reference))
-        if seconds < 3600 {
-            let mins = max(1, Int(seconds / 60))
-            return "\(mins)m ago"
-        } else if seconds < 86_400 {
-            let hours = Int(seconds / 3600)
-            return "\(hours)h ago"
-        } else {
-            let days = Int(seconds / 86_400)
-            if days <= 30 {
-                return "\(days)d ago"
-            }
-            return reference.formatted(.dateTime.month(.abbreviated).day(.twoDigits))
+    private var isInProgress: Bool {
+        item.progressRatio > 0.02 && item.progressRatio < 0.95
+    }
+
+    private var publisherDisplay: String {
+        let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedAuthors.isEmpty {
+            return trimmedAuthors
         }
+        return item.sourceDomain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "www.", with: "")
+    }
+
+    private var readingTimeLabel: String {
+        if isInProgress {
+            let remaining = max(1, Int(ceil(Double(item.estimatedMinutes) * (1.0 - item.progressRatio))))
+            return "\(remaining) min left"
+        }
+        return "\(item.estimatedMinutes) min"
     }
 
     var body: some View {
+        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let excerpt = ArticleEditorialMetadata.displayExcerpt(for: item)
         HStack(alignment: .top, spacing: 12) {
             SourceFaviconView(
                 domain: item.sourceDomain,
                 fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
-                artworkURL: ArticleEditorialMetadata.heroImageURL(for: item),
+                artworkURL: artwork.url,
                 size: 40,
-                cornerRadius: 10
+                cornerRadius: 10,
+                isCircular: artwork.isCircular
             )
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
 
-                let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if item.accessState == .paywallPreview {
+                        Spacer(minLength: 4)
+                        Image(systemName: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Preview only")
+                    }
+                }
+
                 HStack(spacing: 5) {
                     if item.progressRatio >= 0.95 {
                         Image(systemName: "checkmark")
@@ -740,25 +764,47 @@ private struct InboxArticleRowView: View {
                             .accessibilityLabel("Read")
                         Text("·")
                             .accessibilityHidden(true)
+                    } else if isInProgress {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.secondary.opacity(0.28), lineWidth: 1.75)
+                            Circle()
+                                .trim(from: 0, to: item.progressRatio)
+                                .stroke(Color.primary, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
+                                .rotationEffect(.degrees(-90))
+                        }
+                        .frame(width: 12, height: 12)
+                        .accessibilityLabel("\(Int(item.progressRatio * 100))% read")
+                        Text("·")
+                            .accessibilityHidden(true)
                     }
-                    if !trimmedAuthors.isEmpty {
-                        Text(trimmedAuthors)
+
+                    if item.sourceType == .youtube {
+                        Image("BrandYouTube")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 16, height: 16)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+
+                    if !publisherDisplay.isEmpty {
+                        Text(publisherDisplay)
                             .lineLimit(1)
                         Text("·")
                             .accessibilityHidden(true)
                     }
-                    Text(relativeAgeString)
+                    Text(EditorialDateFormatter.shortLabel(for: item.publishedAt ?? item.savedAt))
                         .fixedSize()
                     Text("·")
                         .accessibilityHidden(true)
-                    Text("\(item.estimatedMinutes) min")
+                    Text(readingTimeLabel)
                         .fixedSize()
                 }
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
 
-                if previewStyle == .summary && !item.summary.isEmpty {
-                    Text(item.summary)
+                if previewStyle == .summary && !excerpt.isEmpty {
+                    Text(excerpt)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
