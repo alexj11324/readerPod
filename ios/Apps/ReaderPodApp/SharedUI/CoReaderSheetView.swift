@@ -201,11 +201,10 @@ public struct CoReaderSheetView: View {
             .safeAreaInset(edge: .bottom) {
                 composerPill
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(Color(uiColor: .systemGroupedBackground))
+                    .padding(.vertical, 8)
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
         .task(id: "\(item.id)::\(targetLanguage.rawValue)") {
@@ -715,26 +714,7 @@ public struct CoReaderSheetView: View {
         .padding(.leading, 18)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.24, green: 0.56, blue: 0.98),
-                            Color(red: 0.62, green: 0.34, blue: 0.96),
-                            Color(red: 0.92, green: 0.32, blue: 0.66)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                    .opacity(store.isOfflineMode ? 0.35 : 1.0),
-                    lineWidth: 1.5
-                )
-        )
+        .readerPodGlassCapsule(interactive: true)
     }
 
     // MARK: - Live Summary Generation & Bilingual Parsing
