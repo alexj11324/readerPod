@@ -1414,19 +1414,56 @@ public enum LiveWebArticleExtractor {
 
     // MARK: - HTML Extraction
 
-    private static func consumeCapturedSafariHTML(for url: URL) -> String? {
+    private static func safariCaptureFileURLs(for url: URL) -> [URL] {
         guard let container = FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: "group.app.readerpod.shared"
-        ) else { return nil }
+        ) else { return [] }
         let capturesDir = container.appending(path: "SharedCaptures", directoryHint: .isDirectory)
-        let normalized = url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let digest = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
-        let fileURL = capturesDir.appending(path: "\(digest).html")
-        guard let html = try? String(contentsOf: fileURL, encoding: .utf8), !html.isEmpty else {
+        var keys: [String] = [
+            url.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        ]
+        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.query = nil
+            comps.fragment = nil
+            if let canonical = comps.url?.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !keys.contains(canonical) {
+                keys.append(canonical)
+            }
+        }
+        return keys.map { key in
+            let digest = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+            return capturesDir.appending(path: "\(digest).html")
+        }
+    }
+
+    public static func hasCapturedSafariHTML(for url: URL) -> Bool {
+        safariCaptureFileURLs(for: url).contains { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private static func consumeCapturedSafariHTML(for url: URL) -> String? {
+        let candidates = safariCaptureFileURLs(for: url)
+        var matchedHTML: String?
+        for fileURL in candidates {
+            if matchedHTML == nil,
+               let html = try? String(contentsOf: fileURL, encoding: .utf8),
+               !html.isEmpty {
+                matchedHTML = html
+            }
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+        return matchedHTML
+    }
+
+    /// Consumes and extracts a Safari Share Extension DOM capture for the given URL if present.
+    public static func consumeAndExtractCapturedSafariHTML(for url: URL) -> ExtractedWebArticle? {
+        guard let html = consumeCapturedSafariHTML(for: url),
+              let extracted = extractHTML(html: html, baseURL: url),
+              extracted.blocks.filter({ $0.blockType != "image" }).count >= 2 else {
             return nil
         }
-        try? FileManager.default.removeItem(at: fileURL)
-        return html
+        return extracted
     }
 
     /// Public HTML extractor for captured Safari DOM or offline HTML payloads.

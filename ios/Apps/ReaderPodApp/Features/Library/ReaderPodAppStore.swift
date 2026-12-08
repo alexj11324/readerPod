@@ -569,6 +569,8 @@ public final class ReaderPodAppStore {
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let safariExtracted = LiveWebArticleExtractor.consumeAndExtractCapturedSafariHTML(for: parsed)
+
         if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
             var changed = false
@@ -591,8 +593,29 @@ public final class ReaderPodAppStore {
                 items[existingIndex] = updated
                 persist(updated, includeContent: false)
             }
+            if let safariExtracted {
+                applyExtractedWebArticle(safariExtracted, targetID: updated.id, fallbackLocalID: updated.id)
+                let refreshed = items.first(where: { $0.id == updated.id }) ?? updated
+                bannerMessage = "Updated from Safari: \(refreshed.title)"
+                return (refreshed, true)
+            }
+            let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
+            let needsReExtract = updated.accessState != .publicFull
+                || existingTextBlocks < 2
+                || updated.importStatus != "ready"
+            if needsReExtract {
+                let targetID = updated.id
+                Task { [weak self] in
+                    guard let self else { return }
+                    if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                        self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID)
+                    }
+                }
+            }
             if !silentDuplicateBanner {
-                bannerMessage = "Already in your library — moved to Queue."
+                bannerMessage = needsReExtract
+                    ? "Re-extracting article in Queue…"
+                    : "Already in your library — moved to Queue."
             }
             return (updated, true)
         }
@@ -640,8 +663,11 @@ public final class ReaderPodAppStore {
 
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
-        isAddingArticleToastVisible = true
         let localID = newItem.id
+        if let safariExtracted {
+            applyExtractedWebArticle(safariExtracted, targetID: localID, fallbackLocalID: localID)
+        }
+        isAddingArticleToastVisible = true
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
             ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
         }
@@ -663,6 +689,9 @@ public final class ReaderPodAppStore {
                     let dto = response.libraryItem
                     let content = try? await apiClient.getArticleContent(itemID: dto.id)
                     let backendBlocks = content?.blocks ?? []
+                    let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
+                    let safariTextCount = safariExtracted?.blocks.filter { $0.blockType != "image" }.count ?? 0
+                    let useSafariCapture = safariExtracted != nil && safariTextCount >= backendTextCount
                     let synced = self.makeViewModel(
                         from: dto,
                         blocks: backendBlocks.isEmpty ? newItem.blocks : backendBlocks,
@@ -676,9 +705,10 @@ public final class ReaderPodAppStore {
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
 
-                    // If backend returned without full blocks, extract full content on-device.
-                    if backendBlocks.isEmpty,
-                       let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                    if useSafariCapture, let safariExtracted {
+                        self.applyExtractedWebArticle(safariExtracted, targetID: synced.id, fallbackLocalID: localID)
+                    } else if backendTextCount < 2 || synced.accessState != .publicFull,
+                              let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
                         self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID)
                     }
                 } catch {
@@ -692,7 +722,8 @@ public final class ReaderPodAppStore {
                         )
                     }
                     // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast on-device.
-                    if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                    if safariExtracted == nil,
+                       let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID)
                     }
                 }
@@ -710,13 +741,15 @@ public final class ReaderPodAppStore {
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.isAddingArticleToastVisible = false }
-                if let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
+                if safariExtracted == nil,
+                   let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: parsed) {
                     self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID)
                 }
             }
         }
-        bannerMessage = "Saved to your Queue."
-        return (newItem, false)
+        let resolvedItem = items.first(where: { $0.id == localID }) ?? newItem
+        bannerMessage = safariExtracted != nil ? "Saved from Safari: \(resolvedItem.title)" : "Saved to your Queue."
+        return (resolvedItem, false)
     }
 
     /// Automatically re-extracts an item when opened in Reader if it is still holding a queued placeholder,
@@ -1019,7 +1052,8 @@ public final class ReaderPodAppStore {
             updated.publishedAt = publishedAt
         }
         updated.importStatus = "ready"
-        if extracted.isPodcast {
+        let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" }.count
+        if extracted.isPodcast || extractedTextBlocks >= 2 {
             updated.accessState = .publicFull
             updated.fallbackReason = nil
         }
