@@ -67,6 +67,13 @@ public enum LiveWebArticleExtractor {
             return applePodcast
         }
 
+        // 1c. YouTube URLs (youtube.com / youtu.be) — extract video metadata and captionTracks.
+        if let host = url.host?.lowercased(),
+           (host.contains("youtube.com") || host == "youtu.be" || host.hasSuffix(".youtu.be")),
+           let ytArticle = await extractYouTube(url: url) {
+            return ytArticle
+        }
+
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
@@ -194,13 +201,25 @@ public enum LiveWebArticleExtractor {
             let decoded = try JSONDecoder().decode(ITunesLookupResponse.self, from: data)
             let show = decoded.results.first(where: { $0.wrapperType == "track" || $0.kind == "podcast" })
             let episodes = decoded.results.filter { $0.wrapperType == "podcastEpisode" }
-            let targetEpisode: ITunesItem? = {
-                if let reqID = requestedEpisodeID.flatMap(Int.init),
-                   let exact = episodes.first(where: { $0.trackId == reqID }) {
-                    return exact
+            var targetEpisode: ITunesItem?
+            if let reqID = requestedEpisodeID.flatMap(Int.init) {
+                if let exact = episodes.first(where: { $0.trackId == reqID }) {
+                    targetEpisode = exact
+                } else if let directLookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(reqID)") {
+                    var epReq = URLRequest(url: directLookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                    epReq.httpMethod = "GET"
+                    if let (epData, epResp) = try? await URLSession.shared.data(for: epReq),
+                       let epHTTP = epResp as? HTTPURLResponse,
+                       (200...299).contains(epHTTP.statusCode),
+                       let epDecoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: epData) {
+                        targetEpisode = epDecoded.results.first(where: { $0.trackId == reqID || $0.wrapperType == "podcastEpisode" })
+                            ?? epDecoded.results.first
+                    }
                 }
-                return episodes.first
-            }()
+            }
+            if targetEpisode == nil && requestedEpisodeID == nil {
+                targetEpisode = episodes.first
+            }
 
             let resolvedTitle = targetEpisode?.trackName
                 ?? show?.collectionName
@@ -345,10 +364,12 @@ public enum LiveWebArticleExtractor {
 
             var bestChunk: String?
             var bestScore = -1
+            var exactAudioMatch = false
             for chunk in rawItems.prefix(80) {
                 let itemXML = chunk.components(separatedBy: "</item>").first ?? chunk
                 if let audio = episodeAudioURL, !audio.isEmpty, itemXML.contains(audio) {
                     bestChunk = itemXML
+                    exactAudioMatch = true
                     break
                 }
                 let lowerXML = itemXML.lowercased()
@@ -359,7 +380,8 @@ public enum LiveWebArticleExtractor {
                 }
             }
 
-            guard let matchedXML = bestChunk ?? rawItems.first,
+            guard exactAudioMatch || bestScore >= 2,
+                  let matchedXML = bestChunk,
                   let transcriptURL = extractPodcastTranscriptURL(from: matchedXML) else {
                 return []
             }
@@ -497,9 +519,10 @@ public enum LiveWebArticleExtractor {
     }
 
     /// Automatic Cloud AI STT fallback when a podcast RSS feed has no `<podcast:transcript>`:
-    /// sends the direct audio URL to ReaderPod Edge `/v1/stt/transcribe` and returns clean `[MM:SS]` blocks.
+    /// sends the direct audio URL to ReaderPod Edge `/v1/reader-audio/audio/transcribe` and returns clean `[MM:SS]` blocks.
     public static func transcribeAudioViaCloudSTT(audioURL: URL, bearerToken: String?) async -> [ContentBlock] {
-        guard let endpoint = URL(string: "https://api.getreaderpod.app/v1/stt/transcribe") else { return [] }
+        let endpoint = (await LiveServicesManager.apiBaseURL)
+            .appendingPathComponent("reader-audio/audio/transcribe")
         struct STTReq: Encodable {
             let audio_url: String
             let verbatim: Bool
@@ -583,6 +606,278 @@ public enum LiveWebArticleExtractor {
 
     public static func isDirectAudioURL(_ url: URL) -> Bool {
         directAudioExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    // MARK: - YouTube Caption Extraction
+
+    private static func extractYouTube(url: URL) async -> ExtractedWebArticle? {
+        let videoID = extractYouTubeVideoID(from: url)
+        let watchURL = videoID.flatMap { URL(string: "https://www.youtube.com/watch?v=\($0)") } ?? url
+
+        var request = URLRequest(url: watchURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+        let html: String
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            html = decodeText(from: data)
+        } catch {
+            logger.warning("YouTube watch fetch failed: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+
+        guard let playerJSON = extractBalancedJSONObject(in: html, afterMarker: "ytInitialPlayerResponse"),
+              let jsonData = playerJSON.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
+            return nil
+        }
+
+        let videoDetails = root["videoDetails"] as? [String: Any]
+        let title = (videoDetails?["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
+            ?? cleanFallbackTitle(for: url)
+        let author = (videoDetails?["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? "YouTube"
+        let shortDescription = (videoDetails?["shortDescription"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lengthSeconds = Int((videoDetails?["lengthSeconds"] as? String) ?? "") ?? 0
+
+        let thumbnailURL: URL? = {
+            if let thumbObj = videoDetails?["thumbnail"] as? [String: Any],
+               let thumbs = thumbObj["thumbnails"] as? [[String: Any]],
+               let bestURLStr = thumbs.last?["url"] as? String,
+               let resolved = URL(string: bestURLStr) {
+                return resolved
+            }
+            return extractMetaContent(in: html, keys: ["og:image"]).flatMap(URL.init(string:))
+        }()
+
+        var blocks: [ContentBlock] = []
+        if let captions = root["captions"] as? [String: Any],
+           let renderer = captions["playerCaptionsTracklistRenderer"] as? [String: Any],
+           let tracks = renderer["captionTracks"] as? [[String: Any]],
+           let preferredTrackURL = selectPreferredYouTubeCaptionURL(from: tracks) {
+            var capReq = URLRequest(url: preferredTrackURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            capReq.httpMethod = "GET"
+            if let (capData, capResp) = try? await URLSession.shared.data(for: capReq),
+               let capHTTP = capResp as? HTTPURLResponse,
+               (200...299).contains(capHTTP.statusCode) {
+                let captionBody = decodeText(from: capData)
+                blocks = parseYouTubeCaptionXMLToBlocks(captionBody)
+            }
+        }
+
+        if blocks.isEmpty && !shortDescription.isEmpty {
+            let paras = shortDescription
+                .components(separatedBy: CharacterSet.newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for (idx, para) in paras.prefix(40).enumerated() {
+                blocks.append(
+                    ContentBlock(
+                        locatorID: LocatorBuilder.blockLocator(position: idx, plainText: para),
+                        position: idx,
+                        blockType: "paragraph",
+                        plainText: para
+                    )
+                )
+            }
+        }
+
+        guard !blocks.isEmpty else { return nil }
+
+        let estimatedMinutes: Int = {
+            if lengthSeconds > 0 {
+                return max(1, Int(ceil(Double(lengthSeconds) / 60.0)))
+            }
+            let wc = totalWordCount(in: blocks)
+            return max(1, Int(ceil(Double(wc) / 225.0)))
+        }()
+        let summary = firstParagraphSummary(in: blocks) ?? (shortDescription.isEmpty ? title : String(shortDescription.prefix(260)))
+
+        return ExtractedWebArticle(
+            title: title,
+            authors: author.isEmpty ? ["YouTube"] : [author],
+            summary: summary,
+            heroImageURL: thumbnailURL,
+            blocks: blocks,
+            estimatedReadingMinutes: estimatedMinutes,
+            audioStreamURL: nil,
+            isPodcast: false,
+            discoveredFeedURL: nil,
+            authorAvatarURL: nil
+        )
+    }
+
+    private static func extractYouTubeVideoID(from url: URL) -> String? {
+        let host = url.host?.lowercased() ?? ""
+        if host == "youtu.be" || host.hasSuffix(".youtu.be") {
+            return url.pathComponents.first(where: { !$0.isEmpty && $0 != "/" })
+        }
+        if let v = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "v" })?
+            .value, !v.isEmpty {
+            return v
+        }
+        let parts = url.pathComponents.filter { !$0.isEmpty && $0 != "/" }
+        if parts.count >= 2, ["shorts", "embed", "live", "v"].contains(parts[0].lowercased()) {
+            return parts[1]
+        }
+        return nil
+    }
+
+    private static func extractBalancedJSONObject(in text: String, afterMarker marker: String) -> String? {
+        guard let markerRange = text.range(of: marker) else { return nil }
+        guard let openBrace = text[markerRange.upperBound...].firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var idx = openBrace
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(text[openBrace...idx])
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
+    }
+
+    private static func selectPreferredYouTubeCaptionURL(from tracks: [[String: Any]]) -> URL? {
+        func trackURL(_ track: [String: Any]) -> URL? {
+            guard let raw = track["baseUrl"] as? String else { return nil }
+            let unescaped = raw
+                .replacingOccurrences(of: "\\u0026", with: "&")
+                .replacingOccurrences(of: "&amp;", with: "&")
+            return URL(string: unescaped)
+        }
+        func isASR(_ track: [String: Any]) -> Bool {
+            (track["kind"] as? String)?.lowercased() == "asr"
+        }
+        func lang(_ track: [String: Any]) -> String {
+            (track["languageCode"] as? String)?.lowercased() ?? ""
+        }
+
+        if let manualEn = tracks.first(where: { !isASR($0) && lang($0).hasPrefix("en") }), let u = trackURL(manualEn) {
+            return u
+        }
+        if let manualZh = tracks.first(where: { !isASR($0) && lang($0).hasPrefix("zh") }), let u = trackURL(manualZh) {
+            return u
+        }
+        if let anyManual = tracks.first(where: { !isASR($0) }), let u = trackURL(anyManual) {
+            return u
+        }
+        if let asrEn = tracks.first(where: { lang($0).hasPrefix("en") }), let u = trackURL(asrEn) {
+            return u
+        }
+        return tracks.first.flatMap(trackURL)
+    }
+
+    private static func parseYouTubeCaptionXMLToBlocks(_ xml: String) -> [ContentBlock] {
+        var cues: [(startSec: Int, text: String)] = []
+
+        // Standard YouTube timedtext XML: <text start="12.34" dur="3.5">...</text>
+        let textPattern = #"<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>"#
+        if let regex = try? NSRegularExpression(pattern: textPattern, options: [.caseInsensitive]) {
+            let range = NSRange(xml.startIndex..., in: xml)
+            for match in regex.matches(in: xml, options: [], range: range) where match.numberOfRanges >= 3 {
+                guard let startRange = Range(match.range(at: 1), in: xml),
+                      let bodyRange = Range(match.range(at: 2), in: xml) else { continue }
+                let startSec = max(0, Int((Double(xml[startRange]) ?? 0).rounded(.down)))
+                let rawBody = String(xml[bodyRange])
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
+                if !cleaned.isEmpty {
+                    cues.append((startSec, cleaned))
+                }
+            }
+        }
+
+        // Fallback srv3 XML: <p t="12340" d="3500">...</p>
+        if cues.isEmpty {
+            let pPattern = #"<p\b[^>]*t\s*=\s*["']([0-9]+)["'][^>]*>([\s\S]*?)</p>"#
+            if let regex = try? NSRegularExpression(pattern: pPattern, options: [.caseInsensitive]) {
+                let range = NSRange(xml.startIndex..., in: xml)
+                for match in regex.matches(in: xml, options: [], range: range) where match.numberOfRanges >= 3 {
+                    guard let startRange = Range(match.range(at: 1), in: xml),
+                          let bodyRange = Range(match.range(at: 2), in: xml) else { continue }
+                    let startSec = max(0, (Int(xml[startRange]) ?? 0) / 1000)
+                    let rawBody = String(xml[bodyRange])
+                    let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
+                    if !cleaned.isEmpty {
+                        cues.append((startSec, cleaned))
+                    }
+                }
+            }
+        }
+
+        guard !cues.isEmpty else { return [] }
+
+        var blocks: [ContentBlock] = []
+        var groupStartSec = cues[0].startSec
+        var groupTexts: [String] = []
+        var groupChars = 0
+
+        func formatSec(_ sec: Int) -> String {
+            if sec >= 3600 {
+                return String(format: "%d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
+            }
+            return String(format: "%02d:%02d", sec / 60, sec % 60)
+        }
+
+        func emitParagraph() {
+            let body = groupTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !body.isEmpty else { return }
+            let formatted = "[\(formatSec(groupStartSec))]  \(body)"
+            let idx = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: idx, plainText: formatted),
+                    position: idx,
+                    blockType: "paragraph",
+                    plainText: formatted
+                )
+            )
+            groupTexts.removeAll()
+            groupChars = 0
+        }
+
+        for cue in cues {
+            if groupTexts.isEmpty {
+                groupStartSec = cue.startSec
+            }
+            groupTexts.append(cue.text)
+            groupChars += cue.text.count
+            if groupTexts.count >= 4 || groupChars >= 420 {
+                emitParagraph()
+            }
+        }
+        emitParagraph()
+        return blocks
     }
 
     // MARK: - Direct Audio

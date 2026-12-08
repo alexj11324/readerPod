@@ -74,7 +74,8 @@ public struct AppearanceSheetView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 18) {
             // 1. Theme Mode Row + 4-Column Swatch Grid
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
@@ -130,7 +131,7 @@ public struct AppearanceSheetView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(minHeight: 44)
                         .readerPodGlassCapsule(interactive: true)
                     }
                     .accessibilityLabel("Theme mode: \(currentModeOption.rawValue)")
@@ -190,7 +191,7 @@ public struct AppearanceSheetView: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 38)
+                    .frame(minHeight: 44)
                     .readerPodGlassCapsule(interactive: true)
                 }
                 .buttonStyle(.plain)
@@ -199,10 +200,15 @@ public struct AppearanceSheetView: View {
 
             // 4. Font Size Row
             HStack(spacing: 12) {
-                Text("Font Size")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 96, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Font Size")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text("\(Int(settings.fontSize)) pt")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                .frame(width: 96, alignment: .leading)
 
                 HStack(spacing: 10) {
                     stepperPill(
@@ -330,14 +336,15 @@ public struct AppearanceSheetView: View {
                     }
                 }
             }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 24)
+            .padding(.bottom, 20)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 24)
-        .padding(.bottom, 20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(sheetBackground.ignoresSafeArea())
         .preferredColorScheme(isShowingDarkSwatches ? .dark : .light)
-        .presentationDetents([.height(410), .medium])
+        .presentationDetents([.height(450), .medium, .large])
         .presentationDragIndicator(.visible)
         .presentationBackground(sheetBackground)
         .sheet(isPresented: $isPresentingFontPicker) {
@@ -364,7 +371,7 @@ public struct AppearanceSheetView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .frame(maxWidth: .infinity)
-                .frame(height: 40)
+                .frame(minHeight: 44)
                 .background(
                     tileBackground,
                     in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -392,7 +399,7 @@ public struct AppearanceSheetView: View {
             label()
                 .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.4))
                 .frame(maxWidth: .infinity)
-                .frame(height: 36)
+                .frame(minHeight: 44)
                 .readerPodGlassCapsule(interactive: enabled)
                 .opacity(enabled ? 1.0 : 0.5)
         }

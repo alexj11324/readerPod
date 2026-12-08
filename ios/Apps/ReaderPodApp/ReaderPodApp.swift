@@ -45,6 +45,7 @@ struct ReaderPodApp: App {
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .active {
                         store.ingestSharedPendingImports()
+                        Task { _ = await store.flushPendingImports() }
                     }
                 }
                 .task {
@@ -74,7 +75,18 @@ struct ReaderPodApp: App {
                     let isFavorite = components.queryItems?.first(where: { $0.name == "favorite" })?.value == "1"
                     let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
 
+                    if let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value,
+                       !idempotencyKey.isEmpty,
+                       let sharedDB = try? ReaderPodDatabase.appGroup(identifier: ReaderPodAppStore.appGroupIdentifier) {
+                        try? sharedDB.deletePendingImport(idempotencyKey: idempotencyKey)
+                    }
+
+                    store.isPresentingProfileSheet = false
+                    store.isPresentingProPaywall = false
+                    store.isPresentingSubscriptions = false
+                    store.isPresentingSaveLinkSheet = false
                     store.selectedPrimaryTab = .queue
+                    store.selectedSidebarDestination = .primary(.queue)
                     if let (saved, _) = store.saveURL(
                         targetURL,
                         tags: tags,

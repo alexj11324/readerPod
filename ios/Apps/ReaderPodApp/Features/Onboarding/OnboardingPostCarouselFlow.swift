@@ -143,7 +143,7 @@ struct OnboardingPostCarouselFlow: View {
             TextField(
                 "",
                 text: $email,
-                prompt: Text("Your email").foregroundStyle(Color.white.opacity(0.55))
+                prompt: Text("Your email").foregroundStyle(Color.white.opacity(0.68))
             )
                 .textContentType(.emailAddress)
                 .keyboardType(.emailAddress)
@@ -172,7 +172,7 @@ struct OnboardingPostCarouselFlow: View {
 
             Text("We'll send you a confirmation email.")
                 .font(.system(size: 13))
-                .foregroundStyle(Color.white.opacity(0.58))
+                .foregroundStyle(Color.white.opacity(0.70))
                 .padding(.top, 12)
 
             Spacer()
@@ -221,23 +221,11 @@ struct OnboardingPostCarouselFlow: View {
                     .foregroundStyle(.white)
                     .padding(.top, 24)
 
-                Text("We just sent an email to \(cleanEmail.isEmpty ? "your email" : cleanEmail). Enter the code below or click the link inside. Make sure to check your spam folder.")
+                Text("We just sent an email to \(cleanEmail.isEmpty ? "your email" : cleanEmail). Enter the 6-digit code below. Make sure to check your spam folder.")
                     .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.55))
+                    .foregroundStyle(Color.white.opacity(0.70))
                     .lineSpacing(3)
                     .padding(.top, 10)
-
-                Button {
-                    submitEmail()
-                } label: {
-                    Text(resendSeconds > 0 ? "Resend code in \(resendSeconds)s" : "Didn't receive the email?")
-                        .font(.system(size: 13))
-                        .underline(resendSeconds == 0)
-                        .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.45) : Color.white.opacity(0.75))
-                }
-                .buttonStyle(.plain)
-                .disabled(resendSeconds > 0 || isLoading)
-                .padding(.top, 10)
 
                 // 6-box OTP visual field matching Clerk's 6-digit codes
                 ZStack {
@@ -324,7 +312,7 @@ struct OnboardingPostCarouselFlow: View {
                     } label: {
                         Text(resendSeconds > 0 ? "Resend email (\(resendSeconds)s)" : "Resend email")
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.55) : .white)
+                            .foregroundStyle(resendSeconds > 0 ? Color.white.opacity(0.68) : .white)
                             .frame(maxWidth: .infinity)
                             .frame(height: 50)
                             .readerPodGlassCapsule()
@@ -372,7 +360,7 @@ struct OnboardingPostCarouselFlow: View {
 
             Text("Select all that apply. This doesn't\nlimit your options in the app.")
                 .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.50))
+                .foregroundStyle(Color.white.opacity(0.70))
                 .multilineTextAlignment(.center)
                 .lineSpacing(2)
                 .padding(.top, 10)
@@ -394,7 +382,7 @@ struct OnboardingPostCarouselFlow: View {
                                     .foregroundStyle(.white)
                                 Text(option.subtitle)
                                     .font(.system(size: 13))
-                                    .foregroundStyle(Color.white.opacity(0.50))
+                                    .foregroundStyle(Color.white.opacity(0.70))
                             }
                             Spacer()
                             Image(systemName: isSelected ? "checkmark.square.fill" : "square")
@@ -469,7 +457,7 @@ struct OnboardingPostCarouselFlow: View {
                                 .lineLimit(1)
                             Text(meta)
                                 .font(.caption)
-                                .foregroundStyle(.white.opacity(0.55))
+                                .foregroundStyle(.white.opacity(0.70))
                                 .lineLimit(1)
                         }
                         Spacer()
@@ -495,7 +483,7 @@ struct OnboardingPostCarouselFlow: View {
 
             Text("Import from Pocket, Instapaper,\nReadwise, or another service")
                 .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.55))
+                .foregroundStyle(Color.white.opacity(0.70))
                 .multilineTextAlignment(.center)
                 .padding(.top, 10)
 
@@ -711,7 +699,7 @@ struct OnboardingPostCarouselFlow: View {
 
             Text("Import your newsletters with our\nsecure Gmail connection")
                 .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.55))
+                .foregroundStyle(Color.white.opacity(0.70))
                 .multilineTextAlignment(.center)
                 .padding(.top, 10)
 
@@ -931,6 +919,7 @@ struct OnboardingPostCarouselFlow: View {
                     step = .survey
                 }
             } catch {
+                otpCode = ""
                 alertTitle = "Verification Failed"
                 alertMessage = error.localizedDescription
                 isShowingAlert = true

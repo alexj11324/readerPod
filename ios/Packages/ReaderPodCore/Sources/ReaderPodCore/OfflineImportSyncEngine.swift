@@ -43,6 +43,8 @@ public actor OfflineImportSyncEngine {
         tags: [String] = [],
         note: String = "",
         xSaveMode: XSaveMode? = nil,
+        isFavorite: Bool = false,
+        isArchived: Bool = false,
         idempotencyKey: String? = nil,
         createdAt: Date = Date()
     ) throws -> PendingImportRecord {
@@ -63,6 +65,8 @@ public actor OfflineImportSyncEngine {
             tags: tags,
             note: note,
             xSaveMode: xSaveMode?.rawValue,
+            isFavorite: isFavorite,
+            isArchived: isArchived,
             createdAt: createdAt
         )
         try database.enqueuePendingImport(record)
@@ -112,9 +116,33 @@ public actor OfflineImportSyncEngine {
                 let localRecord = LocalLibraryRecord(from: response.libraryItem)
                 try await database.dbWriter.write { db in
                     var record = localRecord
+                    if item.isFavorite {
+                        record.isFavorite = true
+                    }
+                    if item.isArchived {
+                        record.state = LibraryState.archive.rawValue
+                        record.archivedAt = record.archivedAt ?? Date()
+                    }
                     if let existing = try LocalLibraryRecord.fetchOne(db, key: record.id),
                        record.cachedContentText.isEmpty {
                         record.cachedContentText = existing.cachedContentText
+                    }
+                    let duplicates = try LocalLibraryRecord.fetchAll(
+                        db,
+                        sql: "SELECT * FROM local_library_items WHERE canonicalURL = ? AND id != ?",
+                        arguments: [record.canonicalURL, record.id]
+                    )
+                    for dupe in duplicates {
+                        if record.cachedContentText.isEmpty && !dupe.cachedContentText.isEmpty {
+                            record.cachedContentText = dupe.cachedContentText
+                        }
+                        if dupe.isFavorite {
+                            record.isFavorite = true
+                        }
+                        try db.execute(
+                            sql: "DELETE FROM local_library_items WHERE id = ?",
+                            arguments: [dupe.id]
+                        )
                     }
                     try record.save(db)
                     _ = try PendingImportRecord.deleteOne(db, key: item.idempotencyKey)

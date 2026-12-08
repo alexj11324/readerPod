@@ -224,10 +224,17 @@ public enum CoReaderLiveClient {
         selectedBlock: ContentBlock?,
         allowExternalContext: Bool,
         responseLanguage: SupportedLanguage,
-        existingThreadID: String?
+        existingThreadID: String?,
+        history: [CoReaderMessage] = []
     ) async -> LiveResponse? {
         // Direct Cloudflare Edge -> Vertex AI gemini-3.8-flash grounded Co-Reader (works for ANY local or synced article)
-        if let edgeResponse = await sendEdgeAsk(prompt: prompt, item: item, selectedBlock: selectedBlock) {
+        if let edgeResponse = await sendEdgeAsk(
+            prompt: prompt,
+            item: item,
+            selectedBlock: selectedBlock,
+            responseLanguage: responseLanguage,
+            history: history
+        ) {
             return edgeResponse
         }
         guard UUID(uuidString: item.id) != nil else {
@@ -355,7 +362,9 @@ public enum CoReaderLiveClient {
     private static func sendEdgeAsk(
         prompt: String,
         item: LibraryItemViewModel,
-        selectedBlock: ContentBlock?
+        selectedBlock: ContentBlock?,
+        responseLanguage: SupportedLanguage,
+        history: [CoReaderMessage]
     ) async -> LiveResponse? {
         let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item)
         guard !blocks.isEmpty else { return nil }
@@ -378,10 +387,42 @@ public enum CoReaderLiveClient {
             questionText = prompt
         }
 
+        let contextBlocks: [ContentBlock] = {
+            let maxBlocks = 40
+            guard blocks.count > maxBlocks else {
+                if let selectedBlock, !blocks.contains(where: { $0.locatorID == selectedBlock.locatorID }) {
+                    return blocks + [selectedBlock]
+                }
+                return blocks
+            }
+            guard let selectedBlock else {
+                return Array(blocks.prefix(maxBlocks))
+            }
+            var chosenIndices = Set<Int>()
+            for i in 0..<min(12, blocks.count) { chosenIndices.insert(i) }
+            if let idx = blocks.firstIndex(where: { $0.locatorID == selectedBlock.locatorID }) {
+                let start = max(0, idx - 13)
+                let end = min(blocks.count - 1, idx + 14)
+                for i in start...end { chosenIndices.insert(i) }
+                let ordered = chosenIndices.sorted().map { blocks[$0] }
+                return ordered.count > maxBlocks ? Array(ordered.suffix(maxBlocks)) : ordered
+            }
+            return Array(blocks.prefix(maxBlocks - 1)) + [selectedBlock]
+        }()
+
+        let recentHistory: [[String: String]] = history.suffix(8).map { msg in
+            [
+                "role": msg.isUser ? "user" : "assistant",
+                "content": String(msg.text.prefix(1200))
+            ]
+        }
+
         let payload: [String: Any] = [
             "article_title": item.title,
             "question": String(questionText.prefix(4000)),
-            "blocks": blocks.prefix(40).map { block in
+            "response_language": responseLanguage.rawValue,
+            "history": recentHistory,
+            "blocks": contextBlocks.map { block in
                 [
                     "locator_id": block.locatorID,
                     "plain_text": String(block.plainText.prefix(1200))

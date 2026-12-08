@@ -31,6 +31,7 @@ public final class ShareViewController: UIViewController {
 
     private let model = InstantShareModel()
     private var hostingController: UIHostingController<InstantShareSheetView>?
+    private var pendingWriteTask: Task<Void, Never>?
 
     public override func viewDidLoad() {
         super.viewDidLoad()
@@ -57,7 +58,7 @@ public final class ShareViewController: UIViewController {
             onUpdateMetadata: { [weak self] in self?.persistMetadataUpdate() },
             onRetry: { [weak self] in self?.beginInstantSave() },
             onDismiss: { [weak self] in
-                self?.extensionContext?.completeRequest(returningItems: nil)
+                self?.dismissAfterPendingWrites()
             }
         )
         let host = UIHostingController(rootView: rootView)
@@ -75,24 +76,42 @@ public final class ShareViewController: UIViewController {
         self.hostingController = host
     }
 
-    private func beginInstantSave() {
-        model.state = .saving
-        model.openError = nil
-        Task {
-            let payload = await extractSharedPayload()
-            guard let url = payload.url else {
-                model.state = .noLink
-                announceVoiceOver("No web link found in this share.")
-                return
-            }
-            model.sharedURL = url.absoluteString
-            model.displayHost = Self.cleanHost(from: url)
-            model.displaySubtitle = Self.cleanPreviewSubtitle(title: payload.title, url: url)
-            await writePendingImport(urlString: url.absoluteString)
+    private func enqueueSerializedWrite(_ work: @escaping @MainActor () async -> Void) {
+        let previous = pendingWriteTask
+        let next = Task { @MainActor in
+            await previous?.value
+            await work()
+        }
+        pendingWriteTask = next
+    }
+
+    private func dismissAfterPendingWrites() {
+        let inFlight = pendingWriteTask
+        Task { @MainActor [weak self] in
+            await inFlight?.value
+            self?.extensionContext?.completeRequest(returningItems: nil)
         }
     }
 
-    private func writePendingImport(urlString: String) async {
+    private func beginInstantSave() {
+        model.state = .saving
+        model.openError = nil
+        enqueueSerializedWrite { [weak self] in
+            guard let self else { return }
+            let payload = await self.extractSharedPayload()
+            guard let url = payload.url else {
+                self.model.state = .noLink
+                self.announceVoiceOver("No web link found in this share.")
+                return
+            }
+            self.model.sharedURL = url.absoluteString
+            self.model.displayHost = Self.cleanHost(from: url)
+            self.model.displaySubtitle = Self.cleanPreviewSubtitle(title: payload.title, url: url)
+            await self.writePendingImport(urlString: url.absoluteString, isInitialSave: true)
+        }
+    }
+
+    private func writePendingImport(urlString: String, isInitialSave: Bool) async {
         let key = model.idempotencyKey
         let tags = model.tags
         let note = model.note
@@ -111,38 +130,46 @@ public final class ShareViewController: UIViewController {
                     appGroupIdentifier: appGroupID
                 )
             }.value
-            model.alreadyInLibrary = result.alreadyExists
-            model.libraryTags = result.existingTags
-            model.state = .saved
-            announceVoiceOver(result.alreadyExists ? "Already in ReaderPod." : "Saved to ReaderPod.")
+            if isInitialSave {
+                model.alreadyInLibrary = result.alreadyExists
+                model.libraryTags = result.existingTags
+                model.state = .saved
+                announceVoiceOver(result.alreadyExists ? "Already in ReaderPod." : "Saved to ReaderPod.")
+            }
         } catch ShareQueueError.appGroupUnavailable {
             Self.logger.info("App Group unavailable; prompting explicit Read Now & Save handoff")
-            model.state = .needsAppHandoff
-            announceVoiceOver("Not saved yet. Tap Read Now and Save to open in ReaderPod.")
+            if isInitialSave {
+                model.state = .needsAppHandoff
+                announceVoiceOver("Not saved yet. Tap Read Now and Save to open in ReaderPod.")
+            }
         } catch {
             Self.logger.error("Share enqueue failed: \(error.localizedDescription, privacy: .public)")
-            model.state = .failed("Unable to save offline right now. You can retry or tap Read Now & Save.")
-            announceVoiceOver("Couldn't save offline. Retry or tap Read Now and Save.")
+            if isInitialSave {
+                model.state = .failed("Unable to save offline right now. You can retry or tap Read Now & Save.")
+                announceVoiceOver("Couldn't save offline. Retry or tap Read Now and Save.")
+            }
         }
     }
 
     private func persistMetadataUpdate() {
         guard !model.sharedURL.isEmpty, model.state == .saved else { return }
         let urlString = model.sharedURL
-        Task {
-            await writePendingImport(urlString: urlString)
+        enqueueSerializedWrite { [weak self] in
+            await self?.writePendingImport(urlString: urlString, isInitialSave: false)
         }
     }
 
     private func deleteAndDismiss() {
         let key = model.idempotencyKey
         let appGroupID = Self.appGroupIdentifier
-        Task {
+        let inFlight = pendingWriteTask
+        Task { @MainActor [weak self] in
+            await inFlight?.value
             _ = try? await Task.detached(priority: .userInitiated) {
                 try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
             }.value
-            announceVoiceOver("Removed from queue.")
-            extensionContext?.completeRequest(returningItems: nil)
+            self?.announceVoiceOver("Removed from queue.")
+            self?.extensionContext?.completeRequest(returningItems: nil)
         }
     }
 
@@ -154,6 +181,9 @@ public final class ShareViewController: UIViewController {
         var queryItems: [URLQueryItem] = []
         if !model.sharedURL.isEmpty {
             queryItems.append(URLQueryItem(name: "url", value: model.sharedURL))
+        }
+        if !model.idempotencyKey.isEmpty {
+            queryItems.append(URLQueryItem(name: "idempotencyKey", value: model.idempotencyKey))
         }
         if !model.tags.isEmpty {
             queryItems.append(URLQueryItem(name: "tags", value: model.tags.joined(separator: ",")))
@@ -171,17 +201,22 @@ public final class ShareViewController: UIViewController {
             components.queryItems = queryItems
         }
         guard let targetURL = components.url else {
-            extensionContext?.completeRequest(returningItems: nil)
+            dismissAfterPendingWrites()
             return
         }
 
-        openViaResponderChain(url: targetURL) { [weak self] opened in
+        let inFlight = pendingWriteTask
+        Task { @MainActor [weak self] in
+            await inFlight?.value
             guard let self else { return }
-            if opened {
-                self.extensionContext?.completeRequest(returningItems: nil)
-            } else {
-                self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
-                self.announceVoiceOver("Couldn't open ReaderPod automatically.")
+            self.openViaResponderChain(url: targetURL) { [weak self] opened in
+                guard let self else { return }
+                if opened {
+                    self.extensionContext?.completeRequest(returningItems: nil)
+                } else {
+                    self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
+                    self.announceVoiceOver("Couldn't open ReaderPod automatically.")
+                }
             }
         }
     }
@@ -409,9 +444,9 @@ private struct InstantShareSheetView: View {
 
     private var canTapBackgroundToDismiss: Bool {
         switch model.state {
-        case .saved, .noLink, .failed:
+        case .saved, .noLink:
             return true
-        case .saving, .needsAppHandoff:
+        case .saving, .needsAppHandoff, .failed:
             return false
         }
     }
@@ -618,7 +653,9 @@ private struct InstantShareSheetView: View {
                     selectedTags: $model.tags,
                     suggestedTags: model.libraryTags,
                     onCommit: {
-                        model.statusFeedback = model.tags.isEmpty ? nil : "\(model.tags.count) tag(s) selected"
+                        model.statusFeedback = model.tags.isEmpty
+                            ? nil
+                            : (model.tags.count == 1 ? "1 tag selected" : "\(model.tags.count) tags selected")
                         onUpdateMetadata()
                     }
                 )
@@ -632,7 +669,7 @@ private struct InstantShareSheetView: View {
                         onUpdateMetadata()
                     }
                 )
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }
         }
@@ -666,7 +703,7 @@ private struct InstantShareSheetView: View {
                     .foregroundStyle(.primary)
             }
         case .saved:
-            Text(model.alreadyInLibrary ? "Saved to Queue" : "Saved to ReaderPod")
+            Text(model.alreadyInLibrary ? "Already in ReaderPod" : "Saved to ReaderPod")
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.primary)
         case .needsAppHandoff:
@@ -705,20 +742,46 @@ private struct InstantShareSheetView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         if model.isFavorite {
-                            Label("Favorite", systemImage: "star.fill")
-                                .font(.caption.weight(.medium))
+                            Button {
+                                model.isFavorite = false
+                                model.statusFeedback = "Removed from Favorites"
+                                onUpdateMetadata()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Label("Favorite", systemImage: "star.fill")
+                                        .font(.caption.weight(.medium))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(Color.primary.opacity(0.08), in: Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove from Favorites")
                         }
                         if model.isArchived {
-                            Label("Archive", systemImage: "archivebox.fill")
-                                .font(.caption.weight(.medium))
+                            Button {
+                                model.isArchived = false
+                                model.statusFeedback = "Will save to Queue"
+                                onUpdateMetadata()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Label("Archive", systemImage: "archivebox.fill")
+                                        .font(.caption.weight(.medium))
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(Color.primary.opacity(0.08), in: Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove from Archive")
                         }
                         ForEach(model.tags, id: \.self) { tag in
                             Button {
@@ -782,13 +845,15 @@ private struct InstantShareSheetView: View {
 
     private var dismissHint: String {
         switch model.state {
+        case .saving:
+            return "Saving…"
         case .needsAppHandoff:
             return "Dismissing won't save — tap Read Now & Save to open in ReaderPod"
         case .noLink:
             return "Tap anywhere to close"
         case .failed:
             return "Tap Read Now & Save to open directly in ReaderPod"
-        default:
+        case .saved:
             return "Tap anywhere to dismiss"
         }
     }
@@ -1001,6 +1066,10 @@ private struct ShareNoteEditorSheet: View {
     @State private var draft: String = ""
     @FocusState private var isFocused: Bool
 
+    private var hasUnsavedChanges: Bool {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines) != note.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
@@ -1059,5 +1128,6 @@ private struct ShareNoteEditorSheet: View {
                 isFocused = true
             }
         }
+        .interactiveDismissDisabled(hasUnsavedChanges)
     }
 }

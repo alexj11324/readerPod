@@ -89,6 +89,7 @@ public final class AudioPlayerController: NSObject {
     public var previewingVoiceID: String? = nil
     public var sleepTimerMinutes: Int? = nil
     public var sleepTimerOption: SleepTimerOption = .off
+    public var playbackErrorMessage: String? = nil
 
     /// High-frequency (5–10Hz) playback tick state isolated from low-frequency session state
     /// so parent views observing `isPlaying` / `activeLocatorID` never re-render on every word tick.
@@ -153,7 +154,11 @@ public final class AudioPlayerController: NSObject {
     private var remoteStreamPlayer: AVPlayer?
     private var remoteStreamTimeObserver: Any?
     private var remoteStreamEndObserver: NSObjectProtocol?
+    private var remoteStreamFailedObserver: NSObjectProtocol?
+    private var remoteStreamStatusObservation: NSKeyValueObservation?
     private var remoteStreamDurationTask: Task<Void, Never>?
+    nonisolated(unsafe) private var audioInterruptionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var audioRouteChangeObserver: NSObjectProtocol?
     private var previewAudioPlayer: AVAudioPlayer?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
@@ -180,6 +185,16 @@ public final class AudioPlayerController: NSObject {
         synthesizer.delegate = self
         configureRemoteCommands()
         refreshRemoteCommandPreferences()
+        configureAudioSessionObservers()
+    }
+
+    deinit {
+        if let observer = audioInterruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = audioRouteChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     public var hasActiveSession: Bool {
@@ -222,6 +237,7 @@ public final class AudioPlayerController: NSObject {
         }
         let isSameItem = activeItem?.id == item.id
         activeItem = item
+        playbackErrorMessage = nil
 
         if let streamURL = Self.directAudioStreamURL(for: item) {
             let startingSeconds: Double
@@ -299,7 +315,6 @@ public final class AudioPlayerController: NSObject {
                 player.play()
                 isPlaying = true
                 startCloudWordTimer()
-                startProgressTimer()
                 updateNowPlayingInfo()
             } else if synthesizer.isPaused {
                 synthesizer.continueSpeaking()
@@ -333,17 +348,13 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func stop() {
-        activeSynthTask?.cancel()
-        activeSynthTask = nil
+        stopLocalAndCloudTTS()
         teardownRemoteStreamPlayer()
-        cloudAudioPlayer?.stop()
-        cloudAudioPlayer = nil
-        stopCloudWordTimer()
-        synthesizer.stopSpeaking(at: .immediate)
         isPlaying = false
-        stopProgressTimer()
         sleepDeadline = nil
         sleepTimerMinutes = nil
+        sleepTimerOption = .off
+        playbackErrorMessage = nil
         activeItem = nil
         activeLocatorID = nil
         activeSpokenRange = nil
@@ -385,7 +396,7 @@ public final class AudioPlayerController: NSObject {
         UserDefaults.standard.set(chosen.displayName, forKey: Self.voicePreferenceDefaultsKey)
         lastAppliedVoicePreference = chosen.displayName
         if isPlaying, !isPlayingRemoteStream {
-            synthesizer.stopSpeaking(at: .immediate)
+            stopLocalAndCloudTTS()
             speakCurrentBlock()
         }
     }
@@ -441,7 +452,7 @@ public final class AudioPlayerController: NSObject {
         }
         let preservedLocator = activeLocatorID
         let wasPlaying = isPlaying
-        synthesizer.stopSpeaking(at: .immediate)
+        stopLocalAndCloudTTS()
         audioMode = newMode
         // Automatically switch to the user's saved default voice for the active language (Issue #6)
         let targetLangCode = newMode == .translated ? targetLanguage.rawValue : "en"
@@ -476,7 +487,7 @@ public final class AudioPlayerController: NSObject {
             return
         }
         if isPlaying, !isPlayingRemoteStream {
-            synthesizer.stopSpeaking(at: .immediate)
+            stopLocalAndCloudTTS()
             speakCurrentBlock()
         } else {
             updateNowPlayingInfo()
@@ -484,15 +495,16 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func seekToLocator(_ locatorID: String) {
-        if remoteStreamPlayer != nil,
-           let segment = activeItem?.transcriptSegments.first(where: { $0.locatorID == locatorID }) {
-            activeLocatorID = locatorID
-            seek(to: Double(max(0, segment.startMS)) / 1000.0)
+        if remoteStreamPlayer != nil {
+            if let segment = activeItem?.transcriptSegments.first(where: { $0.locatorID == locatorID }) {
+                activeLocatorID = locatorID
+                seek(to: Double(max(0, segment.startMS)) / 1000.0)
+            }
             return
         }
         guard let idx = spokenBlocks.firstIndex(where: { $0.locatorID == locatorID }) else { return }
         let wasPlaying = isPlaying
-        synthesizer.stopSpeaking(at: .immediate)
+        stopLocalAndCloudTTS()
         currentBlockIndex = idx
         activeLocatorID = locatorID
         elapsedSeconds = cumulativeDuration(before: idx)
@@ -562,7 +574,7 @@ public final class AudioPlayerController: NSObject {
             targetIndex = idx
         }
         let wasPlaying = isPlaying
-        synthesizer.stopSpeaking(at: .immediate)
+        stopLocalAndCloudTTS()
         currentBlockIndex = targetIndex
         activeLocatorID = spokenBlocks[targetIndex].locatorID
         elapsedSeconds = targetTime
@@ -578,13 +590,17 @@ public final class AudioPlayerController: NSObject {
         case .original:
             return block.plainText
         case .translated:
+            if let liveTranslated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage),
+               !liveTranslated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return liveTranslated
+            }
             return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
         }
     }
 
     // MARK: - Private Speech & Media Session
 
-    private func startRemoteAudioStream(url: URL, item: LibraryItemViewModel, startingAtSeconds: Double) {
+    private func stopLocalAndCloudTTS() {
         activeSynthTask?.cancel()
         activeSynthTask = nil
         cloudAudioPlayer?.stop()
@@ -592,7 +608,49 @@ public final class AudioPlayerController: NSObject {
         stopCloudWordTimer()
         stopProgressTimer()
         synthesizer.stopSpeaking(at: .immediate)
+    }
+
+    private func configureAudioSessionObservers() {
+        #if os(iOS)
+        audioInterruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in
+                guard let self,
+                      let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw),
+                      type == .began else {
+                    return
+                }
+                self.pause()
+            }
+        }
+        audioRouteChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor in
+                guard let self,
+                      let reasonRaw,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
+                      reason == .oldDeviceUnavailable else {
+                    return
+                }
+                self.pause()
+            }
+        }
+        #endif
+    }
+
+    private func startRemoteAudioStream(url: URL, item: LibraryItemViewModel, startingAtSeconds: Double) {
+        stopLocalAndCloudTTS()
         teardownRemoteStreamPlayer()
+        playbackErrorMessage = nil
 
         let playerItem = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: playerItem)
@@ -639,8 +697,39 @@ public final class AudioPlayerController: NSObject {
                 if let deadline = self.sleepDeadline, Date() >= deadline {
                     self.sleepDeadline = nil
                     self.sleepTimerMinutes = nil
+                    self.sleepTimerOption = .off
                     self.pause()
                 }
+            }
+        }
+
+        remoteStreamStatusObservation = playerItem.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            guard observedItem.status == .failed else { return }
+            let message = observedItem.error?.localizedDescription ?? "Unable to play audio stream."
+            Task { @MainActor in
+                guard let self, self.remoteStreamPlayer === player else { return }
+                Self.logger.error("Remote audio stream failed: \(message, privacy: .public)")
+                self.playbackErrorMessage = message
+                self.isPlaying = false
+                self.teardownRemoteStreamPlayer()
+                self.updateNowPlayingInfo()
+            }
+        }
+
+        remoteStreamFailedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { [weak self] notification in
+            let message = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
+                ?? "Audio stream failed before completion."
+            Task { @MainActor in
+                guard let self, self.remoteStreamPlayer === player else { return }
+                Self.logger.error("Remote audio stream failed to play to end: \(message, privacy: .public)")
+                self.playbackErrorMessage = message
+                self.isPlaying = false
+                self.teardownRemoteStreamPlayer()
+                self.updateNowPlayingInfo()
             }
         }
 
@@ -681,6 +770,12 @@ public final class AudioPlayerController: NSObject {
             NotificationCenter.default.removeObserver(endObserver)
         }
         remoteStreamEndObserver = nil
+        if let failedObserver = remoteStreamFailedObserver {
+            NotificationCenter.default.removeObserver(failedObserver)
+        }
+        remoteStreamFailedObserver = nil
+        remoteStreamStatusObservation?.invalidate()
+        remoteStreamStatusObservation = nil
         remoteStreamPlayer?.pause()
         remoteStreamPlayer = nil
         isPlayingRemoteStream = false
@@ -764,12 +859,7 @@ public final class AudioPlayerController: NSObject {
             stopProgressTimer()
             return
         }
-        activeSynthTask?.cancel()
-        activeSynthTask = nil
-        cloudAudioPlayer?.stop()
-        cloudAudioPlayer = nil
-        stopCloudWordTimer()
-        synthesizer.stopSpeaking(at: .immediate)
+        stopLocalAndCloudTTS()
 
         let block = spokenBlocks[currentBlockIndex]
         let blockIdx = currentBlockIndex
@@ -805,7 +895,6 @@ public final class AudioPlayerController: NSObject {
                     }
                     player.play()
                     self.startCloudWordTimer()
-                    self.startProgressTimer()
                     self.updateNowPlayingInfo()
                     return
                 } catch {
@@ -818,9 +907,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func fetchCloudTTSAudio(text: String, voice: TTSVoiceOption) async -> Data? {
-        guard let url = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/reader-audio/audio/synthesize") else {
-            return nil
-        }
+        let url = LiveServicesManager.apiBaseURL.appendingPathComponent("reader-audio/audio/synthesize")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 25
@@ -877,6 +964,13 @@ public final class AudioPlayerController: NSObject {
         cloudWordTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let player = self.cloudAudioPlayer, player.isPlaying, player.duration > 0 else { return }
+                if let deadline = self.sleepDeadline, Date() >= deadline {
+                    self.sleepDeadline = nil
+                    self.sleepTimerMinutes = nil
+                    self.sleepTimerOption = .off
+                    self.pause()
+                    return
+                }
                 let fraction = min(1.0, max(0.0, player.currentTime / player.duration))
                 let nsText = self.currentSpokenText as NSString
                 let totalLen = nsText.length
@@ -1108,12 +1202,14 @@ public final class AudioPlayerController: NSObject {
 
     private func startProgressTimer() {
         stopProgressTimer()
+        guard cloudAudioPlayer == nil else { return }
         progressTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isPlaying else { return }
+                guard let self, self.isPlaying, self.cloudAudioPlayer == nil else { return }
                 if let deadline = self.sleepDeadline, Date() >= deadline {
                     self.sleepDeadline = nil
                     self.sleepTimerMinutes = nil
+                    self.sleepTimerOption = .off
                     self.pause()
                     return
                 }

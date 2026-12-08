@@ -48,6 +48,7 @@ public struct MainTabView: View {
                         isPresentingRootAudioSheet = false
                         store.pendingJumpLocatorID = locatorID
                         if let activeID = store.audioPlayer.activeItem?.id {
+                            store.selectedPrimaryTab = .queue
                             store.selectedArticleID = activeID
                         }
                     }

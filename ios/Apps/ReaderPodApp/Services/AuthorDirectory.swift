@@ -34,6 +34,25 @@ public enum AuthorDirectory {
 
     private static var memoryCache: [String: AuthorEntityProfile]?
 
+    public nonisolated static let sharedHostingDomains: Set<String> = [
+        "podcasts.apple.com",
+        "youtube.com",
+        "youtu.be",
+        "x.com",
+        "twitter.com",
+        "medium.com",
+        "substack.com",
+        "mp.weixin.qq.com",
+        "open.spotify.com",
+        "podcasts.beehiiv.com",
+        "beehiiv.com",
+        "github.com"
+    ]
+
+    public nonisolated static func isSharedHostingDomain(_ rawDomain: String) -> Bool {
+        sharedHostingDomains.contains(normalizedDomain(from: rawDomain))
+    }
+
     private nonisolated static let curatedSeeds: [String: AuthorEntityProfile] = {
         let profiles: [AuthorEntityProfile] = [
             AuthorEntityProfile(
@@ -210,7 +229,7 @@ public enum AuthorDirectory {
 
     public nonisolated static func curatedSeedProfile(forDomain rawDomain: String) -> AuthorEntityProfile? {
         let domain = normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty else { return nil }
+        guard !domain.isEmpty, !sharedHostingDomains.contains(domain) else { return nil }
         return curatedSeeds[domain]
     }
 
@@ -218,7 +237,7 @@ public enum AuthorDirectory {
 
     public static func profile(forDomain rawDomain: String) -> AuthorEntityProfile? {
         let domain = normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty else { return nil }
+        guard !domain.isEmpty, !sharedHostingDomains.contains(domain) else { return nil }
 
         let cache = loadCacheIfNeeded()
         if let cached = cache[domain] {
@@ -266,7 +285,7 @@ public enum AuthorDirectory {
         isPersonalSite: Bool
     ) {
         let normalized = normalizedDomain(from: domain)
-        guard !normalized.isEmpty else { return }
+        guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return }
 
         var cache = loadCacheIfNeeded()
         let curated = curatedSeeds[normalized]
@@ -315,7 +334,7 @@ public enum AuthorDirectory {
         sampleTitle: String? = nil
     ) async -> AuthorEntityProfile? {
         let normalized = normalizedDomain(from: rawDomain)
-        guard !normalized.isEmpty else { return nil }
+        guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return nil }
 
         let endpoint = LiveServicesManager.apiBaseURL
             .appendingPathComponent("entities")
@@ -368,8 +387,9 @@ public enum AuthorDirectory {
         }
         do {
             let decoded = try JSONDecoder().decode([String: AuthorEntityProfile].self, from: data)
-            memoryCache = decoded
-            return decoded
+            let sanitized = decoded.filter { !sharedHostingDomains.contains($0.key) }
+            memoryCache = sanitized
+            return sanitized
         } catch {
             logger.error("Failed to decode AuthorDirectory cache: \(error.localizedDescription, privacy: .public)")
             memoryCache = [:]

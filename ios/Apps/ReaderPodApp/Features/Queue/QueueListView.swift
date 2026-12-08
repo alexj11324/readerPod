@@ -26,6 +26,7 @@ public struct QueueListView: View {
     @State private var statusToastMessage: String? = nil
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
+    @State private var isConfirmingBulkDelete: Bool = false
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -51,6 +52,7 @@ public struct QueueListView: View {
     private var hasBottomInsetContent: Bool {
         store.isAddingArticleToastVisible
             || statusToastMessage != nil
+            || store.bannerMessage != nil
             || store.undoSnapshot != nil
             || isBulkSelecting
             || (!store.isProEntitled && store.trialDaysRemaining > 0)
@@ -69,6 +71,8 @@ public struct QueueListView: View {
                         DarkStatusToast(message: "Adding article to your queue...")
                     } else if let statusToastMessage {
                         DarkStatusToast(message: statusToastMessage)
+                    } else if let bannerMessage = store.bannerMessage {
+                        DarkStatusToast(message: bannerMessage)
                     }
 
                     if let undo = store.undoSnapshot {
@@ -91,8 +95,7 @@ public struct QueueListView: View {
                                 exitBulkSelect()
                             },
                             onDelete: {
-                                store.bulkDelete(selectedIDs)
-                                exitBulkSelect()
+                                isConfirmingBulkDelete = true
                             },
                             onDone: exitBulkSelect
                         )
@@ -246,12 +249,37 @@ public struct QueueListView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Apply") {
-                store.bulkAddTag(bulkTagInput, to: selectedIDs)
+                let trimmed = bulkTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                store.bulkAddTag(trimmed, to: selectedIDs)
                 bulkTagInput = ""
                 exitBulkSelect()
             }
+            .disabled(bulkTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {
                 bulkTagInput = ""
+            }
+        }
+        .confirmationDialog(
+            "Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "item" : "items")?",
+            isPresented: $isConfirmingBulkDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "Item" : "Items")", role: .destructive) {
+                store.bulkDelete(selectedIDs)
+                exitBulkSelect()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Selected items will be removed from your library. You can still undo immediately afterward.")
+        }
+        .onChange(of: store.bannerMessage) { _, newValue in
+            guard let message = newValue else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3.0))
+                if store.bannerMessage == message {
+                    store.bannerMessage = nil
+                }
             }
         }
     }
@@ -462,12 +490,16 @@ public struct QueueListView: View {
     private func rowContainer(for item: LibraryItemViewModel) -> some View {
         let count = highlightCount(for: item)
         if usesSplitDetailSelection {
-            Button {
-                store.selectedArticleID = item.id
-            } label: {
+            if isBulkSelecting {
                 LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+            } else {
+                Button {
+                    store.selectedArticleID = item.id
+                } label: {
+                    LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         } else {
             ZStack(alignment: .leading) {
                 NavigationLink {

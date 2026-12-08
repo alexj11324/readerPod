@@ -262,7 +262,7 @@ public struct LibraryRowView: View {
                     Text(item.title)
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.tail)
 
                     if item.accessState == .paywallPreview {
@@ -366,6 +366,16 @@ public struct LibraryRowView: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
                                 .background(tagColor(for: tag), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+
+                        if item.tags.count > 2 {
+                            Text("+\(item.tags.count - 2)")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .accessibilityLabel("\(item.tags.count - 2) more tags")
                         }
                     }
                     .padding(.top, 2)

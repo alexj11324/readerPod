@@ -141,7 +141,7 @@ struct CustomizeSettingsView: View {
 
 struct NotificationsOverviewView: View {
     @Bindable var store: ReaderPodAppStore
-    @AppStorage("readerpod.customize.pushEnabled") private var pushNotificationsEnabled: Bool = true
+    @AppStorage("readerpod.customize.pushEnabled") private var pushNotificationsEnabled: Bool = false
     @Environment(\.openURL) private var openURL
     @State private var notificationAlertMessage: String? = nil
 
@@ -185,6 +185,19 @@ struct NotificationsOverviewView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Notifications")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            switch settings.authorizationStatus {
+            case .authorized, .provisional, .ephemeral:
+                if UserDefaults.standard.object(forKey: "readerpod.customize.pushEnabled") == nil {
+                    pushNotificationsEnabled = true
+                }
+            case .denied, .notDetermined:
+                pushNotificationsEnabled = false
+            @unknown default:
+                pushNotificationsEnabled = false
+            }
+        }
         .alert("Notifications Disabled in Settings", isPresented: Binding(
             get: { notificationAlertMessage != nil },
             set: { if !$0 { notificationAlertMessage = nil } }
@@ -353,59 +366,73 @@ struct WriterNotificationsListView: View {
                     }
 
                     // Followed writer rows (real bundled Brand assets or SourceFaviconView — zero fake monogram squares)
-                    VStack(spacing: 18) {
-                        ForEach(filteredWriters) { writer in
-                            HStack(spacing: 14) {
-                                if let brandAsset = Self.bundledBrandAsset(for: writer.siteDomain) {
-                                    ZStack {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.white)
-                                        Image(brandAsset)
-                                            .resizable()
-                                            .scaledToFit()
-                                            .padding(6)
+                    if filteredWriters.isEmpty {
+                        ContentUnavailableView(
+                            writers.isEmpty ? "No Followed Writers" : "No Matching Writers",
+                            systemImage: writers.isEmpty ? "bell.slash" : "magnifyingglass",
+                            description: Text(
+                                writers.isEmpty
+                                    ? "Follow writers or subscribe to RSS feeds to manage per-writer alerts."
+                                    : "Try a different search term or category filter."
+                            )
+                        )
+                        .padding(.top, 48)
+                        .padding(.horizontal, 24)
+                    } else {
+                        VStack(spacing: 18) {
+                            ForEach(filteredWriters) { writer in
+                                HStack(spacing: 14) {
+                                    if let brandAsset = Self.bundledBrandAsset(for: writer.siteDomain) {
+                                        ZStack {
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(Color.white)
+                                            Image(brandAsset)
+                                                .resizable()
+                                                .scaledToFit()
+                                                .padding(6)
+                                        }
+                                        .frame(width: 44, height: 44)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                                        )
+                                        .accessibilityHidden(true)
+                                    } else {
+                                        SourceFaviconView(
+                                            domain: writer.siteDomain,
+                                            fallbackTitle: writer.name,
+                                            size: 44,
+                                            cornerRadius: 10
+                                        )
                                     }
-                                    .frame(width: 44, height: 44)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                                    )
-                                    .accessibilityHidden(true)
-                                } else {
-                                    SourceFaviconView(
-                                        domain: writer.siteDomain,
-                                        fallbackTitle: writer.name,
-                                        size: 44,
-                                        cornerRadius: 10
-                                    )
-                                }
 
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(writer.name)
-                                        .font(.body.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(writer.subtitle)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(writer.name)
+                                            .font(.body.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Text(writer.subtitle)
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
 
-                                Spacer()
+                                    Spacer()
 
-                                Button {
-                                    toggleWriterNotification(id: writer.id)
-                                } label: {
-                                    Image(systemName: writer.isEnabled ? "bell.fill" : "bell")
-                                        .font(.body)
-                                        .foregroundStyle(writer.isEnabled ? .primary : .secondary)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
+                                    Button {
+                                        toggleWriterNotification(id: writer.id)
+                                    } label: {
+                                        Image(systemName: writer.isEnabled ? "bell.fill" : "bell")
+                                            .font(.body)
+                                            .foregroundStyle(writer.isEnabled ? .primary : .secondary)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(writer.isEnabled ? "Disable notifications for \(writer.name)" : "Enable notifications for \(writer.name)")
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(writer.isEnabled ? "Disable notifications for \(writer.name)" : "Enable notifications for \(writer.name)")
+                                .padding(.horizontal, 16)
                             }
-                            .padding(.horizontal, 16)
                         }
                     }
                 }
@@ -547,8 +574,17 @@ struct SendFeedbackSheet: View {
         NavigationStack {
             Form {
                 Section("Tell us what's on your mind") {
-                    TextEditor(text: $feedbackText)
-                        .frame(minHeight: 130)
+                    ZStack(alignment: .topLeading) {
+                        if feedbackText.isEmpty {
+                            Text("Share bug reports, feature ideas, or reading experience notes...")
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 8)
+                                .padding(.leading, 5)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: $feedbackText)
+                            .frame(minHeight: 130)
+                    }
                 }
 
                 Section {
@@ -643,9 +679,13 @@ struct PersonalDataExportSheet: View {
                         }
                     } label: {
                         Label(copied ? "Copied \(formatLabel)" : "Copy \(formatLabel)", systemImage: copied ? "checkmark" : "doc.on.doc")
-                            .frame(maxWidth: .infinity)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .background(Color(.secondarySystemFill), in: Capsule())
+                            .contentShape(Capsule())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.plain)
 
                     ShareLink(item: exportText) {
                         Label("Share \(formatLabel)", systemImage: "square.and.arrow.up")

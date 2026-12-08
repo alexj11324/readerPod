@@ -14,7 +14,7 @@ public struct LibrarySearchView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var tagSortOrder: TagSortOrder = .mostRecent
-    @State private var searchScope: SearchScope = .queueOnly
+    @State private var searchScope: SearchScope = .fullLibrary
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -77,8 +77,9 @@ public struct LibrarySearchView: View {
                 return item.canonicalURL.lowercased().hasSuffix(".pdf")
                     || item.tags.contains { $0.lowercased() == "pdf" }
             case .newsletters:
-                return item.state == .inbox
-                    || item.sourceDomain.lowercased().contains("substack")
+                return item.sourceDomain.lowercased().contains("substack")
+                    || item.sourceDomain.lowercased().contains("beehiiv")
+                    || item.sourceDomain.lowercased().contains("buttondown")
                     || item.tags.contains { $0.lowercased().contains("newsletter") }
             case .youtube:
                 return item.sourceType == .youtube
@@ -366,7 +367,7 @@ public struct LibrarySearchView: View {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 28)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Sort tags")

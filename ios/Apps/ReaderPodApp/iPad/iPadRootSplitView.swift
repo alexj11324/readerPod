@@ -92,7 +92,7 @@ public struct iPadRootSplitView: View {
             detailColumn
         }
         .navigationSplitViewStyle(.balanced)
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if store.audioPlayer.hasActiveSession {
                 AudioMiniPlayerView(controller: store.audioPlayer) {
                     isPresentingRootAudioSheet = true

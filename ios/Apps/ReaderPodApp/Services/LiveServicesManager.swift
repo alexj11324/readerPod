@@ -31,10 +31,13 @@ public enum LiveServicesManager {
     }
 
     public enum AccountActionError: LocalizedError {
+        case notConfigured
         case notSignedIn
 
         public var errorDescription: String? {
             switch self {
+            case .notConfigured:
+                return "Authentication is not configured in this build yet."
             case .notSignedIn:
                 return "You must be signed in to manage this account."
             }
@@ -87,9 +90,15 @@ public enum LiveServicesManager {
         {
             let phHost = (Bundle.main.object(forInfoDictionaryKey: "POSTHOG_HOST") as? String)
                 .flatMap { $0.isEmpty ? nil : $0 } ?? "https://us.i.posthog.com"
-            let config = PostHogConfig(apiKey: phToken, host: phHost)
+            let config = PostHogConfig(projectToken: phToken, host: phHost)
+            config.errorTrackingConfig.autoCapture = true
             PostHogSDK.shared.setup(config)
         }
+    }
+
+    /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Co-Reader, audio) into PostHog.
+    public static func track(_ event: String, properties: [String: Any] = [:]) {
+        PostHogSDK.shared.capture(event, properties: properties)
     }
 
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, and local UserDefaults.
@@ -108,6 +117,10 @@ public enum LiveServicesManager {
 
     /// Starts Clerk Email OTP sign-in (falling back to sign-up only when the account does not exist yet).
     public static func sendEmailCode(to email: String) async throws -> ClerkEmailFlow {
+        configureIfNeeded()
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
         do {
             let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
             return .signIn(signIn)
@@ -122,6 +135,10 @@ public enum LiveServicesManager {
     }
 
     public static func verifyEmailCode(_ code: String, flow: ClerkEmailFlow) async throws {
+        configureIfNeeded()
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
         switch flow {
         case .signIn(let signIn):
             _ = try await signIn.verifyCode(code)
@@ -235,7 +252,10 @@ public enum LiveServicesManager {
     }
 
     public static func signOut() async {
-        try? await Clerk.shared.auth.signOut()
+        configureIfNeeded()
+        if isClerkConfigured {
+            try? await Clerk.shared.auth.signOut()
+        }
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
@@ -266,7 +286,14 @@ public enum LiveServicesManager {
     }
 
     public static func verifyEmailChange(code: String, emailAddress: EmailAddress) async throws {
+        configureIfNeeded()
+        guard isClerkConfigured else {
+            throw AccountActionError.notConfigured
+        }
         _ = try await emailAddress.verifyCode(code)
+        if let user = Clerk.shared.user {
+            _ = try await user.update(.init(primaryEmailAddressId: emailAddress.id))
+        }
         syncAuthenticatedIdentity()
     }
 

@@ -107,6 +107,33 @@ public struct ProceduralDitheringBackground: View {
     }
 }
 
+private struct HorizontalGlassLensModifier: ViewModifier, @preconcurrency Animatable {
+    var centerX: CGFloat
+    let centerY: CGFloat
+    let halfWidth: CGFloat
+    let halfHeight: CGFloat
+    var strength: CGFloat
+    let isDarkMode: Bool
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(centerX, strength) }
+        set {
+            centerX = newValue.first
+            strength = newValue.second
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let shader = ShaderLibrary.bundle(.module).horizontalGlassLens(
+            .float2(Float(centerX), Float(centerY)),
+            .float2(Float(halfWidth), Float(halfHeight)),
+            .float(Float(strength)),
+            .float(isDarkMode ? 1.0 : 0.0)
+        )
+        return content.layerEffect(shader, maxSampleOffset: CGSize(width: 22, height: 2))
+    }
+}
+
 public extension View {
     /// Applies a GPU-native horizontal-only Liquid Glass refraction + RGB chromatic dispersion lens
     /// (mathematically zero top/bottom refraction; crisp blue/gold prism dispersion on left/right caps).
@@ -115,13 +142,18 @@ public extension View {
         centerY: CGFloat,
         halfWidth: CGFloat = 42,
         halfHeight: CGFloat = 24,
-        strength: CGFloat
+        strength: CGFloat,
+        isDarkMode: Bool = true
     ) -> some View {
-        let shader = ShaderLibrary.bundle(.module).horizontalGlassLens(
-            .float2(Float(centerX), Float(centerY)),
-            .float2(Float(halfWidth), Float(halfHeight)),
-            .float(Float(strength))
+        self.modifier(
+            HorizontalGlassLensModifier(
+                centerX: centerX,
+                centerY: centerY,
+                halfWidth: halfWidth,
+                halfHeight: halfHeight,
+                strength: strength,
+                isDarkMode: isDarkMode
+            )
         )
-        return self.layerEffect(shader, maxSampleOffset: CGSize(width: 22, height: 2))
     }
 }

@@ -216,7 +216,8 @@ static float getBayerValue(float2 uv, int size) {
     SwiftUI::Layer layer,
     float2 center,
     float2 halfSize,
-    float strength
+    float strength,
+    float isDarkMode
 ) {
     if (strength <= 0.001) {
         return layer.sample(position);
@@ -249,13 +250,19 @@ static float getBayerValue(float2 uv, int size) {
     half alpha = max(sampleR.a, max(sampleG.a, sampleB.a));
     half3 rgb = half3(sampleR.r, sampleG.g, sampleB.b);
 
-    // Subtle glass rim specular + dark translucent lens interior
+    // Subtle glass rim specular + adaptive dark/light frosted lens interior
     float rim = smoothstep(-2.2, -0.3, dist);
-    half3 glassBody = half3(0.11h, 0.11h, 0.12h) * half(0.45 * strength);
-    half3 rimColor = mix(half3(0.55h, 0.80h, 1.0h), half3(1.0h, 0.84h, 0.55h), half(0.5 + 0.5 * nx));
-    half rimAlpha = half(rim * 0.44 * strength);
+    half darkFactor = half(clamp(isDarkMode, 0.0, 1.0));
+    half3 darkBody = half3(0.11h, 0.11h, 0.12h) * half(0.45 * strength);
+    half3 lightBody = half3(0.95h, 0.96h, 0.98h) * half(0.55 * strength);
+    half3 glassBody = mix(lightBody, darkBody, darkFactor);
+
+    half3 darkRim = mix(half3(0.55h, 0.80h, 1.0h), half3(1.0h, 0.84h, 0.55h), half(0.5 + 0.5 * nx));
+    half3 lightRim = mix(half3(0.32h, 0.64h, 0.98h), half3(0.96h, 0.74h, 0.36h), half(0.5 + 0.5 * nx));
+    half3 rimColor = mix(lightRim, darkRim, darkFactor);
+    half rimAlpha = half(rim * mix(0.32, 0.44, clamp(isDarkMode, 0.0, 1.0)) * strength);
 
     half3 outRGB = rgb + glassBody * (1.0h - alpha) + rimColor * rimAlpha;
-    half outAlpha = max(alpha, max(half(0.38 * strength), rimAlpha));
+    half outAlpha = max(alpha, max(half(mix(0.42, 0.38, clamp(isDarkMode, 0.0, 1.0)) * strength), rimAlpha));
     return half4(outRGB, outAlpha);
 }

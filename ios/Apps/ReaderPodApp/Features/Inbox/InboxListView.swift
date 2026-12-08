@@ -19,10 +19,15 @@ public struct InboxListView: View {
     @State private var isShowingFilterPopover: Bool = false
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
+    @State private var isConfirmingBulkDelete: Bool = false
 
     @State private var isShowingGmailComingSoonAlert: Bool = false
     @State private var isShowingForwardNewsletters: Bool = false
     @State private var statusToastMessage: String?
+
+    private var hasBottomInsetContent: Bool {
+        statusToastMessage != nil || store.undoSnapshot != nil || isBulkSelecting
+    }
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -87,7 +92,7 @@ public struct InboxListView: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             surfaceBackground.ignoresSafeArea()
 
             Group {
@@ -172,53 +177,56 @@ public struct InboxListView: View {
                     .environment(\.editMode, Binding.constant(isBulkSelecting ? EditMode.active : EditMode.inactive))
                 }
             }
-
-            VStack(spacing: 8) {
-                if let statusToastMessage {
-                    HStack(spacing: 8) {
-                        Text(statusToastMessage)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 0)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if hasBottomInsetContent {
+                VStack(spacing: 8) {
+                    if let statusToastMessage {
+                        HStack(spacing: 8) {
+                            Text(statusToastMessage)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
+                        .readerPodGlassCapsule(prominent: false, interactive: false)
+                        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .readerPodGlassCapsule(prominent: false, interactive: false)
-                    .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
 
-                if let undo = store.undoSnapshot {
-                    UndoToastBar(
-                        message: undo.actionLabel,
-                        onUndo: { store.performUndo() },
-                        onDismiss: { store.dismissUndo() }
-                    )
-                }
+                    if let undo = store.undoSnapshot {
+                        UndoToastBar(
+                            message: undo.actionLabel,
+                            onUndo: { store.performUndo() },
+                            onDismiss: { store.dismissUndo() }
+                        )
+                    }
 
-                if isBulkSelecting {
-                    BulkActionToolbar(
-                        selectedCount: selectedIDs.count,
-                        showMoveToQueue: true,
-                        onMoveToQueue: {
-                            store.bulkMoveToQueue(selectedIDs)
-                            exitBulkSelect()
-                        },
-                        onTag: { isShowingBulkTagPrompt = true },
-                        onArchive: {
-                            store.bulkArchive(selectedIDs)
-                            exitBulkSelect()
-                        },
-                        onDelete: {
-                            store.bulkDelete(selectedIDs)
-                            exitBulkSelect()
-                        },
-                        onDone: exitBulkSelect
-                    )
+                    if isBulkSelecting {
+                        BulkActionToolbar(
+                            selectedCount: selectedIDs.count,
+                            showMoveToQueue: true,
+                            onMoveToQueue: {
+                                store.bulkMoveToQueue(selectedIDs)
+                                exitBulkSelect()
+                            },
+                            onTag: { isShowingBulkTagPrompt = true },
+                            onArchive: {
+                                store.bulkArchive(selectedIDs)
+                                exitBulkSelect()
+                            },
+                            onDelete: {
+                                isConfirmingBulkDelete = true
+                            },
+                            onDone: exitBulkSelect
+                        )
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -298,6 +306,38 @@ public struct InboxListView: View {
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            isShowingFilterPopover = true
+                        } label: {
+                            Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
+                        }
+
+                        if store.inboxFilter.isActive {
+                            Button {
+                                store.inboxFilter.reset()
+                            } label: {
+                                Label("Clear Filters", systemImage: "xmark.circle")
+                            }
+                        }
+
+                        Button {
+                            isBulkSelecting = true
+                        } label: {
+                            Label("Select Items", systemImage: "checkmark.circle")
+                        }
+                        .disabled(visibleItems.isEmpty)
+                    } label: {
+                        Label("More", systemImage: "ellipsis")
+                    }
+                    .accessibilityLabel("Inbox filter and selection options")
+                }
+
+                if #available(iOS 26.0, *) {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         store.isPresentingProfileSheet = true
                     } label: {
@@ -330,13 +370,29 @@ public struct InboxListView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             Button("Apply") {
-                store.bulkAddTag(bulkTagInput, to: selectedIDs)
+                let trimmed = bulkTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                store.bulkAddTag(trimmed, to: selectedIDs)
                 bulkTagInput = ""
                 exitBulkSelect()
             }
+            .disabled(bulkTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {
                 bulkTagInput = ""
             }
+        }
+        .confirmationDialog(
+            "Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "item" : "items")?",
+            isPresented: $isConfirmingBulkDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "Item" : "Items")", role: .destructive) {
+                store.bulkDelete(selectedIDs)
+                exitBulkSelect()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Selected items will be removed from your library. You can still undo immediately afterward.")
         }
     }
 
@@ -498,12 +554,16 @@ public struct InboxListView: View {
     @ViewBuilder
     private func rowContainer(for item: LibraryItemViewModel) -> some View {
         if usesSplitDetailSelection {
-            Button {
-                store.selectedArticleID = item.id
-            } label: {
+            if isBulkSelecting {
                 InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+            } else {
+                Button {
+                    store.selectedArticleID = item.id
+                } label: {
+                    InboxArticleRowView(item: item, previewStyle: store.previewStyle)
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         } else {
             ZStack(alignment: .leading) {
                 NavigationLink {
@@ -578,11 +638,14 @@ private struct InboxArticleRowView: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
+                let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
                 HStack(spacing: 5) {
-                    Text(item.authorsDisplay)
-                        .lineLimit(1)
-                    Text("·")
-                        .accessibilityHidden(true)
+                    if !trimmedAuthors.isEmpty {
+                        Text(trimmedAuthors)
+                            .lineLimit(1)
+                        Text("·")
+                            .accessibilityHidden(true)
+                    }
                     Text(relativeAgeString)
                         .fixedSize()
                     Text("·")

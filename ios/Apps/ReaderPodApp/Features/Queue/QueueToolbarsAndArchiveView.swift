@@ -305,11 +305,30 @@ public struct ArchiveListView: View {
                             }
                             .tint(.blue)
                         }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                store.deleteItem(item.id)
+                            } label: {
+                                Label("Delete", systemImage: "trash")
+                            }
+                        }
                     }
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
                 .background(surfaceBackground)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if let undo = store.undoSnapshot {
+                UndoToastBar(
+                    message: undo.actionLabel,
+                    onUndo: { store.performUndo() },
+                    onDismiss: { store.dismissUndo() }
+                )
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
             }
         }
         .navigationTitle("Archive")

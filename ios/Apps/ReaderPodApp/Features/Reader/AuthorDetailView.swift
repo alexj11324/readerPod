@@ -30,6 +30,7 @@ public struct AuthorDetailView: View {
     @State private var isPresentingMailFallbackAlert: Bool = false
     @State private var liveEssays: [DiscoverCardItem] = []
     @State private var isLoadingFeed: Bool = false
+    @State private var feedErrorMessage: String? = nil
     @State private var resolvedProfile: AuthorEntityProfile? = nil
 
     public init(authorName: String, store: ReaderPodAppStore) {
@@ -177,7 +178,29 @@ public struct AuthorDetailView: View {
         return "readerpod.notifications.feed.\(domainKey)"
     }
 
-    private var resolvedFeedURL: String {
+    private static let multiAuthorDomains: Set<String> = [
+        "theatlantic.com",
+        "nytimes.com",
+        "medium.com",
+        "substack.com"
+    ]
+
+    private static func normalizeFeedURL(_ raw: String) -> String {
+        var normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    private static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
+        let lower = feedURL.lowercased()
+        return lower.contains("/author/") || lower.contains("/column/")
+    }
+
+    private var resolvedFeedURL: String? {
         if let profileFeed = resolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !profileFeed.isEmpty {
             return profileFeed
@@ -190,21 +213,26 @@ public struct AuthorDetailView: View {
            let host = url.host?.lowercased(), !host.isEmpty {
             return "https://\(host)/feed"
         }
-        let slug = displayAuthorName
-            .lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-            .joined(separator: "-")
-        return "https://\(slug.isEmpty ? "getreaderpod.app" : "\(slug).substack.com")/feed"
+        return nil
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
-        store.subscriptions.first { sub in
-            let subDomain = Self.cleanDomain(sub.siteDomain)
-            if !normalizedDomain.isEmpty && subDomain == normalizedDomain {
-                return true
+        if let feedURL = resolvedFeedURL {
+            let normalizedTargetFeed = Self.normalizeFeedURL(feedURL)
+            if !normalizedTargetFeed.isEmpty,
+               let byFeed = store.subscriptions.first(where: { Self.normalizeFeedURL($0.feedURL) == normalizedTargetFeed }) {
+                return byFeed
             }
-            if sub.feedURL.caseInsensitiveCompare(resolvedFeedURL) == .orderedSame {
+        }
+
+        let isMultiAuthorHost = Self.multiAuthorDomains.contains(normalizedDomain)
+            || (resolvedFeedURL.map(Self.isMultiAuthorFeedURL) ?? false)
+
+        return store.subscriptions.first { sub in
+            if !isMultiAuthorHost,
+               !normalizedDomain.isEmpty,
+               !Self.isMultiAuthorFeedURL(sub.feedURL),
+               Self.cleanDomain(sub.siteDomain) == normalizedDomain {
                 return true
             }
             return sub.title.caseInsensitiveCompare(displayAuthorName) == .orderedSame
@@ -234,11 +262,15 @@ public struct AuthorDetailView: View {
                         .padding(.bottom, 40)
                 }
             }
+            .refreshable {
+                await loadAuthorProfileAndFeed()
+            }
 
+            let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
             if let toastMessage {
                 DiscoverDarkToastBar(message: toastMessage)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, toastBottomClearance)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -429,6 +461,30 @@ public struct AuthorDetailView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 32)
+        } else if let feedErrorMessage, combinedEssays.isEmpty {
+            VStack(spacing: 14) {
+                Text(feedErrorMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
+                Button {
+                    Task {
+                        await loadAuthorProfileAndFeed()
+                    }
+                } label: {
+                    Text("Try Again")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .padding(.horizontal, 20)
+                        .frame(minHeight: 44)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 32)
         } else if combinedEssays.isEmpty {
             Text("No articles found yet for \(displayAuthorName).")
                 .font(.subheadline)
@@ -505,20 +561,25 @@ public struct AuthorDetailView: View {
            !profileFeed.isEmpty {
             candidateStrings.append(profileFeed)
         }
-        let fallbackFeed = resolvedFeedURL
-        if !fallbackFeed.isEmpty,
+        if let fallbackFeed = resolvedFeedURL,
+           !fallbackFeed.isEmpty,
            !candidateStrings.contains(where: { $0.caseInsensitiveCompare(fallbackFeed) == .orderedSame }) {
             candidateStrings.append(fallbackFeed)
         }
 
         let feedURLs = candidateStrings.compactMap(URL.init(string:))
-        guard !feedURLs.isEmpty else { return }
+        guard !feedURLs.isEmpty else {
+            feedErrorMessage = nil
+            return
+        }
 
         isLoadingFeed = true
+        feedErrorMessage = nil
         defer { isLoadingFeed = false }
 
         let targetAuthor = profile?.displayName ?? authorName
         let fallbackDomain = Self.cleanDomain(profile?.domain ?? primaryDomain)
+        var lastError: Error? = nil
 
         for feedURL in feedURLs {
             if Task.isCancelled { return }
@@ -530,6 +591,7 @@ public struct AuthorDetailView: View {
                 )
                 if !htmlCards.isEmpty {
                     liveEssays = htmlCards
+                    feedErrorMessage = nil
                     return
                 }
                 continue
@@ -546,11 +608,17 @@ public struct AuthorDetailView: View {
                         )
                     }
                     liveEssays = mapped
+                    feedErrorMessage = nil
                     return
                 }
             } catch {
+                lastError = error
                 Self.logger.debug("Live RSS fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             }
+        }
+
+        if liveEssays.isEmpty && lastError != nil {
+            feedErrorMessage = "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again."
         }
     }
 
@@ -712,8 +780,11 @@ public struct AuthorDetailView: View {
                 notificationsEnabled = false
                 UserDefaults.standard.set(false, forKey: notificationDefaultsKey)
                 showToast("Unfollowed \(displayAuthorName)")
-            } else if store.subscribeFeed(urlString: resolvedFeedURL, title: displayAuthorName) {
+            } else if let feedURL = resolvedFeedURL,
+                      store.subscribeFeed(urlString: feedURL, title: displayAuthorName) {
                 showToast("Following \(displayAuthorName)")
+            } else {
+                showToast("No feed URL available for \(displayAuthorName)")
             }
         }
     }
@@ -730,8 +801,8 @@ public struct AuthorDetailView: View {
             do {
                 let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
                 if granted {
-                    if !isFollowing {
-                        _ = store.subscribeFeed(urlString: resolvedFeedURL, title: displayAuthorName)
+                    if !isFollowing, let feedURL = resolvedFeedURL {
+                        _ = store.subscribeFeed(urlString: feedURL, title: displayAuthorName)
                     }
                     notificationsEnabled = true
                     UserDefaults.standard.set(true, forKey: notificationDefaultsKey)

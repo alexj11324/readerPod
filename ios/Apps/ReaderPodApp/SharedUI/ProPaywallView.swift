@@ -70,6 +70,7 @@ public struct ProPaywallView: View {
     public let onActivatePro: () -> Void
     public let onDismiss: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedPlan: PlanOption = .annual
     @State private var purchasingPlan: PlanOption? = nil
@@ -124,7 +125,7 @@ public struct ProPaywallView: View {
                 type: .bayer8x8,
                 pixelSize: 1.9,
                 scale: 1.83,
-                speed: 0.40
+                speed: reduceMotion ? 0 : 0.40
             )
             .opacity(0.65)
             .blendMode(.screen)
@@ -185,7 +186,20 @@ public struct ProPaywallView: View {
                             // Dynamic StoreKit 2 / RevenueCat plan cards
                             plansSection
 
-                            Spacer(minLength: 18)
+                            // App Store Guideline 3.1.2(c): auto-renewal disclosure + Restore · Privacy · Terms visible on Page 1
+                            VStack(spacing: 6) {
+                                Text("Subscriptions automatically renew unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in App Store Account Settings.")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.68))
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 24)
+
+                                legalLinksRow
+                            }
+                            .padding(.top, 12)
+
+                            Spacer(minLength: 10)
 
                             // See benefits anchor (>= 44pt height touch target)
                             Button {
@@ -310,27 +324,9 @@ public struct ProPaywallView: View {
                             .padding(.horizontal, 20)
 
                             // Bottom footer: Restore Purchase · Privacy · Terms
-                            HStack(spacing: 24) {
-                                Button(isRestoring ? "Restoring..." : "Restore Purchase") {
-                                    triggerRestore()
-                                }
-                                .disabled(isRestoring || purchasingPlan != nil)
-                                .frame(minHeight: 44)
-
-                                if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
-                                    Link("Privacy", destination: privacyURL)
-                                        .frame(minHeight: 44)
-                                }
-
-                                if let termsURL = URL(string: "https://getreaderpod.app/terms") {
-                                    Link("Terms", destination: termsURL)
-                                        .frame(minHeight: 44)
-                                }
-                            }
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.76))
-                            .padding(.top, 8)
-                            .padding(.bottom, 36)
+                            legalLinksRow
+                                .padding(.top, 8)
+                                .padding(.bottom, 36)
                         }
                         .padding(.top, 20)
                         .id("benefits-section")
@@ -401,17 +397,6 @@ public struct ProPaywallView: View {
                         .readerPodGlassCapsule(interactive: true)
                 }
                 .buttonStyle(.plain)
-
-                Button {} label: {
-                    Text(isProEntitled ? "ReaderPod Pro Active" : "Subscribe")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.45))
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 50)
-                        .background(Color.white.opacity(0.12), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(true)
             }
             .padding(24)
             .frame(maxWidth: .infinity)
@@ -452,6 +437,28 @@ public struct ProPaywallView: View {
             .contentMargins(.horizontal, 20, for: .scrollContent)
             .scrollTargetBehavior(.viewAligned)
         }
+    }
+
+    private var legalLinksRow: some View {
+        HStack(spacing: 24) {
+            Button(isRestoring ? "Restoring..." : "Restore Purchase") {
+                triggerRestore()
+            }
+            .disabled(isRestoring || purchasingPlan != nil)
+            .frame(minHeight: 44)
+
+            if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                Link("Privacy", destination: privacyURL)
+                    .frame(minHeight: 44)
+            }
+
+            if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                Link("Terms", destination: termsURL)
+                    .frame(minHeight: 44)
+            }
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(.white.opacity(0.76))
     }
 
     private var topBar: some View {
@@ -569,12 +576,13 @@ public struct ProPaywallView: View {
         case .annual:
             let monthlyEquivalent = Self.formattedMonthlyEquivalent(for: product)
             let savingsBadge = Self.formattedSavingsBadge(annual: product, monthly: monthlyReference?.storeProduct)
+            let caption = monthlyEquivalent.map { "\($0) / month · Billed annually" } ?? "Billed annually"
             return LoadedPlan(
                 option: .annual,
                 package: package,
-                headlinePrice: monthlyEquivalent ?? package.localizedPriceString,
-                periodSuffix: monthlyEquivalent != nil ? "/ month" : "/ year",
-                billingCaption: "\(package.localizedPriceString) billed annually",
+                headlinePrice: package.localizedPriceString,
+                periodSuffix: "/ year",
+                billingCaption: caption,
                 savingsBadge: savingsBadge,
                 trialNote: trialNote
             )
@@ -645,6 +653,10 @@ public struct ProPaywallView: View {
                 }
                 if !result.customerInfo.entitlements.active.isEmpty {
                     onActivatePro()
+                } else {
+                    feedbackAlertTitle = "Purchase Processing"
+                    feedbackAlertMessage = "Your purchase completed, but your Pro entitlement isn't active yet. Tap Restore Purchase if it doesn't unlock shortly."
+                    isPresentingFeedbackAlert = true
                 }
             } catch {
                 #if canImport(RevenueCat)

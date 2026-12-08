@@ -67,22 +67,24 @@ public struct AudioMiniPlayerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(controller.isPlaying ? "Pause audio" : "Play audio")
 
-                // Animated Voice Orb Selector (Fish Audio / Xiaomi MiMo / Edge TTS)
-                Button {
-                    isPresentingVoicePicker = true
-                } label: {
-                    VoiceOrbView(
-                        primaryColor: activeVoice.primaryColor,
-                        secondaryColor: activeVoice.secondaryColor,
-                        accentColor: activeVoice.accentColor,
-                        size: 28,
-                        isAnimating: controller.isPlaying
-                    )
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                // Animated Voice Orb Selector (Fish Audio / Xiaomi MiMo / Edge TTS) — hidden for direct podcast streams
+                if !controller.isPlayingRemoteStream {
+                    Button {
+                        isPresentingVoicePicker = true
+                    } label: {
+                        VoiceOrbView(
+                            primaryColor: activeVoice.primaryColor,
+                            secondaryColor: activeVoice.secondaryColor,
+                            accentColor: activeVoice.accentColor,
+                            size: 28,
+                            isAnimating: controller.isPlaying
+                        )
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Choose voice: \(activeVoice.displayName)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Choose voice: \(activeVoice.displayName)")
 
                 Button {
                     controller.stop()
@@ -437,23 +439,25 @@ public struct FullAudioPlayerSheet: View {
 
                             Spacer()
 
-                            // 2. Voice Orb Picker (Fish Audio / Xiaomi MiMo / Edge TTS)
-                            Button {
-                                isPresentingVoicePicker = true
-                            } label: {
-                                VoiceOrbView(
-                                    primaryColor: activeVoice.primaryColor,
-                                    secondaryColor: activeVoice.secondaryColor,
-                                    accentColor: activeVoice.accentColor,
-                                    size: 30,
-                                    isAnimating: controller.isPlaying
-                                )
-                                .frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Voice: \(activeVoice.displayName)")
+                            // 2. Voice Orb Picker (Fish Audio / Xiaomi MiMo / Edge TTS) — hidden for direct podcast streams
+                            if !controller.isPlayingRemoteStream {
+                                Button {
+                                    isPresentingVoicePicker = true
+                                } label: {
+                                    VoiceOrbView(
+                                        primaryColor: activeVoice.primaryColor,
+                                        secondaryColor: activeVoice.secondaryColor,
+                                        accentColor: activeVoice.accentColor,
+                                        size: 30,
+                                        isAnimating: controller.isPlaying
+                                    )
+                                    .frame(width: 44, height: 44)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Voice: \(activeVoice.displayName)")
 
-                            Spacer()
+                                Spacer()
+                            }
 
                             // 3. AirPlay
                             AirPlayRouteButton(
@@ -535,10 +539,12 @@ public struct FullAudioPlayerSheet: View {
             Spacer(minLength: 8)
 
             Menu {
-                Button {
-                    isPresentingVoicePicker = true
-                } label: {
-                    Label("Choose Voice (\(activeVoice.displayName))", systemImage: "waveform.circle")
+                if !controller.isPlayingRemoteStream {
+                    Button {
+                        isPresentingVoicePicker = true
+                    } label: {
+                        Label("Choose Voice (\(activeVoice.displayName))", systemImage: "waveform.circle")
+                    }
                 }
 
                 Menu {
@@ -673,9 +679,9 @@ public struct FullAudioPlayerSheet: View {
                         } label: {
                             StableSpokenText(
                                 plainText: spokenText,
-                                baseColor: primaryInk.opacity(index < controller.currentBlockIndex ? 0.42 : 0.48),
+                                baseColor: primaryInk.opacity(index < controller.currentBlockIndex ? 0.62 : 0.66),
                                 spokenColor: primaryInk,
-                                upcomingColor: primaryInk.opacity(0.46),
+                                upcomingColor: primaryInk.opacity(0.62),
                                 tickState: isCurrent ? controller.tickState : nil
                             )
                             .font(.system(size: 22, weight: .semibold, design: .serif))
@@ -773,6 +779,12 @@ public struct FullAudioPlayerSheet: View {
 
     private func formatTime(_ seconds: Double) -> String {
         let total = max(0, Int(seconds.rounded()))
+        if total >= 3600 {
+            let hours = total / 3600
+            let mins = (total % 3600) / 60
+            let secs = total % 60
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
         let mins = total / 60
         let secs = total % 60
         return String(format: "%d:%02d", mins, secs)

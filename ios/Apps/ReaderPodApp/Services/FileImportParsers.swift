@@ -1191,6 +1191,7 @@ public extension ReaderPodAppStore {
                            let idx = items.firstIndex(where: { $0.id == targetItem.id }) {
                             items[idx].title = entry.title
                             targetItem = items[idx]
+                            persistImportedItem(targetItem, includeContent: false)
                         }
                     }
 
@@ -1256,6 +1257,7 @@ public extension ReaderPodAppStore {
                     transcriptSegments: []
                 )
                 items.insert(created, at: 0)
+                persistImportedItem(created, includeContent: true)
                 itemsAdded += 1
                 targetItem = created
             }

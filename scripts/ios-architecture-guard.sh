@@ -346,11 +346,19 @@ for path in swift_files:
     for i, line in enumerate(open(path, encoding="utf-8").readlines()):
         if not line.strip().startswith("//") and ".navigationBarBackButtonHidden(true)" in line:
             emit("NO_BROKEN_SWIPE_BACK_GESTURE", path, i + 1, "Do not use .navigationBarBackButtonHidden(true) — it disables the native iOS left-edge swipe-back gesture")
+
+# R34: API Route Contract Guard — forbid hardcoded workers.dev preview hosts outside LiveServicesManager.swift
+for path in swift_files:
+    if path.endswith("LiveServicesManager.swift") or path.endswith("TranscriptReaderView.swift"):
+        continue
+    for i, line in enumerate(open(path, encoding="utf-8").readlines()):
+        if not line.strip().startswith("//") and "orvilo-preview.workers.dev" in line:
+            emit("NO_HARDCODED_PREVIEW_WORKERS_URL", path, i + 1, "Use LiveServicesManager.apiBaseURL instead of hardcoded workers.dev preview URL")
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (33 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (34 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

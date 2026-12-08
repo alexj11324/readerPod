@@ -75,10 +75,10 @@ public struct AccessStateBannerView: View {
 
     private var titleText: String {
         switch accessState {
-        case .paywallPreview: return "Publisher Paywall — Preview Only"
-        case .partialExtraction: return "Partial Extraction Detected"
-        case .fetchFailed: return "Could Not Extract Full Text"
-        case .unsupportedFormat: return "Unsupported Format"
+        case .paywallPreview: return "Subscriber-Only Article"
+        case .partialExtraction: return "Preview Only"
+        case .fetchFailed: return "Open Original Page"
+        case .unsupportedFormat: return "Open in Safari"
         case .publicFull, .authorizedFull: return "Full Text Available"
         }
     }
@@ -86,13 +86,13 @@ public struct AccessStateBannerView: View {
     private var detailText: String {
         switch accessState {
         case .paywallPreview:
-            return "ReaderPod respects publisher paywalls and never bypasses access controls. Open the original page in Safari to sign in with your own subscription."
+            return "Sign in on the publisher's site to read the full article with your subscription."
         case .partialExtraction:
-            return "The page returned incomplete content\(fallbackReason.map { " (\($0))" } ?? ""). View the original website in Safari for the full text."
+            return "Only a preview was available from the publisher. Open the original page in Safari to read the full text."
         case .fetchFailed:
-            return "Extraction failed\(fallbackReason.map { " (\($0))" } ?? ""). You can still read the original page directly in Safari."
+            return "We couldn't load a clean reader view for this page. You can read the original directly in Safari."
         case .unsupportedFormat:
-            return "PDF and EPUB imports arrive in a later milestone. Open the link directly in Safari."
+            return "View this file directly in Safari."
         case .publicFull, .authorizedFull:
             return ""
         }

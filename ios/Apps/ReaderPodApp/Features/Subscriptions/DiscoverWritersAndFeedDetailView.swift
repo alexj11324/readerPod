@@ -13,6 +13,7 @@ struct DiscoverWritersView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText: String = ""
     @State private var feedErrorAlertMessage: String?
+    @FocusState private var isSearchFocused: Bool
 
     private var surfaceBackground: Color {
         ReaderPodPalette.surfaceBackground(for: colorScheme)
@@ -50,50 +51,36 @@ struct DiscoverWritersView: View {
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 22) {
                 // Search or add feed URL bar (Figma 32:1617 / 32:2077)
-                HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
 
-                        TextField("Search or add feed URL", text: $searchText)
-                            .font(.subheadline)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        if !searchText.isEmpty {
-                            Button {
-                                searchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear search")
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: 42)
-                    .readerPodGlassCapsule(prominent: false)
+                    TextField("Search or add feed URL", text: $searchText)
+                        .font(.subheadline)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .focused($isSearchFocused)
 
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
                         } label: {
-                            Image(systemName: "xmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .frame(width: 44, height: 44)
-                                .readerPodGlassCircle()
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundStyle(.tertiary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Cancel search")
+                        .accessibilityLabel("Clear search")
                     }
                 }
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .readerPodGlassCapsule(prominent: false)
                 .padding(.horizontal, 16)
 
                 if let candidate = resolvedURLCandidate {
@@ -165,7 +152,9 @@ struct DiscoverWritersView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
+                .frame(minHeight: 44)
                 .padding(.horizontal, 16)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -204,9 +193,11 @@ struct DiscoverWritersView: View {
                             } label: {
                                 Text(followed ? "Following" : "Follow")
                                     .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(followed ? Color.primary : Color.blue)
+                                    .foregroundStyle(followed ? Color.primary : Color(red: 0.08, green: 0.08, blue: 0.09))
                                     .frame(width: 96, height: 34)
                                     .readerPodGlassCapsule(prominent: !followed)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                         }
@@ -418,10 +409,12 @@ struct SoftBlueFollowPill: View {
     var body: some View {
         Text(isFollowing ? "Following" : "Follow")
             .font(.subheadline.weight(.semibold))
-            .foregroundStyle(isFollowing ? Color.primary : Color.blue)
+            .foregroundStyle(isFollowing ? Color.primary : Color(red: 0.08, green: 0.08, blue: 0.09))
             .padding(.horizontal, 16)
             .frame(height: 36)
             .readerPodGlassCapsule(prominent: !isFollowing)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 }
 
@@ -572,10 +565,12 @@ struct FeedDetailView: View {
                 } label: {
                     Text(isFollowing ? "Following" : "Follow")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isFollowing ? Color.primary : Color.blue)
+                        .foregroundStyle(isFollowing ? Color.primary : Color(red: 0.08, green: 0.08, blue: 0.09))
                         .padding(.horizontal, 26)
                         .frame(height: 40)
                         .readerPodGlassCapsule(prominent: !isFollowing)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 

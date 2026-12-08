@@ -17,6 +17,7 @@ public struct ProfileSheetView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.requestReview) private var requestReview
+    @Environment(\.colorScheme) private var colorScheme
 
     @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var isPresentingFeedbackSheet: Bool = false
@@ -145,6 +146,16 @@ public struct ProfileSheetView: View {
                             icon: "moon.stars.fill",
                             iconColor: Color(red: 0.34, green: 0.36, blue: 0.86),
                             title: "Appearance"
+                        )
+                    }
+
+                    NavigationLink {
+                        LanguageAudioSettingsView(store: store)
+                    } label: {
+                        ProfileSettingsRow(
+                            icon: "globe",
+                            iconColor: Color(red: 0.14, green: 0.66, blue: 0.72),
+                            title: "Language & Audio"
                         )
                     }
 
@@ -296,6 +307,10 @@ public struct ProfileSheetView: View {
         .frame(maxWidth: .infinity, alignment: .center)
         .background(Color(red: 0.055, green: 0.055, blue: 0.065))
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.12) : Color.clear, lineWidth: 1)
+        )
     }
 }
 
@@ -535,6 +550,13 @@ struct AccountSettingsView: View {
     @State private var isPresentingDeleteAlert: Bool = false
     @State private var isPresentingSignOutAlert: Bool = false
 
+    private var isSignedIn: Bool {
+        if LiveServicesManager.currentUserID != nil {
+            return true
+        }
+        return store.isAuthenticated && !userEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var displayedEmail: String {
         if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
            !liveEmail.isEmpty
@@ -556,8 +578,8 @@ struct AccountSettingsView: View {
                     pendingEmailInput = ""
                     isPresentingChangeEmailAlert = true
                 }
-                .foregroundStyle(Color.accentColor)
-                .disabled(isSendingEmailCode)
+                .foregroundStyle(isSignedIn ? Color.accentColor : Color.secondary)
+                .disabled(isSendingEmailCode || !isSignedIn)
             }
 
             Section {
@@ -569,23 +591,35 @@ struct AccountSettingsView: View {
                 Text("Export your library, highlights, notes, and subscriptions as JSON or Markdown.")
             }
 
-            Section {
-                Button(role: .destructive) {
-                    isPresentingDeleteAlert = true
-                } label: {
-                    Label(isDeletingAccount ? "Deleting account…" : "Delete account", systemImage: "trash")
-                        .foregroundStyle(.red)
+            if isSignedIn {
+                Section {
+                    Button(role: .destructive) {
+                        isPresentingDeleteAlert = true
+                    } label: {
+                        Label(isDeletingAccount ? "Deleting account…" : "Delete account", systemImage: "trash")
+                            .foregroundStyle(.red)
+                    }
+                    .disabled(isDeletingAccount)
+                } footer: {
+                    Text("Warning: Deleting your account will permanently delete all your content and data. This action cannot be undone.")
                 }
-                .disabled(isDeletingAccount)
-            } footer: {
-                Text("Warning: Deleting your account will permanently delete all your content and data. This action cannot be undone.")
-            }
 
-            Section {
-                Button("Sign Out") {
-                    isPresentingSignOutAlert = true
+                Section {
+                    Button("Sign Out") {
+                        isPresentingSignOutAlert = true
+                    }
+                    .foregroundStyle(Color.accentColor)
                 }
-                .foregroundStyle(Color.accentColor)
+            } else {
+                Section {
+                    Button("Sign In") {
+                        onAccountClosed()
+                        store.replayOnboarding()
+                    }
+                    .foregroundStyle(Color.accentColor)
+                } footer: {
+                    Text("Sign in to sync your library, manage your email, or delete your account.")
+                }
             }
         }
         .listStyle(.insetGrouped)

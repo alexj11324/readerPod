@@ -14,7 +14,13 @@ public final class ReaderPodAppStore {
     private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
     private static let startTabDefaultsKey = "readerpod.customize.startTab"
     private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
+    private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
+    private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
+    private static let subscriptionsDefaultsKey = "readerpod.persisted.subscriptions.v1"
+    private static let annotationsDefaultsKey = "readerpod.persisted.annotations.v1"
     private static let currentSeedVersion = 5
+
+    private var isHydratingPersistedState: Bool = true
 
     public var isAuthenticated: Bool = true
     public var hasCompletedOnboarding: Bool {
@@ -24,8 +30,16 @@ public final class ReaderPodAppStore {
     }
     public var isProEntitled: Bool = false
     public var trialDaysRemaining: Int = 0
-    public var isGetStartedDismissed: Bool = false
-    public var hasEnabledSaveFromPhone: Bool = false
+    public var isGetStartedDismissed: Bool = UserDefaults.standard.bool(forKey: "readerpod.getStartedDismissed") {
+        didSet {
+            UserDefaults.standard.set(isGetStartedDismissed, forKey: Self.getStartedDismissedDefaultsKey)
+        }
+    }
+    public var hasEnabledSaveFromPhone: Bool = UserDefaults.standard.bool(forKey: "readerpod.hasEnabledSaveFromPhone") {
+        didSet {
+            UserDefaults.standard.set(hasEnabledSaveFromPhone, forKey: Self.saveFromPhoneDefaultsKey)
+        }
+    }
     public var hasEnabledSaveFromComputer: Bool = false
     public var isAddingArticleToastVisible: Bool = false
     public var kindleDeliveryEmail: String = "kindle_delivery_uySGUnlw@getreaderpod.app"
@@ -54,7 +68,12 @@ public final class ReaderPodAppStore {
     public var searchQuery: String = ""
 
     public var items: [LibraryItemViewModel]
-    public var subscriptions: [FeedSubscriptionItem]
+    public var subscriptions: [FeedSubscriptionItem] {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            persistSubscriptions()
+        }
+    }
     public var isRefreshingFeeds: Bool = false
     public var undoSnapshot: LibraryUndoSnapshot?
     public var bannerMessage: String?
@@ -69,7 +88,12 @@ public final class ReaderPodAppStore {
 
     public var appearance = ReaderAppearanceSettings()
     public var languagePreferences = LanguageAudioPreferences()
-    public var annotations: [ReaderAnnotation] = []
+    public var annotations: [ReaderAnnotation] = [] {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            persistAnnotations()
+        }
+    }
     public var audioPlayer = AudioPlayerController()
     public var coReaderThreads: [String: [CoReaderMessage]] = [:]
     public var isOfflineMode: Bool = false
@@ -87,7 +111,7 @@ public final class ReaderPodAppStore {
         database: ReaderPodDatabase? = nil,
         seedItems: [LibraryItemViewModel] = [],
         subscriptions: [FeedSubscriptionItem] = [],
-        apiBaseURL: URL? = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"),
+        apiBaseURL: URL? = LiveServicesManager.apiBaseURL,
         authTokenProvider: (any AuthTokenProvider)? = nil,
         overrideOnboardingCompleted: Bool? = nil
     ) {
@@ -108,7 +132,8 @@ public final class ReaderPodAppStore {
         }
         self.hasCompletedOnboarding = overrideOnboardingCompleted
             ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
-        self.subscriptions = subscriptions
+        self.subscriptions = subscriptions.isEmpty ? Self.loadPersistedSubscriptions() : subscriptions
+        self.annotations = Self.loadPersistedAnnotations()
         self.items = []
         if let savedStartTab = UserDefaults.standard.string(forKey: Self.startTabDefaultsKey),
            let destination = PrimaryDestination(rawValue: savedStartTab) {
@@ -122,6 +147,7 @@ public final class ReaderPodAppStore {
 
         loadOrSeedFromDatabase(seedItems: seedItems)
         normalizePersistedAuthors()
+        self.isHydratingPersistedState = false
         if apiBaseURL != nil {
             Task { [weak self] in
                 await self?.refreshFromCloud()
@@ -166,11 +192,29 @@ public final class ReaderPodAppStore {
         isAuthenticated = false
         isProEntitled = false
         hasCompletedOnboarding = false
+        for item in items {
+            try? libraryStore?.deleteItem(id: item.id)
+        }
+        items = []
+        subscriptions = []
+        annotations = []
+        coReaderThreads = [:]
+        selectedArticleID = nil
+        UserDefaults.standard.removeObject(forKey: Self.subscriptionsDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.annotationsDefaultsKey)
     }
 
     private func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {
         let art = dto.article
-        let estMin = max(1, art.wordCount > 0 ? art.wordCount / 225 : 5)
+        let estMin: Int = {
+            if let durationSeconds = art.durationSeconds, durationSeconds > 0 {
+                return max(1, Int(ceil(Double(durationSeconds) / 60.0)))
+            }
+            if art.wordCount > 0 {
+                return max(1, Int(ceil(Double(art.wordCount) / 225.0)))
+            }
+            return 5
+        }()
         let summaryText = blocks.first(where: { $0.blockType == "paragraph" })?.plainText
             ?? fallbackSummary
             ?? art.sourceDomain
@@ -221,7 +265,26 @@ public final class ReaderPodAppStore {
                 persist(vm, includeContent: !blocks.isEmpty)
             }
             if !hydrated.isEmpty {
-                items = hydrated
+                var merged = items
+                for remote in hydrated {
+                    let remoteURL = remote.canonicalURL.lowercased()
+                    if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
+                        var updated = remote
+                        if updated.blocks.isEmpty && !merged[idx].blocks.isEmpty {
+                            updated.blocks = merged[idx].blocks
+                        }
+                        if updated.transcriptSegments.isEmpty && !merged[idx].transcriptSegments.isEmpty {
+                            updated.transcriptSegments = merged[idx].transcriptSegments
+                        }
+                        if updated.estimatedMinutes <= 5 && merged[idx].estimatedMinutes > updated.estimatedMinutes {
+                            updated.estimatedMinutes = merged[idx].estimatedMinutes
+                        }
+                        merged[idx] = updated
+                    } else {
+                        merged.append(remote)
+                    }
+                }
+                items = merged
             }
         } catch {
             // Stay gracefully on local cache when offline or unauthenticated
@@ -229,9 +292,7 @@ public final class ReaderPodAppStore {
     }
 
     public func fetchDiscoverFromCloud() async {
-        guard let baseURL = URL(string: "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1/discover/feed") else {
-            return
-        }
+        let baseURL = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
         isLoadingDiscover = true
         discoverErrorMessage = nil
         defer { isLoadingDiscover = false }
@@ -240,6 +301,9 @@ public final class ReaderPodAppStore {
             var request = URLRequest(url: baseURL)
             request.httpMethod = "GET"
             request.timeoutInterval = 15
+            if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 discoverErrorMessage = "Cloud Discover returned an unexpected status."
@@ -620,17 +684,19 @@ public final class ReaderPodAppStore {
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
+        let hasSubstantialContent = item.blocks.count > 3 && totalTextLength >= 600
         let hasNumericFallbackTitle = item.title.lowercased().hasPrefix("id")
             && item.title.count > 2
             && item.title.dropFirst(2).allSatisfy(\.isNumber)
-        let needsPodcastTranscript = item.sourceType == .podcast
-            && (item.blocks.count <= 3 || totalTextLength < 600)
-        let needsExtraction = item.importStatus == "queued"
-            || hasNumericFallbackTitle
-            || needsPodcastTranscript
-            || item.blocks.isEmpty
-            || item.blocks.count <= 1
-            || totalTextLength < 180
+        let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
+        let needsExtraction = !hasSubstantialContent && (
+            item.importStatus == "queued"
+                || hasNumericFallbackTitle
+                || needsPodcastTranscript
+                || item.blocks.isEmpty
+                || item.blocks.count <= 1
+                || totalTextLength < 180
+        )
         if needsExtraction,
            let url = URL(string: item.canonicalURL),
            let scheme = url.scheme?.lowercased(),
@@ -769,7 +835,12 @@ public final class ReaderPodAppStore {
 
     public func deleteItem(_ id: String) {
         recordUndo(actionLabel: "Deleted item")
+        let removedArticleID = items.first(where: { $0.id == id })?.articleID
         items.removeAll { $0.id == id }
+        annotations.removeAll { $0.itemID == id || (removedArticleID != nil && $0.articleID == removedArticleID) }
+        if selectedArticleID == id {
+            selectedArticleID = nil
+        }
         try? libraryStore?.deleteItem(id: id)
     }
 
@@ -843,7 +914,12 @@ public final class ReaderPodAppStore {
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         recordUndo(actionLabel: "Deleted \(ids.count) item(s)")
+        let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
         items.removeAll { ids.contains($0.id) }
+        annotations.removeAll { ids.contains($0.itemID) || removedArticleIDs.contains($0.articleID) }
+        if let selected = selectedArticleID, ids.contains(selected) {
+            selectedArticleID = nil
+        }
         _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
     }
 
@@ -1188,9 +1264,24 @@ public final class ReaderPodAppStore {
         undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
     }
 
+    internal func persistImportedItem(_ item: LibraryItemViewModel, includeContent: Bool = true) {
+        persist(item, includeContent: includeContent)
+    }
+
     private func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
         guard let store = libraryStore else { return }
-        try? store.upsert(item.toLocalRecord)
+        var record = item.toLocalRecord
+        let blocksWordCount = item.blocks.reduce(0) { count, block in
+            guard block.blockType != "image" else { return count }
+            return count + block.plainText.split(whereSeparator: \.isWhitespace).count
+        }
+        if item.sourceType == .podcast || item.sourceType == .youtube {
+            record.durationSeconds = max(60, item.estimatedMinutes * 60)
+            record.wordCount = max(blocksWordCount, item.estimatedMinutes * 225)
+        } else {
+            record.wordCount = max(blocksWordCount, item.estimatedMinutes * 225)
+        }
+        try? store.upsert(record)
         if includeContent {
             if !item.blocks.isEmpty {
                 try? store.saveContentBlocks(articleID: item.articleID, blocks: item.blocks)
@@ -1199,6 +1290,36 @@ public final class ReaderPodAppStore {
                 try? store.saveTranscriptSegments(articleID: item.articleID, segments: item.transcriptSegments)
             }
         }
+    }
+
+    private func persistSubscriptions() {
+        let dtos = subscriptions.map(PersistedSubscriptionDTO.init(from:))
+        if let data = try? JSONEncoder().encode(dtos) {
+            UserDefaults.standard.set(data, forKey: Self.subscriptionsDefaultsKey)
+        }
+    }
+
+    private static func loadPersistedSubscriptions() -> [FeedSubscriptionItem] {
+        guard let data = UserDefaults.standard.data(forKey: subscriptionsDefaultsKey),
+              let dtos = try? JSONDecoder().decode([PersistedSubscriptionDTO].self, from: data) else {
+            return []
+        }
+        return dtos.map { $0.toModel() }
+    }
+
+    private func persistAnnotations() {
+        let dtos = annotations.map(PersistedAnnotationDTO.init(from:))
+        if let data = try? JSONEncoder().encode(dtos) {
+            UserDefaults.standard.set(data, forKey: Self.annotationsDefaultsKey)
+        }
+    }
+
+    private static func loadPersistedAnnotations() -> [ReaderAnnotation] {
+        guard let data = UserDefaults.standard.data(forKey: annotationsDefaultsKey),
+              let dtos = try? JSONDecoder().decode([PersistedAnnotationDTO].self, from: data) else {
+            return []
+        }
+        return dtos.map { $0.toModel() }
     }
 
     private func persistAllToLocalDatabase(includeContent: Bool = false) {
@@ -1282,4 +1403,88 @@ private struct CloudDiscoverAuthorDTO: Decodable {
 
 private struct CloudDiscoverReasonDTO: Decodable {
     let label: String
+}
+
+// MARK: - UserDefaults Persistence DTOs
+
+private struct PersistedSubscriptionDTO: Codable {
+    let id: String
+    let feedURL: String
+    let title: String
+    let siteDomain: String
+    let statusRaw: String
+    let lastErrorCode: String?
+    let consecutiveFailures: Int
+    let unreadInboxCount: Int
+
+    init(from item: FeedSubscriptionItem) {
+        self.id = item.id
+        self.feedURL = item.feedURL
+        self.title = item.title
+        self.siteDomain = item.siteDomain
+        self.statusRaw = item.status.rawValue
+        self.lastErrorCode = item.lastErrorCode
+        self.consecutiveFailures = item.consecutiveFailures
+        self.unreadInboxCount = item.unreadInboxCount
+    }
+
+    func toModel() -> FeedSubscriptionItem {
+        FeedSubscriptionItem(
+            id: id,
+            feedURL: feedURL,
+            title: title,
+            siteDomain: siteDomain,
+            status: FeedSubscriptionStatus(rawValue: statusRaw) ?? .active,
+            lastErrorCode: lastErrorCode,
+            consecutiveFailures: consecutiveFailures,
+            unreadInboxCount: unreadInboxCount
+        )
+    }
+}
+
+private struct PersistedAnnotationDTO: Codable {
+    let id: String
+    let itemID: String
+    let articleID: String
+    let articleTitle: String
+    let sourceDomain: String
+    let locatorID: String
+    let quotedText: String
+    let noteBody: String
+    let colorRaw: String
+    let viewLanguage: String
+    let createdAt: Date
+    let updatedAt: Date
+
+    init(from item: ReaderAnnotation) {
+        self.id = item.id
+        self.itemID = item.itemID
+        self.articleID = item.articleID
+        self.articleTitle = item.articleTitle
+        self.sourceDomain = item.sourceDomain
+        self.locatorID = item.locatorID
+        self.quotedText = item.quotedText
+        self.noteBody = item.noteBody
+        self.colorRaw = item.color.rawValue
+        self.viewLanguage = item.viewLanguage
+        self.createdAt = item.createdAt
+        self.updatedAt = item.updatedAt
+    }
+
+    func toModel() -> ReaderAnnotation {
+        ReaderAnnotation(
+            id: id,
+            itemID: itemID,
+            articleID: articleID,
+            articleTitle: articleTitle,
+            sourceDomain: sourceDomain,
+            locatorID: locatorID,
+            quotedText: quotedText,
+            noteBody: noteBody,
+            color: HighlightColor(rawValue: colorRaw) ?? .yellow,
+            viewLanguage: viewLanguage,
+            createdAt: createdAt,
+            updatedAt: updatedAt
+        )
+    }
 }

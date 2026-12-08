@@ -390,8 +390,9 @@ public final class ReaderPodDatabase: Sendable {
         config.foreignKeysEnabled = true
         config.busyMode = .timeout(5.0)
         config.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA journal_mode = WAL")
-            try db.execute(sql: "PRAGMA synchronous = NORMAL")
+            if !db.configuration.readonly {
+                try db.execute(sql: "PRAGMA synchronous = NORMAL")
+            }
         }
 
         let pool = try DatabasePool(path: path, configuration: config)

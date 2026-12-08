@@ -109,7 +109,8 @@ public struct BorderlessTabBar: View {
                 centerY: 26,
                 halfWidth: 42,
                 halfHeight: 24,
-                strength: isGlassLensActive ? 1.0 : 0.0
+                strength: isGlassLensActive ? 1.0 : 0.0,
+                isDarkMode: colorScheme == .dark
             )
         }
         .frame(maxWidth: 344)
@@ -163,12 +164,21 @@ public struct BorderlessTabBar: View {
                 let didChangeTab = (selection != target)
 
                 if wasDragging {
-                    // Commit TabView page switch once on release (zero mid-drag jank)
+                    let didCancelVertical = abs(value.location.y - 26) > 60
                     hoveredDestination = nil
-                    selection = target
-                    withAnimation(reduceMotion ? nil : .spring(duration: 0.38, bounce: 0.14)) {
-                        pillCenterX = targetX
-                        isDragging = false
+                    if didCancelVertical {
+                        let originalX = centerX(for: selection)
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.38, bounce: 0.14)) {
+                            pillCenterX = originalX
+                            isDragging = false
+                        }
+                    } else {
+                        // Commit TabView page switch once on release (zero mid-drag jank)
+                        selection = target
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.38, bounce: 0.14)) {
+                            pillCenterX = targetX
+                            isDragging = false
+                        }
                     }
                 } else if didChangeTab && !reduceMotion {
                     // Tap-to-switch: smoothly glide persistent Liquid Glass lens from current tab -> target tab,

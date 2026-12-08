@@ -2,141 +2,202 @@ import XCTest
 
 final class ReaderPodAcceptanceUITests: XCTestCase {
     private var app: XCUIApplication!
+    private let outDir = "/Users/alexjiang/.gemini/antigravity/brain/b5e82949-d258-4a86-89eb-d897d3c7298f/scratch/page_verify"
 
     override func setUpWithError() throws {
-        continueAfterFailure = true
+        continueAfterFailure = false
         app = XCUIApplication()
     }
 
-    private func capture(_ name: String) {
+    private func snap(_ name: String) {
         let screenshot = XCUIScreen.main.screenshot()
-        let attachment = XCTAttachment(screenshot: screenshot)
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        let dirURL = URL(fileURLWithPath: outDir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try? screenshot.pngRepresentation.write(to: dirURL.appendingPathComponent("\(name).png"))
+    }
 
-        if let outDir = ProcessInfo.processInfo.environment["ACCEPTANCE_SCREENSHOT_DIR"], !outDir.isEmpty {
-            let dirURL = URL(fileURLWithPath: outDir, isDirectory: true)
-            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-            let fileURL = dirURL.appendingPathComponent("\(name).png")
-            try? screenshot.pngRepresentation.write(to: fileURL)
+    // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
+
+    @MainActor
+    func testPage01_SaveLink_InvalidAlert_And_RealURL() throws {
+        app.launchArguments = ["--acceptance-screen", "save_link"]
+        app.launch()
+
+        let urlField = app.textFields.firstMatch
+        XCTAssertTrue(urlField.waitForExistence(timeout: 8), "Save Link URL field should appear")
+        urlField.tap()
+        urlField.typeText("not-a-url")
+        app.buttons["Save Link"].firstMatch.tap()
+
+        let alert = app.alerts["Invalid Link"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5), "Invalid URL should trigger native 'Invalid Link' alert")
+        snap("p01_invalid_alert")
+        alert.buttons["OK"].tap()
+
+        // Clear and enter real URL
+        urlField.tap()
+        let selectAll = app.menuItems["Select All"]
+        if selectAll.waitForExistence(timeout: 1) { selectAll.tap() }
+        urlField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 15))
+        urlField.typeText("https://paulgraham.com/read.html")
+        snap("p01_valid_url_typed")
+        app.buttons["Save Link"].firstMatch.tap()
+        sleep(1)
+        snap("p01_after_save")
+    }
+
+    // MARK: - Page 2: Queue Overflow -> Import Library & Save From Computer
+
+    @MainActor
+    func testPage02_Queue_ImportLibrary_And_DesktopSheet() throws {
+        app.launchArguments = ["--acceptance-screen", "queue"]
+        app.launch()
+
+        let moreBtn = app.buttons["More Queue options"].firstMatch
+        let fallbackMore = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
+        let menuTrigger = moreBtn.waitForExistence(timeout: 6) ? moreBtn : fallbackMore
+        XCTAssertTrue(menuTrigger.waitForExistence(timeout: 6), "Queue overflow menu button should exist")
+        menuTrigger.tap()
+        sleep(1)
+        snap("p02_queue_menu")
+
+        let importBtn = app.buttons["Import a library"].firstMatch
+        if importBtn.waitForExistence(timeout: 3) {
+            importBtn.tap()
+            sleep(1)
+            snap("p02_import_sheet")
+            XCTAssertFalse(app.buttons["Email Me Instructions"].exists, "Fake Email Me Instructions button must not exist")
+            XCTAssertTrue(app.buttons["Import File"].waitForExistence(timeout: 4), "Real Import File button should exist")
+            let doneBtn = app.buttons["Done"].firstMatch
+            if doneBtn.exists { doneBtn.tap() } else { app.swipeDown() }
         }
     }
 
+    // MARK: - Page 3: Inbox -> Connect Gmail Honest Alert
+
     @MainActor
-    func testFullAcceptanceWalkthrough_001_to_007() throws {
+    func testPage03_Inbox_ConnectGmail_HonestAlert() throws {
+        app.launchArguments = ["--acceptance-screen", "inbox"]
         app.launch()
 
-        // 1. Onboarding (Metal Bayer Dithering Shader)
-        let continueApple = app.buttons["Continue with Apple"]
-        if continueApple.waitForExistence(timeout: 8) {
-            sleep(1)
-            capture("01_onboarding")
-            continueApple.tap()
-        }
-
-        // 2. Queue (Figma-polished 2-line rows, 48px monogram, ••• & 👤 glass buttons, standalone Search tab)
-        let queueTitle = app.navigationBars["Queue"]
-        XCTAssertTrue(queueTitle.waitForExistence(timeout: 8), "Queue navigation bar should appear after onboarding")
         sleep(1)
-        capture("02_queue")
+        snap("p03_inbox")
 
-        // 3. Discover (Section-based Editorial Layout)
-        let discoverTab = app.tabBars.buttons["Discover"]
-        if discoverTab.waitForExistence(timeout: 5) {
-            discoverTab.tap()
+        let connectBtn = app.buttons["Connect Gmail"].firstMatch
+        if connectBtn.waitForExistence(timeout: 5) {
+            connectBtn.tap()
             sleep(1)
-            capture("03_discover")
-        }
-
-        // 4. Inbox
-        let inboxTab = app.tabBars.buttons["Inbox"]
-        if inboxTab.waitForExistence(timeout: 5) {
-            inboxTab.tap()
-            sleep(1)
-            capture("04_inbox")
-        }
-
-        // 5. Native Standalone Search Tab (GRDB FTS5)
-        let searchTab = app.tabBars.buttons["Search"]
-        if searchTab.waitForExistence(timeout: 5) {
-            searchTab.tap()
-            sleep(1)
-            let searchField = app.searchFields.firstMatch
-            if searchField.waitForExistence(timeout: 4) {
-                searchField.tap()
-                searchField.typeText("Paul")
-                sleep(1)
+            let alert = app.alerts["Gmail Sync Coming Soon"]
+            if !alert.waitForExistence(timeout: 3) {
+                let innerConnect = app.buttons["Connect Gmail"].firstMatch
+                if innerConnect.waitForExistence(timeout: 3) {
+                    innerConnect.tap()
+                }
             }
-            capture("05_search")
+            XCTAssertTrue(app.alerts["Gmail Sync Coming Soon"].waitForExistence(timeout: 5), "Connect Gmail must show honest alert instead of fake progress")
+            snap("p03_gmail_honest_alert")
+            app.alerts["Gmail Sync Coming Soon"].buttons.firstMatch.tap()
         }
+    }
 
-        // 6. Back to Queue -> Open Article Reader ("How to Do Great Work")
-        let queueTab = app.tabBars.buttons["Queue"]
-        if queueTab.waitForExistence(timeout: 5) {
-            queueTab.tap()
-            sleep(1)
-        }
-        let firstArticle = app.staticTexts["How to Do Great Work"].firstMatch
-        XCTAssertTrue(firstArticle.waitForExistence(timeout: 6), "Sample article 'How to Do Great Work' should be in Queue")
-        firstArticle.tap()
+    // MARK: - Page 4: Discover -> Love It / Save Action
+
+    @MainActor
+    func testPage04_Discover_LoveAndSave() throws {
+        app.launchArguments = ["--acceptance-screen", "discover"]
+        app.launch()
+
         sleep(1)
-        capture("06_reader_original")
+        snap("p04_discover")
 
-        // 7. Toggle Cross-Language Reading (Original -> Bilingual)
-        let langButton = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Reading language mode'")).firstMatch
-        if langButton.waitForExistence(timeout: 4) {
-            langButton.tap()
-            let bilingualOption = app.buttons["Bilingual"].firstMatch
-            if bilingualOption.waitForExistence(timeout: 3) {
-                bilingualOption.tap()
+        let ellipsis = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
+        if ellipsis.waitForExistence(timeout: 4) {
+            ellipsis.tap()
+            sleep(1)
+            snap("p04_discover_menu")
+            let loveBtn = app.buttons["Love it!"].firstMatch
+            if loveBtn.waitForExistence(timeout: 3) {
+                loveBtn.tap()
                 sleep(1)
-                capture("07_reader_bilingual")
+                snap("p04_discover_after_love")
             }
         }
+    }
 
-        // 8. Start AI TTS Audio Mini Player
-        let listenButton = app.buttons["Listen to article"].firstMatch
-        if listenButton.waitForExistence(timeout: 4) {
-            listenButton.tap()
+    // MARK: - Page 5: Search -> Real Query
+
+    @MainActor
+    func testPage05_Search_RealQuery() throws {
+        app.launchArguments = ["--acceptance-screen", "search"]
+        app.launch()
+
+        let searchField = app.searchFields.firstMatch
+        let fallbackField = app.textFields.firstMatch
+        let field = searchField.waitForExistence(timeout: 5) ? searchField : fallbackField
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "Search field should appear")
+        field.tap()
+        field.typeText("river")
+        sleep(1)
+        snap("p05_search_results")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'river'")).firstMatch.waitForExistence(timeout: 5), "Search should return matching 'river' article")
+    }
+
+    // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Co-Reader
+
+    @MainActor
+    func testPage06_Reader_Bilingual_Audio_CoReader() throws {
+        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
+        app.launch()
+
+        sleep(1)
+        snap("p06_reader_bilingual")
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '河流'")).firstMatch.waitForExistence(timeout: 5), "Bilingual Chinese translation should render")
+
+        // Tap Play -> Audio Mini Player -> Expand -> Enhance Dialogue
+        let listenBtn = app.buttons["Listen to article"].firstMatch
+        if listenBtn.waitForExistence(timeout: 4) {
+            listenBtn.tap()
             sleep(1)
-            capture("08_reader_audio_mini")
+            snap("p06_audio_mini")
         }
 
-        // 9. Open Appearance & Typography Sheet
-        let aaButton = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Aa'")).firstMatch
-        if aaButton.waitForExistence(timeout: 4) {
-            aaButton.tap()
-            sleep(1)
-            capture("09_appearance_sheet")
-            // Dismiss sheet
-            let doneBtn = app.buttons["Done"].firstMatch
-            if doneBtn.exists { doneBtn.tap() } else { app.swipeDown() }
-            sleep(1)
-        }
-
-        // 10. Open AI Co-Reader Sheet
+        // Open Co-Reader and ask a question
+        let moreMenu = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
         let coReaderBtn = app.buttons["AI Co-Reader"].firstMatch
-        if coReaderBtn.waitForExistence(timeout: 4) {
+        if coReaderBtn.waitForExistence(timeout: 3) {
             coReaderBtn.tap()
-            sleep(1)
-            capture("10_coreader_sheet")
-            let doneBtn = app.buttons["Done"].firstMatch
-            if doneBtn.exists { doneBtn.tap() } else { app.swipeDown() }
-            sleep(1)
+        } else if moreMenu.waitForExistence(timeout: 3) {
+            moreMenu.tap()
+            let coReaderMenu = app.buttons["Ask Co-Reader"].firstMatch
+            if coReaderMenu.waitForExistence(timeout: 3) { coReaderMenu.tap() }
         }
+        sleep(1)
+        let qBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'argument' OR label CONTAINS[c] 'ideas'")).firstMatch
+        if qBtn.waitForExistence(timeout: 4) {
+            qBtn.tap()
+            sleep(2)
+            XCTAssertFalse(app.staticTexts["Broader Editorial & Technical Context"].exists, "Fake self-referencing external link must never appear")
+            snap("p06_coreader_answer")
+        }
+    }
 
-        // 11. Navigate back to Queue -> Open Profile Sheet (Notebook, Pro, Export, Newsletter/EPUB)
-        let backBtn = app.navigationBars.buttons.element(boundBy: 0)
-        if backBtn.exists {
-            backBtn.tap()
-            sleep(1)
-        }
-        let profileBtn = app.buttons["Profile, subscriptions, and settings"].firstMatch
-        if profileBtn.waitForExistence(timeout: 5) {
-            profileBtn.tap()
-            sleep(1)
-            capture("11_profile_sheet")
-        }
+    // MARK: - Page 7: Profile -> Settings -> Dynamic StoreKit Paywall
+
+    @MainActor
+    func testPage07_Profile_And_DynamicPaywall() throws {
+        app.launchArguments = ["--acceptance-screen", "profile"]
+        app.launch()
+
+        sleep(1)
+        snap("p07_profile")
+
+        let goProBtn = app.buttons["Go Pro"].firstMatch
+        XCTAssertTrue(goProBtn.waitForExistence(timeout: 6), "Go Pro button should exist")
+        goProBtn.tap()
+        sleep(2)
+        snap("p07_paywall")
+
+        XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")
+        XCTAssertFalse(app.staticTexts["$89.98 billed annually"].exists, "Hardcoded $89.98 must NEVER appear")
     }
 }

@@ -215,15 +215,28 @@ public struct SubscriptionsView: View {
                     } else {
                         feedErrorAlertMessage = "Couldn't refresh \(newlyFailed.count) feeds. Last error (\(firstFailed.title)): \(detail)"
                     }
+                } else {
+                    showToast("All feeds are up to date")
                 }
             }
 
             // Full-width glass toast with optional Undo action (Figma 32:1325)
             if let toastMessage {
                 HStack(spacing: 10) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.secondary)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            self.toastMessage = nil
+                            self.toastUndoAction = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 32, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss message")
 
                     Text(toastMessage)
                         .font(.subheadline.weight(.medium))
@@ -575,6 +588,10 @@ struct FollowingFeedLinkContent: View {
     let subscription: FeedSubscriptionItem
     let subtitle: String
 
+    private var hasFeedError: Bool {
+        subscription.status == .error || subscription.consecutiveFailures > 0
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             SourceFaviconView(
@@ -585,10 +602,26 @@ struct FollowingFeedLinkContent: View {
             )
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(subscription.title)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(subscription.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if hasFeedError {
+                        HStack(spacing: 3) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Error")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .accessibilityLabel("Feed refresh error")
+                    }
+                }
 
                 Text(subtitle)
                     .font(.system(size: 13))

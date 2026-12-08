@@ -288,23 +288,42 @@ async function handleLiveCoReaderAsk(request: Request, env: Env): Promise<Respon
     const body = (await request.json()) as {
       article_title?: string;
       question?: string;
-      blocks?: Array<{ locator_id: string; plain_text: string }>;
+      response_language?: string;
+      history?: Array<{ role?: string; content?: string; text?: string }>;
+      blocks?: Array<{ locator_id: string; plain_text?: string; text?: string }>;
     };
     const question = (body.question || "").trim();
+    const responseLanguage = (body.response_language || "").trim();
     const blocks = (body.blocks || []).slice(0, 40);
+    const history = (body.history || [])
+      .slice(-12)
+      .map((turn) => ({
+        role: turn.role === "assistant" ? "assistant" : "user",
+        content: (turn.content || turn.text || "").trim().slice(0, 1200),
+      }))
+      .filter((turn) => turn.content.length > 0);
     if (!question) {
       return Response.json({ code: "INVALID_REQUEST", message: "question is required" }, { status: 400 });
     }
 
     const validIds = new Set(blocks.map((b) => b.locator_id));
+    const languageDirective = responseLanguage
+      ? `Respond strictly in ${responseLanguage}. `
+      : "Respond in the same language as the reader's question. ";
+    const historyDirective =
+      history.length > 0
+        ? "Use conversation_history to maintain multi-turn follow-up context while remaining strictly grounded in the provided article blocks. "
+        : "";
     const systemInstruction =
-      "You are ReaderPod AI Co-Reader. Answer the reader's question accurately and concisely in the same language as the question, " +
-      "grounded strictly in the provided article blocks. Cite 1-3 supporting block locator_ids from the input. " +
+      `You are ReaderPod AI Co-Reader. Answer the reader's question accurately and concisely. ${languageDirective}${historyDirective}` +
+      "Ground your answer strictly in the provided article blocks and cite 1-3 supporting block locator_ids from the input. " +
       'Return ONLY valid JSON: {"answer_markdown":"...","citations":[{"locator_id":"...","quoted_text":"..."}]}.';
     const userPrompt = JSON.stringify({
       article_title: body.article_title || "",
+      ...(responseLanguage ? { response_language: responseLanguage } : {}),
+      ...(history.length > 0 ? { conversation_history: history } : {}),
       question,
-      blocks: blocks.map((b) => ({ locator_id: b.locator_id, text: b.plain_text.slice(0, 1200) })),
+      blocks: blocks.map((b) => ({ locator_id: b.locator_id, text: (b.plain_text || b.text || "").slice(0, 1200) })),
     });
 
     const raw = await callVertexGemini(env, systemInstruction, userPrompt, "application/json");
@@ -487,6 +506,13 @@ export default {
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       return handleEntityResolve(request, env, callVertexGemini);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/stt/transcribe") {
+      const rewrittenUrl = new URL(request.url);
+      rewrittenUrl.pathname = "/v1/reader-audio/audio/transcribe";
+      const forwardedRequest = new Request(rewrittenUrl.toString(), request);
+      const container = getContainer(env.DJANGO_BACKEND, "primary");
+      return container.fetch(forwardedRequest);
     }
     // Route /v1/* and all backend paths to the Django Cloudflare Container
     const container = getContainer(env.DJANGO_BACKEND, "primary");

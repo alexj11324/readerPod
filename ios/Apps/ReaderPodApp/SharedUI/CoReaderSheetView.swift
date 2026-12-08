@@ -17,11 +17,14 @@ public struct CoReaderSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @State private var activeSelectedBlock: ContentBlock?
     @State private var promptText: String = ""
     @State private var didDispatchInitialPrompt: Bool = false
     @State private var isConfirmingClearConversation: Bool = false
     @State private var isSending: Bool = false
     @State private var activeBackendThreadID: String? = nil
+    @State private var errorMessage: String? = nil
+    @State private var failedPrompt: String? = nil
 
     public init(
         item: LibraryItemViewModel,
@@ -33,6 +36,7 @@ public struct CoReaderSheetView: View {
         self.item = item
         self.store = store
         self.selectedBlock = selectedBlock
+        self._activeSelectedBlock = State(initialValue: selectedBlock)
         self.initialPrompt = initialPrompt
         self.onJumpToLocator = onJumpToLocator
     }
@@ -54,16 +58,7 @@ public struct CoReaderSheetView: View {
     }
 
     private var suggestedQuestions: [String] {
-        if item.title.localizedCaseInsensitiveContains("Great Work") {
-            return [
-                "What are the four core steps to doing great work?",
-                "How does curiosity act as both engine and rudder?",
-                "Why does the author emphasize undirected thinking?",
-                "How do you cultivate taste in an unfamiliar field?",
-                "What distinguishes genuine earnestness from affectation?"
-            ]
-        }
-        return [
+        [
             "What is the author's central argument in this piece?",
             "How do the key ideas connect to everyday practice?",
             "Which assumptions or counterpoints stand out most?",
@@ -138,7 +133,7 @@ public struct CoReaderSheetView: View {
             }
 
             // Selected Passage Context Banner
-            if let selectedBlock {
+            if let activeSelectedBlock {
                 HStack(alignment: .top, spacing: 10) {
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(Color.accentColor)
@@ -148,15 +143,32 @@ public struct CoReaderSheetView: View {
                         Text("Selected passage")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
-                        Text(selectedBlock.plainText)
+                        Text(activeSelectedBlock.plainText)
                             .font(.caption)
                             .foregroundStyle(.primary)
                             .lineLimit(3)
                             .multilineTextAlignment(.leading)
                     }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            self.activeSelectedBlock = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear selected passage")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.leading, 12)
+                .padding(.trailing, 4)
+                .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .padding(.horizontal, 16)
@@ -210,6 +222,8 @@ public struct CoReaderSheetView: View {
             Button("Clear Conversation", role: .destructive) {
                 store.clearCoReaderThread(for: item.id)
                 activeBackendThreadID = nil
+                errorMessage = nil
+                failedPrompt = nil
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -264,16 +278,7 @@ public struct CoReaderSheetView: View {
                             .padding(.top, 4)
                     } else {
                         VStack(alignment: .leading, spacing: 12) {
-                            if message.isOnDeviceFallback {
-                                Label("On-Device Extractive Answer", systemImage: "cpu")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(groupedCardBackground, in: Capsule())
-                            }
-
-                            Text(message.text)
+                            formattedAssistantText(message.text)
                                 .font(.system(.body, design: .serif))
                                 .lineSpacing(5)
                                 .foregroundStyle(.primary)
@@ -338,6 +343,33 @@ public struct CoReaderSheetView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 2)
+            } else if let errorMessage {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if failedPrompt != nil {
+                        Button {
+                            retryFailedPrompt()
+                        } label: {
+                            Text("Retry")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(groupedCardBackground, in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(groupedCardBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             HStack {
@@ -439,54 +471,72 @@ public struct CoReaderSheetView: View {
         )
     }
 
+    private func formattedAssistantText(_ markdown: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: markdown,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(markdown)
+    }
+
     private func submit(_ text: String) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !store.isOfflineMode, !isSending else { return }
         promptText = ""
+        errorMessage = nil
+        failedPrompt = nil
 
-        var history = store.coReaderThreads[item.id] ?? []
+        let priorHistory = store.coReaderThreads[item.id] ?? []
+        var history = priorHistory
         history.append(
             CoReaderMessage(
                 isUser: true,
                 text: clean,
-                selectedQuote: selectedBlock.map { String($0.plainText.prefix(120)) }
+                selectedQuote: activeSelectedBlock.map { String($0.plainText.prefix(120)) }
             )
         )
         store.coReaderThreads[item.id] = history
-        isSending = true
+        sendToBackend(prompt: clean, priorHistory: priorHistory)
+    }
 
+    private func retryFailedPrompt() {
+        guard let prompt = failedPrompt, !store.isOfflineMode, !isSending else { return }
+        errorMessage = nil
+        failedPrompt = nil
+        let existing = store.coReaderThreads[item.id] ?? []
+        let priorHistory = existing.last?.isUser == true ? Array(existing.dropLast()) : existing
+        sendToBackend(prompt: prompt, priorHistory: priorHistory)
+    }
+
+    private func sendToBackend(prompt: String, priorHistory: [CoReaderMessage]) {
+        isSending = true
         let targetItem = item
-        let targetBlock = selectedBlock
+        let targetBlock = activeSelectedBlock
         let responseLanguage = store.languagePreferences.preferredReadLanguage
         let existingThreadID = activeBackendThreadID
 
         Task { @MainActor in
             let liveResult = await CoReaderLiveClient.sendPrompt(
-                prompt: clean,
+                prompt: prompt,
                 item: targetItem,
                 selectedBlock: targetBlock,
                 allowExternalContext: true,
                 responseLanguage: responseLanguage,
-                existingThreadID: existingThreadID
+                existingThreadID: existingThreadID,
+                history: priorHistory
             )
 
-            let assistantMessage: CoReaderMessage
             if let liveResult {
                 activeBackendThreadID = liveResult.threadID
-                assistantMessage = liveResult.message
+                var updated = store.coReaderThreads[targetItem.id] ?? []
+                updated.append(liveResult.message)
+                store.coReaderThreads[targetItem.id] = updated
             } else {
-                assistantMessage = CoReaderGroundingGate.generateGroundedResponse(
-                    prompt: clean,
-                    item: targetItem,
-                    selectedBlock: targetBlock,
-                    allowExternalContext: true,
-                    responseLanguage: responseLanguage
-                )
+                errorMessage = "Couldn't reach Co-Reader. Check your connection and try again."
+                failedPrompt = prompt
             }
-
-            var updated = store.coReaderThreads[targetItem.id] ?? []
-            updated.append(assistantMessage)
-            store.coReaderThreads[targetItem.id] = updated
             isSending = false
         }
     }
