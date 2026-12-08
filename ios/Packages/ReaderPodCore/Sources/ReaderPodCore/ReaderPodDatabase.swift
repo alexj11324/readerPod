@@ -612,6 +612,20 @@ public final class ReaderPodDatabase: Sendable {
         }
     }
 
+    public func fetchAllDistinctTags() throws -> [String] {
+        try dbWriter.read { db in
+            let rows = try String.fetchAll(db, sql: "SELECT tagsJSON FROM local_library_items WHERE tagsJSON != '[]'")
+            var tagSet = Set<String>()
+            for json in rows {
+                for tag in LocalLibraryRecord.decodeTagsJSON(json) ?? [] {
+                    let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !clean.isEmpty { tagSet.insert(clean) }
+                }
+            }
+            return tagSet.sorted()
+        }
+    }
+
     private static func canonicalizeTrackingFreeURL(_ raw: String) -> String {
         guard var components = URLComponents(string: raw) else { return raw }
         components.fragment = nil

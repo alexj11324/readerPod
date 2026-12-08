@@ -1,5 +1,8 @@
 import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Root iPhone navigation shell decoupling state (`TabView` + per-tab `NavigationStack`)
 /// from the visual presentation layer (`BorderlessTabBar` anchored via `safeAreaInset`).
@@ -9,6 +12,10 @@ public struct MainTabView: View {
 
     public init(store: ReaderPodAppStore) {
         self.store = store
+        #if canImport(UIKit)
+        // Completely remove the native UITabBar shell so iOS 27's floating Liquid Glass rim never peeks out.
+        UITabBar.appearance().isHidden = true
+        #endif
     }
 
     public var body: some View {
@@ -53,21 +60,23 @@ public struct MainTabView: View {
             Tab(PrimaryDestination.discover.title, systemImage: "safari", value: PrimaryDestination.discover) {
                 NavigationStack {
                     DiscoverView(store: store)
-                        .toolbar(.hidden, for: .tabBar)
+                        .toolbarVisibility(.hidden, for: .tabBar)
                 }
+                .toolbarVisibility(.hidden, for: .tabBar)
             }
 
             Tab(PrimaryDestination.inbox.title, systemImage: "tray", value: PrimaryDestination.inbox) {
                 NavigationStack {
                     InboxListView(store: store)
-                        .toolbar(.hidden, for: .tabBar)
+                        .toolbarVisibility(.hidden, for: .tabBar)
                 }
+                .toolbarVisibility(.hidden, for: .tabBar)
             }
 
             Tab(PrimaryDestination.queue.title, systemImage: "list.bullet", value: PrimaryDestination.queue) {
                 NavigationStack {
                     QueueListView(store: store)
-                        .toolbar(.hidden, for: .tabBar)
+                        .toolbarVisibility(.hidden, for: .tabBar)
                         .navigationDestination(item: $store.selectedArticleID) { articleID in
                             if let item = store.item(for: articleID) {
                                 if item.isTranscriptItem {
@@ -78,13 +87,15 @@ public struct MainTabView: View {
                             }
                         }
                 }
+                .toolbarVisibility(.hidden, for: .tabBar)
             }
 
             Tab(PrimaryDestination.search.title, systemImage: "magnifyingglass", value: PrimaryDestination.search) {
                 NavigationStack {
                     LibrarySearchView(store: store)
-                        .toolbar(.hidden, for: .tabBar)
+                        .toolbarVisibility(.hidden, for: .tabBar)
                 }
+                .toolbarVisibility(.hidden, for: .tabBar)
             }
         }
         .tint(.primary)

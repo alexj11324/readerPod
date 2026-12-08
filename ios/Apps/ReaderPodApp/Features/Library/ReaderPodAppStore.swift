@@ -458,18 +458,41 @@ public final class ReaderPodAppStore {
         }
 
         let normalizedURL = canonicalizeURLString(parsed)
-        if let existing = items.first(where: { $0.canonicalURL == normalizedURL }) {
-            if !silentDuplicateBanner {
-                bannerMessage = "Already in your library — existing tags, notes, and progress preserved."
+        let cleanTags = tags
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
+            var updated = items[existingIndex]
+            var changed = false
+            // If a previously archived/inbox article is re-saved, surface it back at the top of Queue.
+            if updated.state != .queue {
+                updated.state = .queue
+                updated.queueOrder = (items.map(\.queueOrder).min() ?? 1000.0) - 100.0
+                updated.savedAt = Date()
+                changed = true
             }
-            return (existing, true)
+            for tag in cleanTags where !updated.tags.contains(tag) {
+                updated.tags.append(tag)
+                changed = true
+            }
+            if !cleanNote.isEmpty && updated.note != cleanNote {
+                updated.note = cleanNote
+                changed = true
+            }
+            if changed {
+                items[existingIndex] = updated
+                persist(updated, includeContent: false)
+            }
+            if !silentDuplicateBanner {
+                bannerMessage = "Already in your library — moved to Queue."
+            }
+            return (updated, true)
         }
 
         let sourceType = detectSourceType(host: host, path: parsed.path, xSaveMode: xSaveMode)
         let nextOrder = (items.map(\.queueOrder).min() ?? 1000.0) - 100.0
-        let cleanTags = tags
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
         let articleID = UUID().uuidString
         let placeholderText = "Queued for extraction from \(host). Offline copy will sync automatically."
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: placeholderText)

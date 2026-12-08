@@ -16,6 +16,12 @@ public struct BorderlessTabBar: View {
     @State private var barWidth: CGFloat = 344
     @State private var dragCenterX: CGFloat?
     @State private var isDragging: Bool = false
+    @State private var isTapGliding: Bool = false
+    @State private var tapGlideTask: Task<Void, Never>?
+
+    private var isGlassLensActive: Bool {
+        isDragging || isTapGliding
+    }
 
     private struct TabSpec: Identifiable {
         let destination: PrimaryDestination
@@ -71,15 +77,14 @@ public struct BorderlessTabBar: View {
 
     public var body: some View {
         ZStack(alignment: .leading) {
-            // Resting Liquid Glass pill behind the active icon (razor-sharp icon legibility)
-            if !isDragging {
+            // Resting flat matte pill behind the active icon
+            if !isGlassLensActive {
                 Color.clear
                     .frame(width: 64, height: 40)
                     .readerPodTabPillGlass(isDragging: false, restingTint: restingPillTint)
                     .offset(x: restingCenterX - 32)
                     .zIndex(0)
                     .allowsHitTesting(false)
-                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80), value: selectedIndex)
             }
 
             HStack(spacing: 0) {
@@ -89,14 +94,15 @@ public struct BorderlessTabBar: View {
             }
             .zIndex(1)
 
-            // Active dragging refractive Liquid Glass lens above icons (crystal-clear optical refraction)
-            if isDragging {
+            // Active moving refractive Liquid Glass lens above icons (fires on BOTH drag AND tap-to-switch glide!)
+            if isGlassLensActive {
                 Color.clear
                     .frame(width: 78, height: 48)
                     .readerPodTabPillGlass(isDragging: true, restingTint: .clear)
                     .offset(x: currentPillCenterX - 39)
                     .zIndex(2)
                     .allowsHitTesting(false)
+                    .animation(reduceMotion || isDragging ? nil : .spring(response: 0.34, dampingFraction: 0.78), value: selectedIndex)
             }
         }
         .frame(maxWidth: 344)
@@ -131,10 +137,29 @@ public struct BorderlessTabBar: View {
             }
             .onEnded { value in
                 let target = targetDestination(for: value.location.x)
-                withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
+                let wasDragging = isDragging
+                let didChangeTab = (selection != target)
+                if wasDragging {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
+                        selection = target
+                        isDragging = false
+                        dragCenterX = nil
+                    }
+                } else if didChangeTab && !reduceMotion {
+                    // Tap-to-switch: morph into refractive Liquid Glass lens while gliding to target tab,
+                    // then settle cleanly back to flat matte pill on arrival.
+                    tapGlideTask?.cancel()
+                    isTapGliding = true
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                        selection = target
+                    }
+                    tapGlideTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(360))
+                        guard !Task.isCancelled else { return }
+                        isTapGliding = false
+                    }
+                } else {
                     selection = target
-                    isDragging = false
-                    dragCenterX = nil
                 }
             }
     }

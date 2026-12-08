@@ -100,7 +100,7 @@ public final class ShareViewController: UIViewController {
         let isArchived = model.isArchived
         let appGroupID = Self.appGroupIdentifier
         do {
-            let alreadyExists = try await Task.detached(priority: .userInitiated) {
+            let result = try await Task.detached(priority: .userInitiated) {
                 try Self.enqueuePendingImport(
                     idempotencyKey: key,
                     submittedURL: urlString,
@@ -111,9 +111,10 @@ public final class ShareViewController: UIViewController {
                     appGroupIdentifier: appGroupID
                 )
             }.value
-            model.alreadyInLibrary = alreadyExists
+            model.alreadyInLibrary = result.alreadyExists
+            model.libraryTags = result.existingTags
             model.state = .saved
-            announceVoiceOver(alreadyExists ? "Already in ReaderPod." : "Saved to ReaderPod.")
+            announceVoiceOver(result.alreadyExists ? "Already in ReaderPod." : "Saved to ReaderPod.")
         } catch ShareQueueError.appGroupUnavailable {
             Self.logger.info("App Group unavailable; prompting explicit Read Now & Save handoff")
             model.state = .needsAppHandoff
@@ -174,8 +175,6 @@ public final class ShareViewController: UIViewController {
             return
         }
 
-        // Wait for UIApplication.open completion before completing the extension request
-        // so the XPC process is never torn down mid-handoff.
         openViaResponderChain(url: targetURL) { [weak self] opened in
             guard let self else { return }
             if opened {
@@ -207,7 +206,12 @@ public final class ShareViewController: UIViewController {
         UIAccessibility.post(notification: .announcement, argument: message)
     }
 
-    // MARK: - App Group Shared ReaderPodDatabase (Matches Main App Path + WAL Config)
+    // MARK: - App Group Shared ReaderPodDatabase
+
+    public struct EnqueueResult: Sendable {
+        public let alreadyExists: Bool
+        public let existingTags: [String]
+    }
 
     @discardableResult
     nonisolated public static func enqueuePendingImport(
@@ -218,7 +222,7 @@ public final class ShareViewController: UIViewController {
         isFavorite: Bool = false,
         isArchived: Bool = false,
         appGroupIdentifier: String = ShareViewController.appGroupIdentifier
-    ) throws -> Bool {
+    ) throws -> EnqueueResult {
         let trimmed = submittedURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let parsed = URL(string: trimmed),
               let scheme = parsed.scheme?.lowercased(),
@@ -234,6 +238,7 @@ public final class ShareViewController: UIViewController {
 
         let database = try ReaderPodDatabase.appGroup(identifier: appGroupIdentifier)
         let alreadyExists = (try? database.containsLibraryURL(trimmed)) ?? false
+        let existingTags = (try? database.fetchAllDistinctTags()) ?? []
         let record = PendingImportRecord(
             idempotencyKey: idempotencyKey,
             submittedURL: trimmed,
@@ -248,7 +253,7 @@ public final class ShareViewController: UIViewController {
             lastError: nil
         )
         try database.enqueuePendingImport(record)
-        return alreadyExists
+        return EnqueueResult(alreadyExists: alreadyExists, existingTags: existingTags)
     }
 
     nonisolated private static func deletePendingImport(
@@ -262,7 +267,7 @@ public final class ShareViewController: UIViewController {
         try database.deletePendingImport(idempotencyKey: idempotencyKey)
     }
 
-    // MARK: - Multi-Provider URL & Title Extraction (URL, NSURL, String, UTF-8 Data, Plain Text)
+    // MARK: - Multi-Provider URL & Title Extraction
 
     private struct SharedPayload: Sendable {
         let url: URL?
@@ -280,14 +285,12 @@ public final class ShareViewController: UIViewController {
 
         let providers = items.flatMap { $0.attachments ?? [] }
 
-        // Pass 1: inspect every UTType.url attachment (accepting URL, NSURL, String, UTF-8 Data; rejecting file://)
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let url = await Self.loadHTTPURL(from: provider, typeIdentifier: UTType.url.identifier) {
                 return SharedPayload(url: url, title: rawTitle)
             }
         }
 
-        // Pass 2: fallback to every UTType.plainText attachment
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let url = await Self.loadHTTPURL(from: provider, typeIdentifier: UTType.plainText.identifier) {
                 return SharedPayload(url: url, title: rawTitle)
@@ -358,7 +361,7 @@ public final class ShareViewController: UIViewController {
     }
 }
 
-// MARK: - Instant Share Model & View
+// MARK: - Instant Share Model & Main Sheet View
 
 @MainActor
 @Observable
@@ -378,11 +381,18 @@ final class InstantShareModel {
     var alreadyInLibrary: Bool = false
     var idempotencyKey: String = UUID().uuidString.lowercased()
     var tags: [String] = []
+    var libraryTags: [String] = []
     var note: String = ""
     var isFavorite: Bool = false
     var isArchived: Bool = false
     var statusFeedback: String? = nil
     var openError: String? = nil
+}
+
+private enum ShareSubSheet: String, Identifiable {
+    case tags
+    case note
+    var id: String { rawValue }
 }
 
 private struct InstantShareSheetView: View {
@@ -394,15 +404,8 @@ private struct InstantShareSheetView: View {
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var activeEditor: InlineEditor? = nil
-    @State private var draftInput: String = ""
+    @State private var activeSubSheet: ShareSubSheet? = nil
     @State private var isConfirmingDelete: Bool = false
-    @FocusState private var isDraftFocused: Bool
-
-    private enum InlineEditor {
-        case tag
-        case note
-    }
 
     private var canTapBackgroundToDismiss: Bool {
         switch model.state {
@@ -419,11 +422,18 @@ private struct InstantShareSheetView: View {
 
     var body: some View {
         ZStack {
+            // Full-bleed background catches taps EVERYWHERE outside interactive controls
             Color(uiColor: .systemBackground)
                 .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if canTapBackgroundToDismiss {
+                        onDismiss()
+                    }
+                }
 
             VStack(spacing: 0) {
-                // Top-right close button (native sheet grabber is provided by sheetPresentationController)
+                // Top-right close button
                 HStack {
                     Spacer()
                     Button {
@@ -443,114 +453,52 @@ private struct InstantShareSheetView: View {
                 .padding(.top, 10)
                 .padding(.horizontal, 16)
 
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 14) {
-                        // Tappable header region for tap-to-dismiss (isolated from interactive chips/note)
-                        VStack(spacing: 12) {
-                            if activeEditor == nil {
-                                Image("BrandAppIcon")
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 64, height: 64)
-                                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
-                                    .shadow(color: Color.black.opacity(0.14), radius: 8, y: 4)
-                            }
+                Spacer(minLength: 16)
 
-                            statusHeader
+                // Centered App Icon + Status + Title Subtitle (tapping empty areas passes through to dismiss)
+                VStack(spacing: 14) {
+                    Image("BrandAppIcon")
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 68, height: 68)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
+                        .allowsHitTesting(false)
 
-                            if !model.displaySubtitle.isEmpty {
-                                Text(model.displaySubtitle)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 20)
-                            }
+                    statusHeader
+                        .allowsHitTesting(false)
 
-                            if let feedback = model.statusFeedback {
-                                Text(feedback)
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .transition(.opacity)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            if activeEditor != nil {
-                                isDraftFocused = false
-                                activeEditor = nil
-                            } else if canTapBackgroundToDismiss {
-                                onDismiss()
-                            }
-                        }
-
-                        if hasMetadataPreview {
-                            metadataPreview
-                        }
+                    if !model.displaySubtitle.isEmpty {
+                        Text(model.displaySubtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                            .allowsHitTesting(false)
                     }
-                    .padding(.top, 4)
-                    .padding(.bottom, 12)
+
+                    if let feedback = model.statusFeedback {
+                        Text(feedback)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
+
+                    if hasMetadataPreview {
+                        metadataPreview
+                    }
                 }
 
-                // Inline Tag / Note editor (auto-focused, Return commits, empty note clears)
-                if let editor = activeEditor {
-                    HStack(spacing: 8) {
-                        TextField(
-                            editor == .tag ? "Add tags (comma separated)…" : "Add quick note (leave empty to clear)…",
-                            text: $draftInput
-                        )
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .focused($isDraftFocused)
-                        .onSubmit { commitInlineDraft(editor) }
-                        .padding(.horizontal, 14)
-                        .frame(height: 44)
-                        .background(Color.primary.opacity(0.08), in: Capsule())
+                Spacer(minLength: 20)
 
-                        Button {
-                            commitInlineDraft(editor)
-                        } label: {
-                            Text("Save")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .padding(.horizontal, 16)
-                                .frame(height: 44)
-                                .background(Color.primary, in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            isDraftFocused = false
-                            activeEditor = nil
-                            draftInput = ""
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 44, height: 44)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Cancel")
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 12)
-                }
-
-                // Primary CTA pill (flushes unsaved draft before handoff)
+                // Primary CTA pill
                 VStack(spacing: 8) {
                     Button {
-                        if let editor = activeEditor {
-                            commitInlineDraft(editor)
-                        }
                         switch model.state {
                         case .noLink:
                             onDismiss()
-                        case .failed:
-                            onReadNow()
                         default:
                             onReadNow()
                         }
@@ -587,11 +535,12 @@ private struct InstantShareSheetView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .padding(.top, 8)
-                    .padding(.bottom, 14)
+                    .padding(.top, 10)
+                    .padding(.bottom, 18)
                     .padding(.horizontal, 24)
+                    .allowsHitTesting(false)
 
-                // Bottom quick actions (consistent disabled state during .saving; Remove hidden when unsaved)
+                // Bottom 5 quick action circles
                 if model.state != .noLink {
                     HStack(spacing: 12) {
                         if model.state == .saved {
@@ -605,7 +554,7 @@ private struct InstantShareSheetView: View {
                                     onDelete()
                                 } else {
                                     isConfirmingDelete = true
-                                    model.statusFeedback = "Tap Confirm to remove from queue"
+                                    model.statusFeedback = "Tap Confirm to remove"
                                 }
                             }
                         }
@@ -616,14 +565,7 @@ private struct InstantShareSheetView: View {
                             active: !model.tags.isEmpty
                         ) {
                             isConfirmingDelete = false
-                            draftInput = ""
-                            if activeEditor == .tag {
-                                isDraftFocused = false
-                                activeEditor = nil
-                            } else {
-                                activeEditor = .tag
-                                isDraftFocused = true
-                            }
+                            activeSubSheet = .tags
                         }
 
                         actionCircle(
@@ -632,14 +574,7 @@ private struct InstantShareSheetView: View {
                             active: !model.note.isEmpty
                         ) {
                             isConfirmingDelete = false
-                            draftInput = model.note
-                            if activeEditor == .note {
-                                isDraftFocused = false
-                                activeEditor = nil
-                            } else {
-                                activeEditor = .note
-                                isDraftFocused = true
-                            }
+                            activeSubSheet = .note
                         }
 
                         actionCircle(
@@ -671,11 +606,36 @@ private struct InstantShareSheetView: View {
                     .disabled(actionsDisabled)
                     .opacity(actionsDisabled ? 0.45 : 1.0)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 20)
                 }
             }
         }
         .sensoryFeedback(.success, trigger: model.state == .saved)
+        .sheet(item: $activeSubSheet) { sheet in
+            switch sheet {
+            case .tags:
+                ShareTagPickerSheet(
+                    selectedTags: $model.tags,
+                    suggestedTags: model.libraryTags,
+                    onCommit: {
+                        model.statusFeedback = model.tags.isEmpty ? nil : "\(model.tags.count) tag(s) selected"
+                        onUpdateMetadata()
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            case .note:
+                ShareNoteEditorSheet(
+                    note: $model.note,
+                    onCommit: {
+                        model.statusFeedback = model.note.isEmpty ? "Note cleared" : "Note saved"
+                        onUpdateMetadata()
+                    }
+                )
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+            }
+        }
         .alert(
             "Couldn't Open ReaderPod",
             isPresented: Binding(
@@ -706,7 +666,7 @@ private struct InstantShareSheetView: View {
                     .foregroundStyle(.primary)
             }
         case .saved:
-            Text(model.alreadyInLibrary ? "Already in ReaderPod" : "Saved to ReaderPod")
+            Text(model.alreadyInLibrary ? "Saved to Queue" : "Saved to ReaderPod")
                 .font(.title3.weight(.bold))
                 .foregroundStyle(.primary)
         case .needsAppHandoff:
@@ -788,9 +748,7 @@ private struct InstantShareSheetView: View {
 
             if !model.note.isEmpty {
                 Button {
-                    draftInput = model.note
-                    activeEditor = .note
-                    isDraftFocused = true
+                    activeSubSheet = .note
                 } label: {
                     Text("\"\(model.note)\"")
                         .font(.caption)
@@ -827,48 +785,12 @@ private struct InstantShareSheetView: View {
         case .needsAppHandoff:
             return "Dismissing won't save — tap Read Now & Save to open in ReaderPod"
         case .noLink:
-            return "Tap above to close"
+            return "Tap anywhere to close"
         case .failed:
             return "Tap Read Now & Save to open directly in ReaderPod"
         default:
-            return "Tap above to dismiss"
+            return "Tap anywhere to dismiss"
         }
-    }
-
-    private func commitInlineDraft(_ editor: InlineEditor) {
-        let trimmed = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch editor {
-        case .tag:
-            let parts = trimmed
-                .split(separator: ",")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-            var addedCount = 0
-            for tag in parts {
-                if !model.tags.contains(tag) {
-                    model.tags.append(tag)
-                    addedCount += 1
-                }
-            }
-            if addedCount > 0 {
-                let prefix = model.state == .saved ? "Added" : "Queued"
-                model.statusFeedback = addedCount > 1 ? "\(prefix) \(addedCount) tags" : "\(prefix) #\(parts.last ?? "")"
-            }
-        case .note:
-            if trimmed.isEmpty {
-                if !model.note.isEmpty {
-                    model.note = ""
-                    model.statusFeedback = "Note cleared"
-                }
-            } else {
-                model.note = trimmed
-                model.statusFeedback = model.state == .saved ? "Note saved" : "Note ready for Read Now"
-            }
-        }
-        isDraftFocused = false
-        activeEditor = nil
-        draftInput = ""
-        onUpdateMetadata()
     }
 
     private func actionCircle(
@@ -904,5 +826,238 @@ private struct InstantShareSheetView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+// MARK: - Dedicated Mobbin-Inspired Add Tags Sub-Sheet (Oura / Savee Pattern)
+
+private struct ShareTagPickerSheet: View {
+    @Binding var selectedTags: [String]
+    let suggestedTags: [String]
+    let onCommit: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var draftTags: [String] = []
+    @State private var query: String = ""
+    @FocusState private var isSearchFocused: Bool
+
+    private var normalizedQuery: String {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var allVisibleTags: [String] {
+        let merged = Array(Set(suggestedTags + draftTags)).sorted()
+        guard !normalizedQuery.isEmpty else { return merged }
+        return merged.filter { $0.contains(normalizedQuery) }
+    }
+
+    private var canCreateNewTag: Bool {
+        !normalizedQuery.isEmpty && !allVisibleTags.contains(normalizedQuery)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                // Clean search & create bar (Oura / Savee style)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    TextField("Search or create a tag", text: $query)
+                        .textFieldStyle(.plain)
+                        .submitLabel(.done)
+                        .focused($isSearchFocused)
+                        .onSubmit { addFromQuery() }
+
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 16))
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 32, minHeight: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 44)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 16)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if canCreateNewTag {
+                            Button {
+                                addFromQuery()
+                            } label: {
+                                Label("Create \"\(normalizedQuery)\"", systemImage: "plus")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color(uiColor: .systemBackground))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(Color.primary, in: Capsule())
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if !allVisibleTags.isEmpty {
+                            Text(normalizedQuery.isEmpty ? "All Tags" : "Matching Tags")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], alignment: .leading, spacing: 8) {
+                                ForEach(allVisibleTags, id: \.self) { tag in
+                                    let isSelected = draftTags.contains(tag)
+                                    Button {
+                                        if isSelected {
+                                            draftTags.removeAll { $0 == tag }
+                                        } else {
+                                            draftTags.append(tag)
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            if isSelected {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 11, weight: .bold))
+                                            }
+                                            Text(tag)
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : Color.primary)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 9)
+                                        .frame(maxWidth: .infinity)
+                                        .background(
+                                            isSelected ? Color.primary : Color(uiColor: .secondarySystemGroupedBackground),
+                                            in: Capsule()
+                                        )
+                                        .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } else if !canCreateNewTag {
+                            Text("Type a tag name above and press Done to add it.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 8)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+            }
+            .padding(.top, 8)
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("Add Tags")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        addFromQuery()
+                        selectedTags = draftTags
+                        onCommit()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                draftTags = selectedTags
+                isSearchFocused = true
+            }
+        }
+    }
+
+    private func addFromQuery() {
+        let parts = normalizedQuery
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for tag in parts where !draftTags.contains(tag) {
+            draftTags.append(tag)
+        }
+        query = ""
+    }
+}
+
+// MARK: - Dedicated Mobbin-Inspired Add Note Sub-Sheet
+
+private struct ShareNoteEditorSheet: View {
+    @Binding var note: String
+    let onCommit: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: String = ""
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                TextEditor(text: $draft)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
+                    .focused($isFocused)
+                    .padding(12)
+                    .frame(minHeight: 140)
+                    .background(
+                        Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .overlay(alignment: .topLeading) {
+                        if draft.isEmpty {
+                            Text("Why are you saving this?")
+                                .font(.body)
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 17)
+                                .padding(.vertical, 20)
+                                .allowsHitTesting(false)
+                        }
+                    }
+
+                if !draft.isEmpty {
+                    HStack {
+                        Spacer()
+                        Button("Clear Note", role: .destructive) {
+                            draft = ""
+                        }
+                        .font(.footnote.weight(.medium))
+                    }
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("Add Note")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        note = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onCommit()
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                draft = note
+                isFocused = true
+            }
+        }
     }
 }
