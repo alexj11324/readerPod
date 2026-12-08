@@ -174,6 +174,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     private let synthesizer = AVSpeechSynthesizer()
+    private var activeUtteranceID: ObjectIdentifier?
     private var cloudAudioPlayer: AVAudioPlayer?
     private var remoteStreamPlayer: AVPlayer?
     private var remoteStreamTimeObserver: Any?
@@ -183,8 +184,11 @@ public final class AudioPlayerController: NSObject {
     private var remoteStreamDurationTask: Task<Void, Never>?
     private let sessionObserverTasks = ObserverCancellationBag()
     private var previewAudioPlayer: AVAudioPlayer?
+    private var previewSynthTask: Task<Void, Never>?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchedBlockAudio: (blockIndex: Int, voiceID: String, data: Data)?
     private var cloudWordTask: Task<Void, Never>?
     private var currentSpokenText: String = ""
     private var progressTask: Task<Void, Never>?
@@ -319,6 +323,7 @@ public final class AudioPlayerController: NSObject {
         if isPlaying {
             pause()
         } else {
+            stopVoicePreview()
             if let streamPlayer = remoteStreamPlayer {
                 if totalSeconds > 1, elapsedSeconds >= max(totalSeconds - 1.5, 0) {
                     streamPlayer.seek(to: .zero)
@@ -366,6 +371,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func stop() {
+        stopVoicePreview()
         stopLocalAndCloudTTS()
         teardownRemoteStreamPlayer()
         isPlaying = false
@@ -438,29 +444,46 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    public func selectVoice(_ name: String) {
-        selectedVoiceName = name
-        let chosen = TTSVoiceCatalog.voice(named: name)
+    public func stopVoicePreview() {
+        previewSynthTask?.cancel()
+        previewSynthTask = nil
+        previewAudioPlayer?.stop()
+        previewAudioPlayer = nil
+        previewingVoiceID = nil
+    }
+
+    public func selectVoice(_ voice: TTSVoiceOption) {
+        stopVoicePreview()
+        let wasPlaying = isPlaying
+        selectedVoiceName = voice.displayName
         let activeLang = activeSpokenLanguageCode
-        TTSVoiceCatalog.setDefaultVoice(chosen, forLanguageCode: activeLang)
-        UserDefaults.standard.set(chosen.displayName, forKey: Self.voicePreferenceDefaultsKey)
-        lastAppliedVoicePreference = chosen.displayName
-        if isPlaying, !isPlayingRemoteStream {
+        TTSVoiceCatalog.setDefaultVoice(voice, forLanguageCode: activeLang)
+        UserDefaults.standard.set(voice.displayName, forKey: Self.voicePreferenceDefaultsKey)
+        lastAppliedVoicePreference = voice.displayName
+        // Always discard any stale old-voice player/utterance/prefetch even when paused,
+        // so both immediate switch and subsequent Resume use the newly selected voice.
+        prefetchedBlockAudio = nil
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        if !isPlayingRemoteStream {
             stopLocalAndCloudTTS()
-            speakCurrentBlock()
+            if wasPlaying {
+                speakCurrentBlock()
+            }
         }
+    }
+
+    public func selectVoice(_ name: String) {
+        selectVoice(TTSVoiceCatalog.voice(named: name))
     }
 
     /// Issue #6: Cached voice preview — replays from in-memory cache on repeat taps (zero duplicate TTS calls).
     public func previewVoice(_ voice: TTSVoiceOption) {
         if previewingVoiceID == voice.id {
-            previewAudioPlayer?.stop()
-            previewAudioPlayer = nil
-            previewingVoiceID = nil
+            stopVoicePreview()
             return
         }
-        previewAudioPlayer?.stop()
-        previewAudioPlayer = nil
+        stopVoicePreview()
         previewingVoiceID = voice.id
 
         let previewLang = voice.supports(languageCode: activeSpokenLanguageCode)
@@ -482,7 +505,7 @@ public final class AudioPlayerController: NSObject {
             sampleText = "Hello, this is a ReaderPod official voice preview."
         }
 
-        Task { @MainActor [weak self] in
+        previewSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let audioData: Data?
             if let cached = self.previewAudioCache[voice.id] {
@@ -493,16 +516,17 @@ public final class AudioPlayerController: NSObject {
             } else {
                 audioData = nil
             }
-            guard self.previewingVoiceID == voice.id else { return }
+            guard !Task.isCancelled, self.previewingVoiceID == voice.id else { return }
             if let audioData, let player = try? AVAudioPlayer(data: audioData) {
                 self.configureAudioSession()
                 self.previewAudioPlayer = player
                 player.play()
                 try? await Task.sleep(for: .seconds(player.duration + 0.2))
-                if self.previewingVoiceID == voice.id {
+                if !Task.isCancelled, self.previewingVoiceID == voice.id {
+                    self.previewAudioPlayer = nil
                     self.previewingVoiceID = nil
                 }
-            } else {
+            } else if !Task.isCancelled, self.previewingVoiceID == voice.id {
                 self.previewingVoiceID = nil
             }
         }
@@ -668,10 +692,12 @@ public final class AudioPlayerController: NSObject {
     private func stopLocalAndCloudTTS() {
         activeSynthTask?.cancel()
         activeSynthTask = nil
+        cloudAudioPlayer?.delegate = nil
         cloudAudioPlayer?.stop()
         cloudAudioPlayer = nil
         stopCloudWordTimer()
         stopProgressTimer()
+        activeUtteranceID = nil
         synthesizer.stopSpeaking(at: .immediate)
     }
 
@@ -931,16 +957,33 @@ public final class AudioPlayerController: NSObject {
         isPlaying = true
         updateNowPlayingInfo()
 
-        let activeLang = audioMode == .translated ? targetLanguage.rawValue : "en"
+        let activeLang = activeSpokenLanguageCode
         syncVoiceFromUserDefaults(forLanguageCode: activeLang, force: false)
         let selectedVoice = resolvedCloudVoice(for: text)
+        let cachedData: Data? = {
+            if let prefetched = prefetchedBlockAudio,
+               prefetched.blockIndex == blockIdx,
+               prefetched.voiceID == selectedVoice.id {
+                prefetchedBlockAudio = nil
+                return prefetched.data
+            }
+            return nil
+        }()
+
         activeSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if let mp3Data = await self.fetchCloudTTSAudio(text: text, voice: selectedVoice),
+            let mp3Data: Data?
+            if let cachedData {
+                mp3Data = cachedData
+            } else {
+                mp3Data = await self.fetchCloudTTSAudio(text: text, voice: selectedVoice)
+            }
+            if let mp3Data,
                !Task.isCancelled,
                self.isPlaying,
                self.currentBlockIndex == blockIdx {
                 do {
+                    self.configureAudioSession()
                     let player = try AVAudioPlayer(data: mp3Data)
                     player.delegate = self
                     player.enableRate = true
@@ -955,6 +998,7 @@ public final class AudioPlayerController: NSObject {
                     player.play()
                     self.startCloudWordTimer()
                     self.updateNowPlayingInfo()
+                    self.prefetchNextBlockAudio(after: blockIdx, voice: selectedVoice)
                     return
                 } catch {
                     // Fall through to clean human offline fallback below
@@ -962,6 +1006,25 @@ public final class AudioPlayerController: NSObject {
             }
             guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
             self.speakWithLocalFallback(text: text)
+        }
+    }
+
+    private func prefetchNextBlockAudio(after blockIdx: Int, voice: TTSVoiceOption) {
+        let nextIdx = blockIdx + 1
+        guard nextIdx < spokenBlocks.count else { return }
+        if let existing = prefetchedBlockAudio,
+           existing.blockIndex == nextIdx,
+           existing.voiceID == voice.id {
+            return
+        }
+        prefetchTask?.cancel()
+        let nextText = textToSpeak(for: spokenBlocks[nextIdx])
+        prefetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let data = await self.fetchCloudTTSAudio(text: nextText, voice: voice),
+               !Task.isCancelled {
+                self.prefetchedBlockAudio = (blockIndex: nextIdx, voiceID: voice.id, data: data)
+            }
         }
     }
 
@@ -1012,6 +1075,8 @@ public final class AudioPlayerController: NSObject {
         }
         utterance.rate = Float(min(max(mappedDouble, minRate), maxRate))
 
+        configureAudioSession()
+        activeUtteranceID = ObjectIdentifier(utterance)
         synthesizer.stopSpeaking(at: .immediate)
         synthesizer.speak(utterance)
         startProgressTimer()
@@ -1027,8 +1092,17 @@ public final class AudioPlayerController: NSObject {
                 } catch {
                     break
                 }
-                guard let self, let player = self.cloudAudioPlayer, player.isPlaying, player.duration > 0 else {
+                guard let self, let player = self.cloudAudioPlayer, player.duration > 0 else {
                     continue
+                }
+                // Bulletproof end-of-block watchdog: if AVAudioPlayer finished its buffer without firing
+                // audioPlayerDidFinishPlaying (known iOS quirk with enableRate + in-memory Data), advance cleanly.
+                if !player.isPlaying {
+                    if self.isPlaying {
+                        self.stopCloudWordTimer()
+                        self.advanceAfterBlockFinished()
+                    }
+                    break
                 }
                 if let deadline = self.sleepDeadline, Date() >= deadline {
                     self.sleepDeadline = nil
@@ -1322,28 +1396,11 @@ extension AudioPlayerController: AVSpeechSynthesizerDelegate {
         _ synthesizer: AVSpeechSynthesizer,
         didFinish utterance: AVSpeechUtterance
     ) {
+        let finishedID = ObjectIdentifier(utterance)
         Task { @MainActor in
-            guard self.isPlaying else { return }
-            self.activeSpokenRange = nil
-            if self.currentBlockIndex + 1 < self.spokenBlocks.count {
-                let nextIndex = self.currentBlockIndex + 1
-                if self.sleepTimerOption == .endOfSection,
-                   self.spokenBlocks[nextIndex].blockType == "heading" {
-                    self.sleepTimerOption = .off
-                    self.pause()
-                    return
-                }
-                self.currentBlockIndex = nextIndex
-                self.speakCurrentBlock()
-            } else {
-                if self.sleepTimerOption == .endOfArticle || self.sleepTimerOption == .endOfSection {
-                    self.sleepTimerOption = .off
-                }
-                self.isPlaying = false
-                self.elapsedSeconds = self.totalSeconds
-                self.stopProgressTimer()
-                self.updateNowPlayingInfo()
-            }
+            guard self.isPlaying, self.activeUtteranceID == finishedID else { return }
+            self.activeUtteranceID = nil
+            self.advanceAfterBlockFinished()
         }
     }
 }
