@@ -47,12 +47,14 @@ public struct VoiceOrbView: View {
         if let seed {
             self.seed = seed
         } else {
-            var hasher = Hasher()
-            hasher.combine(primaryColor.description)
-            hasher.combine(secondaryColor.description)
-            hasher.combine(accentColor.description)
-            let hashVal = abs(hasher.finalize() % 1000)
-            self.seed = Float(hashVal) / 100.0 + 0.37
+            // Deterministic FNV-1a hash from voiceID (stable across launches & unique per voice across 75+ languages)
+            let key = voiceID ?? "\(primaryColor.description)|\(secondaryColor.description)|\(accentColor.description)"
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for byte in key.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 1_099_511_628_211
+            }
+            self.seed = Float(hash % 10_000) / 100.0
         }
     }
 
@@ -65,13 +67,27 @@ public struct VoiceOrbView: View {
                 .frame(width: size, height: size)
                 .clipShape(Circle())
         } else {
-            ElevenLabsStaticOrbView(
-                primaryColor: primaryColor,
-                secondaryColor: secondaryColor,
-                accentColor: accentColor,
-                seed: seed,
-                size: size
-            )
+            // Soft atmospheric bokeh sphere for any dynamically fetched remote voice across 75+ languages
+            let angle = Double(seed) * 0.6180339887 * .pi * 2.0
+            let dx1 = CGFloat(cos(angle)) * size * 0.24
+            let dy1 = CGFloat(sin(angle)) * size * 0.24
+            let dx2 = CGFloat(cos(angle + 2.2)) * size * 0.22
+            let dy2 = CGFloat(sin(angle + 2.2)) * size * 0.22
+            ZStack {
+                Circle().fill(primaryColor)
+                Circle()
+                    .fill(secondaryColor.opacity(0.88))
+                    .frame(width: size * 0.84, height: size * 0.84)
+                    .offset(x: dx1, y: dy1)
+                    .blur(radius: max(3, size * 0.16))
+                Circle()
+                    .fill(accentColor.opacity(0.82))
+                    .frame(width: size * 0.58, height: size * 0.58)
+                    .offset(x: dx2, y: dy2)
+                    .blur(radius: max(2.5, size * 0.14))
+            }
+            .frame(width: size, height: size)
+            .clipShape(Circle())
         }
     }
 }

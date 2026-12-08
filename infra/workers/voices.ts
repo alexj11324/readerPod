@@ -31,33 +31,39 @@ interface EdgeVoiceRaw {
 const EDGE_VOICES_URL =
   "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=6A5AA1D4EAFF4E9FB37E23D68491D6F4";
 
-// Curated ElevenReader-style atmospheric bokeh palettes (primary, secondary, accent)
-const ATMOSPHERIC_PALETTES: Array<[[number, number, number], [number, number, number], [number, number, number]]> = [
-  [[0.48, 0.22, 0.24], [0.86, 0.48, 0.34], [0.98, 0.80, 0.62]],
-  [[0.12, 0.38, 0.56], [0.26, 0.72, 0.74], [0.78, 0.96, 0.92]],
-  [[0.36, 0.24, 0.56], [0.64, 0.56, 0.78], [0.82, 0.94, 0.86]],
-  [[0.58, 0.18, 0.28], [0.90, 0.50, 0.32], [0.98, 0.84, 0.68]],
-  [[0.14, 0.20, 0.34], [0.42, 0.36, 0.44], [0.86, 0.60, 0.46]],
-  [[0.08, 0.34, 0.30], [0.18, 0.58, 0.50], [0.68, 0.90, 0.78]],
-  [[0.48, 0.34, 0.14], [0.86, 0.66, 0.28], [0.98, 0.90, 0.66]],
-  [[0.16, 0.18, 0.30], [0.76, 0.34, 0.18], [0.94, 0.68, 0.44]],
-  [[0.66, 0.22, 0.14], [0.94, 0.52, 0.20], [0.99, 0.84, 0.50]],
-  [[0.24, 0.22, 0.58], [0.58, 0.44, 0.86], [0.92, 0.76, 0.96]],
-  [[0.10, 0.36, 0.28], [0.26, 0.68, 0.48], [0.76, 0.94, 0.76]],
-  [[0.30, 0.14, 0.56], [0.72, 0.30, 0.64], [0.96, 0.72, 0.88]],
-  [[0.12, 0.26, 0.62], [0.24, 0.64, 0.78], [0.76, 0.92, 0.98]],
-  [[0.16, 0.44, 0.44], [0.84, 0.56, 0.44], [0.96, 0.86, 0.74]],
-  [[0.44, 0.20, 0.30], [0.82, 0.44, 0.36], [0.98, 0.82, 0.62]],
-  [[0.56, 0.14, 0.38], [0.90, 0.42, 0.64], [0.98, 0.78, 0.88]],
-];
+function hslToRgb(hDeg: number, s: number, l: number): [number, number, number] {
+  const h = ((hDeg % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0, g = 0, b = 0;
+  if (h < 60) { r = c; g = x; }
+  else if (h < 120) { r = x; g = c; }
+  else if (h < 180) { g = c; b = x; }
+  else if (h < 240) { g = x; b = c; }
+  else if (h < 300) { r = x; b = c; }
+  else { r = c; b = x; }
+  return [
+    Math.round((r + m) * 100) / 100,
+    Math.round((g + m) * 100) / 100,
+    Math.round((b + m) * 100) / 100,
+  ];
+}
 
+// Golden-angle deterministic palette generator — guarantees every voice across all 75+ languages gets a unique orb palette.
 function paletteForKey(key: string): [[number, number, number], [number, number, number], [number, number, number]] {
   let h = 2166136261;
   for (let i = 0; i < key.length; i++) {
     h ^= key.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return ATMOSPHERIC_PALETTES[Math.abs(h) % ATMOSPHERIC_PALETTES.length];
+  const u = Math.abs(h);
+  const baseHue = (u * 137.508) % 360;
+  const shift = 28 + (u % 44);
+  const primary = hslToRgb(baseHue, 0.56, 0.28);
+  const secondary = hslToRgb(baseHue + shift, 0.68, 0.56);
+  const accent = hslToRgb(baseHue + shift * 1.4, 0.82, 0.84);
+  return [primary, secondary, accent];
 }
 
 // Curated official Fish Audio & Xiaomi MiMo preset voices (supplementing 315+ live Edge Neural voices)

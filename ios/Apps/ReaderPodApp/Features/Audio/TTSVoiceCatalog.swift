@@ -1,5 +1,26 @@
 import SwiftUI
 
+public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
+    case premium
+    case enhanced
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .premium: return "Premium"
+        case .enhanced: return "Enhanced"
+        }
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .premium: return "Premium"
+        case .enhanced: return "Enhanced"
+        }
+    }
+}
+
 public enum TTSProviderKind: String, CaseIterable, Identifiable, Sendable {
     case fishAudio = "fish_audio"
     case xiaomiMiMo = "xiaomi_mimo"
@@ -7,20 +28,19 @@ public enum TTSProviderKind: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
-    public var displayName: String {
+    public var tier: TTSVoiceTier {
         switch self {
-        case .fishAudio: return "Fish Audio"
-        case .xiaomiMiMo: return "Xiaomi MiMo"
-        case .edgeTTS: return "Edge TTS"
+        case .fishAudio, .xiaomiMiMo: return .premium
+        case .edgeTTS: return .enhanced
         }
     }
 
+    public var displayName: String {
+        tier.displayName
+    }
+
     public var badgeLabel: String {
-        switch self {
-        case .fishAudio: return "Fish Official"
-        case .xiaomiMiMo: return "MiMo Official"
-        case .edgeTTS: return "Edge Neural"
-        }
+        tier.badgeLabel
     }
 }
 
@@ -548,7 +568,7 @@ public enum TTSVoiceCatalog {
             id: "fish_ko_jihoon",
             displayName: "Jihoon",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_jihoon",
+            providerVoiceID: "1dc6c2dc086b48c4b2a7f943401059b6",
             languageCodes: ["ko"],
             languageTag: "남성",
             subtitle: "차분하고 명료한 장문 내레이션",
@@ -586,7 +606,7 @@ public enum TTSVoiceCatalog {
             id: "fish_es_mateo",
             displayName: "Mateo",
             provider: .fishAudio,
-            providerVoiceID: "fish_official_mateo",
+            providerVoiceID: "8d2c17a9b26d4d83888ea67a1ee565b2",
             languageCodes: ["es"],
             languageTag: "Masculino",
             subtitle: "Voz cálida y natural para lectura larga",
@@ -831,7 +851,7 @@ public struct VoicePickerSheet: View {
     @Bindable var controller: AudioPlayerController
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedProviderFilter: TTSProviderKind? = nil
+    @State private var selectedTierFilter: TTSVoiceTier? = nil
 
     private var activeLanguageCode: String {
         controller.activeSpokenLanguageCode
@@ -841,13 +861,18 @@ public struct VoicePickerSheet: View {
         TTSVoiceCatalog.normalizedLanguageCode(activeLanguageCode)
     }
 
-    private var availableProviders: [TTSProviderKind] {
-        remoteCatalog.availableProviders(forLanguageCode: activeLanguageCode)
+    private var availableTiers: [TTSVoiceTier] {
+        let allForLang = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil)
+        let present = Set(allForLang.map(\.provider.tier))
+        return TTSVoiceTier.allCases.filter { present.contains($0) }
     }
 
     private var filteredVoices: [TTSVoiceOption] {
-        let effectiveFilter = selectedProviderFilter.flatMap { availableProviders.contains($0) ? $0 : nil }
-        return remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: effectiveFilter)
+        let allForLang = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil)
+        guard let filter = selectedTierFilter, availableTiers.contains(filter) else {
+            return allForLang
+        }
+        return allForLang.filter { $0.provider.tier == filter }
     }
 
     private var previewErrorMessage: String? {
@@ -864,13 +889,13 @@ public struct VoicePickerSheet: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Provider Filter Pills — only show providers that offer voices for the active reading language.
-                if availableProviders.count > 1 {
+                // Tier Filter Pills — All Voices, Premium (metered AI), Enhanced (unlimited Pro).
+                if availableTiers.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            providerChip(title: "All Voices", provider: nil)
-                            ForEach(availableProviders) { provider in
-                                providerChip(title: provider.displayName, provider: provider)
+                            tierChip(title: "All Voices", tier: nil)
+                            ForEach(availableTiers) { tier in
+                                tierChip(title: tier.displayName, tier: tier)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -900,7 +925,7 @@ public struct VoicePickerSheet: View {
                             )
                         } actions: {
                             Button {
-                                selectedProviderFilter = nil
+                                selectedTierFilter = nil
                                 Task {
                                     await remoteCatalog.reload(forLanguageCode: activeLanguageCode)
                                 }
@@ -948,12 +973,16 @@ public struct VoicePickerSheet: View {
                                                         .font(.subheadline.weight(.semibold))
                                                         .foregroundStyle(.primary)
                                                         .lineLimit(1)
+                                                    let isPremium = voice.provider.tier == .premium
                                                     Text(voice.provider.badgeLabel)
-                                                        .font(.caption2.weight(.medium))
-                                                        .foregroundStyle(.secondary)
+                                                        .font(.caption2.weight(.semibold))
+                                                        .foregroundStyle(isPremium ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
                                                         .padding(.horizontal, 6)
                                                         .padding(.vertical, 2)
-                                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                                        .background(
+                                                            isPremium ? Color(red: 0.92, green: 0.72, blue: 0.16).opacity(0.16) : Color.primary.opacity(0.06),
+                                                            in: Capsule()
+                                                        )
                                                         .lineLimit(1)
                                                 }
 
@@ -1043,11 +1072,11 @@ public struct VoicePickerSheet: View {
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
     }
 
-    private func providerChip(title: String, provider: TTSProviderKind?) -> some View {
-        let isSelected = selectedProviderFilter == provider
+    private func tierChip(title: String, tier: TTSVoiceTier?) -> some View {
+        let isSelected = selectedTierFilter == tier
         return Button {
             withAnimation(.snappy(duration: 0.2)) {
-                selectedProviderFilter = provider
+                selectedTierFilter = tier
             }
         } label: {
             Text(title)

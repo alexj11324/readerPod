@@ -82,20 +82,20 @@ public struct ProPaywallView: View {
         ProBenefit(
             id: "tts",
             icon: "waveform",
-            title: "Ultra-realistic AI narration",
-            subtitle: "Listen to any article with studio neural voices"
+            title: "Unlimited Enhanced Voices",
+            subtitle: "Listen endlessly in 75+ languages with natural neural voices"
         ),
         ProBenefit(
-            id: "coreader",
+            id: "credits",
             icon: "sparkles",
-            title: "AI Co-Reader & grounded citations",
-            subtitle: "Ask questions anchored to exact paragraphs"
+            title: "3,000 Monthly AI Credits",
+            subtitle: "Power Premium AI voices, bilingual translation & Co-Reader"
         ),
         ProBenefit(
             id: "translate",
             icon: "globe",
             title: "Instant bilingual translation",
-            subtitle: "Read global articles side-by-side in 6 languages"
+            subtitle: "Read global articles side-by-side with grounded AI Co-Reader"
         ),
         ProBenefit(
             id: "transcripts",
@@ -106,23 +106,20 @@ public struct ProPaywallView: View {
         ProBenefit(
             id: "sync",
             icon: "books.vertical",
-            title: "Unlimited highlights & Markdown/JSON export",
-            subtitle: "Export your highlights and notes anytime in open formats"
+            title: "Unlimited highlights & open export",
+            subtitle: "Export your highlights and notes anytime in Markdown & JSON"
         )
     ]
 
     private let comparisonRows: [ComparisonRow] = [
-        ComparisonRow(feature: "Unlimited saves", inFree: true, inPro: true),
-        ComparisonRow(feature: "Offline reader mode", inFree: true, inPro: true),
-        ComparisonRow(feature: "Tags & folders", inFree: true, inPro: true),
-        ComparisonRow(feature: "Studio AI text to speech", inFree: false, inPro: true),
-        ComparisonRow(feature: "AI Co-Reader with citations", inFree: false, inPro: true),
+        ComparisonRow(feature: "Unlimited saves & offline reader", inFree: true, inPro: true),
+        ComparisonRow(feature: "Tags, feeds & newsletters", inFree: true, inPro: true),
+        ComparisonRow(feature: "Unlimited Enhanced neural voices", inFree: false, inPro: true),
+        ComparisonRow(feature: "3,000 monthly AI Credits (Premium voices & AI)", inFree: false, inPro: true),
         ComparisonRow(feature: "Bilingual parallel translation", inFree: false, inPro: true),
+        ComparisonRow(feature: "AI Co-Reader with grounded citations", inFree: false, inPro: true),
         ComparisonRow(feature: "Podcast & YouTube transcripts", inFree: false, inPro: true),
-        ComparisonRow(feature: "Tailored recommendations", inFree: false, inPro: true),
-        ComparisonRow(feature: "Highlights & annotations", inFree: false, inPro: true),
-        ComparisonRow(feature: "Newsletter & RSS sync", inFree: false, inPro: true),
-        ComparisonRow(feature: "Markdown & JSON highlight export", inFree: false, inPro: true)
+        ComparisonRow(feature: "Unlimited highlights & Markdown/JSON export", inFree: false, inPro: true)
     ]
 
     public init(
