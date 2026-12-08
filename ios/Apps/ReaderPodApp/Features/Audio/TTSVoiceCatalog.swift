@@ -71,338 +71,448 @@ public struct TTSVoiceOption: Identifiable, Equatable, Hashable, Sendable {
 /// Official voice catalog covering Fish Audio Official, Xiaomi MiMo Official, and Microsoft Edge Neural TTS.
 public enum TTSVoiceCatalog {
     public static let allVoices: [TTSVoiceOption] = [
-        // MARK: - Microsoft Edge TTS Official Neural Voices (English)
+        // MARK: - Fish Audio Official Voices (English)
         TTSVoiceOption(
-            id: "edge_en_aria",
-            displayName: "Aria (en-US)",
-            provider: .edgeTTS,
-            providerVoiceID: "en-US-AriaNeural",
+            id: "fish_en_sarah",
+            displayName: "Sarah",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_sarah",
             languageCodes: ["en"],
-            languageTag: "English (US) · Female · Neural",
-            subtitle: "Natural expressive American English female voice",
-            primaryRGB: (0.04, 0.38, 0.94),
-            secondaryRGB: (0.14, 0.82, 0.92),
-            accentRGB: (0.72, 0.96, 1.00)
+            languageTag: "Warm · Female",
+            subtitle: "Warm, expressive storytelling voice for long-form essays",
+            primaryRGB: (0.48, 0.22, 0.24),
+            secondaryRGB: (0.86, 0.48, 0.34),
+            accentRGB: (0.98, 0.80, 0.62)
         ),
         TTSVoiceOption(
-            id: "edge_en_guy",
-            displayName: "Guy (en-US)",
-            provider: .edgeTTS,
-            providerVoiceID: "en-US-GuyNeural",
+            id: "fish_en_adrian",
+            displayName: "Adrian",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_adrian",
             languageCodes: ["en"],
-            languageTag: "English (US) · Male · Neural",
-            subtitle: "Clear American English male narrator for news & essays",
-            primaryRGB: (0.06, 0.56, 0.42),
-            secondaryRGB: (0.28, 0.88, 0.62),
-            accentRGB: (0.78, 0.98, 0.82)
+            languageTag: "Editorial · Male",
+            subtitle: "Crisp, authoritative narrator for news & analysis",
+            primaryRGB: (0.14, 0.20, 0.34),
+            secondaryRGB: (0.42, 0.36, 0.44),
+            accentRGB: (0.86, 0.60, 0.46)
         ),
         TTSVoiceOption(
-            id: "edge_en_jenny",
-            displayName: "Jenny (en-US)",
-            provider: .edgeTTS,
-            providerVoiceID: "en-US-JennyNeural",
+            id: "fish_en_eleanor",
+            displayName: "Eleanor",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_eleanor",
             languageCodes: ["en"],
-            languageTag: "English (US) · Female · Neural",
-            subtitle: "Warm conversational English voice for long-form reading",
-            primaryRGB: (0.94, 0.30, 0.38),
-            secondaryRGB: (0.99, 0.66, 0.28),
-            accentRGB: (1.00, 0.90, 0.68)
+            languageTag: "British · Female",
+            subtitle: "Calm, literary British voice for features & books",
+            primaryRGB: (0.36, 0.24, 0.56),
+            secondaryRGB: (0.64, 0.56, 0.78),
+            accentRGB: (0.82, 0.94, 0.86)
         ),
         TTSVoiceOption(
-            id: "edge_en_andrew",
-            displayName: "Andrew (en-US)",
-            provider: .edgeTTS,
-            providerVoiceID: "en-US-AndrewNeural",
+            id: "fish_en_marcus",
+            displayName: "Marcus",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_marcus",
             languageCodes: ["en"],
-            languageTag: "English (US) · Male · Neural",
-            subtitle: "Confident warm podcast-style American male voice",
-            primaryRGB: (0.42, 0.16, 0.88),
-            secondaryRGB: (0.86, 0.32, 0.76),
-            accentRGB: (0.98, 0.74, 0.96)
-        ),
-        TTSVoiceOption(
-            id: "edge_en_sonia",
-            displayName: "Sonia (en-GB)",
-            provider: .edgeTTS,
-            providerVoiceID: "en-GB-SoniaNeural",
-            languageCodes: ["en"],
-            languageTag: "English (UK) · Female · Neural",
-            subtitle: "Crisp British English narrator for journalism & literature",
-            primaryRGB: (0.74, 0.14, 0.42),
-            secondaryRGB: (0.96, 0.54, 0.24),
-            accentRGB: (1.00, 0.86, 0.62)
+            languageTag: "Podcast · Male",
+            subtitle: "Deep, relaxed conversational host for tech & culture",
+            primaryRGB: (0.08, 0.34, 0.30),
+            secondaryRGB: (0.18, 0.58, 0.50),
+            accentRGB: (0.68, 0.90, 0.78)
         ),
 
-        // MARK: - Xiaomi MiMo Official Voices (Bilingual EN / 中文)
+        // MARK: - Xiaomi MiMo Official Voices (Multilingual)
         TTSVoiceOption(
             id: "mimo_aria",
             displayName: "MiMo Aria",
             provider: .xiaomiMiMo,
             providerVoiceID: "mimo_v26_aria",
-            languageCodes: ["en", "zh-Hans"],
-            languageTag: "EN / 中文 · Official",
-            subtitle: "Xiaomi MiMo expressive bilingual narrator (English & Chinese)",
-            primaryRGB: (0.99, 0.42, 0.16),
-            secondaryRGB: (0.99, 0.68, 0.30),
-            accentRGB: (0.99, 0.86, 0.54)
+            languageCodes: ["en", "zh-Hans", "ja", "ko", "es", "fr"],
+            languageTag: "Expressive · Female",
+            subtitle: "Nuanced, emotive narrator with natural pacing",
+            primaryRGB: (0.66, 0.22, 0.14),
+            secondaryRGB: (0.94, 0.52, 0.20),
+            accentRGB: (0.99, 0.84, 0.50)
         ),
         TTSVoiceOption(
             id: "mimo_orion",
             displayName: "MiMo Orion",
             provider: .xiaomiMiMo,
             providerVoiceID: "mimo_v26_orion",
-            languageCodes: ["en", "zh-Hans"],
-            languageTag: "EN / 中文 · Official",
-            subtitle: "Xiaomi MiMo calm deep podcast voice (English & Chinese)",
-            primaryRGB: (0.18, 0.22, 0.32),
-            secondaryRGB: (0.98, 0.46, 0.18),
-            accentRGB: (0.42, 0.52, 0.68)
+            languageCodes: ["en", "zh-Hans", "ja", "ko", "es", "fr"],
+            languageTag: "Deep · Male",
+            subtitle: "Calm, resonant podcast voice for deep dives",
+            primaryRGB: (0.16, 0.18, 0.30),
+            secondaryRGB: (0.76, 0.34, 0.18),
+            accentRGB: (0.94, 0.68, 0.44)
         ),
         TTSVoiceOption(
             id: "mimo_luna",
             displayName: "MiMo Luna",
             provider: .xiaomiMiMo,
             providerVoiceID: "mimo_v26_luna",
-            languageCodes: ["en", "zh-Hans"],
-            languageTag: "EN / 中文 · Official",
-            subtitle: "Xiaomi MiMo soft storytelling voice for evening reading",
-            primaryRGB: (0.36, 0.44, 0.96),
-            secondaryRGB: (0.64, 0.58, 0.98),
-            accentRGB: (0.84, 0.80, 0.99)
+            languageCodes: ["en", "zh-Hans", "ja", "ko", "es", "fr"],
+            languageTag: "Soft · Female",
+            subtitle: "Gentle storytelling voice for evening reading",
+            primaryRGB: (0.24, 0.22, 0.58),
+            secondaryRGB: (0.58, 0.44, 0.86),
+            accentRGB: (0.92, 0.76, 0.96)
+        ),
+        TTSVoiceOption(
+            id: "mimo_nova",
+            displayName: "MiMo Nova",
+            provider: .xiaomiMiMo,
+            providerVoiceID: "mimo_v26_nova",
+            languageCodes: ["en", "zh-Hans", "ja", "ko", "es", "fr"],
+            languageTag: "Bright · Female",
+            subtitle: "Clear, upbeat narrator for tech & briefings",
+            primaryRGB: (0.12, 0.38, 0.56),
+            secondaryRGB: (0.26, 0.72, 0.74),
+            accentRGB: (0.78, 0.96, 0.92)
+        ),
+
+        // MARK: - Microsoft Edge TTS Official Neural Voices (English)
+        TTSVoiceOption(
+            id: "edge_en_aria",
+            displayName: "Aria",
+            provider: .edgeTTS,
+            providerVoiceID: "en-US-AriaNeural",
+            languageCodes: ["en"],
+            languageTag: "American · Female",
+            subtitle: "Natural, expressive narrator for everyday reading",
+            primaryRGB: (0.12, 0.26, 0.62),
+            secondaryRGB: (0.24, 0.64, 0.78),
+            accentRGB: (0.76, 0.92, 0.98)
+        ),
+        TTSVoiceOption(
+            id: "edge_en_guy",
+            displayName: "Guy",
+            provider: .edgeTTS,
+            providerVoiceID: "en-US-GuyNeural",
+            languageCodes: ["en"],
+            languageTag: "American · Male",
+            subtitle: "Clear, steady news & essay narrator",
+            primaryRGB: (0.10, 0.36, 0.28),
+            secondaryRGB: (0.26, 0.68, 0.48),
+            accentRGB: (0.76, 0.94, 0.76)
+        ),
+        TTSVoiceOption(
+            id: "edge_en_jenny",
+            displayName: "Jenny",
+            provider: .edgeTTS,
+            providerVoiceID: "en-US-JennyNeural",
+            languageCodes: ["en"],
+            languageTag: "American · Female",
+            subtitle: "Warm, conversational voice for long-form articles",
+            primaryRGB: (0.58, 0.18, 0.28),
+            secondaryRGB: (0.90, 0.50, 0.32),
+            accentRGB: (0.98, 0.84, 0.68)
+        ),
+        TTSVoiceOption(
+            id: "edge_en_andrew",
+            displayName: "Andrew",
+            provider: .edgeTTS,
+            providerVoiceID: "en-US-AndrewNeural",
+            languageCodes: ["en"],
+            languageTag: "American · Male",
+            subtitle: "Confident, warm podcast-style voice",
+            primaryRGB: (0.30, 0.14, 0.56),
+            secondaryRGB: (0.72, 0.30, 0.64),
+            accentRGB: (0.96, 0.72, 0.88)
+        ),
+        TTSVoiceOption(
+            id: "edge_en_sonia",
+            displayName: "Sonia",
+            provider: .edgeTTS,
+            providerVoiceID: "en-GB-SoniaNeural",
+            languageCodes: ["en"],
+            languageTag: "British · Female",
+            subtitle: "Crisp British narrator for journalism & literature",
+            primaryRGB: (0.44, 0.20, 0.30),
+            secondaryRGB: (0.82, 0.44, 0.36),
+            accentRGB: (0.98, 0.82, 0.62)
         ),
 
         // MARK: - Fish Audio Official Voices (中文)
         TTSVoiceOption(
             id: "fish_yutong",
-            displayName: "语彤 Yutong",
+            displayName: "语彤",
             provider: .fishAudio,
             providerVoiceID: "fish_official_yutong",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 女性 · 年轻",
-            subtitle: "声音清晰自然，表达流畅，适合语音助手与播报",
-            primaryRGB: (0.93, 0.72, 0.56),
-            secondaryRGB: (0.58, 0.76, 0.78),
+            languageTag: "女性 · 年轻",
+            subtitle: "声音清晰自然，表达流畅，适合播报与长文",
+            primaryRGB: (0.58, 0.30, 0.26),
+            secondaryRGB: (0.88, 0.62, 0.48),
             accentRGB: (0.98, 0.88, 0.76)
         ),
         TTSVoiceOption(
             id: "fish_zixuan",
-            displayName: "梓轩 Zixuan",
+            displayName: "梓轩",
             provider: .fishAudio,
             providerVoiceID: "fish_official_zixuan",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 男性 · 年轻",
+            languageTag: "男性 · 年轻",
             subtitle: "声音清晰自然，适合长文朗读与播客对谈",
-            primaryRGB: (0.98, 0.78, 0.36),
-            secondaryRGB: (0.60, 0.80, 0.96),
-            accentRGB: (0.99, 0.90, 0.62)
+            primaryRGB: (0.48, 0.34, 0.14),
+            secondaryRGB: (0.86, 0.66, 0.28),
+            accentRGB: (0.98, 0.90, 0.66)
         ),
         TTSVoiceOption(
             id: "fish_xiaotong",
-            displayName: "晓彤 Xiaotong",
+            displayName: "晓彤",
             provider: .fishAudio,
             providerVoiceID: "fish_official_xiaotong",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 女性 · 年轻",
+            languageTag: "女性 · 年轻",
             subtitle: "自然温和的普通话女声，适合深度阅读",
-            primaryRGB: (0.97, 0.70, 0.50),
-            secondaryRGB: (0.52, 0.86, 0.80),
-            accentRGB: (0.99, 0.84, 0.68)
+            primaryRGB: (0.16, 0.44, 0.44),
+            secondaryRGB: (0.84, 0.56, 0.44),
+            accentRGB: (0.96, 0.86, 0.74)
         ),
         TTSVoiceOption(
             id: "fish_jianguo",
-            displayName: "建国 Jianguo",
+            displayName: "建国",
             provider: .fishAudio,
             providerVoiceID: "fish_official_jianguo",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 男性 · 中年",
-            subtitle: "沉稳浑厚的成熟男声，适合深度评论与人物传记",
-            primaryRGB: (0.28, 0.82, 0.56),
-            secondaryRGB: (0.52, 0.92, 0.74),
-            accentRGB: (0.76, 0.96, 0.86)
+            languageTag: "男性 · 中年",
+            subtitle: "沉稳浑厚的成熟男声，适合深度评论与传记",
+            primaryRGB: (0.10, 0.38, 0.26),
+            secondaryRGB: (0.28, 0.70, 0.48),
+            accentRGB: (0.76, 0.94, 0.82)
         ),
         TTSVoiceOption(
             id: "fish_shihan",
-            displayName: "诗涵 Shihan",
+            displayName: "诗涵",
             provider: .fishAudio,
             providerVoiceID: "fish_official_shihan",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 女性 · 年轻",
+            languageTag: "女性 · 年轻",
             subtitle: "清亮柔和的叙述风格，适合散文与故事",
-            primaryRGB: (0.98, 0.58, 0.52),
-            secondaryRGB: (0.99, 0.78, 0.66),
-            accentRGB: (0.96, 0.44, 0.52)
+            primaryRGB: (0.62, 0.20, 0.30),
+            secondaryRGB: (0.92, 0.52, 0.48),
+            accentRGB: (0.98, 0.82, 0.74)
         ),
         TTSVoiceOption(
             id: "fish_haoran",
-            displayName: "浩然 Haoran",
+            displayName: "浩然",
             provider: .fishAudio,
             providerVoiceID: "fish_official_haoran",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 男性",
+            languageTag: "男性",
             subtitle: "清爽利落的播报音色，适合科技与商业文章",
-            primaryRGB: (0.24, 0.80, 0.82),
-            secondaryRGB: (0.54, 0.92, 0.86),
-            accentRGB: (0.74, 0.96, 0.96)
+            primaryRGB: (0.10, 0.36, 0.48),
+            secondaryRGB: (0.24, 0.72, 0.76),
+            accentRGB: (0.76, 0.96, 0.96)
         ),
         TTSVoiceOption(
             id: "fish_chenghan",
-            displayName: "承翰 Chenghan",
+            displayName: "承翰",
             provider: .fishAudio,
             providerVoiceID: "fish_official_chenghan",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 男性 · 年轻",
+            languageTag: "男性 · 年轻",
             subtitle: "沉静专注的朗读音色，适合长篇技术与历史",
-            primaryRGB: (0.14, 0.36, 0.86),
-            secondaryRGB: (0.36, 0.62, 0.96),
-            accentRGB: (0.56, 0.78, 0.99)
+            primaryRGB: (0.12, 0.22, 0.56),
+            secondaryRGB: (0.34, 0.54, 0.88),
+            accentRGB: (0.72, 0.86, 0.99)
         ),
         TTSVoiceOption(
             id: "fish_bohan",
-            displayName: "柏翰 Bohan",
+            displayName: "柏翰",
             provider: .fishAudio,
             providerVoiceID: "fish_official_bohan",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 男性 · 年轻",
+            languageTag: "男性 · 台湾",
             subtitle: "温和通透的台湾腔男声，节奏舒缓耐听",
-            primaryRGB: (0.48, 0.28, 0.92),
-            secondaryRGB: (0.68, 0.46, 0.98),
-            accentRGB: (0.80, 0.66, 0.99)
+            primaryRGB: (0.28, 0.16, 0.58),
+            secondaryRGB: (0.58, 0.38, 0.86),
+            accentRGB: (0.86, 0.74, 0.98)
         ),
         TTSVoiceOption(
             id: "fish_yating",
-            displayName: "雅婷 Ya-Ting",
+            displayName: "雅婷",
             provider: .fishAudio,
             providerVoiceID: "fish_official_yating",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 · 女性",
+            languageTag: "女性",
             subtitle: "富有表现力的播客女声，适合专栏与访谈",
-            primaryRGB: (0.96, 0.22, 0.56),
-            secondaryRGB: (0.99, 0.56, 0.74),
-            accentRGB: (0.99, 0.80, 0.88)
+            primaryRGB: (0.56, 0.14, 0.38),
+            secondaryRGB: (0.90, 0.42, 0.64),
+            accentRGB: (0.98, 0.78, 0.88)
         ),
 
         // MARK: - Microsoft Edge TTS Official Neural Voices (中文)
         TTSVoiceOption(
             id: "edge_zh_xiaoxiao",
-            displayName: "晓晓 Xiaoxiao",
+            displayName: "晓晓",
             provider: .edgeTTS,
             providerVoiceID: "zh-CN-XiaoxiaoNeural",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 (简体) · Neural",
-            subtitle: "Microsoft Edge 官方旗舰中文女声，清晰流畅",
-            primaryRGB: (0.08, 0.66, 0.62),
-            secondaryRGB: (0.30, 0.82, 0.74),
-            accentRGB: (0.70, 0.96, 0.90)
+            languageTag: "女性 · Neural",
+            subtitle: "旗舰自然女声，清晰流畅",
+            primaryRGB: (0.08, 0.40, 0.40),
+            secondaryRGB: (0.24, 0.74, 0.68),
+            accentRGB: (0.74, 0.96, 0.90)
         ),
         TTSVoiceOption(
             id: "edge_zh_yunxi",
-            displayName: "云希 Yunxi",
+            displayName: "云希",
             provider: .edgeTTS,
             providerVoiceID: "zh-CN-YunxiNeural",
             languageCodes: ["zh-Hans"],
-            languageTag: "中文 (简体) · Neural",
-            subtitle: "Microsoft Edge 官方阳光男声，适合科技与评论",
-            primaryRGB: (0.22, 0.48, 0.94),
-            secondaryRGB: (0.48, 0.70, 0.98),
-            accentRGB: (0.76, 0.88, 0.99)
+            languageTag: "男性 · Neural",
+            subtitle: "阳光自然男声，适合科技与评论",
+            primaryRGB: (0.14, 0.30, 0.62),
+            secondaryRGB: (0.40, 0.62, 0.92),
+            accentRGB: (0.78, 0.90, 0.99)
         ),
 
-        // MARK: - Microsoft Edge TTS Official Neural Voices (日本語 / 한국어 / Español / Français)
+        // MARK: - Multilingual Official Voices (日本語 / 한국어 / Español / Français)
         TTSVoiceOption(
-            id: "edge_ja_nanami",
-            displayName: "Nanami (ja-JP)",
-            provider: .edgeTTS,
-            providerVoiceID: "ja-JP-NanamiNeural",
+            id: "fish_ja_haruka",
+            displayName: "Haruka",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_haruka",
             languageCodes: ["ja"],
-            languageTag: "日本語 · Female · Neural",
-            subtitle: "Microsoft Edge 公式日本語女性ナレーター",
-            primaryRGB: (0.92, 0.36, 0.56),
-            secondaryRGB: (0.98, 0.64, 0.76),
+            languageTag: "女性",
+            subtitle: "穏やかで自然な長文朗読ボイス",
+            primaryRGB: (0.58, 0.20, 0.36),
+            secondaryRGB: (0.92, 0.56, 0.68),
             accentRGB: (0.99, 0.84, 0.90)
         ),
         TTSVoiceOption(
+            id: "edge_ja_nanami",
+            displayName: "Nanami",
+            provider: .edgeTTS,
+            providerVoiceID: "ja-JP-NanamiNeural",
+            languageCodes: ["ja"],
+            languageTag: "女性",
+            subtitle: "クリアで聴きやすい標準ナレーター",
+            primaryRGB: (0.44, 0.24, 0.52),
+            secondaryRGB: (0.78, 0.48, 0.74),
+            accentRGB: (0.96, 0.82, 0.94)
+        ),
+        TTSVoiceOption(
             id: "edge_ja_keita",
-            displayName: "Keita (ja-JP)",
+            displayName: "Keita",
             provider: .edgeTTS,
             providerVoiceID: "ja-JP-KeitaNeural",
             languageCodes: ["ja"],
-            languageTag: "日本語 · Male · Neural",
-            subtitle: "Microsoft Edge 公式日本語男性ナレーター",
-            primaryRGB: (0.20, 0.44, 0.78),
-            secondaryRGB: (0.46, 0.68, 0.92),
+            languageTag: "男性",
+            subtitle: "落ち着いたニュース・解説ナレーター",
+            primaryRGB: (0.14, 0.28, 0.54),
+            secondaryRGB: (0.38, 0.58, 0.84),
             accentRGB: (0.76, 0.88, 0.98)
         ),
         TTSVoiceOption(
+            id: "fish_ko_jihoon",
+            displayName: "Jihoon",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_jihoon",
+            languageCodes: ["ko"],
+            languageTag: "남성",
+            subtitle: "차분하고 명료한 장문 내레이션",
+            primaryRGB: (0.12, 0.34, 0.48),
+            secondaryRGB: (0.32, 0.66, 0.80),
+            accentRGB: (0.74, 0.92, 0.96)
+        ),
+        TTSVoiceOption(
             id: "edge_ko_sunhi",
-            displayName: "Sun-Hi (ko-KR)",
+            displayName: "Sun-Hi",
             provider: .edgeTTS,
             providerVoiceID: "ko-KR-SunHiNeural",
             languageCodes: ["ko"],
-            languageTag: "한국어 · Female · Neural",
-            subtitle: "Microsoft Edge 공식 한국어 여성 내레이터",
-            primaryRGB: (0.42, 0.36, 0.92),
-            secondaryRGB: (0.64, 0.58, 0.98),
-            accentRGB: (0.84, 0.80, 0.99)
+            languageTag: "여성",
+            subtitle: "자연스럽고 부드러운 여성 내레이터",
+            primaryRGB: (0.30, 0.22, 0.62),
+            secondaryRGB: (0.58, 0.48, 0.90),
+            accentRGB: (0.86, 0.82, 0.99)
         ),
         TTSVoiceOption(
             id: "edge_ko_injoon",
-            displayName: "InJoon (ko-KR)",
+            displayName: "InJoon",
             provider: .edgeTTS,
             providerVoiceID: "ko-KR-InJoonNeural",
             languageCodes: ["ko"],
-            languageTag: "한국어 · Male · Neural",
-            subtitle: "Microsoft Edge 공식 한국어 남성 내레이터",
-            primaryRGB: (0.14, 0.54, 0.74),
-            secondaryRGB: (0.36, 0.74, 0.88),
-            accentRGB: (0.68, 0.90, 0.96)
+            languageTag: "남성",
+            subtitle: "깊고 안정적인 뉴스·칼럼 내레이터",
+            primaryRGB: (0.14, 0.38, 0.34),
+            secondaryRGB: (0.34, 0.68, 0.60),
+            accentRGB: (0.76, 0.94, 0.88)
+        ),
+        TTSVoiceOption(
+            id: "fish_es_mateo",
+            displayName: "Mateo",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_mateo",
+            languageCodes: ["es"],
+            languageTag: "Masculino",
+            subtitle: "Voz cálida y natural para lectura larga",
+            primaryRGB: (0.56, 0.24, 0.16),
+            secondaryRGB: (0.88, 0.52, 0.28),
+            accentRGB: (0.99, 0.84, 0.64)
         ),
         TTSVoiceOption(
             id: "edge_es_elvira",
-            displayName: "Elvira (es-ES)",
+            displayName: "Elvira",
             provider: .edgeTTS,
             providerVoiceID: "es-ES-ElviraNeural",
             languageCodes: ["es"],
-            languageTag: "Español · Female · Neural",
-            subtitle: "Voz neuronal oficial en español para lectura larga",
-            primaryRGB: (0.94, 0.48, 0.22),
-            secondaryRGB: (0.98, 0.72, 0.42),
-            accentRGB: (0.99, 0.88, 0.68)
+            languageTag: "Femenino",
+            subtitle: "Voz clara y expresiva para artículos",
+            primaryRGB: (0.62, 0.20, 0.26),
+            secondaryRGB: (0.92, 0.56, 0.36),
+            accentRGB: (0.99, 0.86, 0.68)
         ),
         TTSVoiceOption(
             id: "edge_es_alvaro",
-            displayName: "Alvaro (es-ES)",
+            displayName: "Alvaro",
             provider: .edgeTTS,
             providerVoiceID: "es-ES-AlvaroNeural",
             languageCodes: ["es"],
-            languageTag: "Español · Male · Neural",
-            subtitle: "Narrador neuronal oficial en español",
-            primaryRGB: (0.76, 0.28, 0.24),
-            secondaryRGB: (0.92, 0.52, 0.42),
-            accentRGB: (0.98, 0.78, 0.70)
+            languageTag: "Masculino",
+            subtitle: "Narrador profesional para prensa y ensayos",
+            primaryRGB: (0.38, 0.16, 0.22),
+            secondaryRGB: (0.74, 0.36, 0.32),
+            accentRGB: (0.96, 0.74, 0.66)
+        ),
+        TTSVoiceOption(
+            id: "fish_fr_camille",
+            displayName: "Camille",
+            provider: .fishAudio,
+            providerVoiceID: "fish_official_camille",
+            languageCodes: ["fr"],
+            languageTag: "Féminin",
+            subtitle: "Voix chaleureuse et fluide pour essais",
+            primaryRGB: (0.36, 0.20, 0.52),
+            secondaryRGB: (0.74, 0.44, 0.66),
+            accentRGB: (0.96, 0.80, 0.88)
         ),
         TTSVoiceOption(
             id: "edge_fr_denise",
-            displayName: "Denise (fr-FR)",
+            displayName: "Denise",
             provider: .edgeTTS,
             providerVoiceID: "fr-FR-DeniseNeural",
             languageCodes: ["fr"],
-            languageTag: "Français · Female · Neural",
-            subtitle: "Voix neuronale officielle en français, claire et naturelle",
-            primaryRGB: (0.20, 0.42, 0.88),
-            secondaryRGB: (0.48, 0.64, 0.96),
-            accentRGB: (0.78, 0.86, 0.99)
+            languageTag: "Féminin",
+            subtitle: "Voix claire et naturelle pour lecture longue",
+            primaryRGB: (0.14, 0.28, 0.62),
+            secondaryRGB: (0.42, 0.56, 0.88),
+            accentRGB: (0.80, 0.88, 0.99)
         ),
         TTSVoiceOption(
             id: "edge_fr_henri",
-            displayName: "Henri (fr-FR)",
+            displayName: "Henri",
             provider: .edgeTTS,
             providerVoiceID: "fr-FR-HenriNeural",
             languageCodes: ["fr"],
-            languageTag: "Français · Male · Neural",
-            subtitle: "Narrateur neuronal officiel en français pour essais et presse",
-            primaryRGB: (0.16, 0.30, 0.64),
-            secondaryRGB: (0.38, 0.54, 0.84),
-            accentRGB: (0.68, 0.78, 0.96)
+            languageTag: "Masculin",
+            subtitle: "Narrateur posé pour presse et littérature",
+            primaryRGB: (0.14, 0.22, 0.44),
+            secondaryRGB: (0.36, 0.48, 0.74),
+            accentRGB: (0.74, 0.82, 0.96)
         ),
     ]
 
@@ -535,10 +645,11 @@ public struct VoicePickerSheet: View {
                                 } label: {
                                     HStack(spacing: 14) {
                                         VoiceOrbView(
+                                            voiceID: voice.id,
                                             primaryColor: voice.primaryColor,
                                             secondaryColor: voice.secondaryColor,
                                             accentColor: voice.accentColor,
-                                            size: 40,
+                                            size: 44,
                                             seed: voice.orbSeed,
                                             isAnimating: isSelected && controller.isPlaying
                                         )
@@ -548,19 +659,17 @@ public struct VoicePickerSheet: View {
                                                 Text(voice.displayName)
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.primary)
+                                                    .lineLimit(1)
                                                 Text(voice.provider.badgeLabel)
-                                                    .font(.caption2.weight(.semibold))
+                                                    .font(.caption2.weight(.medium))
                                                     .foregroundStyle(.secondary)
                                                     .padding(.horizontal, 6)
                                                     .padding(.vertical, 2)
                                                     .background(Color.primary.opacity(0.06), in: Capsule())
+                                                    .lineLimit(1)
                                             }
 
-                                            Text(voice.languageTag)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-
-                                            Text(voice.subtitle)
+                                            Text("\(voice.languageTag) · \(voice.subtitle)")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)

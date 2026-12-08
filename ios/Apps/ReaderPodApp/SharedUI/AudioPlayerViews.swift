@@ -73,6 +73,7 @@ public struct AudioMiniPlayerView: View {
                         isPresentingVoicePicker = true
                     } label: {
                         VoiceOrbView(
+                            voiceID: activeVoice.id,
                             primaryColor: activeVoice.primaryColor,
                             secondaryColor: activeVoice.secondaryColor,
                             accentColor: activeVoice.accentColor,
@@ -137,21 +138,63 @@ public struct FullAudioPlayerSheet: View {
     }
 
     private var playerBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.118, green: 0.118, blue: 0.118)
-            : Color(red: 0.965, green: 0.965, blue: 0.972)
+        Color(red: 0.13, green: 0.12, blue: 0.16)
     }
 
     private var primaryInk: Color {
-        colorScheme == .dark ? .white : Color(red: 0.08, green: 0.08, blue: 0.10)
+        .white
     }
 
     private var secondaryInk: Color {
-        colorScheme == .dark ? .white.opacity(0.55) : Color.secondary
+        .white.opacity(0.66)
     }
 
     private var controlInk: Color {
-        colorScheme == .dark ? .white.opacity(0.88) : Color(red: 0.15, green: 0.15, blue: 0.18)
+        .white.opacity(0.88)
+    }
+
+    @ViewBuilder
+    private var artworkReactiveBackground: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.17, green: 0.15, blue: 0.22),
+                    Color(red: 0.10, green: 0.10, blue: 0.14)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            if let item = controller.activeItem,
+               let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
+                FixedAspectImage(
+                    url: heroURL,
+                    fillsParentFrame: true,
+                    cornerRadius: 0,
+                    contentMode: .fill,
+                    placeholder: { Color.clear },
+                    failure: { Color.clear }
+                )
+                .scaleEffect(1.35)
+                .saturation(1.35)
+                .blur(radius: 75, opaque: true)
+                .clipped()
+                .allowsHitTesting(false)
+            }
+
+            // Apple Podcasts-style deep atmospheric scrim so artwork tint shines through while white controls stay 100% crisp
+            LinearGradient(
+                stops: [
+                    .init(color: Color.black.opacity(0.42), location: 0.0),
+                    .init(color: Color.black.opacity(0.50), location: 0.50),
+                    .init(color: Color.black.opacity(0.68), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
+        }
+        .ignoresSafeArea()
     }
 
     public init(
@@ -179,8 +222,7 @@ public struct FullAudioPlayerSheet: View {
 
     public var body: some View {
         ZStack {
-            playerBackground
-                .ignoresSafeArea()
+            artworkReactiveBackground
 
             if let item = controller.activeItem {
                 VStack(spacing: 0) {
@@ -418,7 +460,7 @@ public struct FullAudioPlayerSheet: View {
                         HStack {
                             Spacer()
 
-                            // 1. Live Transcript Toggle
+                            // 1. Live Transcript Toggle (Apple Podcasts 1:1 — bare icon when off, solid matte pill when on, zero glass)
                             Button {
                                 withAnimation(.easeInOut(duration: 0.25)) {
                                     isShowingLiveTranscript.toggle()
@@ -427,9 +469,18 @@ public struct FullAudioPlayerSheet: View {
                             } label: {
                                 Image(systemName: isShowingLiveTranscript ? "quote.bubble.fill" : "quote.bubble")
                                     .font(.title3.weight(.medium))
-                                    .foregroundStyle(isShowingLiveTranscript ? Color.accentColor : controlInk)
+                                    .foregroundStyle(
+                                        isShowingLiveTranscript
+                                            ? Color(red: 0.14, green: 0.13, blue: 0.18)
+                                            : Color.white.opacity(0.76)
+                                    )
                                     .frame(width: 44, height: 44)
-                                    .readerPodGlassCircle()
+                                    .background {
+                                        Circle()
+                                            .fill(isShowingLiveTranscript ? Color.white.opacity(0.84) : Color.clear)
+                                            .padding(3)
+                                    }
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(isShowingLiveTranscript ? "Show artwork" : "Show live transcript")
@@ -442,6 +493,7 @@ public struct FullAudioPlayerSheet: View {
                                     isPresentingVoicePicker = true
                                 } label: {
                                     VoiceOrbView(
+                                        voiceID: activeVoice.id,
                                         primaryColor: activeVoice.primaryColor,
                                         secondaryColor: activeVoice.secondaryColor,
                                         accentColor: activeVoice.accentColor,
@@ -458,9 +510,7 @@ public struct FullAudioPlayerSheet: View {
 
                             // 3. AirPlay
                             AirPlayRouteButton(
-                                inactiveTint: colorScheme == .dark
-                                    ? UIColor.white.withAlphaComponent(0.88)
-                                    : UIColor(red: 0.15, green: 0.15, blue: 0.18, alpha: 1.0)
+                                inactiveTint: UIColor.white.withAlphaComponent(0.82)
                             )
                                 .frame(width: 44, height: 44)
                                 .accessibilityLabel("AirPlay audio output")
@@ -484,6 +534,7 @@ public struct FullAudioPlayerSheet: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .presentationBackground(playerBackground)
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $isPresentingVoicePicker) {
             VoicePickerSheet(controller: controller)
         }
