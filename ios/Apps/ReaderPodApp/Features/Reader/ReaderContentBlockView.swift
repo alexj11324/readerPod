@@ -1,3 +1,4 @@
+import AVKit
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -77,6 +78,7 @@ struct ReaderContentBlockView: View {
                 && block.blockType != "code"
                 && block.blockType != "divider"
                 && block.blockType != "image"
+                && block.blockType != "video"
                 && translatedText != block.plainText {
                 Text(highlightedAttributedString(translatedText))
                     .font(appearance.fontFamily.bodyFont(size: max(14, fontSize - 1)))
@@ -330,6 +332,15 @@ struct ReaderContentBlockView: View {
             Divider()
                 .padding(.vertical, 6)
 
+        case "video":
+            if let mediaRef = block.mediaRef, let videoURL = URL(string: mediaRef) {
+                InlineVideoBlockView(
+                    videoURL: videoURL,
+                    posterURL: URL(string: block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                )
+            }
+
         case "image":
             VStack(alignment: .leading, spacing: 6) {
                 if let mediaRef = block.mediaRef, let url = URL(string: mediaRef) {
@@ -381,6 +392,74 @@ struct ReaderContentBlockView: View {
                 .lineSpacing(CGFloat(appearance.lineSpacing))
                 .fixedSize(horizontal: false, vertical: true)
             #endif
+        }
+    }
+}
+
+/// Inline video block renderer (e.g. X Article embedded AmplifyVideo MP4s).
+/// Shows the poster thumbnail with a play pill at rest so scrolling stays 120fps,
+/// and swaps in a native `AVKit.VideoPlayer` on tap.
+private struct InlineVideoBlockView: View {
+    let videoURL: URL
+    let posterURL: URL?
+    let surfaceColor: Color
+
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        ZStack {
+            if let player {
+                VideoPlayer(player: player)
+                    .frame(height: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            } else {
+                Button {
+                    let avPlayer = AVPlayer(url: videoURL)
+                    player = avPlayer
+                    avPlayer.play()
+                } label: {
+                    ZStack {
+                        if let posterURL {
+                            FixedAspectImage(
+                                url: posterURL,
+                                height: 220,
+                                cornerRadius: 12,
+                                contentMode: .fill,
+                                placeholder: {
+                                    ZStack {
+                                        surfaceColor
+                                        ProgressView()
+                                    }
+                                },
+                                failure: {
+                                    surfaceColor
+                                }
+                            )
+                        } else {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(surfaceColor)
+                                .frame(height: 220)
+                        }
+
+                        Circle()
+                            .fill(.ultraThinMaterial)
+                            .frame(width: 56, height: 56)
+                            .overlay {
+                                Image(systemName: "play.fill")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .offset(x: 2)
+                            }
+                            .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Play embedded video")
+            }
+        }
+        .onDisappear {
+            player?.pause()
         }
     }
 }

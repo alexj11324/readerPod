@@ -74,6 +74,14 @@ public enum LiveWebArticleExtractor {
             return ytArticle
         }
 
+        // 1d. X / Twitter Posts & X Articles (x.com / twitter.com) — resolve clean title, real author,
+        // cover artwork, Draft.js paragraph/list/heading/code blocks, and inline images & MP4 videos via FxTwitter API.
+        if let host = url.host?.lowercased(),
+           (host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com")),
+           let xArticle = await extractXPostOrArticle(url: url) {
+            return xArticle
+        }
+
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout.
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
@@ -153,6 +161,323 @@ public enum LiveWebArticleExtractor {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spaced.isEmpty else { return cleanHost }
         return spaced.capitalized
+    }
+
+    /// Extracts X (Twitter) Posts and X Long Articles via the public FxTwitter JSON API
+    /// (`api.fxtwitter.com`), preserving clean titles, real author names & avatars, cover artwork,
+    /// exact Draft.js paragraph/heading/list/code splits, and inline images + MP4 videos.
+    private static func extractXPostOrArticle(url: URL) async -> ExtractedWebArticle? {
+        let components = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+        guard let statusIndex = components.firstIndex(where: { $0.lowercased() == "status" || $0.lowercased() == "statuses" }),
+              statusIndex + 1 < components.count else {
+            return nil
+        }
+        let statusID = components[statusIndex + 1]
+        guard statusID.allSatisfy(\.isNumber), !statusID.isEmpty else { return nil }
+        let screenName = statusIndex > 0 ? components[statusIndex - 1] : "i"
+
+        guard let apiURL = URL(string: "https://api.fxtwitter.com/\(screenName)/status/\(statusID)") else {
+            return nil
+        }
+
+        struct FXResponse: Decodable {
+            let tweet: FXTweet?
+        }
+        struct FXTweet: Decodable {
+            let text: String?
+            let author: FXAuthor?
+            let media: FXMediaContainer?
+            let article: FXArticle?
+        }
+        struct FXAuthor: Decodable {
+            let name: String?
+            let screen_name: String?
+            let avatar_url: String?
+        }
+        struct FXMediaContainer: Decodable {
+            let photos: [FXPhoto]?
+            let videos: [FXVideo]?
+        }
+        struct FXPhoto: Decodable {
+            let url: String?
+            let altText: String?
+        }
+        struct FXVideo: Decodable {
+            let url: String?
+            let thumbnail_url: String?
+        }
+        struct FXArticle: Decodable {
+            let title: String?
+            let preview_text: String?
+            let cover_media: FXMediaEntity?
+            let content: FXArticleContent?
+            let media_entities: [FXMediaEntity]?
+        }
+        struct FXArticleContent: Decodable {
+            let blocks: [FXDraftBlock]?
+            let entityMap: [FXEntityMapEntry]?
+        }
+        struct FXDraftBlock: Decodable {
+            let type: String?
+            let text: String?
+            let entityRanges: [FXEntityRange]?
+        }
+        struct FXEntityRange: Decodable {
+            let key: Int?
+        }
+        struct FXEntityMapEntry: Decodable {
+            let key: String?
+            let value: FXEntityValue?
+        }
+        struct FXEntityValue: Decodable {
+            let type: String?
+            let data: FXEntityData?
+        }
+        struct FXEntityData: Decodable {
+            let mediaItems: [FXMediaItemRef]?
+            let markdown: String?
+        }
+        struct FXMediaItemRef: Decodable {
+            let mediaId: String?
+        }
+        struct FXMediaEntity: Decodable {
+            let media_id: String?
+            let media_info: FXMediaInfo?
+        }
+        struct FXMediaInfo: Decodable {
+            let __typename: String?
+            let original_img_url: String?
+            let preview_image: FXPreviewImage?
+            let variants: [FXVideoVariant]?
+        }
+        struct FXPreviewImage: Decodable {
+            let original_img_url: String?
+        }
+        struct FXVideoVariant: Decodable {
+            let bit_rate: Int?
+            let content_type: String?
+            let url: String?
+        }
+
+        var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.setValue("ReaderPod/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(FXResponse.self, from: data),
+              let tweet = decoded.tweet else {
+            return nil
+        }
+
+        let authorName: String = {
+            if let name = tweet.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return name
+            }
+            if let handle = tweet.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines), !handle.isEmpty {
+                return "@\(handle)"
+            }
+            return "X"
+        }()
+        let authorAvatarURL = tweet.author?.avatar_url.flatMap(URL.init(string:))
+
+        func bestMP4URL(from variants: [FXVideoVariant]?) -> String? {
+            let mp4s = (variants ?? []).filter {
+                $0.content_type?.lowercased() == "video/mp4" && ($0.url?.isEmpty == false)
+            }
+            if let ideal = mp4s
+                .filter({ ($0.bit_rate ?? 0) <= 12_000_000 })
+                .max(by: { ($0.bit_rate ?? 0) < ($1.bit_rate ?? 0) })?.url {
+                return ideal
+            }
+            return mp4s.max(by: { ($0.bit_rate ?? 0) < ($1.bit_rate ?? 0) })?.url
+        }
+
+        // Case A: X Long Article (`tweet.article`)
+        if let article = tweet.article {
+            let title = article.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "X Article"
+            let coverURLString = article.cover_media?.media_info?.original_img_url
+            let heroURL = coverURLString.flatMap(URL.init(string:))
+
+            var mediaLookup: [String: FXMediaInfo] = [:]
+            for entity in article.media_entities ?? [] {
+                if let id = entity.media_id, let info = entity.media_info {
+                    mediaLookup[id] = info
+                }
+            }
+            var entityLookup: [String: FXEntityValue] = [:]
+            for entry in article.content?.entityMap ?? [] {
+                if let key = entry.key, let val = entry.value {
+                    entityLookup[key] = val
+                }
+            }
+
+            var blocks: [ContentBlock] = []
+            func appendBlock(type: String, level: Int? = nil, text: String, mediaRef: String? = nil) {
+                let pos = blocks.count
+                let locatorSeed = !text.isEmpty ? text : (mediaRef ?? "\(type)-\(pos)")
+                blocks.append(
+                    ContentBlock(
+                        locatorID: LocatorBuilder.blockLocator(position: pos, plainText: locatorSeed),
+                        position: pos,
+                        blockType: type,
+                        level: level,
+                        plainText: text,
+                        mediaRef: mediaRef
+                    )
+                )
+            }
+
+            if let coverURLString, !coverURLString.isEmpty {
+                appendBlock(type: "image", text: "", mediaRef: coverURLString)
+            }
+
+            for draft in article.content?.blocks ?? [] {
+                let rawType = (draft.type ?? "unstyled").lowercased()
+                let rawText = draft.text ?? ""
+
+                if rawType == "atomic" {
+                    for range in draft.entityRanges ?? [] {
+                        guard let key = range.key,
+                              let entity = entityLookup[String(key)] else { continue }
+                        let entityType = (entity.type ?? "").uppercased()
+                        if entityType == "MEDIA" {
+                            for mediaItem in entity.data?.mediaItems ?? [] {
+                                guard let mediaID = mediaItem.mediaId,
+                                      let info = mediaLookup[mediaID] else { continue }
+                                let typename = info.__typename ?? ""
+                                if typename == "ApiVideo" || typename == "ApiGif",
+                                   let mp4 = bestMP4URL(from: info.variants) {
+                                    let poster = info.preview_image?.original_img_url ?? ""
+                                    appendBlock(type: "video", text: poster, mediaRef: mp4)
+                                } else if let imgURL = info.original_img_url ?? info.preview_image?.original_img_url {
+                                    appendBlock(type: "image", text: "", mediaRef: imgURL)
+                                }
+                            }
+                        } else if entityType == "MARKDOWN",
+                                  let md = entity.data?.markdown?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !md.isEmpty {
+                            appendBlock(type: "code", text: md)
+                        }
+                    }
+                    continue
+                }
+
+                let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+
+                switch rawType {
+                case "header-one":
+                    appendBlock(type: "heading", level: 1, text: trimmed)
+                case "header-two":
+                    appendBlock(type: "heading", level: 2, text: trimmed)
+                case "header-three":
+                    appendBlock(type: "heading", level: 3, text: trimmed)
+                case "unordered-list-item", "ordered-list-item":
+                    appendBlock(type: "list_item", text: trimmed)
+                case "blockquote":
+                    appendBlock(type: "blockquote", text: trimmed)
+                case "code-block":
+                    appendBlock(type: "code", text: trimmed)
+                default:
+                    // Preserve intentional line breaks inside unstyled Draft.js blocks as separate paragraphs
+                    let subParagraphs = rawText
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    for para in subParagraphs {
+                        appendBlock(type: "paragraph", text: para)
+                    }
+                }
+            }
+
+            let wordCount = blocks
+                .filter { $0.blockType != "image" && $0.blockType != "video" }
+                .reduce(0) { $0 + $1.plainText.split(whereSeparator: \.isWhitespace).count }
+            let summary = article.preview_text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? blocks.first(where: { $0.blockType == "paragraph" })?.plainText
+                ?? title
+
+            return ExtractedWebArticle(
+                title: title,
+                authors: [authorName],
+                summary: summary,
+                heroImageURL: heroURL,
+                blocks: blocks,
+                estimatedReadingMinutes: max(1, Int(ceil(Double(max(wordCount, 80)) / 225.0))),
+                audioStreamURL: nil,
+                isPodcast: false,
+                authorAvatarURL: authorAvatarURL
+            )
+        }
+
+        // Case B: Regular X Post / Thread
+        let fullText = tweet.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let paragraphs = fullText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var blocks: [ContentBlock] = []
+        for para in paragraphs {
+            let pos = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: pos, plainText: para),
+                    position: pos,
+                    blockType: "paragraph",
+                    plainText: para
+                )
+            )
+        }
+        var heroURL: URL?
+        for photo in tweet.media?.photos ?? [] {
+            guard let img = photo.url, !img.isEmpty else { continue }
+            if heroURL == nil { heroURL = URL(string: img) }
+            let pos = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: pos, plainText: img),
+                    position: pos,
+                    blockType: "image",
+                    plainText: photo.altText ?? "",
+                    mediaRef: img
+                )
+            )
+        }
+        for video in tweet.media?.videos ?? [] {
+            guard let mp4 = video.url, !mp4.isEmpty else { continue }
+            if heroURL == nil, let thumb = video.thumbnail_url { heroURL = URL(string: thumb) }
+            let pos = blocks.count
+            blocks.append(
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: pos, plainText: mp4),
+                    position: pos,
+                    blockType: "video",
+                    plainText: video.thumbnail_url ?? "",
+                    mediaRef: mp4
+                )
+            )
+        }
+        guard !blocks.isEmpty else { return nil }
+
+        let titleCandidate = paragraphs.first ?? "Post by \(authorName)"
+        let cleanTitle = titleCandidate.count > 90
+            ? String(titleCandidate.prefix(87)) + "…"
+            : titleCandidate
+        let wordCount = fullText.split(whereSeparator: \.isWhitespace).count
+
+        return ExtractedWebArticle(
+            title: cleanTitle,
+            authors: [authorName],
+            summary: paragraphs.first ?? cleanTitle,
+            heroImageURL: heroURL,
+            blocks: blocks,
+            estimatedReadingMinutes: max(1, Int(ceil(Double(max(wordCount, 50)) / 225.0))),
+            audioStreamURL: nil,
+            isPodcast: false,
+            authorAvatarURL: authorAvatarURL
+        )
     }
 
     /// Resolves an Apple Podcasts URL (`podcasts.apple.com/.../id<showID>?i=<episodeID>`) via Apple's

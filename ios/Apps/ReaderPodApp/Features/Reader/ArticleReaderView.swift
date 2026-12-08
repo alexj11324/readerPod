@@ -117,14 +117,18 @@ public struct ArticleReaderView: View {
     }
 
     private var displayBlocks: [ContentBlock] {
-        let enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
+        var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
-        guard let first = enriched.first else { return [] }
-        if first.blockType == "heading",
+        if let first = enriched.first,
+           first.blockType == "heading",
            first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare(liveItem.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
-        {
-            return Array(enriched.dropFirst())
+            .caseInsensitiveCompare(liveItem.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
+            enriched.removeFirst()
+        }
+        // Avoid rendering the cover/hero image twice (already displayed in `articleHeader`)
+        if let heroURL = ArticleEditorialMetadata.heroImageURL(for: liveItem)?.absoluteString,
+           let dupIndex = enriched.firstIndex(where: { $0.blockType == "image" && $0.mediaRef == heroURL }) {
+            enriched.remove(at: dupIndex)
         }
         return enriched
     }

@@ -817,7 +817,11 @@ public final class ReaderPodAppStore {
                 && item.title.count > 2
                 && item.title.dropFirst(2).allSatisfy(\.isNumber)
             let hasPlaceholder = item.blocks.first?.plainText.hasPrefix("Queued for extraction") == true
-            return hasNumericTitle || hasPlaceholder || item.importStatus == "queued"
+            let isLegacyXScrape = (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
+                && (item.title.hasSuffix(" / X")
+                    || item.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
+                    || item.authorsDisplay.lowercased() == "x.com")
+            return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape
         }
         for candidate in candidates.prefix(6) {
             await ensureExtractedIfPlaceholder(for: candidate.id)
@@ -859,15 +863,19 @@ public final class ReaderPodAppStore {
         let hasNumericFallbackTitle = item.title.lowercased().hasPrefix("id")
             && item.title.count > 2
             && item.title.dropFirst(2).allSatisfy(\.isNumber)
+        let isLegacyXScrape = (item.sourceDomain.contains("x.com") || item.sourceDomain.contains("twitter.com"))
+            && (item.title.hasSuffix(" / X")
+                || item.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
+                || item.authorsDisplay.lowercased() == "x.com")
         let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
-        let needsExtraction = !hasSubstantialContent && (
+        let needsExtraction = isLegacyXScrape || (!hasSubstantialContent && (
             item.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
                 || item.blocks.isEmpty
                 || item.blocks.count <= 1
                 || totalTextLength < 180
-        )
+        ))
         if needsExtraction,
            let url = URL(string: item.canonicalURL),
            let scheme = url.scheme?.lowercased(),

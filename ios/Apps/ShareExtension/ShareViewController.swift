@@ -209,18 +209,22 @@ public final class ShareViewController: UIViewController {
         Task { @MainActor [weak self] in
             await inFlight?.value
             guard let self else { return }
-            guard let context = self.extensionContext else {
-                self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
-                self.announceVoiceOver("Couldn't open ReaderPod automatically.")
-                return
+            if let windowScene = self.view.window?.windowScene {
+                let opened = await windowScene.open(targetURL, options: nil)
+                if opened {
+                    self.extensionContext?.completeRequest(returningItems: nil)
+                    return
+                }
             }
-            let opened = await context.open(targetURL)
-            if opened {
-                context.completeRequest(returningItems: nil)
-            } else {
-                self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
-                self.announceVoiceOver("Couldn't open ReaderPod automatically.")
+            if let context = self.extensionContext {
+                let opened = await context.open(targetURL)
+                if opened {
+                    context.completeRequest(returningItems: nil)
+                    return
+                }
             }
+            self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
+            self.announceVoiceOver("Couldn't open ReaderPod automatically.")
         }
     }
 
