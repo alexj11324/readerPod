@@ -95,6 +95,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let sourceName: String
     public let sourceDomain: String
     public let authors: [String]
+    public let primaryAuthorID: String?
+    public let authorAvatarURL: String?
     public let title: String
     public let summary: String
     public let detectedLanguage: String
@@ -119,6 +121,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         sourceName: String,
         sourceDomain: String,
         authors: [String],
+        primaryAuthorID: String? = nil,
+        authorAvatarURL: String? = nil,
         title: String,
         summary: String,
         detectedLanguage: String,
@@ -142,6 +146,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.sourceName = sourceName
         self.sourceDomain = sourceDomain
         self.authors = authors
+        self.primaryAuthorID = primaryAuthorID
+        self.authorAvatarURL = authorAvatarURL
         self.title = title
         self.summary = summary
         self.detectedLanguage = detectedLanguage
@@ -228,7 +234,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
             progressRatio: 0,
             blocks: blocks,
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            authorID: primaryAuthorID,
+            authorAvatarURL: authorAvatarURL
         )
     }
 }

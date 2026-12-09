@@ -312,13 +312,22 @@ public struct DiscoverEditorialCardView: View {
                 .buttonStyle(.plain)
                 .contextMenu { cardMenuItems }
 
-                // 3. Matter-style source favicon + reading time + compact actions row
+                // 3. Matter-style Frame-0 author portrait / source favicon + reading time + compact actions row
                 HStack(spacing: 4) {
+                    let resolvedCardAvatarURL = card.authorAvatarURL.flatMap(URL.init(string:))
+                        ?? AuthorAvatarCache.url(
+                            authorID: card.primaryAuthorID,
+                            itemID: card.articleID,
+                            authorName: card.primaryAuthor,
+                            domain: card.sourceDomain
+                        )
                     SourceFaviconView(
                         domain: card.sourceDomain,
                         fallbackTitle: compactSourceLabel,
+                        artworkURL: resolvedCardAvatarURL,
                         size: 16,
-                        cornerRadius: 4
+                        cornerRadius: 4,
+                        isCircular: resolvedCardAvatarURL != nil
                     )
                     .padding(.trailing, 2)
 

@@ -226,6 +226,8 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
     public let sourceDomain: String
     public let title: String
     public let authors: [String]
+    public let authorID: String?
+    public let authorAvatarURL: String?
     public let publishedAt: Date?
     public let detectedLanguage: String
     public let accessState: AccessState
@@ -241,6 +243,8 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         case sourceDomain = "source_domain"
         case title
         case authors
+        case authorID = "author_id"
+        case authorAvatarURL = "author_avatar_url"
         case publishedAt = "published_at"
         case detectedLanguage = "detected_language"
         case accessState = "access_state"
@@ -257,6 +261,8 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         sourceDomain: String,
         title: String,
         authors: [String] = [],
+        authorID: String? = nil,
+        authorAvatarURL: String? = nil,
         publishedAt: Date? = nil,
         detectedLanguage: String = "en",
         accessState: AccessState = .publicFull,
@@ -271,6 +277,8 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         self.sourceDomain = sourceDomain
         self.title = title
         self.authors = authors
+        self.authorID = authorID
+        self.authorAvatarURL = authorAvatarURL
         self.publishedAt = publishedAt
         self.detectedLanguage = detectedLanguage
         self.accessState = accessState
@@ -288,6 +296,8 @@ public struct ArticleSummaryDTO: Codable, Equatable, Sendable, Identifiable {
         self.sourceDomain = try container.decode(String.self, forKey: .sourceDomain)
         self.title = try container.decode(String.self, forKey: .title)
         self.authors = try container.decodeIfPresent([String].self, forKey: .authors) ?? []
+        self.authorID = try container.decodeIfPresent(String.self, forKey: .authorID)
+        self.authorAvatarURL = try container.decodeIfPresent(String.self, forKey: .authorAvatarURL)
         self.publishedAt = try container.decodeIfPresent(Date.self, forKey: .publishedAt)
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.accessState = try container.decode(AccessState.self, forKey: .accessState)
