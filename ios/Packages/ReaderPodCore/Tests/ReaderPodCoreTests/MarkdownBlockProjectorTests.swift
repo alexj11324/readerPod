@@ -428,7 +428,7 @@ struct MarkdownBlockProjectorTests {
             ]
         )
         let projected = MarkdownBlockProjector.project(markdown: md, sidecar: sidecar)
-        #expect(projected.blocks.count == 2)
+        try #require(projected.blocks.count == 2)
         #expect(projected.blocks[0].locatorID == "blk_v1_0000_empty001")
         #expect(projected.blocks[0].plainText == "")
         #expect(!projected.blocks[0].plainText.contains("\u{200B}"))
@@ -437,7 +437,27 @@ struct MarkdownBlockProjectorTests {
 
         // Also strips standalone ZWSP even without sidecar metadata.
         let bare = MarkdownBlockProjector.project(markdown: "\u{200B}")
-        #expect(bare.blocks.first?.plainText == "")
+        try #require(bare.blocks.count == 1)
+        #expect(bare.blocks[0].plainText == "")
+
+        // Preserves empty ZWSP block alongside CJK emphasis normalization in the same document.
+        let mixed = MarkdownBlockProjector.project(
+            markdown: "\u{200B}\n\n" + #"由此诞生的**"屋顶上的韩国人"**现象"#,
+            sidecar: sidecar
+        )
+        try #require(mixed.blocks.count == 2)
+        #expect(mixed.blocks[0].plainText == "")
+        #expect(mixed.blocks[1].plainText == #"由此诞生的"屋顶上的韩国人"现象"#)
+        #expect(mixed.blocks[1].richSpans == [RichSpan(start: 5, end: 14, kind: "bold", href: nil)])
+    }
+
+    @Test("Disables smart punctuation so ASCII quotes, apostrophes, dashes, and ellipses stay literal")
+    func disablesSmartPunctuationForCrossStackLocatorParity() throws {
+        let md = #"Say "hello" -- it's a literal test... really."#
+        let projected = MarkdownBlockProjector.project(markdown: md)
+        let block = try #require(projected.blocks.first)
+        #expect(block.plainText == #"Say "hello" -- it's a literal test... really."#)
+        #expect(block.locatorID == LocatorBuilder.blockLocator(position: 0, plainText: md))
     }
 
     @Test("Safely falls back to legacy blocks on v1 payload, kill-switch off, or unknown future contentFormat")

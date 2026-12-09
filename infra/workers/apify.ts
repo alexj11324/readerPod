@@ -12,6 +12,7 @@ import {
   normalizeImageLookupKey,
   parseMarkdownToCanonicalDocument,
   sanitizeMediaUrl,
+  stripHtmlCommentsSafely,
   type MarkdownBlockType,
   type MarkdownRichSpan,
 } from "./markdown-content";
@@ -130,10 +131,9 @@ function parseIsoDateSafe(raw: string | null | undefined): string | null {
 export function formatMarkdownToContentBlocks(markdown: string, baseUrl: string): ContentBlock[] {
   if (!markdown || !markdown.trim()) return [];
 
-  const cleanedSource = markdown
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .replace(/<!--[\s\S]*?-->/g, "");
+  const cleanedSource = stripHtmlCommentsSafely(
+    markdown.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  );
 
   const parsed = parseMarkdownToCanonicalDocument(cleanedSource, null, {
     baseUrl,

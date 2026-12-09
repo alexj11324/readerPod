@@ -27,6 +27,7 @@ import {
   MARKDOWN_V1_SCHEMA_VERSION,
   parseMarkdownToCanonicalDocument,
   sha256HexSync,
+  stripHtmlCommentsSafely,
   type FigureCaptionEntry,
   type MarkdownBlockType,
   type MarkdownRichSpan,
@@ -1564,7 +1565,7 @@ function finalizeCanonicalMarkdownBlocks(
       if (raw.media_ref) {
         mdFragment = `![${escapeMarkdownImageAlt(raw.plain_text || "Video")}](${raw.media_ref})`;
       } else if (raw.embed_url || raw.video_url) {
-        const label = (raw.plain_text || "Video").replace(/([[\]])/g, "\\$1");
+        const label = (raw.plain_text || "Video").replace(/\\/g, "\\\\").replace(/([[\]])/g, "\\$1");
         mdFragment = `[${label}](${raw.embed_url || raw.video_url})`;
       } else {
         mdFragment = `> ${(raw.plain_text || "Video").replace(/\r?\n+/g, " ")}`;
@@ -2324,7 +2325,7 @@ async function buildExtractResponseFromMarkdown(params: {
   if (!params.markdown || !params.markdown.trim()) return null;
 
   const frontmatter = extractMarkdownFrontmatter(params.markdown);
-  const cleanedSource = frontmatter.body.replace(/<!--[\s\S]*?-->/g, "").trim();
+  const cleanedSource = stripHtmlCommentsSafely(frontmatter.body).trim();
   if (!cleanedSource) return null;
 
   const parsedDoc = parseMarkdownToCanonicalDocument(cleanedSource, null, {

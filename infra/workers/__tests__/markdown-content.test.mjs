@@ -228,9 +228,14 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     // XSS links stripped from rich_spans while mailto: is preserved
     const xssPara = doc.blocks.find((b) => b.plain_text.includes("Safe prose"));
     assert.ok(xssPara);
+    const allowedLinkProtocols = new Set(["http:", "https:", "mailto:"]);
     assert.equal(
-      xssPara.rich_spans.some((s) => s.href?.startsWith("javascript:") || s.href?.startsWith("data:")),
-      false
+      xssPara.rich_spans.every(
+        (s) =>
+          s.kind !== "link" ||
+          (typeof s.href === "string" && allowedLinkProtocols.has(new URL(s.href).protocol))
+      ),
+      true
     );
     assert.ok(xssPara.rich_spans.some((s) => s.kind === "link" && s.href === "mailto:hi@example.org"));
 
@@ -343,7 +348,8 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (target.includes("api.fxtwitter.com")) {
+      const parsedTarget = new URL(target);
+      if (parsedTarget.hostname === "api.fxtwitter.com") {
         return Response.json({
           tweet: {
             id: "199999999",
@@ -414,8 +420,12 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.ok(pre.sidecar && Array.isArray(pre.sidecar.blocks));
       assert.equal(pre.blocks[0].block_type, "video");
       assert.equal(pre.blocks[0].type, "video");
-      assert.ok(pre.blocks[0].embed_url?.includes("player.vimeo.com/video/470078466"));
-      assert.ok(pre.blocks[0].video_url?.includes("player.vimeo.com/video/470078466"));
+      const embedUrlParsed = new URL(pre.blocks[0].embed_url);
+      assert.equal(embedUrlParsed.hostname, "player.vimeo.com");
+      assert.equal(embedUrlParsed.pathname, "/video/470078466");
+      const videoUrlParsed = new URL(pre.blocks[0].video_url);
+      assert.equal(videoUrlParsed.hostname, "player.vimeo.com");
+      assert.equal(videoUrlParsed.pathname, "/video/470078466");
       assert.equal(pre.blocks[0].duration_seconds, 750);
       assert.equal(pre.blocks[0].provider, "vimeo");
     } finally {
@@ -719,15 +729,16 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       assert.equal(data.cache_hits, 1, "Legacy v1 entry must hit without re-translation");
       assert.equal(data.cache_misses, 2);
       assert.equal(data.retried_count, 1, "Degraded Markdown output must trigger single-block retry");
+      const expectedTranslatedMd = "阅读 **清晰度** 与 [开放规范](https://example.org/spec)，配合 `fast AST`。";
       assert.equal(data.blocks.length, 3);
       assert.equal(data.blocks[0].translated_text, "来自 v1 缓存的旧英文译文。");
-      assert.ok(data.blocks[1].translated_text.includes("https://example.org/spec"));
+      assert.equal(data.blocks[1].translated_text, expectedTranslatedMd);
       assert.equal(data.blocks[2].translated_text, alreadyZhSrc);
       assert.notEqual(data.blocks[2].translated_text, NO_TRANSLATION_NEEDED_SENTINEL);
 
       // Fresh valid translation persisted cleanly to v2
       const savedMd = await (await bucket.get(mdKeys.v2Key)).json();
-      assert.ok(savedMd.translated_text.includes("`fast AST`"));
+      assert.equal(savedMd.translated_text, expectedTranslatedMd);
       assert.equal(savedMd.content_format, "markdown_v1");
 
       // Stream endpoint also honors NO_TRANSLATION_NEEDED without leaking sentinel text
@@ -747,8 +758,15 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
         CONTENT_BUCKET: bucket,
       });
       const streamText = await streamResp.text();
-      assert.ok(streamText.includes('"cached":true'));
-      assert.ok(streamText.includes("https://example.org/spec"));
+      const sseEvents = streamText
+        .split(/\r?\n\r?\n/)
+        .map((frame) => frame.trim())
+        .filter((frame) => frame.startsWith("data:"))
+        .map((frame) => JSON.parse(frame.slice(5).trim()));
+      const cachedBlockEvt = sseEvents.find((evt) => evt.type === "block" && evt.locator_id === "b_md");
+      assert.ok(cachedBlockEvt);
+      assert.equal(cachedBlockEvt.cached, true);
+      assert.equal(cachedBlockEvt.translated_text, expectedTranslatedMd);
     } finally {
       globalThis.fetch = originalFetch;
     }

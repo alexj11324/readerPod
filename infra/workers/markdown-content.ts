@@ -1600,6 +1600,19 @@ function escapeLegacyParagraphLine(line: string): string {
   return escaped;
 }
 
+export function stripHtmlCommentsSafely(raw: string): string {
+  let current = raw;
+  let prev: string;
+  do {
+    prev = current;
+    current = current
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<!--/g, "")
+      .replace(/-->/g, "");
+  } while (current !== prev);
+  return current;
+}
+
 function serializeLegacyTableMarkdown(
   plainText: string,
   mediaMeta: Record<string, unknown> | null | undefined
@@ -1633,7 +1646,10 @@ function serializeLegacyTableMarkdown(
   const padRow = (cells: string[]): string[] => {
     const out: string[] = [];
     for (let i = 0; i < colCount; i += 1) {
-      const val = (cells[i] ?? "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+      const val = (cells[i] ?? "")
+        .replace(/\\/g, "\\\\")
+        .replace(/\|/g, "\\|")
+        .replace(/\r?\n/g, " ");
       out.push(val);
     }
     return out;

@@ -44,6 +44,30 @@ public enum MarkdownBlockProjector {
         let codeLanguage: String?
     }
 
+    private static func isStandardWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.value != 0x200B && scalar.properties.isWhitespace
+    }
+
+    private static func trimmingStandardWhitespace(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        var startIdx = scalars.startIndex
+        while startIdx < scalars.endIndex, isStandardWhitespace(scalars[startIdx]) {
+            startIdx = scalars.index(after: startIdx)
+        }
+        var endIdx = scalars.endIndex
+        while endIdx > startIdx {
+            let prev = scalars.index(before: endIdx)
+            if isStandardWhitespace(scalars[prev]) {
+                endIdx = prev
+            } else {
+                break
+            }
+        }
+        var result = ""
+        result.unicodeScalars.append(contentsOf: scalars[startIdx..<endIdx])
+        return result
+    }
+
     private struct InlineBuffer {
         var text: String = ""
         var utf16Length: Int = 0
@@ -53,7 +77,7 @@ public enum MarkdownBlockProjector {
         mutating func append(_ fragment: String) {
             guard !fragment.isEmpty else { return }
             let clean: String
-            if stripSyntheticZWSP && fragment.trimmingCharacters(in: .whitespacesAndNewlines) != "\u{200B}" {
+            if stripSyntheticZWSP && MarkdownBlockProjector.trimmingStandardWhitespace(fragment) != "\u{200B}" {
                 clean = fragment.replacingOccurrences(of: "\u{200B}", with: "")
             } else {
                 clean = fragment
@@ -81,7 +105,9 @@ public enum MarkdownBlockProjector {
         let normalizedMarkdown = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(normalizedLineEndings)
         let stripSyntheticZWSP = normalizedMarkdown != normalizedLineEndings
 
-        let document = Document(parsing: normalizedMarkdown)
+        // Disable cmark smart punctuation so ASCII quotes/apostrophes/dashes remain literal
+        // and produce byte-identical locators with Edge (markdown-it) and Django (markdown-it-py).
+        let document = Document(parsing: normalizedMarkdown, options: [.disableSmartOpts])
         var rawBlocks: [RawProjectedBlock] = []
         for child in document.children {
             collectBlock(child, listDepth: 0, stripSyntheticZWSP: stripSyntheticZWSP, into: &rawBlocks)
@@ -100,7 +126,7 @@ public enum MarkdownBlockProjector {
         if preferMarkdown,
            payload.contentFormat == canonicalContentFormat,
            let markdownBody = payload.markdownBody,
-           !markdownBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           !trimmingStandardWhitespace(markdownBody).isEmpty {
             let projected = project(markdown: markdownBody, sidecar: payload.sidecar)
             if !projected.blocks.isEmpty {
                 return projected
@@ -768,14 +794,14 @@ public enum MarkdownBlockProjector {
         var startIdx = scalars.startIndex
         var leadingUTF16 = 0
         while startIdx < scalars.endIndex,
-              CharacterSet.whitespacesAndNewlines.contains(scalars[startIdx]) {
+              isStandardWhitespace(scalars[startIdx]) {
             leadingUTF16 += scalars[startIdx].utf16.count
             startIdx = scalars.index(after: startIdx)
         }
         var endIdx = scalars.endIndex
         while endIdx > startIdx {
             let prev = scalars.index(before: endIdx)
-            if CharacterSet.whitespacesAndNewlines.contains(scalars[prev]) {
+            if isStandardWhitespace(scalars[prev]) {
                 endIdx = prev
             } else {
                 break
@@ -844,7 +870,8 @@ public enum MarkdownBlockProjector {
         if meta?["empty_plain_text"]?.boolValue == true {
             return true
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines) == "\u{200B}"
+        let trimmed = trimmingStandardWhitespace(text)
+        return !trimmed.isEmpty && trimmed.unicodeScalars.allSatisfy { $0.value == 0x200B }
     }
 
     private static func resolveVideoFields(
