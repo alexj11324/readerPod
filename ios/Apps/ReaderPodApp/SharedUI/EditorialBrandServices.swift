@@ -149,6 +149,7 @@ public enum EditorialBrandMetadataCache {
 
     private static func persistAsync(_ snapshot: [String: Entry]) {
         guard let url = cacheFileURL else { return }
+        // detached-justification: Atomic JSON cache flush decouples disk I/O from synchronous lock-guarded cache mutations.
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: url, options: .atomic)
@@ -835,6 +836,7 @@ public enum PublisherWordmarkService {
         }
         guard !domainsToWarm.isEmpty else { return }
 
+        // detached-justification: Bounded (maxConcurrent = 4) background R2 asset pre-warming decoupled from UI launch path.
         Task.detached(priority: .utility) {
             let maxConcurrent = 4
             await withTaskGroup(of: Void.self) { group in
