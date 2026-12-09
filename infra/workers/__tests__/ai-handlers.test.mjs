@@ -984,6 +984,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(capturedMethod, "POST");
       assert.match(capturedUrl, /\/custom-fish-audio\/v1\/tts$/);
       assert.equal(capturedHeaders["model"], "s3-pro-free");
+      assert.equal(capturedHeaders["cf-aig-skip-cache"], "true");
       assert.equal(capturedPayload.text, fullParagraph);
       assert.equal(capturedPayload.reference_id, voiceId);
       assert.equal(capturedPayload.condition_on_previous_chunks, true);
@@ -2015,5 +2016,214 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     assert.equal(containerCalls, 1, "Cached STT SSE HIT must not invoke Django container again");
     assert.equal(events2.filter((e) => e.type === "segment").length, 1);
     assert.equal(events2.find((e) => e.type === "done").segments[0].speaker, "Speaker 1");
+  });
+
+  it("handleLiveCoReaderAsk (summary SSE) rescues a stalled Vertex global replica via us hedge and strips stray CJK space before punctuation", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    let attemptCount = 0;
+    let attempt1Aborted = false;
+    const seenUrls = [];
+
+    globalThis.fetch = async (input, init) => {
+      attemptCount += 1;
+      const myAttempt = attemptCount;
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(target);
+
+      if (myAttempt === 1) {
+        const stalledStream = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              attempt1Aborted = true;
+              try {
+                controller.error(new DOMException("Aborted", "AbortError"));
+              } catch {
+                // Ignore if already closed
+              }
+            });
+          },
+        });
+        return new Response(stalledStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+
+      return makeVertexSseResponse([
+        makeVertexSseFrame([{ text: "- 复古硬件热度激增 [[s1]]。\n- 消费者希望减少屏幕疲劳。" }]),
+      ]);
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/co-reader/co-reader/summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          article_title: "Retro Tech",
+          response_language: "zh-Hans",
+          blocks: [{ locator_id: "s1", plain_text: "Retro hardware has surged in popularity over the past year." }],
+        }),
+      });
+      const resp = await handleLiveCoReaderAsk(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FOLIO_HEDGE_DELAY_MS: "25" },
+        true,
+        ctx
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-Cache"), "MISS");
+      const events = await parseSseEvents(resp);
+      await Promise.all(bg);
+
+      assert.equal(attemptCount, 2);
+      assert.equal(attempt1Aborted, true, "Stalled global Folio Summary stream must be aborted once us hedge wins");
+      assert.ok(seenUrls[0].includes("/locations/global/"));
+      assert.ok(seenUrls[1].includes("/locations/us/"));
+
+      const done = events.find((e) => e.type === "done");
+      assert.equal(done.mode, "summary");
+      assert.equal(done.hedged, true);
+      assert.equal(done.attempts, 2);
+      assert.equal(done.winner_attempt, 2);
+      assert.equal(done.winner_region, "us");
+      assert.equal(done.citations.length, 1);
+      assert.equal(done.citations[0].locator_id, "s1");
+      assert.equal(done.answer_markdown.includes("激增 。"), false, "Must not leave stray space before CJK period");
+      assert.ok(done.answer_markdown.includes("激增。"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize parallel-hedges same-voice Vercel Fish s3-pro when Fish native stream stalls and aborts the stalled native fetch", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    const voiceId = "cf71d823861b4e0eadff1672d646da36";
+    const fakeAudio = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x77, 0x88]);
+    let nativeAborted = false;
+    let upstreamCalls = 0;
+    const seenUrls = [];
+
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      seenUrls.push(target);
+      if (target.endsWith("/custom-fish-audio/v1/tts")) {
+        assert.equal(init?.headers?.["cf-aig-skip-cache"], "true");
+        const stalled = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener("abort", () => {
+              nativeAborted = true;
+              try {
+                controller.error(new DOMException("Aborted", "AbortError"));
+              } catch {
+                // Ignore if already closed
+              }
+            });
+          },
+        });
+        return new Response(stalled, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+      }
+      if (target.endsWith("/custom-vercel-ai-gateway/v4/ai/speech-model")) {
+        return Response.json({ audio: Buffer.from(fakeAudio).toString("base64"), format: "mp3" });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "并行对冲测试：当免费队列拥塞时，同一音色对冲请求应尽快胜出并中止慢流。",
+          provider: "fish_audio",
+          voice_id: voiceId,
+        }),
+      });
+      const resp = await handleCachedTtsSynthesize(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FISH_TTS_HEDGE_DELAY_MS: "25" },
+        ctx,
+        async () => {
+          upstreamCalls += 1;
+          return new Response(new Uint8Array([1]), { status: 200 });
+        }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
+      assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), fakeAudio);
+      await Promise.all(bg);
+      assert.equal(nativeAborted, true, "Stalled Fish native stream must be aborted once Vercel same-voice hedge wins");
+      assert.equal(upstreamCalls, 0);
+      assert.equal(seenUrls.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize lets Fish native stream win over an in-flight Vercel hedge and aborts the losing Vercel request", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    const voiceId = "cf71d823861b4e0eadff1672d646da36";
+    const nativeChunk = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0xaa, 0xbb]);
+    let vercelAborted = false;
+
+    globalThis.fetch = async (url, init) => {
+      const target = String(url);
+      if (target.endsWith("/custom-fish-audio/v1/tts")) {
+        // Emit first chunk at 60ms (after 20ms hedge launches Vercel, but before Vercel responds)
+        const delayedStream = new ReadableStream({
+          start(controller) {
+            const t = setTimeout(() => {
+              controller.enqueue(nativeChunk);
+              controller.close();
+            }, 60);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(t);
+            });
+          },
+        });
+        return new Response(delayedStream, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+      }
+      if (target.endsWith("/custom-vercel-ai-gateway/v4/ai/speech-model")) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            vercelAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      throw new Error(`Unexpected URL: ${target}`);
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "当 Fish 原生流先于对冲请求到达首字节时，原生流应立即胜出并取消在途 Vercel 请求。",
+          provider: "fish_audio",
+          voice_id: voiceId,
+        }),
+      });
+      const resp = await handleCachedTtsSynthesize(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FISH_TTS_HEDGE_DELAY_MS: "20" },
+        ctx
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "fish_audio_stream");
+      assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), nativeChunk);
+      await Promise.all(bg);
+      assert.equal(vercelAborted, true, "Losing in-flight Vercel hedge must be aborted once Fish native stream wins");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
