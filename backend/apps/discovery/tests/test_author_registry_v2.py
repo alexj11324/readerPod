@@ -1,0 +1,1220 @@
+"""Comprehensive tests for Author Registry V2: schema, SSOT isolation, two-layer enrichment, API & Discover hydration."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import timedelta
+from pathlib import Path
+
+import httpx
+import pytest
+from django.contrib import admin
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+from ninja import NinjaAPI
+from ninja.testing import TestClient
+
+from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.models import UserProfile
+from apps.discovery.api import router as discovery_router
+from apps.discovery.author_api import router as authors_router
+from apps.discovery.author_enrichment import (
+    FirecrawlCloudAuthorClient,
+    enrich_author,
+    match_rsshub_radar_route,
+)
+from apps.discovery.models import (
+    AuthorArticle,
+    AuthorEnrichmentJob,
+    AuthorIdentity,
+    AuthorProfile,
+    DiscoverySource,
+    EditorialPick,
+    PublisherProfile,
+)
+from apps.discovery.registry import (
+    get_author_registry_payload,
+    hash_identity_url,
+    is_domain_multi_author,
+    lookup_author_profile,
+    resolve_or_upsert_author,
+    resolve_or_upsert_publisher,
+    upsert_author_articles,
+    upsert_author_identity,
+)
+from apps.discovery.service import (
+    build_discover_feed,
+    get_discover_section_page,
+    get_related_catalog_items,
+    ingest_editorial_seed,
+)
+
+pytestmark = pytest.mark.django_db
+
+REQUIRED_AUTHOR_WIRE_KEYS = frozenset(
+    {
+        "author_id",
+        "domain",
+        "display_name",
+        "is_personal_site",
+        "avatar_url",
+        "avatar_source",
+        "avatar_license",
+        "avatar_attribution",
+        "feed_url",
+        "bio",
+        "same_as",
+        "articles",
+        "article_count",
+        "source",
+        "enrichment_layer",
+        "enrichment_status",
+        "stale_while_revalidate",
+        "cached_at",
+        "identity_conflict",
+    }
+)
+
+
+@pytest.fixture
+def author_api_client(monkeypatch, db):
+    alice = UserProfile.objects.create(clerk_user_id="author_v2_alice", email="alice@example.com")
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-worker-secret-42")
+    monkeypatch.setattr(
+        ClerkBearerAuth,
+        "authenticate",
+        lambda self, request, token: alice if token == "tok-alice" else None,
+    )
+
+    test_api = NinjaAPI(auth=ClerkBearerAuth(), urls_namespace="test_author_registry_v2_api")
+    test_api.add_router("/authors", authors_router)
+    test_api.add_router("/discover", discovery_router)
+    return TestClient(test_api)
+
+
+# ---------------------------------------------------------------------------
+# 1. PostgreSQL / Django Schema, Constraints & Admin Registration
+# ---------------------------------------------------------------------------
+
+
+def test_schema_extensions_and_admin_registration():
+    pub = PublisherProfile.objects.create(
+        domain="example-journal.org",
+        display_name="Example Journal",
+        is_multi_author=True,
+        rsshub_namespace="example-journal/author",
+    )
+    assert pub.is_multi_author is True
+    assert pub.rsshub_namespace == "example-journal/author"
+
+    author = AuthorProfile.objects.create(
+        display_name="Clara Vance",
+        normalized_name="clara vance",
+        primary_domain="example-journal.org",
+    )
+    assert author.enrichment_layer == "pending"
+    assert author.enrichment_status == "pending"
+    assert author.last_enriched_at is None
+    assert author.article_count == 0
+
+    for model in (
+        AuthorProfile,
+        PublisherProfile,
+        AuthorIdentity,
+        AuthorArticle,
+        AuthorEnrichmentJob,
+    ):
+        assert model in admin.site._registry
+
+
+def test_author_identity_partial_unique_constraint():
+    a1 = AuthorProfile.objects.create(
+        display_name="Hannah Wohl",
+        normalized_name="hannah wohl",
+        primary_domain="multi-paper.example",
+    )
+    a2 = AuthorProfile.objects.create(
+        display_name="Oliver Bullough",
+        normalized_name="oliver bullough",
+        primary_domain="multi-paper.example",
+    )
+
+    # Empty profile_url_hash is exempt from the partial unique constraint
+    AuthorIdentity.objects.create(author=a1, domain="multi-paper.example", profile_url_hash="")
+    AuthorIdentity.objects.create(author=a2, domain="multi-paper.example", profile_url_hash="")
+
+    url_hash = hash_identity_url("https://multi-paper.example/profile/hannah-wohl")
+    AuthorIdentity.objects.create(
+        author=a1,
+        domain="multi-paper.example",
+        profile_slug="hannah-wohl",
+        profile_url="https://multi-paper.example/profile/hannah-wohl",
+        profile_url_hash=url_hash,
+    )
+
+    # Duplicate non-empty (domain, profile_url_hash) MUST be rejected by DB constraint
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            AuthorIdentity.objects.create(
+                author=a2,
+                domain="multi-paper.example",
+                profile_slug="hannah-wohl-dup",
+                profile_url="https://multi-paper.example/profile/hannah-wohl",
+                profile_url_hash=url_hash,
+            )
+
+    # upsert_author_identity idempotently updates the owner and rejects hijacking by another author
+    updated_ident, created = upsert_author_identity(
+        author=a1,
+        domain="multi-paper.example",
+        profile_url="https://www.multi-paper.example/profile/hannah-wohl/",
+        profile_slug="hannah-wohl",
+        rsshub_route="/multipaper/author/hannah-wohl",
+        feed_url="https://multi-paper.example/profile/hannah-wohl/rss",
+    )
+    assert created is False
+    assert updated_ident.rsshub_route == "/multipaper/author/hannah-wohl"
+
+    with pytest.raises(ValueError, match="AuthorIdentity conflict"):
+        upsert_author_identity(
+            author=a2,
+            domain="multi-paper.example",
+            profile_url="https://multi-paper.example/profile/hannah-wohl",
+        )
+
+
+def test_layer1_multi_author_rss_filters_other_writers_and_rejects_site_logo():
+    multi_rss = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Daily Paper All Articles</title>
+        <description>General news and commentary from Daily Paper.</description>
+        <image><url>https://daily-paper.example/site-logo.png</url></image>
+        <item>
+          <title>Hannah Piece 1</title>
+          <link>https://daily-paper.example/hannah-1</link>
+          <author>Hannah Wohl</author>
+        </item>
+        <item>
+          <title>Oliver Piece 1</title>
+          <link>https://daily-paper.example/oliver-1</link>
+          <author>Oliver Bullough</author>
+        </item>
+        <item>
+          <title>Oliver Piece 2</title>
+          <link>https://daily-paper.example/oliver-2</link>
+          <author>Oliver Bullough</author>
+        </item>
+      </channel>
+    </rss>
+    """
+    article_html = """<!doctype html>
+    <html>
+      <head>
+        <link rel="alternate" type="application/rss+xml" href="/rss.xml" />
+        <script type="application/ld+json">
+          {
+            "@type": "NewsArticle",
+            "publisher": {"@type": "NewsMediaOrganization", "name": "Daily Paper"},
+            "author": {"@type": "Person", "name": "Oliver Bullough"}
+          }
+        </script>
+      </head>
+      <body><h1>Oliver Piece 1</h1></body>
+    </html>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://daily-paper.example/oliver-1":
+            return httpx.Response(200, text=article_html, headers={"Content-Type": "text/html"})
+        if str(request.url) == "https://daily-paper.example/rss.xml":
+            return httpx.Response(200, text=multi_rss, headers={"Content-Type": "application/rss+xml"})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    job, payload = enrich_author(
+        author_name="Oliver Bullough",
+        domain="daily-paper.example",
+        article_url="https://daily-paper.example/oliver-1",
+        rsshub_base_url="",
+        http_client=mock_client,
+        firecrawl_client=FirecrawlCloudAuthorClient(api_key="", http_client=mock_client),
+    )
+
+    assert payload is not None
+    # Strictly only Oliver's articles — ZERO Hannah Wohl leakage!
+    assert {a["title"] for a in payload["articles"]} == {"Oliver Piece 1", "Oliver Piece 2"}
+    # Site logo from multi-author RSS MUST NEVER be used as Oliver's portrait!
+    assert payload["avatar_url"] is None
+    assert job.status == AuthorEnrichmentJob.Status.PARTIAL
+
+
+def test_author_article_unique_constraint_and_catalog_linking():
+    src = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
+        name="Indie Essays",
+        feed_url="https://indie-essays.example/feed.xml",
+        site_domain="indie-essays.example",
+    )
+    picks = ingest_editorial_seed(
+        src,
+        [
+            {
+                "url": "https://indie-essays.example/posts/deep-craft",
+                "title": "Deep Craft in Software",
+                "summary": "Why durability beats churn.",
+                "authors": ["Elena Rostova"],
+                "source_name": "Indie Essays",
+                "topics": ["engineering"],
+            }
+        ],
+    )
+    catalog_item = picks[0].catalog_item
+
+    a1 = resolve_or_upsert_author(
+        display_name="Elena Rostova",
+        primary_domain="indie-essays.example",
+    ).author
+    a2 = resolve_or_upsert_author(
+        display_name="Marcus Vance",
+        primary_domain="indie-essays.example",
+    ).author
+
+    saved = upsert_author_articles(
+        a1,
+        [
+            {
+                "title": "Deep Craft in Software",
+                "url": "https://indie-essays.example/posts/deep-craft?utm_source=test",
+                "summary": "Why durability beats churn.",
+                "published_at": "2026-11-20T10:00:00Z",
+            },
+            {
+                "title": "Deep Craft in Software (duplicate tracking param)",
+                "url": "https://indie-essays.example/posts/deep-craft?ref=newsletter",
+            },
+            {
+                "title": "SSRF Private Link Must Be Ignored",
+                "url": "http://127.0.0.1/internal",
+            },
+        ],
+        acquisition_layer="native_rss",
+    )
+    assert len(saved) == 1
+    assert saved[0].catalog_item_id == catalog_item.id
+    assert saved[0].canonical_article_id == catalog_item.article_id
+    a1.refresh_from_db()
+    assert a1.article_count == 1
+
+    # Co-author can reference the same canonical article URL without violating (author, url_hash)
+    coauthor_saved = upsert_author_articles(
+        a2,
+        [{"title": "Deep Craft in Software", "url": "https://indie-essays.example/posts/deep-craft"}],
+        acquisition_layer="rsshub",
+    )
+    assert len(coauthor_saved) == 1
+
+    # Duplicate (author, url_hash) at raw DB level raises IntegrityError
+    with pytest.raises(IntegrityError):
+        AuthorArticle.objects.create(
+            author=a1,
+            canonical_url=saved[0].canonical_url,
+            url_hash=saved[0].url_hash,
+            title="Duplicate",
+            source_domain="indie-essays.example",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Author Registry SSOT Priority & Strict Cross-Author Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_strict_cross_author_isolation_on_multi_author_domain():
+    resolve_or_upsert_publisher(
+        domain="civic-daily.example",
+        display_name="Civic Daily",
+        is_multi_author=True,
+    )
+
+    hannah = resolve_or_upsert_author(
+        display_name="Hannah Wohl",
+        primary_domain="civic-daily.example",
+        profile_url="https://civic-daily.example/profile/hannah-wohl",
+        profile_slug="hannah-wohl",
+        avatar_source_url="https://cdn.civic-daily.example/hannah.jpg",
+        avatar_source="json_ld_author_image",
+        bio="Sociologist and author.",
+        enrichment_layer="rsshub",
+        enrichment_status="ready",
+        last_enriched_at=timezone.now(),
+    ).author
+    upsert_author_articles(
+        hannah,
+        [
+            {"title": "Hannah Essay 1", "url": "https://civic-daily.example/2026/hannah-1"},
+            {"title": "Hannah Essay 2", "url": "https://civic-daily.example/2026/hannah-2"},
+        ],
+    )
+
+    # CRITICAL: Querying Oliver Bullough on the SAME domain MUST NEVER return Hannah Wohl!
+    assert (
+        lookup_author_profile(author_name="Oliver Bullough", domain="civic-daily.example") is None
+    )
+    assert (
+        get_author_registry_payload(("Oliver Bullough", "civic-daily.example")) is None
+    )
+
+    # CRITICAL: Bare-domain lookup on a multi-author site MUST return None!
+    assert lookup_author_profile(domain="civic-daily.example") is None
+    assert is_domain_multi_author("civic-daily.example") is True
+
+    # Now add Oliver Bullough cleanly on the same domain
+    oliver = resolve_or_upsert_author(
+        display_name="Oliver Bullough",
+        primary_domain="civic-daily.example",
+        profile_url="https://civic-daily.example/profile/oliver-bullough",
+        profile_slug="oliver-bullough",
+        avatar_source_url="https://cdn.civic-daily.example/oliver.jpg",
+        avatar_source="json_ld_author_image",
+        bio="Investigative journalist.",
+        enrichment_layer="rsshub",
+        enrichment_status="ready",
+        last_enriched_at=timezone.now(),
+    ).author
+    upsert_author_articles(
+        oliver,
+        [
+            {"title": "Oliver Investigation 1", "url": "https://civic-daily.example/2026/oliver-1"},
+            {"title": "Oliver Investigation 2", "url": "https://civic-daily.example/2026/oliver-2"},
+            {"title": "Oliver Investigation 3", "url": "https://civic-daily.example/2026/oliver-3"},
+        ],
+    )
+
+    assert oliver.id != hannah.id
+    hannah_payload = get_author_registry_payload(("Hannah Wohl", "civic-daily.example"))
+    oliver_payload = get_author_registry_payload(("Oliver Bullough", "civic-daily.example"))
+    assert hannah_payload is not None and oliver_payload is not None
+
+    assert set(hannah_payload.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert set(oliver_payload.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+
+    assert hannah_payload["author_id"] == str(hannah.id)
+    assert oliver_payload["author_id"] == str(oliver.id)
+    assert hannah_payload["is_personal_site"] is False
+    assert oliver_payload["is_personal_site"] is False
+    assert hannah_payload["avatar_url"] == "https://cdn.civic-daily.example/hannah.jpg"
+    assert oliver_payload["avatar_url"] == "https://cdn.civic-daily.example/oliver.jpg"
+    assert {a["title"] for a in hannah_payload["articles"]} == {"Hannah Essay 1", "Hannah Essay 2"}
+    assert {a["title"] for a in oliver_payload["articles"]} == {
+        "Oliver Investigation 1",
+        "Oliver Investigation 2",
+        "Oliver Investigation 3",
+    }
+    assert hannah_payload["article_count"] == 2
+    assert oliver_payload["article_count"] == 3
+
+
+def test_lookup_priority_and_personal_site_stale_while_revalidate():
+    stale_ts = timezone.now() - timedelta(hours=30)
+    res = resolve_or_upsert_author(
+        display_name="Ada Lovelace",
+        primary_domain="adalovelace.example",
+        personal_website="https://adalovelace.example/",
+        profile_url="https://adalovelace.example/author/ada",
+        profile_slug="ada",
+        same_as_urls=["https://github.com/adalovelace"],
+        avatar_source_url="https://adalovelace.example/portrait.jpg",
+        avatar_source="json_ld_author_image",
+        enrichment_layer="native_rss",
+        enrichment_status="ready",
+        last_enriched_at=stale_ts,
+    )
+    author = res.author
+
+    # (a) author_id UUID lookup
+    assert lookup_author_profile(author_id=author.id) == author
+    # (b) AuthorIdentity lookup by profile_url and by profile_slug
+    assert (
+        lookup_author_profile(
+            domain="adalovelace.example",
+            profile_url="https://www.adalovelace.example/author/ada/",
+        )
+        == author
+    )
+    assert lookup_author_profile(domain="adalovelace.example", profile_slug="ada") == author
+    # (c) same_as_urls overlap lookup
+    assert (
+        lookup_author_profile(same_as_urls=["https://www.github.com/adalovelace/"]) == author
+    )
+    # (d) exact (normalized_name, primary_domain)
+    assert lookup_author_profile(author_name="  Ada  Lovelace ", domain="adalovelace.example") == author
+
+    # Personal site bare-domain lookup succeeds when author_name is empty
+    assert lookup_author_profile(domain="adalovelace.example") == author
+    # Mismatched author_name on personal site MUST STILL fail closed!
+    assert lookup_author_profile(author_name="Charles Babbage", domain="adalovelace.example") is None
+
+    # Stale payload (>=24h) sets stale_while_revalidate=True
+    payload = get_author_registry_payload(author.id)
+    assert payload is not None
+    assert payload["is_personal_site"] is True
+    assert payload["stale_while_revalidate"] is True
+
+
+def test_signal_driven_multi_author_cardinality_flip():
+    """Adding a second distinct author to a domain flips is_domain_multi_author without any domain list."""
+    resolve_or_upsert_publisher(
+        domain="signal-mag.example",
+        display_name="Signal Mag",
+        is_multi_author=False,
+    )
+    resolve_or_upsert_author(display_name="Writer One", primary_domain="signal-mag.example")
+    assert is_domain_multi_author("signal-mag.example") is False
+
+    resolve_or_upsert_author(display_name="Writer Two", primary_domain="signal-mag.example")
+    assert is_domain_multi_author("signal-mag.example") is True
+    assert PublisherProfile.objects.get(domain="signal-mag.example").is_multi_author is True
+    assert lookup_author_profile(domain="signal-mag.example") is None
+
+
+# ---------------------------------------------------------------------------
+# 3. Two-Layer Enrichment Engine: Layer 1 (RSSHub/Native RSS) -> Layer 2 (Firecrawl Cloud)
+# ---------------------------------------------------------------------------
+
+
+def test_layer1_rsshub_radar_enrichment_skips_firecrawl_when_sufficient():
+    radar_rules = {
+        "open-press.example": {
+            "_name": "Open Press",
+            ".": [
+                {
+                    "title": "Author Feed",
+                    "source": ["/profile/:slug"],
+                    "target": "/openpress/author/:slug",
+                }
+            ],
+        }
+    }
+    assert (
+        match_rsshub_radar_route(
+            radar_rules,
+            target_url="https://open-press.example/profile/maya-lin",
+            domain="open-press.example",
+        )
+        == "/openpress/author/maya-lin"
+    )
+
+    rsshub_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>Maya Lin - Open Press</title>
+        <description>Architecture and civic design essays by Maya Lin.</description>
+        <image><url>https://cdn.open-press.example/avatars/maya-lin.jpg</url></image>
+        <item>
+          <title>Civic Memory in Stone</title>
+          <link>https://open-press.example/articles/civic-memory</link>
+          <author>Maya Lin</author>
+          <description>How public monuments shape collective memory.</description>
+          <pubDate>Tue, 01 Dec 2026 10:00:00 GMT</pubDate>
+        </item>
+        <item>
+          <title>Light and Concrete</title>
+          <link>https://open-press.example/articles/light-concrete</link>
+          <author>Maya Lin</author>
+          <description>Designing quiet urban spaces.</description>
+          <pubDate>Mon, 23 Nov 2026 10:00:00 GMT</pubDate>
+        </item>
+        <item>
+          <title>Waterlines of Tomorrow</title>
+          <link>https://open-press.example/articles/waterlines</link>
+          <author>Maya Lin</author>
+          <description>Coastal resilience architecture.</description>
+          <pubDate>Thu, 12 Nov 2026 10:00:00 GMT</pubDate>
+        </item>
+        <item>
+          <title>Forests and Civic Parks</title>
+          <link>https://open-press.example/articles/civic-parks</link>
+          <author>Maya Lin</author>
+          <description>Rewilding metropolitan squares.</description>
+          <pubDate>Tue, 03 Nov 2026 10:00:00 GMT</pubDate>
+        </item>
+      </channel>
+    </rss>
+    """
+
+    firecrawl_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal firecrawl_called
+        url_str = str(request.url)
+        if "api.firecrawl.dev" in url_str:
+            firecrawl_called = True
+            return httpx.Response(500)
+        if url_str == "https://rsshub.example/api/radar/rules":
+            return httpx.Response(200, json=radar_rules)
+        if url_str == "https://rsshub.example/openpress/author/maya-lin":
+            return httpx.Response(200, text=rsshub_xml, headers={"Content-Type": "application/rss+xml"})
+        if url_str == "https://open-press.example/profile/maya-lin":
+            return httpx.Response(
+                200,
+                text="<html><head><title>Maya Lin</title></head><body><h1>Maya Lin</h1></body></html>",
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc_client = FirecrawlCloudAuthorClient(api_key="fc-should-not-run", http_client=mock_client)
+
+    job, payload = enrich_author(
+        author_name="Maya Lin",
+        domain="open-press.example",
+        profile_url="https://open-press.example/profile/maya-lin",
+        rsshub_base_url="https://rsshub.example",
+        http_client=mock_client,
+        firecrawl_client=fc_client,
+    )
+
+    assert firecrawl_called is False
+    assert job.status == AuthorEnrichmentJob.Status.COMPLETED
+    assert job.layer_used == "rsshub"
+    assert job.firecrawl_endpoints_used == []
+    assert job.articles_discovered == 4
+    assert payload is not None
+    assert set(payload.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert payload["avatar_url"] == "https://cdn.open-press.example/avatars/maya-lin.jpg"
+    assert payload["article_count"] == 4
+    assert len(payload["articles"]) == 4
+    assert payload["enrichment_layer"] == "rsshub"
+    assert payload["enrichment_status"] == "ready"
+
+    ident = AuthorIdentity.objects.get(author_id=payload["author_id"], domain="open-press.example")
+    assert ident.rsshub_route == "/openpress/author/maya-lin"
+    assert ident.profile_slug == "maya-lin"
+
+
+def test_layer1_native_rss_personal_blog_and_multi_author_feed_filtering():
+    personal_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Simon Willison</title>
+        <link rel="alternate" type="application/atom+xml" href="/atom/everything/" />
+        <link rel="me" href="https://github.com/simonw" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Person",
+            "name": "Simon Willison",
+            "description": "Creator of Datasette and SQLite tooling.",
+            "image": "https://simon-blog.example/portrait.jpg",
+            "sameAs": ["https://mastodon.social/@simon"]
+          }
+        </script>
+      </head>
+      <body><h1>Simon Willison</h1></body>
+    </html>
+    """
+    personal_atom = """<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Simon Willison's Weblog</title>
+      <entry>
+        <title>SQLite Datasette Patterns</title>
+        <link href="https://simon-blog.example/2026/sqlite-patterns"/>
+        <summary>Building fast local-first read indexes.</summary>
+        <updated>2026-12-01T08:00:00Z</updated>
+      </entry>
+      <entry>
+        <title>Structured Extraction Without Fragile Scrapers</title>
+        <link href="https://simon-blog.example/2026/structured-extraction"/>
+        <summary>Why open feeds beat brittle selectors.</summary>
+        <updated>2026-11-28T08:00:00Z</updated>
+      </entry>
+      <entry>
+        <title>Evaluating Small Decision Models</title>
+        <link href="https://simon-blog.example/2026/small-decision-models"/>
+        <summary>Calibrated probabilities in production.</summary>
+        <updated>2026-11-20T08:00:00Z</updated>
+      </entry>
+    </feed>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str == "https://simon-blog.example/":
+            return httpx.Response(200, text=personal_html, headers={"Content-Type": "text/html"})
+        if url_str == "https://simon-blog.example/atom/everything/":
+            return httpx.Response(200, text=personal_atom, headers={"Content-Type": "application/atom+xml"})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    job, payload = enrich_author(
+        author_name="Simon Willison",
+        domain="simon-blog.example",
+        rsshub_base_url="",
+        http_client=mock_client,
+        firecrawl_client=FirecrawlCloudAuthorClient(api_key="", http_client=mock_client),
+    )
+
+    assert job.status == AuthorEnrichmentJob.Status.COMPLETED
+    assert job.layer_used == "native_rss"
+    assert job.articles_discovered == 3
+    assert payload is not None
+    assert payload["is_personal_site"] is True
+    assert payload["avatar_url"] == "https://simon-blog.example/portrait.jpg"
+    assert payload["feed_url"] == "https://simon-blog.example/atom/everything/"
+    assert "https://github.com/simonw" in payload["same_as"]
+    assert "https://mastodon.social/@simon" in payload["same_as"]
+    assert len(payload["articles"]) == 3
+
+
+def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
+    """When Layer 1 has no RSS/avatar, Layer 2 Firecrawl Cloud runs Search -> Scrape -> Map -> Batch Scrape -> Crawl -> Monitor."""
+    recorded_calls: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str.startswith("https://api.firecrawl.dev/v1/"):
+            assert request.headers.get("Authorization") == "Bearer fc-live-test-key"
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+            path = url_str.replace("https://api.firecrawl.dev/v1", "")
+            recorded_calls.append((request.method, path, body))
+
+            if path == "/search":
+                assert "site:essay-house.example" in body["query"]
+                assert body.get("tbs") == "qdr:y"
+                assert body.get("categories") == ["news"]
+                assert "scrapeOptions" in body
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": [
+                            {
+                                "url": "https://essay-house.example/writers/nadia-cho",
+                                "title": "Nadia Cho — Author Profile",
+                            },
+                            {
+                                "url": "https://essay-house.example/2026/grid-batteries",
+                                "title": "Grid Batteries Reach Inflection",
+                                "description": "Utility storage economics in 2026.",
+                                "published_at": "2026-12-02T12:00:00Z",
+                            },
+                        ],
+                    },
+                )
+            if path == "/scrape":
+                assert "json" in body["formats"]
+                assert "jsonOptions" in body
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "data": {
+                            "json": {
+                                "display_name": "Nadia Cho",
+                                "bio": "Energy and infrastructure correspondent.",
+                                "avatar_url": "https://cdn.essay-house.example/portraits/nadia-cho.jpg",
+                                "same_as": ["https://x.com/nadiacho"],
+                                "articles": [
+                                    {
+                                        "title": "High-Voltage Interconnects",
+                                        "url": "https://essay-house.example/2026/hvdc-lines",
+                                        "summary": "Why transmission bottlenecks dominate clean energy.",
+                                        "published_at": "2026-11-18T09:00:00Z",
+                                    }
+                                ],
+                            }
+                        },
+                    },
+                )
+            if path == "/map":
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "links": [
+                            "https://essay-house.example/writers/nadia-cho",
+                            "https://essay-house.example/writers/nadia-cho/page/2",
+                        ],
+                    },
+                )
+            if path == "/batch/scrape":
+                return httpx.Response(200, json={"success": True, "id": "batch-job-1"})
+            if path == "/batch/scrape/batch-job-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "completed",
+                        "data": [
+                            {
+                                "json": {
+                                    "articles": [],
+                                }
+                            }
+                        ],
+                    },
+                )
+            if path == "/crawl":
+                return httpx.Response(200, json={"success": True, "id": "crawl-job-1"})
+            if path == "/crawl/crawl-job-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "completed",
+                        "data": [
+                            {
+                                "json": {
+                                    "articles": [
+                                        {
+                                            "title": "Geothermal Deep Drilling",
+                                            "url": "https://essay-house.example/2026/geothermal-deep",
+                                            "summary": "Next-generation enhanced geothermal plants.",
+                                            "published_at": "2026-10-15T15:00:00Z",
+                                        }
+                                    ]
+                                }
+                            }
+                        ],
+                    },
+                )
+        # Layer 1 site page has no RSS feed and no avatar
+        if url_str.startswith("https://essay-house.example/"):
+            return httpx.Response(
+                200,
+                text="""<html><head><script type="application/ld+json">
+                  {"@type": "NewsArticle", "publisher": {"@type": "NewsMediaOrganization", "name": "Essay House"}}
+                </script></head><body><h1>Article</h1></body></html>""",
+                headers={"Content-Type": "text/html"},
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc_client = FirecrawlCloudAuthorClient(api_key="fc-live-test-key", http_client=mock_client)
+
+    # Also test Firecrawl Cloud Search image + time filtering directly
+    img_resp = fc_client.search(
+        query='"Nadia Cho"',
+        domain="essay-house.example",
+        tbs="qdr:y",
+        categories=["news"],
+        scrape_options={"formats": ["markdown"]},
+    )
+    assert img_resp is not None
+
+    recorded_calls.clear()
+    job, payload = enrich_author(
+        author_name="Nadia Cho",
+        domain="essay-house.example",
+        article_url="https://essay-house.example/2026/grid-batteries",
+        rsshub_base_url="",
+        http_client=mock_client,
+        firecrawl_client=fc_client,
+    )
+
+    assert job.status == AuthorEnrichmentJob.Status.COMPLETED
+    assert job.layer_used == "firecrawl"
+    assert job.firecrawl_endpoints_used == [
+        "search",
+        "scrape",
+        "map",
+        "batch_scrape",
+        "crawl",
+        "monitor",
+    ]
+    assert job.articles_discovered == 3
+    assert payload is not None
+    assert payload["avatar_url"] == "https://cdn.essay-house.example/portraits/nadia-cho.jpg"
+    assert payload["bio"] == "Energy and infrastructure correspondent."
+    assert payload["article_count"] == 3
+    assert all(a["acquisition_layer"] == "firecrawl" for a in payload["articles"])
+
+    monitor_meta = fc_client.build_monitor_hook_metadata(
+        target_url="https://essay-house.example/writers/nadia-cho",
+        author_name="Nadia Cho",
+        domain="essay-house.example",
+    )
+    assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v1/scrape"
+    assert "changeTracking" in monitor_meta["formats"]
+
+
+def test_layer2_fail_closed_when_firecrawl_key_unset():
+    """Unset FIRECRAWL_API_KEY MUST fail closed cleanly with partial status and zero Firecrawl calls."""
+    firecrawl_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal firecrawl_called
+        if "firecrawl" in str(request.url):
+            firecrawl_called = True
+        return httpx.Response(
+            200,
+            text="<html><head><title>Minimal Page</title></head><body><p>No feed here.</p></body></html>",
+            headers={"Content-Type": "text/html"},
+        )
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc_client = FirecrawlCloudAuthorClient(api_key="", http_client=mock_client)
+    assert fc_client.is_configured is False
+
+    job, payload = enrich_author(
+        author_name="Quiet Writer",
+        domain="quiet-writer.example",
+        rsshub_base_url="",
+        http_client=mock_client,
+        firecrawl_client=fc_client,
+    )
+
+    assert firecrawl_called is False
+    assert job.status == AuthorEnrichmentJob.Status.PARTIAL
+    assert job.firecrawl_endpoints_used == []
+    assert "not configured" in job.error_message.lower()
+    assert payload is not None
+    assert payload["enrichment_status"] == "partial"
+
+
+def test_architectural_guards_zero_firecrawl_local_zero_exa_zero_domain_whitelists():
+    # Hard runtime guard against Firecrawl Local
+    with pytest.raises(ValueError, match="Firecrawl Local prohibited"):
+        FirecrawlCloudAuthorClient(api_key="fc-test", base_url="http://localhost:3002/v1")
+
+    with pytest.raises(ValueError, match="Firecrawl Local prohibited"):
+        FirecrawlCloudAuthorClient(api_key="fc-test", base_url="https://firecrawl.internal/v1")
+
+    # Static source guard (AGENTS.md D9 + ADR 0020): zero Exa, zero hardcoded newspaper lists
+    discovery_dir = Path(__file__).resolve().parent.parent
+    for filename in ("author_enrichment.py", "registry.py", "author_api.py"):
+        src = (discovery_dir / filename).read_text(encoding="utf-8").lower()
+        assert "api.exa.ai" not in src
+        assert "exa_api_key" not in src
+        assert "firecrawl_local_url" not in src
+        for forbidden_domain in (
+            "theguardian.com",
+            "nytimes.com",
+            "newyorker.com",
+            "theatlantic.com",
+            "washingtonpost.com",
+            "wsj.com",
+        ):
+            assert forbidden_domain not in src, f"Hardcoded publication domain '{forbidden_domain}' found in {filename}"
+
+
+# ---------------------------------------------------------------------------
+# 4. Django Ninja /v1/authors/* API Endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_authors_api_upsert_resolve_get_by_id_and_auth_guards(author_api_client):
+    deterministic_id = uuid.uuid4()
+
+    # 1. POST /authors/upsert fails closed without auth or with wrong worker secret
+    unauth = author_api_client.post(
+        "/authors/upsert",
+        json={"display_name": "Hannah Wohl", "domain": "news-hub.example"},
+    )
+    assert unauth.status_code == 401
+
+    wrong_secret = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "wrong-secret"},
+        json={"display_name": "Hannah Wohl", "domain": "news-hub.example"},
+    )
+    assert wrong_secret.status_code == 401
+
+    # 2. Valid X-Worker-Secret upserts Hannah Wohl with deterministic author_id + articles
+    upsert_resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(deterministic_id),
+            "display_name": "Hannah Wohl",
+            "domain": "news-hub.example",
+            "is_personal_site": False,
+            "is_multi_author": True,
+            "profile_url": "https://news-hub.example/profile/hannah-wohl",
+            "profile_slug": "hannah-wohl",
+            "bio": "Cultural sociologist.",
+            "avatar_url": "https://cdn.readerpod.app/v1/authors/avatar/hannah.webp",
+            "avatar_source": "json_ld_author_image",
+            "avatar_license": "first_party",
+            "feed_url": "https://news-hub.example/profile/hannah-wohl/rss",
+            "same_as": ["https://x.com/hannahwohl"],
+            "enrichment_layer": "rsshub",
+            "enrichment_status": "ready",
+            "articles": [
+                {
+                    "title": "Creative Vision in Art Worlds",
+                    "url": "https://news-hub.example/2026/creative-vision",
+                    "summary": "How critics shape aesthetic consensus.",
+                    "published_at": "2026-12-01T12:00:00Z",
+                }
+            ],
+        },
+    )
+    assert upsert_resp.status_code == 200
+    upserted = upsert_resp.json()
+    assert set(upserted.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert upserted["author_id"] == str(deterministic_id)
+    assert upserted["is_personal_site"] is False
+    assert upserted["article_count"] == 1
+    assert upserted["articles"][0]["title"] == "Creative Vision in Art Worlds"
+
+    # 3. GET /authors/{author_id} (O(1) Registry read, anonymous allowed)
+    by_id_resp = author_api_client.get(f"/authors/{deterministic_id}")
+    assert by_id_resp.status_code == 200
+    assert by_id_resp.json()["author_id"] == str(deterministic_id)
+    assert by_id_resp.json()["display_name"] == "Hannah Wohl"
+
+    missing_id_resp = author_api_client.get(f"/authors/{uuid.uuid4()}")
+    assert missing_id_resp.status_code == 404
+
+    # 4. GET /authors/resolve works with empty optional query params & strict isolation
+    hannah_resolve = author_api_client.get(
+        "/authors/resolve?domain=news-hub.example&author=Hannah+Wohl&author_id=&url=&refresh="
+    )
+    assert hannah_resolve.status_code == 200
+    hannah_data = hannah_resolve.json()
+    assert set(hannah_data.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert hannah_data["author_id"] == str(deterministic_id)
+    assert hannah_data["avatar_url"] == "https://cdn.readerpod.app/v1/authors/avatar/hannah.webp"
+
+    # CRITICAL: Oliver Bullough on the SAME domain MUST NOT get Hannah Wohl's profile or articles!
+    oliver_resolve = author_api_client.get(
+        "/authors/resolve?domain=news-hub.example&author=Oliver+Bullough&author_id=&url=&refresh="
+    )
+    assert oliver_resolve.status_code == 200
+    oliver_data = oliver_resolve.json()
+    assert set(oliver_data.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert oliver_data["author_id"] is None
+    assert oliver_data["display_name"] == "Oliver Bullough"
+    assert oliver_data["avatar_url"] is None
+    assert oliver_data["articles"] == []
+    assert oliver_data["article_count"] == 0
+
+    # Validation errors on missing identifiers or bad UUID
+    assert author_api_client.get("/authors/resolve").status_code == 400
+    assert author_api_client.get("/authors/resolve?author_id=not-a-uuid").status_code == 400
+
+
+def test_authors_api_enrich_endpoint_with_clerk_auth_and_idempotency(author_api_client, monkeypatch):
+    # Requires auth
+    unauth = author_api_client.post(
+        "/authors/enrich",
+        json={"author": "Grace Hopper", "domain": "compiler-notes.example"},
+    )
+    assert unauth.status_code == 401
+
+    def fake_enrich_author(**kwargs):
+        author = resolve_or_upsert_author(
+            display_name=kwargs["author_name"] or "Grace Hopper",
+            primary_domain=kwargs["domain"] or "compiler-notes.example",
+            avatar_source_url="https://compiler-notes.example/grace.jpg",
+            avatar_source="json_ld_author_image",
+            enrichment_layer="native_rss",
+            enrichment_status="ready",
+            last_enriched_at=timezone.now(),
+        ).author
+        upsert_author_articles(
+            author,
+            [
+                {"title": "Compiler Design 1", "url": "https://compiler-notes.example/1"},
+                {"title": "Compiler Design 2", "url": "https://compiler-notes.example/2"},
+                {"title": "Compiler Design 3", "url": "https://compiler-notes.example/3"},
+            ],
+            acquisition_layer="native_rss",
+        )
+        job, _ = AuthorEnrichmentJob.objects.get_or_create(
+            idempotency_key=kwargs.get("idempotency_key") or "test-idem-grace",
+            defaults={
+                "author": author,
+                "requested_name": author.display_name,
+                "requested_domain": author.primary_domain,
+                "status": AuthorEnrichmentJob.Status.COMPLETED,
+                "layer_used": "native_rss",
+                "articles_discovered": 3,
+                "completed_at": timezone.now(),
+            },
+        )
+        return job, get_author_registry_payload(author)
+
+    monkeypatch.setattr("apps.discovery.author_api.enrich_author", fake_enrich_author)
+
+    resp = author_api_client.post(
+        "/authors/enrich",
+        headers={"Authorization": "Bearer tok-alice"},
+        json={
+            "author": "Grace Hopper",
+            "domain": "compiler-notes.example",
+            "idempotency_key": "enrich-grace-2026-12-09",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["layer_used"] == "native_rss"
+    assert body["articles_discovered"] == 3
+    assert body["idempotency_key"] == "enrich-grace-2026-12-09"
+    assert body["author"]["display_name"] == "Grace Hopper"
+    assert body["author"]["avatar_url"] == "https://compiler-notes.example/grace.jpg"
+    assert set(body["author"].keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+
+    # GET /authors/resolve?refresh=true triggers enrich_author and returns refreshed 19-key schema
+    refreshed = author_api_client.get(
+        "/authors/resolve?domain=compiler-notes.example&author=Grace+Hopper&refresh=true"
+    )
+    assert refreshed.status_code == 200
+    refreshed_body = refreshed.json()
+    assert set(refreshed_body.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert refreshed_body["display_name"] == "Grace Hopper"
+    assert refreshed_body["article_count"] == 3
+
+
+def test_openapi_schema_exposes_author_registry_v2_routes_and_discover_card_fields():
+    from readerpod.api import api
+
+    schema = api.get_openapi_schema()
+    paths = schema.get("paths") or {}
+    for expected_path in (
+        "/v1/authors/resolve",
+        "/v1/authors/{author_id}",
+        "/v1/authors/upsert",
+        "/v1/authors/enrich",
+    ):
+        assert expected_path in paths, f"Missing OpenAPI route: {expected_path}"
+
+    components = (schema.get("components") or {}).get("schemas") or {}
+    author_schema_props = (components.get("AuthorSchema") or {}).get("properties") or {}
+    assert "author_id" in author_schema_props
+    assert "avatar_url" in author_schema_props
+
+    card_schema_props = (components.get("DiscoverCardSchema") or {}).get("properties") or {}
+    assert "primary_author_id" in card_schema_props
+    assert "author_avatar_url" in card_schema_props
+
+    reg_schema_props = (components.get("AuthorRegistryResponseSchema") or {}).get("properties") or {}
+    assert REQUIRED_AUTHOR_WIRE_KEYS.issubset(set(reg_schema_props.keys()))
+
+
+# ---------------------------------------------------------------------------
+# 5. Discover Card Hydration (author_id + avatar_url + primary_author_id + author_avatar_url)
+# ---------------------------------------------------------------------------
+
+
+def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_isolation(
+    author_api_client,
+):
+    src = DiscoverySource.objects.create(
+        source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
+        name="Global Review",
+        feed_url="https://global-review.example/feed.xml",
+        site_domain="global-review.example",
+        default_topics=["policy", "economics"],
+    )
+
+    hannah = resolve_or_upsert_author(
+        display_name="Hannah Wohl",
+        primary_domain="global-review.example",
+        avatar_source_url="https://cdn.global-review.example/avatars/hannah.jpg",
+        avatar_source="json_ld_author_image",
+    ).author
+    oliver = resolve_or_upsert_author(
+        display_name="Oliver Bullough",
+        primary_domain="global-review.example",
+        avatar_source_url="https://cdn.global-review.example/avatars/oliver.jpg",
+        avatar_source="json_ld_author_image",
+    ).author
+
+    now = timezone.now()
+    picks = ingest_editorial_seed(
+        src,
+        [
+            {
+                "url": "https://global-review.example/2026/hannah-story",
+                "title": "Art Market Institutions",
+                "summary": "A deep dive into cultural institutions and policy.",
+                "authors": ["Hannah Wohl"],
+                "source_name": "Global Review",
+                "topics": ["policy", "culture"],
+                "section_key": EditorialPick.SectionKey.TOP_PICKS,
+                "priority": 1,
+                "published_at": now,
+            },
+            {
+                "url": "https://global-review.example/2026/oliver-story",
+                "title": "Offshore Finance Networks",
+                "summary": "Investigating cross-border policy loopholes.",
+                "authors": ["Oliver Bullough"],
+                "source_name": "Global Review",
+                "topics": ["policy", "economics"],
+                "section_key": EditorialPick.SectionKey.TOP_PICKS,
+                "priority": 2,
+                "published_at": now - timedelta(hours=1),
+            },
+            {
+                "url": "https://global-review.example/2026/unenriched-story",
+                "title": "Unenriched Writer Report",
+                "summary": "A policy essay by an unenriched writer.",
+                "authors": ["Unenriched Writer"],
+                "source_name": "Global Review",
+                "topics": ["policy"],
+                "section_key": EditorialPick.SectionKey.TIMELESS_CLASSICS,
+                "priority": 1,
+                "published_at": now - timedelta(hours=2),
+            },
+        ],
+    )
+
+    # 1. Service-level build_discover_feed
+    feed = build_discover_feed(user=None, now=now)
+    cards_by_title = {
+        card["title"]: card
+        for section in feed["sections"]
+        for card in section["cards"]
+    }
+
+    hannah_card = cards_by_title["Art Market Institutions"]
+    assert hannah_card["primary_author_id"] == hannah.id
+    assert hannah_card["author_avatar_url"] == "https://cdn.global-review.example/avatars/hannah.jpg"
+    assert hannah_card["authors"][0]["author_id"] == hannah.id
+    assert hannah_card["authors"][0]["avatar_url"] == "https://cdn.global-review.example/avatars/hannah.jpg"
+
+    oliver_card = cards_by_title["Offshore Finance Networks"]
+    assert oliver_card["primary_author_id"] == oliver.id
+    assert oliver_card["author_avatar_url"] == "https://cdn.global-review.example/avatars/oliver.jpg"
+    assert oliver_card["authors"][0]["author_id"] == oliver.id
+    assert oliver_card["authors"][0]["avatar_url"] == "https://cdn.global-review.example/avatars/oliver.jpg"
+
+    # Unenriched writer on the SAME domain MUST NOT inherit Hannah or Oliver's author_id/avatar!
+    unenriched_card = cards_by_title["Unenriched Writer Report"]
+    assert unenriched_card["primary_author_id"] is None
+    assert unenriched_card["author_avatar_url"] is None
+    assert unenriched_card["authors"][0]["author_id"] is None
+    assert unenriched_card["authors"][0]["avatar_url"] is None
+
+    # 2. HTTP /discover/feed wire JSON
+    http_feed = author_api_client.get("/discover/feed")
+    assert http_feed.status_code == 200
+    http_cards = {
+        c["title"]: c
+        for s in http_feed.json()["sections"]
+        for c in s["cards"]
+    }
+    assert http_cards["Art Market Institutions"]["primary_author_id"] == str(hannah.id)
+    assert (
+        http_cards["Art Market Institutions"]["author_avatar_url"]
+        == "https://cdn.global-review.example/avatars/hannah.jpg"
+    )
+    assert http_cards["Offshore Finance Networks"]["primary_author_id"] == str(oliver.id)
+
+    # 3. Section detail pagination & related cards also hydrate authors
+    sec_page = get_discover_section_page(section_key="top_picks", user=None, now=now)
+    sec_by_title = {c["title"]: c for c in sec_page["cards"]}
+    assert sec_by_title["Art Market Institutions"]["primary_author_id"] == hannah.id
+    assert sec_by_title["Offshore Finance Networks"]["primary_author_id"] == oliver.id
+
+    related = get_related_catalog_items(anchor_item=picks[0].catalog_item, user=None, now=now)
+    rel_by_title = {c["title"]: c for c in related}
+    assert rel_by_title["Offshore Finance Networks"]["primary_author_id"] == oliver.id
+    assert (
+        rel_by_title["Offshore Finance Networks"]["author_avatar_url"]
+        == "https://cdn.global-review.example/avatars/oliver.jpg"
+    )

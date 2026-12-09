@@ -438,6 +438,10 @@ class AuthorProfile(models.Model):
     avatar_cache_allowed = models.BooleanField(default=False)
     feed_url = models.URLField(max_length=1000, blank=True, default="")
     identity_conflict = models.BooleanField(default=False, db_index=True)
+    enrichment_layer = models.CharField(max_length=32, default="pending", db_index=True)
+    enrichment_status = models.CharField(max_length=32, default="pending", db_index=True)
+    last_enriched_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    article_count = models.PositiveIntegerField(default=0)
     verified_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -464,6 +468,8 @@ class PublisherProfile(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     domain = models.CharField(max_length=255, unique=True, db_index=True)
     display_name = models.CharField(max_length=255)
+    is_multi_author = models.BooleanField(default=False, db_index=True)
+    rsshub_namespace = models.CharField(max_length=128, blank=True, default="")
     logo_source_url = models.URLField(max_length=1000, blank=True, default="")
     logo_r2_key = models.CharField(max_length=512, blank=True, default="")
     logo_source = models.CharField(max_length=64, blank=True, default="")
@@ -479,6 +485,145 @@ class PublisherProfile(models.Model):
 
     def __str__(self) -> str:
         return f"{self.display_name} ({self.domain})"
+
+
+class AuthorIdentity(models.Model):
+    """Zone A per-domain/platform identity handle linking a canonical author across sites."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    author = models.ForeignKey(
+        AuthorProfile, on_delete=models.CASCADE, related_name="identities"
+    )
+    domain = models.CharField(max_length=255, db_index=True)
+    platform = models.CharField(max_length=32, default="web", db_index=True)
+    profile_slug = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    profile_url = models.TextField(blank=True, default="")
+    profile_url_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    rsshub_route = models.CharField(max_length=512, blank=True, default="")
+    feed_url = models.TextField(blank=True, default="")
+    verified_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_author_identity"
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["domain", "profile_url_hash"],
+                condition=~models.Q(profile_url_hash=""),
+                name="uniq_author_identity_domain_url_hash",
+            ),
+        ]
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["domain", "profile_slug"],
+                name="idx_author_id_dom_slug",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.author.display_name} @ {self.domain} ({self.platform})"
+
+
+class AuthorArticle(models.Model):
+    """Zone A canonical bibliography entry persisted in the Author Registry SSOT."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    author = models.ForeignKey(
+        AuthorProfile, on_delete=models.CASCADE, related_name="articles"
+    )
+    canonical_url = models.TextField()
+    url_hash = models.CharField(max_length=64, db_index=True)
+    title = models.TextField()
+    summary = models.TextField(blank=True, default="")
+    source_domain = models.CharField(max_length=255, db_index=True)
+    cover_image_url = models.TextField(blank=True, default="")
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    reading_time_minutes = models.PositiveIntegerField(default=5)
+    acquisition_layer = models.CharField(max_length=32, default="rsshub", db_index=True)
+    catalog_item = models.ForeignKey(
+        CatalogItem,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="author_articles",
+    )
+    canonical_article = models.ForeignKey(
+        CanonicalArticle,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="author_articles",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_author_article"
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["author", "url_hash"],
+                name="uniq_author_article_author_url_hash",
+            ),
+        ]
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["author", "-published_at"],
+                name="idx_author_article_pub",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.title[:60]} ({self.author.display_name})"
+
+
+class AuthorEnrichmentJob(models.Model):
+    """Audit and idempotency ledger for two-layer Author Registry enrichment runs."""
+
+    class Status(models.TextChoices):
+        QUEUED = "queued", "Queued"
+        RUNNING = "running", "Running"
+        COMPLETED = "completed", "Completed"
+        PARTIAL = "partial", "Partial"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    author = models.ForeignKey(
+        AuthorProfile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="enrichment_jobs",
+    )
+    requested_name = models.CharField(max_length=255, blank=True, default="")
+    requested_domain = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    requested_article_url = models.TextField(blank=True, default="")
+    status = models.CharField(
+        max_length=24, choices=Status.choices, default=Status.QUEUED, db_index=True
+    )
+    layer_used = models.CharField(max_length=32, blank=True, default="")
+    firecrawl_endpoints_used = models.JSONField(default=list, blank=True)
+    articles_discovered = models.PositiveIntegerField(default=0)
+    error_message = models.TextField(blank=True, default="")
+    idempotency_key = models.CharField(max_length=160, unique=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_author_enrichment_job"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["requested_domain", "status", "-created_at"],
+                name="idx_author_enrich_dom_stat",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"[{self.status}] {self.requested_name or self.requested_domain} ({self.layer_used or 'pending'})"
 
 
 class CuratorProfile(models.Model):

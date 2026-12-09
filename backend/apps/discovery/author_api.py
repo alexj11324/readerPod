@@ -1,0 +1,393 @@
+"""Django Ninja API endpoints for Author Registry V2 (`/v1/authors/*`)."""
+
+from __future__ import annotations
+
+import hmac
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from django.utils import timezone
+from ninja import Query, Router, Schema, Status
+from ninja.security.base import AuthBase
+from pydantic import Field
+
+from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_shared_secret
+from apps.accounts.models import UserProfile
+from apps.discovery.api import optional_clerk_auth
+from apps.discovery.author_enrichment import enrich_author
+from apps.discovery.registry import (
+    build_unmatched_author_payload,
+    get_author_registry_payload,
+    normalize_domain,
+    parse_uuid,
+    resolve_or_upsert_author,
+    resolve_or_upsert_publisher,
+    upsert_author_articles,
+    upsert_author_identity,
+)
+from apps.library.api import ErrorResponseSchema
+
+router = Router(tags=["authors"])
+
+
+class _WorkerServicePrincipal:
+    """Authenticated Edge Worker service principal verified via X-Worker-Secret."""
+
+    is_worker_service = True
+
+
+WORKER_SERVICE = _WorkerServicePrincipal()
+
+
+class WorkerSecretOrClerkAuth(AuthBase):
+    """Fail-closed auth accepting Edge Worker shared secret (X-Worker-Secret) or Clerk Bearer JWT."""
+
+    openapi_type = "http"
+    openapi_scheme = "bearer"
+
+    def __init__(self) -> None:
+        self._clerk = ClerkBearerAuth()
+
+    def __call__(self, request: Any) -> UserProfile | _WorkerServicePrincipal | None:
+        expected_secret = _get_worker_shared_secret()
+        provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+        if expected_secret and provided_secret and hmac.compare_digest(provided_secret, expected_secret):
+            return WORKER_SERVICE
+        return self._clerk(request)
+
+
+worker_or_clerk_auth = WorkerSecretOrClerkAuth()
+
+
+class AuthorArticleSchema(Schema):
+    title: str
+    url: str
+    published_at: str | None = None
+    summary: str | None = None
+    source_name: str | None = None
+    cover_image_url: str | None = None
+    reading_time_minutes: int = 5
+    acquisition_layer: str = "rsshub"
+
+
+class AuthorRegistryResponseSchema(Schema):
+    """Canonical 19-key Author Registry V2 wire contract shared by Django, Edge Worker, and iOS."""
+
+    author_id: str | None = None
+    domain: str
+    display_name: str
+    is_personal_site: bool
+    avatar_url: str | None = None
+    avatar_source: str
+    avatar_license: str | None = None
+    avatar_attribution: str | None = None
+    feed_url: str | None = None
+    bio: str | None = None
+    same_as: list[str] = Field(default_factory=list)
+    articles: list[AuthorArticleSchema] = Field(default_factory=list)
+    article_count: int = 0
+    source: str
+    enrichment_layer: str
+    enrichment_status: str
+    stale_while_revalidate: bool = False
+    cached_at: str | None = None
+    identity_conflict: bool = False
+
+
+class AuthorArticleUpsertSchema(Schema):
+    title: str = Field(min_length=1, max_length=500)
+    url: str = Field(min_length=1, max_length=2000)
+    summary: str = ""
+    source_domain: str = ""
+    cover_image_url: str = ""
+    published_at: datetime | str | None = None
+    reading_time_minutes: int = Field(default=5, ge=1, le=240)
+    acquisition_layer: str | None = None
+
+
+class AuthorUpsertRequestSchema(Schema):
+    author_id: UUID | None = None
+    display_name: str = Field(min_length=1, max_length=255)
+    domain: str = ""
+    personal_website: str = ""
+    is_personal_site: bool | None = None
+    is_multi_author: bool | None = None
+    profile_url: str = ""
+    profile_slug: str = ""
+    platform: str = "web"
+    rsshub_route: str = ""
+    bio: str = ""
+    avatar_url: str = ""
+    avatar_source_url: str = ""
+    avatar_r2_key: str = ""
+    avatar_source: str = ""
+    avatar_license: str = ""
+    avatar_attribution: str = ""
+    avatar_cache_allowed: bool | None = None
+    feed_url: str = ""
+    same_as: list[str] = Field(default_factory=list)
+    social_handles: dict[str, str] = Field(default_factory=dict)
+    articles: list[AuthorArticleUpsertSchema] = Field(default_factory=list)
+    enrichment_layer: str = "edge_sync"
+    enrichment_status: str = "ready"
+    verified_at: datetime | None = None
+    last_enriched_at: datetime | None = None
+
+
+class AuthorEnrichRequestSchema(Schema):
+    author_id: UUID | None = None
+    author: str = ""
+    display_name: str = ""
+    domain: str = ""
+    url: str = ""
+    article_url: str = ""
+    profile_url: str = ""
+    idempotency_key: str | None = None
+    force_refresh: bool = False
+
+
+class AuthorEnrichResponseSchema(Schema):
+    job_id: UUID
+    status: str
+    layer_used: str
+    firecrawl_endpoints_used: list[str] = Field(default_factory=list)
+    articles_discovered: int = 0
+    error_message: str = ""
+    idempotency_key: str
+    author: AuthorRegistryResponseSchema | None = None
+
+
+def _parse_bool_query(value: str | bool | None) -> bool:
+    if isinstance(value, bool):
+        return value
+    raw = str(value or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+@router.get(
+    "/resolve",
+    auth=optional_clerk_auth,
+    response={200: AuthorRegistryResponseSchema, 400: ErrorResponseSchema},
+    operation_id="resolveAuthorProfile",
+)
+def resolve_author(
+    request: Any,
+    domain: str | None = Query(default=None),
+    author: str | None = Query(default=None),
+    author_id: str | None = Query(default=None),
+    url: str | None = Query(default=None),
+    refresh: str | None = Query(default=None),
+):
+    """Read-through Author Registry V2 lookup with strict cross-author isolation."""
+    norm_domain = normalize_domain(domain or url)
+    clean_author = (author or "").strip()
+    raw_author_id = (author_id or "").strip()
+    parsed_author_id: UUID | None = None
+    if raw_author_id:
+        parsed_author_id = parse_uuid(raw_author_id)
+        if parsed_author_id is None:
+            return Status(
+                400,
+                ErrorResponseSchema(
+                    code="invalid_author_id",
+                    message="author_id must be a valid UUID.",
+                ),
+            )
+
+    if parsed_author_id is None and not clean_author and not norm_domain:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="missing_author_identifier",
+                message="Provide at least one of author_id, author, domain, or url.",
+            ),
+        )
+
+    should_refresh = _parse_bool_query(refresh)
+    if should_refresh:
+        _, enriched_payload = enrich_author(
+            author_id=parsed_author_id,
+            author_name=clean_author,
+            domain=norm_domain,
+            article_url=(url or "").strip(),
+            force_refresh=True,
+        )
+        if enriched_payload is not None:
+            return Status(200, AuthorRegistryResponseSchema(**enriched_payload))
+        return Status(
+            200,
+            AuthorRegistryResponseSchema(
+                **build_unmatched_author_payload(domain=norm_domain, display_name=clean_author)
+            ),
+        )
+
+    cached = get_author_registry_payload(
+        author_id=parsed_author_id,
+        author_name=clean_author,
+        domain=norm_domain,
+    )
+    if cached is not None:
+        return Status(200, AuthorRegistryResponseSchema(**cached))
+
+    return Status(
+        200,
+        AuthorRegistryResponseSchema(
+            **build_unmatched_author_payload(domain=norm_domain, display_name=clean_author)
+        ),
+    )
+
+
+@router.post(
+    "/upsert",
+    auth=worker_or_clerk_auth,
+    response={200: AuthorRegistryResponseSchema, 400: ErrorResponseSchema},
+    operation_id="upsertAuthorRegistry",
+)
+def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
+    """Sync/write endpoint for Edge Worker -> PostgreSQL Author Registry SSOT."""
+    norm_domain = normalize_domain(payload.domain or payload.personal_website or payload.profile_url)
+    clean_display_name = payload.display_name.strip()
+    if not clean_display_name:
+        return Status(
+            400,
+            ErrorResponseSchema(code="invalid_author", message="display_name must not be empty."),
+        )
+
+    # Record multi-author publisher signal immediately when indicated by Edge web signals
+    if norm_domain and (payload.is_multi_author is True or payload.is_personal_site is False):
+        resolve_or_upsert_publisher(
+            domain=norm_domain,
+            display_name=norm_domain,
+            is_multi_author=True,
+        )
+
+    raw_avatar_url = payload.avatar_url.strip()
+    effective_avatar_source_url = payload.avatar_source_url.strip() or (
+        raw_avatar_url if raw_avatar_url.startswith(("http://", "https://")) else ""
+    )
+    effective_avatar_r2_key = payload.avatar_r2_key.strip() or (
+        raw_avatar_url if raw_avatar_url.startswith("/v1/authors/avatar/") else ""
+    )
+
+    now = timezone.now()
+    resolution = resolve_or_upsert_author(
+        display_name=clean_display_name,
+        author_id=payload.author_id,
+        primary_domain=norm_domain,
+        personal_website=payload.personal_website.strip(),
+        profile_url=payload.profile_url.strip(),
+        profile_slug=payload.profile_slug.strip(),
+        platform=payload.platform.strip() or "web",
+        rsshub_route=payload.rsshub_route.strip(),
+        same_as_urls=payload.same_as,
+        social_handles=payload.social_handles,
+        bio=payload.bio.strip(),
+        avatar_source_url=effective_avatar_source_url,
+        avatar_r2_key=effective_avatar_r2_key,
+        avatar_source=payload.avatar_source.strip(),
+        avatar_license=payload.avatar_license.strip(),
+        avatar_attribution=payload.avatar_attribution.strip(),
+        avatar_cache_allowed=payload.avatar_cache_allowed,
+        feed_url=payload.feed_url.strip(),
+        enrichment_layer=payload.enrichment_layer.strip() or "edge_sync",
+        enrichment_status=payload.enrichment_status.strip() or "ready",
+        last_enriched_at=payload.last_enriched_at or now,
+        verified_at=payload.verified_at,
+    )
+    author = resolution.author
+
+    if norm_domain and (payload.profile_url or payload.profile_slug or payload.rsshub_route or payload.feed_url):
+        try:
+            upsert_author_identity(
+                author=author,
+                domain=norm_domain,
+                profile_url=payload.profile_url.strip(),
+                profile_slug=payload.profile_slug.strip(),
+                platform=payload.platform.strip() or "web",
+                rsshub_route=payload.rsshub_route.strip(),
+                feed_url=payload.feed_url.strip(),
+                verified_at=payload.verified_at,
+            )
+        except ValueError as exc:
+            return Status(
+                400,
+                ErrorResponseSchema(code="author_identity_conflict", message=str(exc)),
+            )
+
+    if payload.articles:
+        upsert_author_articles(
+            author,
+            [a.model_dump() for a in payload.articles],
+            acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
+        )
+
+    response_payload = get_author_registry_payload(author, domain=norm_domain)
+    assert response_payload is not None
+    return Status(200, AuthorRegistryResponseSchema(**response_payload))
+
+
+@router.post(
+    "/enrich",
+    auth=worker_or_clerk_auth,
+    response={200: AuthorEnrichResponseSchema, 400: ErrorResponseSchema},
+    operation_id="enrichAuthorProfile",
+)
+def trigger_author_enrichment(request: Any, payload: AuthorEnrichRequestSchema):
+    """Run two-layer enrichment (Layer 1 RSSHub/Native RSS -> Layer 2 Firecrawl Cloud) and record job."""
+    clean_name = (payload.author or payload.display_name or "").strip()
+    article_url = (payload.article_url or payload.url or "").strip()
+    profile_url = payload.profile_url.strip()
+    norm_domain = normalize_domain(payload.domain or profile_url or article_url)
+
+    if payload.author_id is None and not clean_name and not norm_domain:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="missing_author_identifier",
+                message="Provide at least one of author_id, author/display_name, domain, or url.",
+            ),
+        )
+
+    job, author_payload = enrich_author(
+        author_id=payload.author_id,
+        author_name=clean_name,
+        domain=norm_domain,
+        article_url=article_url,
+        profile_url=profile_url,
+        idempotency_key=payload.idempotency_key,
+        force_refresh=payload.force_refresh,
+    )
+    return Status(
+        200,
+        AuthorEnrichResponseSchema(
+            job_id=job.id,
+            status=job.status,
+            layer_used=job.layer_used,
+            firecrawl_endpoints_used=list(job.firecrawl_endpoints_used or []),
+            articles_discovered=job.articles_discovered,
+            error_message=job.error_message,
+            idempotency_key=job.idempotency_key,
+            author=AuthorRegistryResponseSchema(**author_payload) if author_payload else None,
+        ),
+    )
+
+
+@router.get(
+    "/{author_id}",
+    auth=optional_clerk_auth,
+    response={200: AuthorRegistryResponseSchema, 404: ErrorResponseSchema},
+    operation_id="getAuthorById",
+)
+def get_author_by_id(request: Any, author_id: UUID):
+    """O(1) Author Registry V2 read by canonical author UUID."""
+    cached = get_author_registry_payload(author_id=author_id)
+    if cached is None:
+        return Status(
+            404,
+            ErrorResponseSchema(
+                code="author_not_found",
+                message=f"Author {author_id} not found in Author Registry.",
+            ),
+        )
+    return Status(200, AuthorRegistryResponseSchema(**cached))

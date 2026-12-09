@@ -22,6 +22,8 @@ from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.jev.scoring import compute_discover_rank_score
 from apps.discovery.models import (
     ArticlePairRelation,
+    AuthorIdentity,
+    AuthorProfile,
     CatalogItem,
     DiscoverRecommendationSnapshot,
     DiscoverySource,
@@ -31,6 +33,11 @@ from apps.discovery.models import (
     UserDiscoveryFeedback,
     UserPreference,
     UserSignal,
+)
+from apps.discovery.registry import (
+    normalize_author_name,
+    normalize_domain,
+    resolve_author_avatar_url,
 )
 from apps.discovery.reranker import (
     GoogleRankingAPIClient,
@@ -724,6 +731,89 @@ def _lookup_card_translations(
         return {}
 
 
+def _lookup_card_authors(
+    items: list[CatalogItem],
+) -> dict[tuple[str, str], tuple[UUID, str | None]]:
+    """Batch-hydrate (normalized_author_name, source_domain) -> (author_id, avatar_url).
+
+    Strictly enforces cross-author isolation: matches exact `(normalized_name, primary_domain)`,
+    verified `AuthorIdentity(domain, author__normalized_name)`, personal website host match, or
+    an unambiguous non-conflicting domainless `AuthorProfile`. NEVER falls back to bare domain!
+    """
+    if not items:
+        return {}
+
+    pairs: set[tuple[str, str]] = set()
+    names: set[str] = set()
+    domains: set[str] = set()
+    for item in items:
+        card_domain = normalize_domain(item.source_domain)
+        for entry in normalize_authors(item.authors):
+            norm_name = normalize_author_name(entry["name"])
+            if norm_name:
+                pairs.add((norm_name, card_domain))
+                names.add(norm_name)
+                if card_domain:
+                    domains.add(card_domain)
+
+    if not pairs:
+        return {}
+
+    profiles = list(
+        AuthorProfile.objects.filter(normalized_name__in=names).only(
+            "id",
+            "normalized_name",
+            "primary_domain",
+            "personal_website",
+            "avatar_r2_key",
+            "avatar_source_url",
+            "identity_conflict",
+        )
+    )
+    by_name_domain: dict[tuple[str, str], AuthorProfile] = {}
+    by_name_personal: dict[tuple[str, str], AuthorProfile] = {}
+    by_name_all: dict[str, list[AuthorProfile]] = {}
+
+    for prof in profiles:
+        by_name_all.setdefault(prof.normalized_name, []).append(prof)
+        if prof.primary_domain:
+            by_name_domain.setdefault((prof.normalized_name, prof.primary_domain), prof)
+        personal_host = normalize_domain(prof.personal_website)
+        if personal_host:
+            by_name_personal.setdefault((prof.normalized_name, personal_host), prof)
+
+    by_identity: dict[tuple[str, str], AuthorProfile] = {}
+    if domains:
+        identities = AuthorIdentity.objects.select_related("author").filter(
+            domain__in=domains,
+            author__normalized_name__in=names,
+        )
+        for ident in identities:
+            by_identity.setdefault((ident.author.normalized_name, ident.domain), ident.author)
+
+    resolved: dict[tuple[str, str], tuple[UUID, str | None]] = {}
+    for norm_name, card_domain in pairs:
+        matched: AuthorProfile | None = None
+        if card_domain:
+            matched = (
+                by_name_domain.get((norm_name, card_domain))
+                or by_identity.get((norm_name, card_domain))
+                or by_name_personal.get((norm_name, card_domain))
+            )
+        if matched is None:
+            candidates = by_name_all.get(norm_name, [])
+            if (
+                len(candidates) == 1
+                and not candidates[0].identity_conflict
+                and not candidates[0].primary_domain
+            ):
+                matched = candidates[0]
+        if matched is not None:
+            resolved[(norm_name, card_domain)] = (matched.id, resolve_author_avatar_url(matched))
+
+    return resolved
+
+
 def _serialize_card(
     item: CatalogItem,
     reason: dict[str, Any],
@@ -731,6 +821,7 @@ def _serialize_card(
     saved_article_ids: set[UUID],
     translations: dict[UUID, dict[str, str | None]],
     preferred_lang: str | None,
+    author_lookup: dict[tuple[str, str], tuple[UUID, str | None]] | None = None,
 ) -> dict[str, Any]:
     trans = translations.get(item.id)
     should_attach_trans = (
@@ -738,6 +829,35 @@ def _serialize_card(
         and preferred_lang is not None
         and item.detected_language.lower() != preferred_lang.lower()
     )
+    card_domain = normalize_domain(item.source_domain)
+    hydrated_authors: list[dict[str, Any]] = []
+    primary_author_id: UUID | None = None
+    author_avatar_url: str | None = None
+    for idx, author_entry in enumerate(normalize_authors(item.authors)):
+        matched = (
+            author_lookup.get((normalize_author_name(author_entry["name"]), card_domain))
+            if author_lookup
+            else None
+        )
+        a_id = matched[0] if matched is not None else None
+        a_avatar = matched[1] if matched is not None else None
+        hydrated_authors.append(
+            {
+                "name": author_entry["name"],
+                "slug": author_entry["slug"],
+                "author_id": a_id,
+                "avatar_url": a_avatar,
+            }
+        )
+        if idx == 0:
+            primary_author_id = a_id
+            author_avatar_url = a_avatar
+        else:
+            if primary_author_id is None and a_id is not None:
+                primary_author_id = a_id
+            if author_avatar_url is None and a_avatar is not None:
+                author_avatar_url = a_avatar
+
     return {
         "catalog_item_id": item.id,
         "article_id": item.article_id,
@@ -747,7 +867,9 @@ def _serialize_card(
         "translated_title": trans["translated_title"] if should_attach_trans else None,
         "translated_summary": trans["translated_summary"] if should_attach_trans else None,
         "translation_disclosure": trans["translation_disclosure"] if should_attach_trans else None,
-        "authors": normalize_authors(item.authors),
+        "authors": hydrated_authors,
+        "primary_author_id": primary_author_id,
+        "author_avatar_url": author_avatar_url,
         "source_name": item.source_name,
         "source_domain": item.source_domain,
         "cover_image_url": item.cover_image_url,
@@ -1296,6 +1418,11 @@ def build_discover_feed(
         else {}
     )
 
+    all_items_for_hydration = [
+        item for _, _, _, _, _, page_items in assembled_sections for item, _ in page_items
+    ]
+    author_lookup = _lookup_card_authors(all_items_for_hydration)
+
     sections_payload = []
     for section_key, title, subtitle, layout, has_more, page_items in assembled_sections:
         cards = [
@@ -1305,6 +1432,7 @@ def build_discover_feed(
                 saved_article_ids=saved_article_ids,
                 translations=translations,
                 preferred_lang=preferred_lang if include_cached_translations else None,
+                author_lookup=author_lookup,
             )
             for item, reason in page_items
         ]
@@ -1418,6 +1546,7 @@ def get_discover_section_page(
         if include_cached_translations
         else {}
     )
+    author_lookup = _lookup_card_authors([item for item, _ in page_slice])
     title = SECTION_META[section_key][0]
     cards = [
         _serialize_card(
@@ -1426,6 +1555,7 @@ def get_discover_section_page(
             saved_article_ids=saved_article_ids,
             translations=translations,
             preferred_lang=preferred_lang if include_cached_translations else None,
+            author_lookup=author_lookup,
         )
         for item, reason in page_slice
     ]
@@ -1572,6 +1702,7 @@ def get_related_catalog_items(
         if include_cached_translations
         else {}
     )
+    author_lookup = _lookup_card_authors([item for item, _ in diversified[:limit]])
     return [
         _serialize_card(
             item,
@@ -1579,6 +1710,7 @@ def get_related_catalog_items(
             saved_article_ids=saved_article_ids,
             translations=translations,
             preferred_lang=preferred_lang if include_cached_translations else None,
+            author_lookup=author_lookup,
         )
         for item, reason in diversified[:limit]
     ]

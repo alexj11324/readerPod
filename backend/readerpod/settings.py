@@ -112,5 +112,6 @@ AI_GATEWAY_MODEL = os.environ.get(
 )
 AI_PROVIDER_API_KEY = os.environ.get("AI_PROVIDER_API_KEY", "")
 
-# Content Acquisition (ADR 0005)
+# Content Acquisition (ADR 0005 & ADR 0020)
 FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
+RSSHUB_BASE_URL = os.environ.get("RSSHUB_BASE_URL", "")

@@ -8,6 +8,7 @@ from apps.accounts.auth import ClerkBearerAuth
 from apps.ai_companion.api import router as ai_companion_router
 from apps.audio.api import router as audio_router
 from apps.discovery.api import router as discovery_router
+from apps.discovery.author_api import router as authors_router
 from apps.extended.api import router as extended_router
 from apps.ingestion.api import router as ingestion_router
 from apps.library.api import router as library_router
@@ -26,6 +27,7 @@ api = NinjaAPI(
 api.add_router("/library", library_router, tags=["library"])
 api.add_router("/feeds", ingestion_router, tags=["feeds"])
 api.add_router("/discover", discovery_router, tags=["discovery"])
+api.add_router("/authors", authors_router, tags=["authors"])
 api.add_router("/translations", translation_router, tags=["translation"])
 api.add_router("/users", translation_prefs_router, tags=["translation"])
 api.add_router("/reader-audio", audio_router, tags=["reader-audio"])
