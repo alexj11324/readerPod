@@ -37,3 +37,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0021` | `#21` | Accepted | [Publisher Brand Registry V2 — Permanent Cloudflare R2 Store, Two-Path Acquisition & Deterministic Firecrawl Enrichment](ADR-0021-publisher-brand-registry-r2-and-firecrawl.md) |
 | `ADR-0033` | `#33` | Accepted | [Markdown-First Authoritative Content Architecture, Conformance Contract & Phased Migration](ADR-0033-markdown-first-content-architecture.md) |
 | `ADR-0038` | `#38` | Accepted | [Feed & Newsletter Ingestion Standardization (Content G — PostalMime, Feedsmith & Markdown-First Integration)](ADR-0038-feed-and-newsletter-ingestion-standardization.md) |
+| `ADR-0047` | `#47` | Accepted | [Native TextKit 2 Highlights, Exact UTF-16 Anchors, and `UIFindInteraction`](ADR-0047-native-textkit2-highlights-and-uifindinteraction.md) |
