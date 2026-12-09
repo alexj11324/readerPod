@@ -226,14 +226,10 @@ public struct PublicationMonogramView: View {
     public let item: LibraryItemViewModel
 
     public var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
-        SourceFaviconView(
-            domain: item.sourceDomain,
-            fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
-            artworkURL: artwork.url,
+        EntityLeadingArtworkView(
+            descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
             size: 40,
-            cornerRadius: 10,
-            isCircular: artwork.isCircular
+            cornerRadius: 10
         )
     }
 }
@@ -283,16 +279,13 @@ public struct LibraryRowView: View {
     }
 
     public var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let imageDescriptor = ArticleEditorialMetadata.rowImageDescriptor(for: item)
         let excerpt = ArticleEditorialMetadata.displayExcerpt(for: item)
         HStack(alignment: .top, spacing: 12) {
-            SourceFaviconView(
-                domain: item.sourceDomain,
-                fallbackTitle: item.authorsDisplay.isEmpty ? item.title : item.authorsDisplay,
-                artworkURL: artwork.url,
+            EntityLeadingArtworkView(
+                descriptor: imageDescriptor,
                 size: 40,
-                cornerRadius: 10,
-                isCircular: artwork.isCircular
+                cornerRadius: 10
             )
             .padding(.top, 2)
 

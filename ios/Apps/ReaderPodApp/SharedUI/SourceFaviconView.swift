@@ -59,11 +59,26 @@ public enum PodcastArtworkCache {
     }
 }
 
+/// Reactive revision broadcaster notifying mounted `AuthorPortraitAvatarView`s when
+/// bounded read-only batch hydration resolves verified writer portraits.
+@Observable
+@MainActor
+public final class AuthorAvatarRegistryObserver {
+    public static let shared = AuthorAvatarRegistryObserver()
+    public private(set) var revision: Int = 0
+
+    private init() {}
+
+    public func notifyUpdated() {
+        revision &+= 1
+    }
+}
+
 /// Persists per-item / per-author avatar URLs (e.g. Author Registry portraits & X profile photos)
-/// scoped by `author_id` and composite `(domain, authorName)` keys without colliding across
-/// shared-hosting domains or multi-author publications.
+/// scoped strictly by `author_id` and composite `(domain, authorName)` keys with positive/negative
+/// TTL caching and zero cross-author collisions across shared-hosting or multi-author publications.
 public enum AuthorAvatarCache {
-    private static let sharedStore = AuthorAvatarCacheStore(
+    public static let sharedStore = AuthorAvatarCacheStore(
         storageKey: AuthorAvatarCacheStore.defaultStorageKey,
         maxEntries: 300
     )
@@ -77,6 +92,49 @@ public enum AuthorAvatarCache {
     ) {
         sharedStore.store(
             url: url,
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain
+        )
+        Task { @MainActor in
+            AuthorAvatarRegistryObserver.shared.notifyUpdated()
+        }
+    }
+
+    public static func recordMissing(
+        authorID: String? = nil,
+        authorName: String = "",
+        domain: String? = nil
+    ) {
+        sharedStore.recordMissing(
+            authorID: authorID,
+            authorName: authorName,
+            domain: domain
+        )
+    }
+
+    public static func invalidate(
+        authorID: String? = nil,
+        authorName: String = "",
+        domain: String? = nil,
+        itemID: String = ""
+    ) {
+        sharedStore.invalidate(
+            authorID: authorID,
+            authorName: authorName,
+            domain: domain,
+            itemID: itemID
+        )
+    }
+
+    public static func status(
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil
+    ) -> AuthorAvatarLookupStatus {
+        sharedStore.status(
             authorID: authorID,
             itemID: itemID,
             authorName: authorName,
@@ -100,6 +158,9 @@ public enum AuthorAvatarCache {
 
     public static func clearMemoryCache() {
         sharedStore.clear()
+        Task { @MainActor in
+            AuthorAvatarRegistryObserver.shared.notifyUpdated()
+        }
     }
 }
 
@@ -215,38 +276,12 @@ public struct SourceFaviconView: View {
         return nil
     }
 
-    private var resolvedPersonalPortraitURL: URL? {
-        guard !preferSiteIconOnly else { return nil }
-        guard artworkURL == nil else { return nil }
-        guard bundledBrandAssetName == nil else { return nil }
-        if !cleanDomain.isEmpty,
-           let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
-           seed.isPersonalSite,
-           let raw = seed.avatarURL,
-           let url = URL(string: raw) {
-            return url
-        }
-        let trimmedFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedFallback.isEmpty {
-            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback, domain: cleanDomain) {
-                return cached
-            }
-            if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedFallback),
-               seed.isPersonalSite,
-               let raw = seed.avatarURL,
-               let url = URL(string: raw) {
-                return url
-            }
-        }
-        return nil
-    }
-
     private var effectiveArtworkURL: URL? {
-        artworkURL ?? resolvedPersonalPortraitURL
+        preferSiteIconOnly ? nil : artworkURL
     }
 
     private var effectiveIsCircular: Bool {
-        isCircular || resolvedPersonalPortraitURL != nil
+        isCircular && effectiveArtworkURL != nil
     }
 
     private var badgeShape: RoundedRectangle {
@@ -370,51 +405,107 @@ public struct SourceFaviconView: View {
     }
 }
 
-/// Canonical personal author avatar view used across Reader header and Author Detail screens.
+/// Class 1 (Writer) canonical personal author avatar view used across Discover Writers,
+/// Following, Search, Reader bylines, X embeds, and Author Detail screens.
 ///
-/// Priority:
-/// 1. Real verified author portrait (`avatarURL`)
-/// 2. If representing an individual writer on a multi-author publication (`theguardian.com`, `nytimes.com`, `x.com`, etc.),
-///    a clean editorial initials monogram (e.g. `HW`) — NEVER misrepresenting the newspaper's logo (`G`, `T`) as the author's face.
-/// 3. Otherwise (for a publication or single-author blog site), `SourceFaviconView`.
+/// Strict 4-Class Separation Contract (ADR-0012 & Issue #12):
+/// 1. Verified personal portrait (`avatarURL` -> canonical `author_id` / `(domain, name)` Registry V2 cache -> verified personal-site portrait).
+/// 2. Clean editorial initials monogram (e.g. `AL`, `DT`, `EK`, `JL`) — NEVER falling back to
+///    multi-author publisher logos (`BrandAtlantic`, `BrandNYT`, `BrandSubstack`, `BrandX`) or
+///    domain favicons for an individual writer.
+/// 3. ONLY when `isOrganization == true` (representing a publication/organization, NOT a human writer)
+///    may it fall back to `SourceFaviconView`.
 public struct AuthorPortraitAvatarView: View {
     public let authorName: String
     public let domain: String
     public let avatarURL: URL?
+    public let authorID: String?
     public let isPersonalSite: Bool
+    public let isOrganization: Bool
     public let size: CGFloat
     public let cornerRadius: CGFloat
+    public let isCircular: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
         authorName: String,
         domain: String,
-        avatarURL: URL?,
+        avatarURL: URL? = nil,
+        authorID: String? = nil,
         isPersonalSite: Bool = false,
+        isOrganization: Bool = false,
         size: CGFloat = 82,
-        cornerRadius: CGFloat = 22
+        cornerRadius: CGFloat = 22,
+        isCircular: Bool = false
     ) {
         self.authorName = authorName
         self.domain = domain
         self.avatarURL = avatarURL
+        self.authorID = authorID
         self.isPersonalSite = isPersonalSite
+        self.isOrganization = isOrganization
         self.size = size
         self.cornerRadius = cornerRadius
+        self.isCircular = isCircular
     }
 
     private var cleanDomain: String {
         AuthorIdentityMatcher.normalizedDomain(from: domain)
     }
 
-    /// Fail-closed signal: show personal monogram initials (never a newspaper/publication logo) whenever
-    /// `authorName` is an individual writer whose name does NOT match `cleanDomain` and the host is not
-    /// explicitly verified as a personal site — works for 100% of publications worldwide with zero domain lists.
-    private var shouldUsePersonalMonogramFallback: Bool {
-        guard !isPersonalSite else { return false }
+    private var effectiveAuthorID: String? {
+        if let explicit = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        let trimmedName = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDomain.isEmpty, !trimmedName.isEmpty, !isOrganization else { return nil }
+        return AuthorIdentityMatcher.deterministicAuthorID(domain: cleanDomain, authorName: trimmedName)
+    }
+
+    /// Resolves verified writer portrait strictly via canonical `author_id` / composite `(domain, authorName)` cache
+    /// or name-compatible personal-site seed — NEVER returning a publisher logo or multi-author favicon.
+    private var resolvedPortraitURL: URL? {
+        // Subscribe to batch hydration updates without per-cell network calls.
+        _ = AuthorAvatarRegistryObserver.shared.revision
+
+        if let avatarURL {
+            return avatarURL
+        }
+        guard !isOrganization else { return nil }
+
+        let trimmedName = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cached = AuthorAvatarCache.url(
+            authorID: effectiveAuthorID,
+            itemID: "",
+            authorName: trimmedName,
+            domain: cleanDomain.isEmpty ? nil : cleanDomain
+        ) {
+            return cached
+        }
+        if !cleanDomain.isEmpty,
+           let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
+           seed.isPersonalSite,
+           AuthorRegistryCacheStore.isAuthorNameCompatible(requested: trimmedName, candidate: seed.displayName),
+           let raw = seed.avatarURL,
+           let url = URL(string: raw) {
+            return url
+        }
+        return nil
+    }
+
+    private var shouldUsePublisherLogoFallback: Bool {
+        if isOrganization {
+            return true
+        }
         let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(".") else { return false }
-        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain)
+        return trimmed.isEmpty || (trimmed.contains(".") && !trimmed.contains(" "))
+    }
+
+    private var avatarShape: AnyShape {
+        isCircular
+            ? AnyShape(Circle())
+            : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
     private var monogramText: String {
@@ -434,48 +525,205 @@ public struct AuthorPortraitAvatarView: View {
     }
 
     private var monogramFont: Font {
-        size >= 64 ? .title.weight(.semibold) : .headline.weight(.semibold)
+        if size >= 64 {
+            return .title.weight(.semibold)
+        }
+        if size >= 36 {
+            return .headline.weight(.semibold)
+        }
+        if size >= 24 {
+            return .caption.weight(.semibold)
+        }
+        return .caption2.weight(.semibold)
     }
 
     @ViewBuilder
     private var fallbackView: some View {
-        if shouldUsePersonalMonogramFallback {
+        if shouldUsePublisherLogoFallback {
+            SourceFaviconView(
+                domain: domain,
+                fallbackTitle: authorName,
+                size: size,
+                cornerRadius: isCircular ? size / 2 : cornerRadius,
+                preferSiteIconOnly: true
+            )
+        } else {
             ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                avatarShape
                     .fill(DesignTokens.Colors.groupedSurface)
                 Text(monogramText)
                     .font(monogramFont)
                     .fontDesign(.rounded)
-                    .foregroundStyle(.secondary)
-                    .minimumScaleFactor(0.6)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .minimumScaleFactor(0.55)
                     .lineLimit(1)
+                    .padding(.horizontal, max(2, size * 0.08))
             }
             .frame(width: size, height: size)
             .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                avatarShape
+                    .stroke(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
             )
-        } else {
-            SourceFaviconView(domain: domain, fallbackTitle: authorName, size: size, cornerRadius: cornerRadius)
+            .accessibilityHidden(true)
         }
     }
 
     public var body: some View {
         Group {
-            if let avatarURL {
-                FixedAspectImage(url: avatarURL, aspectRatio: 1, cornerRadius: cornerRadius) {
-                    fallbackView
-                } failure: {
-                    fallbackView
-                }
-                .frame(width: size, height: size)
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+            if let portraitURL = resolvedPortraitURL {
+                CachedRemoteImage(
+                    url: portraitURL,
+                    content: { image in
+                        image
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipShape(avatarShape)
+                            .overlay(
+                                avatarShape
+                                    .stroke(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                            )
+                    },
+                    placeholder: {
+                        fallbackView
+                    },
+                    failure: {
+                        fallbackView
+                    }
                 )
             } else {
                 fallbackView
             }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Class 3 (Newsletter) canonical badge view for email/forwarded/hosted newsletters.
+/// Renders the sender/newsletter brand icon with a subtle envelope indicator so Newsletters stay
+/// visually distinct from circular Writer portraits and Publisher/RSS feeds without polluting author caches.
+public struct NewsletterSenderBadgeView: View {
+    public let senderName: String
+    public let domain: String
+    public let iconURL: URL?
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+    public let showNewsletterIndicator: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        senderName: String,
+        domain: String,
+        iconURL: URL? = nil,
+        size: CGFloat = 44,
+        cornerRadius: CGFloat = 11,
+        showNewsletterIndicator: Bool = true
+    ) {
+        self.senderName = senderName
+        self.domain = domain
+        self.iconURL = iconURL
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.showNewsletterIndicator = showNewsletterIndicator
+    }
+
+    public var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            SourceFaviconView(
+                domain: domain,
+                fallbackTitle: senderName,
+                artworkURL: iconURL,
+                size: size,
+                cornerRadius: cornerRadius,
+                isCircular: false,
+                preferSiteIconOnly: iconURL == nil
+            )
+
+            if showNewsletterIndicator && size >= 34 {
+                Image(systemName: "envelope.fill")
+                    .font(.caption2.weight(.semibold))
+                    .imageScale(.small)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .frame(width: 18, height: 18)
+                    .background(DesignTokens.Colors.canvas(for: colorScheme), in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                    )
+                    .offset(x: 3, y: 3)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Explicit 4-Class leading media descriptor for article rows across Inbox, Queue, Search, and Notebook.
+public enum EntityRowImageDescriptor: Equatable, Sendable {
+    case articleArtwork(URL)
+    case writerPortrait(authorID: String?, authorName: String, domain: String, avatarURL: URL?)
+    case newsletterSender(senderName: String, domain: String, iconURL: URL?)
+    case publisherLogo(domain: String, title: String)
+}
+
+/// Strict 4-Class renderer dispatching each article/source row to its exact semantic image class.
+public struct EntityLeadingArtworkView: View {
+    public let descriptor: EntityRowImageDescriptor
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+
+    public init(
+        descriptor: EntityRowImageDescriptor,
+        size: CGFloat = 40,
+        cornerRadius: CGFloat = 10
+    ) {
+        self.descriptor = descriptor
+        self.size = size
+        self.cornerRadius = cornerRadius
+    }
+
+    public var body: some View {
+        switch descriptor {
+        case .articleArtwork(let url):
+            SourceFaviconView(
+                domain: "",
+                fallbackTitle: "",
+                artworkURL: url,
+                size: size,
+                cornerRadius: cornerRadius,
+                isCircular: false
+            )
+        case .writerPortrait(let authorID, let authorName, let domain, let avatarURL):
+            AuthorPortraitAvatarView(
+                authorName: authorName,
+                domain: domain,
+                avatarURL: avatarURL,
+                authorID: authorID,
+                size: size,
+                cornerRadius: size / 2,
+                isCircular: true
+            )
+        case .newsletterSender(let senderName, let domain, let iconURL):
+            NewsletterSenderBadgeView(
+                senderName: senderName,
+                domain: domain,
+                iconURL: iconURL,
+                size: size,
+                cornerRadius: cornerRadius
+            )
+        case .publisherLogo(let domain, let title):
+            SourceFaviconView(
+                domain: domain,
+                fallbackTitle: title,
+                artworkURL: nil,
+                size: size,
+                cornerRadius: cornerRadius,
+                isCircular: false,
+                preferSiteIconOnly: true
+            )
         }
     }
 }

@@ -217,22 +217,14 @@ struct EmbeddedTweetCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 10) {
-                if let avatarStr = payload.avatarURL, let avatarURL = URL(string: avatarStr) {
-                    FixedAspectImage(
-                        url: avatarURL,
-                        height: 40,
-                        cornerRadius: 20,
-                        placeholder: {
-                            SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
-                        },
-                        failure: {
-                            SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
-                        }
-                    )
-                    .frame(width: 40, height: 40)
-                } else {
-                    SourceFaviconView(domain: "x.com", fallbackTitle: payload.authorName, size: 40, cornerRadius: 20)
-                }
+                AuthorPortraitAvatarView(
+                    authorName: payload.authorName,
+                    domain: "x.com",
+                    avatarURL: payload.avatarURL.flatMap(URL.init(string:)),
+                    size: 40,
+                    cornerRadius: 20,
+                    isCircular: true
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(payload.authorName)
@@ -358,22 +350,14 @@ struct EmbeddedTweetCardView: View {
     private func nestedQuotedTweetCard(_ quoted: EmbeddedQuotedTweet) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                if let avatarStr = quoted.avatarURL, let avatarURL = URL(string: avatarStr) {
-                    FixedAspectImage(
-                        url: avatarURL,
-                        height: 22,
-                        cornerRadius: 11,
-                        placeholder: {
-                            SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
-                        },
-                        failure: {
-                            SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
-                        }
-                    )
-                    .frame(width: 22, height: 22)
-                } else {
-                    SourceFaviconView(domain: "x.com", fallbackTitle: quoted.authorName, size: 22, cornerRadius: 11)
-                }
+                AuthorPortraitAvatarView(
+                    authorName: quoted.authorName,
+                    domain: "x.com",
+                    avatarURL: quoted.avatarURL.flatMap(URL.init(string:)),
+                    size: 22,
+                    cornerRadius: 11,
+                    isCircular: true
+                )
 
                 Text(quoted.authorName)
                     .font(.footnote.weight(.bold))

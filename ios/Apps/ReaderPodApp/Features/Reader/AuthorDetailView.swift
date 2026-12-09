@@ -29,6 +29,7 @@ public struct AuthorDetailView: View {
     public let sourceArticleURLHint: String?
     public let authorID: String?
     public let authorAvatarURLHint: String?
+    public let feedURLHint: String?
     public let onAvatarResolved: ((URL) -> Void)?
     @Bindable var store: ReaderPodAppStore
 
@@ -83,6 +84,7 @@ public struct AuthorDetailView: View {
         sourceArticleURL: String? = nil,
         authorID: String? = nil,
         authorAvatarURL: String? = nil,
+        feedURLHint: String? = nil,
         store: ReaderPodAppStore,
         onAvatarResolved: ((URL) -> Void)? = nil
     ) {
@@ -91,6 +93,7 @@ public struct AuthorDetailView: View {
         self.sourceArticleURLHint = sourceArticleURL
         self.authorID = authorID
         self.authorAvatarURLHint = authorAvatarURL
+        self.feedURLHint = feedURLHint
         self.store = store
         self.onAvatarResolved = onAvatarResolved
 
@@ -161,15 +164,18 @@ public struct AuthorDetailView: View {
         if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty {
             return profileFeed
         }
+        if let hintFeed = feedURLHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hintFeed.isEmpty {
+            return hintFeed
+        }
         // Fail-closed: NEVER fabricate a guessed `https://<domain>/feed` URL on the client.
-        // Verified personal/author feeds come exclusively from Edge `/v1/authors/resolve` or RSS discovery.
         return nil
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
         AuthorDirectory.findExistingSubscription(
             in: store.subscriptions, resolvedFeedURL: resolvedFeedURL, isMultiAuthorHost: cachedIsMultiAuthorHost,
-            normalizedDomain: cachedNormalizedDomain, displayAuthorName: displayAuthorName, authorName: authorName
+            normalizedDomain: cachedNormalizedDomain, displayAuthorName: displayAuthorName, authorName: authorName,
+            authorID: effectiveAuthorID
         )
     }
 
@@ -194,12 +200,15 @@ public struct AuthorDetailView: View {
     }
 
     private static func matchesCard(
-        _ card: DiscoverCardItem, authorNames: Set<String>, normDomain: String, xHandle: String?, multiAuthor: Bool
+        _ card: DiscoverCardItem, authorNames: Set<String>, normDomain: String, xHandle: String?,
+        multiAuthor: Bool, targetAuthorID: String?, knownDomains: Set<String>
     ) -> Bool {
         AuthorIdentityMatcher.matchesArticle(
             targetAuthorNames: authorNames, targetDomain: normDomain, targetXHandle: xHandle,
             isMultiAuthorHost: multiAuthor, itemAuthors: card.authors, itemAuthorsDisplay: card.primaryAuthor,
-            itemDomain: card.sourceDomain, itemCanonicalURL: card.canonicalURL
+            itemDomain: card.sourceDomain, itemCanonicalURL: card.canonicalURL,
+            targetAuthorID: targetAuthorID, itemAuthorID: card.primaryAuthorID,
+            knownTargetDomains: knownDomains, requireDomainScopeWhenIDMissing: !knownDomains.isEmpty
         )
     }
 
@@ -250,11 +259,14 @@ public struct AuthorDetailView: View {
             return collapsed.isEmpty ? nil : collapsed
         }()
 
+        let verifiedDomains = Set(AuthorDirectory.distinctSourceDomains(primaryDomain: normDomain, profileDomains: profile?.resolvedSourceDomains, essays: liveEssays))
         let libraryMatches: [DiscoverCardItem] = store.items.compactMap { item in
             guard AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: authorNames, targetDomain: normDomain, targetXHandle: xHandle,
                 isMultiAuthorHost: multiAuthor, itemAuthors: item.authors, itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain, itemCanonicalURL: item.canonicalURL
+                itemDomain: item.sourceDomain, itemCanonicalURL: item.canonicalURL,
+                targetAuthorID: effectiveID, itemAuthorID: item.authorID,
+                knownTargetDomains: verifiedDomains, requireDomainScopeWhenIDMissing: !verifiedDomains.isEmpty
             ) else { return nil }
             let itemContentKind: String = switch item.sourceType {
             case .podcast: "podcast"
@@ -277,8 +289,8 @@ public struct AuthorDetailView: View {
         }
 
         let discoverPool = store.liveDiscoverSections.flatMap(\.items) + store.discoverCatalog.flatMap(\.items)
-        let discoverMatches = discoverPool.filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor) }
-        let staticMatches = ArticleEditorialMetadata.authorEssays(for: displayName).filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor) }
+        let discoverMatches = discoverPool.filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) }
+        let staticMatches = ArticleEditorialMetadata.authorEssays(for: displayName).filter { Self.matchesCard($0, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) }
 
         var urlToIndex: [String: Int] = [:]
         var titleToIndex: [String: Int] = [:]
@@ -317,7 +329,7 @@ public struct AuthorDetailView: View {
                     authorID: essay.primaryAuthorID ?? effectiveID, itemID: essay.articleID,
                     authorName: essay.primaryAuthor, domain: rowDomain
                 ) { return cachedRowAvatar }
-                return Self.matchesCard(essay, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor) ? avatarURL : nil
+                return Self.matchesCard(essay, authorNames: authorNames, normDomain: normDomain, xHandle: xHandle, multiAuthor: multiAuthor, targetAuthorID: effectiveID, knownDomains: verifiedDomains) ? avatarURL : nil
             }()
 
             return AuthorEssayRowModel(
@@ -537,10 +549,13 @@ public struct AuthorDetailView: View {
     // MARK: - Subviews
 
     private var authorHeaderView: some View {
-        VStack(spacing: DesignTokens.Spacing.md) {
+        let isOrg = compatibleResolvedProfile?.isPersonalSite == false
+            && AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: cachedPrimaryDomain)
+        return VStack(spacing: DesignTokens.Spacing.md) {
             AuthorPortraitAvatarView(
                 authorName: displayAuthorName, domain: cachedPrimaryDomain, avatarURL: cachedAvatarURL,
-                isPersonalSite: !cachedIsMultiAuthorHost, size: 82, cornerRadius: DesignTokens.Radius.xl
+                authorID: effectiveAuthorID, isPersonalSite: !cachedIsMultiAuthorHost, isOrganization: isOrg,
+                size: 82, cornerRadius: DesignTokens.Radius.xl
             )
 
             VStack(spacing: DesignTokens.Spacing.xs) {
@@ -1129,7 +1144,13 @@ public struct AuthorDetailView: View {
         do {
             let (_, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: candidateURL, maxEntries: 12)
             discoveredFeedURL = resolvedURL.absoluteString
-            if store.subscribeFeed(urlString: resolvedURL.absoluteString, title: displayAuthorName) { return true }
+            if store.subscribeFeed(
+                urlString: resolvedURL.absoluteString,
+                title: displayAuthorName,
+                sourceKind: .writer,
+                authorID: effectiveAuthorID,
+                authorAvatarURL: cachedAvatarURL?.absoluteString
+            ) { return true }
             showNoFeedToast()
             return false
         } catch {

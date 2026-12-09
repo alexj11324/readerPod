@@ -3420,7 +3420,7 @@ function formatRegistryRecordAsPayload(
     pageSize?: number;
   }
 ): AuthorResolvePayload {
-  const publicAvatarUrl = resolvePublicAvatarUrl(record, options.requestUrl, options.env);
+  const publicAvatarUrl = resolveVerifiedWriterAvatarUrl(record, options.requestUrl, options.env);
   const effectiveSource = (record.source || "none") as AuthorAvatarSource;
   const effectiveAvatarSource = (record.avatar_source || effectiveSource) as AuthorAvatarSource;
   const effectiveLayer: AuthorEnrichmentLayer = options.fromCache
@@ -6023,3 +6023,254 @@ export async function handleAuthorEnrichQueue(
     );
   });
 }
+
+export const MAX_AUTHOR_BATCH_LOOKUP = 30;
+const AUTHOR_BATCH_CONCURRENCY = 12;
+
+export interface AuthorBatchLookupRequestItem {
+  key?: string;
+  author_id?: string | null;
+  domain?: string | null;
+  author_name?: string | null;
+  handle?: string | null;
+}
+
+export interface AuthorBatchLookupResultItem {
+  key: string;
+  author_id: string | null;
+  found: boolean;
+  domain: string;
+  display_name: string | null;
+  is_personal_site: boolean;
+  avatar_url: string | null;
+  avatar_source: AuthorAvatarSource;
+  feed_url: string | null;
+  stale_while_revalidate: boolean;
+  cached_at: string | null;
+}
+
+export interface AuthorBatchLookupResponsePayload {
+  results: AuthorBatchLookupResultItem[];
+  checked_count: number;
+  hit_count: number;
+  read_only: true;
+}
+
+function resolveVerifiedWriterAvatarUrl(
+  record: AuthorRegistryRecord,
+  requestUrl: string | null | undefined,
+  env: AuthorResolveEnv | undefined
+): string | null {
+  const source = (record.avatar_source || record.source || "none").trim().toLowerCase();
+  if (source === "multi_author_publication" || source === "none") {
+    return null;
+  }
+  if (!record.is_personal_site && (source === "apple_touch_icon" || source === "unavatar_domain")) {
+    return null;
+  }
+  const publicUrl = resolvePublicAvatarUrl(record, requestUrl, env);
+  if (!publicUrl) return null;
+  if (publicUrl.includes("/v1/authors/avatar/")) {
+    return publicUrl;
+  }
+  if (isLikelyLogoOrIconImageUrl(publicUrl, true)) {
+    return null;
+  }
+  return publicUrl;
+}
+
+/**
+ * `POST /v1/authors/batch` — Bounded (<100ms) read-only R2 Author Registry batch hydration.
+ *
+ * Guarantees (Issues #12 & #48):
+ * - Hard cap of `MAX_AUTHOR_BATCH_LOOKUP` (30) items per request.
+ * - Strictly R2 read-only: ZERO upstream HTTP scrapes, ZERO RSSHub container wakes,
+ *   ZERO Firecrawl / paid API calls, and ZERO queue write storms on scroll.
+ * - Strictly isolates writers by canonical `author_id` or composite `(domain, normalized_name)`.
+ * - Strips publisher logos / favicons so writers NEVER inherit brand icons as portraits.
+ */
+export async function handleAuthorBatchLookup(
+  request: Request,
+  env?: AuthorResolveEnv
+): Promise<Response> {
+  if (request.method !== "POST") {
+    return Response.json(
+      { code: "METHOD_NOT_ALLOWED", message: "Use POST /v1/authors/batch" },
+      { status: 405, headers: { Allow: "POST" } }
+    );
+  }
+
+  let body: { authors?: unknown };
+  try {
+    body = (await request.json()) as { authors?: unknown };
+  } catch {
+    return Response.json(
+      { code: "INVALID_JSON", message: "Request body must be valid JSON." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (!Array.isArray(body?.authors) || body.authors.length === 0) {
+    return Response.json(
+      { code: "INVALID_BATCH", message: "Body must include a non-empty 'authors' array." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (body.authors.length > MAX_AUTHOR_BATCH_LOOKUP) {
+    return Response.json(
+      {
+        code: "BATCH_LIMIT_EXCEEDED",
+        message: `At most ${MAX_AUTHOR_BATCH_LOOKUP} authors may be queried per batch request.`,
+      },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const normalizedInputs: Array<{
+    key: string;
+    dedupKey: string;
+    authorId: string | null;
+    domain: string;
+    authorName: string;
+    handle: string | null;
+  }> = [];
+
+  for (let idx = 0; idx < body.authors.length; idx += 1) {
+    const raw = body.authors[idx] as AuthorBatchLookupRequestItem | null | undefined;
+    if (!raw || typeof raw !== "object") continue;
+    const rawAuthorId = typeof raw.author_id === "string" ? raw.author_id.trim().toLowerCase() : "";
+    const validAuthorId = /^[a-z0-9-]{8,64}$/.test(rawAuthorId) ? rawAuthorId : null;
+    const domain = normalizeDomain(raw.domain ?? null, null) || "";
+    const authorName = typeof raw.author_name === "string" ? raw.author_name.trim() : "";
+    const handle =
+      typeof raw.handle === "string" && raw.handle.trim()
+        ? raw.handle.trim().replace(/^@+/, "").toLowerCase()
+        : null;
+    if (!validAuthorId && (!domain || (!authorName && !handle))) {
+      continue;
+    }
+    const key =
+      typeof raw.key === "string" && raw.key.trim()
+        ? raw.key.trim()
+        : validAuthorId || `${domain}::${normalizeAuthorKeyName(authorName || handle || "")}`;
+    const dedupKey = validAuthorId
+      ? `id:${validAuthorId}|${domain}|${normalizeAuthorKeyName(authorName)}`
+      : `writer:${domain}|${normalizeAuthorKeyName(authorName)}|${handle || ""}`;
+    normalizedInputs.push({
+      key,
+      dedupKey,
+      authorId: validAuthorId,
+      domain,
+      authorName,
+      handle,
+    });
+  }
+
+  const uniqueRequests = new Map<string, (typeof normalizedInputs)[number]>();
+  for (const item of normalizedInputs) {
+    if (!uniqueRequests.has(item.dedupKey)) {
+      uniqueRequests.set(item.dedupKey, item);
+    }
+  }
+
+  const uniqueEntries = Array.from(uniqueRequests.entries());
+  const lookupCache = new Map<string, AuthorBatchLookupResultItem>();
+  const nowMs = Date.now();
+
+  for (let i = 0; i < uniqueEntries.length; i += AUTHOR_BATCH_CONCURRENCY) {
+    const wave = uniqueEntries.slice(i, i + AUTHOR_BATCH_CONCURRENCY);
+    const settled = await Promise.all(
+      wave.map(async ([dedupKey, item]) => {
+        const lookup = env?.CONTENT_BUCKET
+          ? await lookupAuthorRegistry(
+              env,
+              {
+                authorId: item.authorId,
+                domain: item.domain || null,
+                authorName: item.authorName || null,
+                handle: item.handle,
+              },
+              nowMs
+            )
+          : { hit: false, record: null, isFresh: false, isStale: false, matchedBy: "none" as const };
+
+        const rec = lookup.hit ? lookup.record : null;
+        const nameConflicts = Boolean(
+          rec && item.authorName && rec.display_name && namesConflict(item.authorName, rec.display_name)
+        );
+        const validRec = rec && !nameConflicts ? rec : null;
+
+        if (validRec) {
+          const verifiedAvatarUrl = resolveVerifiedWriterAvatarUrl(validRec, request.url, env);
+          const result: AuthorBatchLookupResultItem = {
+            key: item.key,
+            author_id: validRec.author_id,
+            found: true,
+            domain: validRec.domain,
+            display_name: validRec.display_name,
+            is_personal_site: Boolean(validRec.is_personal_site),
+            avatar_url: verifiedAvatarUrl,
+            avatar_source: verifiedAvatarUrl
+              ? ((validRec.avatar_source || validRec.source || "none") as AuthorAvatarSource)
+              : "none",
+            feed_url: validRec.feed_url ?? null,
+            stale_while_revalidate: Boolean(lookup.isStale),
+            cached_at: validRec.cached_at ?? null,
+          };
+          return [dedupKey, result] as const;
+        }
+
+        const deterministicId =
+          item.authorId ||
+          (item.domain && (item.authorName || item.handle)
+            ? await computeCompositeAuthorId(item.domain, item.authorName || null, false, item.handle)
+            : null);
+
+        const missResult: AuthorBatchLookupResultItem = {
+          key: item.key,
+          author_id: deterministicId,
+          found: false,
+          domain: item.domain,
+          display_name: item.authorName || null,
+          is_personal_site: false,
+          avatar_url: null,
+          avatar_source: "none",
+          feed_url: null,
+          stale_while_revalidate: false,
+          cached_at: null,
+        };
+        return [dedupKey, missResult] as const;
+      })
+    );
+    for (const [dedupKey, result] of settled) {
+      lookupCache.set(dedupKey, result);
+    }
+  }
+
+  const results: AuthorBatchLookupResultItem[] = [];
+  let hitCount = 0;
+  for (const item of normalizedInputs) {
+    const resolved = lookupCache.get(item.dedupKey);
+    if (!resolved) continue;
+    if (resolved.found) hitCount += 1;
+    results.push({ ...resolved, key: item.key });
+  }
+
+  const payload: AuthorBatchLookupResponsePayload = {
+    results,
+    checked_count: results.length,
+    hit_count: hitCount,
+    read_only: true,
+  };
+
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+      "X-ReaderPod-Author-Batch": "READ_ONLY_R2",
+    },
+  });
+}
+

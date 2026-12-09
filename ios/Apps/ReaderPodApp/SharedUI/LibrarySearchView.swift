@@ -596,7 +596,6 @@ private struct SearchResultRowView: View {
     }
 
     var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
         let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceLabel = trimmedAuthors.isEmpty
             ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
@@ -609,13 +608,10 @@ private struct SearchResultRowView: View {
             : "\(safeMinutes) min"
 
         HStack(alignment: .top, spacing: 12) {
-            SourceFaviconView(
-                domain: item.sourceDomain,
-                fallbackTitle: trimmedAuthors.isEmpty ? item.title : trimmedAuthors,
-                artworkURL: artwork.url,
+            EntityLeadingArtworkView(
+                descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
                 size: 40,
-                cornerRadius: 10,
-                isCircular: artwork.isCircular
+                cornerRadius: 10
             )
 
             VStack(alignment: .leading, spacing: 5) {
@@ -1032,7 +1028,7 @@ private struct CollectionArticleRowView: View {
     }
 
     var body: some View {
-        let artwork = ArticleEditorialMetadata.rowArtwork(for: item)
+        let imageDescriptor = ArticleEditorialMetadata.rowImageDescriptor(for: item)
         let trimmedAuthors = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let sourceLabel = trimmedAuthors.isEmpty
             ? item.sourceDomain.replacingOccurrences(of: "www.", with: "")
@@ -1040,13 +1036,10 @@ private struct CollectionArticleRowView: View {
         let excerpt = previewStyle == .summary ? ArticleEditorialMetadata.displayExcerpt(for: item) : ""
 
         HStack(alignment: .top, spacing: 12) {
-            SourceFaviconView(
-                domain: item.sourceDomain,
-                fallbackTitle: trimmedAuthors.isEmpty ? item.title : trimmedAuthors,
-                artworkURL: artwork.url,
+            EntityLeadingArtworkView(
+                descriptor: imageDescriptor,
                 size: 40,
-                cornerRadius: 10,
-                isCircular: artwork.isCircular
+                cornerRadius: 10
             )
 
             VStack(alignment: .leading, spacing: 4) {

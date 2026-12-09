@@ -409,6 +409,8 @@ struct WriterNotificationsListView: View {
         let subtitle: String
         let feedURL: String
         let siteDomain: String
+        let authorID: String?
+        let authorAvatarURL: String?
         let category: FeedCategory
         var isEnabled: Bool
     }
@@ -434,27 +436,23 @@ struct WriterNotificationsListView: View {
     private var writers: [FollowedWriterNotification] {
         store.subscriptions.map { sub in
             let category = Self.classifyCategory(for: sub)
-            let subtitle: String = switch category {
-            case .newsletters: "Newsletter · \(sub.siteDomain)"
-            case .writers: "Writer · \(sub.siteDomain)"
-            case .feeds: "Feed · \(sub.siteDomain)"
-            }
+            let subtitle = "\(sub.sourceKind.singularLabel) · \(sub.siteDomain)"
             let storageKey = Self.notificationStorageKey(feedURL: sub.feedURL, siteDomain: sub.siteDomain, title: sub.title)
             let isEnabled = enabledByFeedID[sub.id] ?? UserDefaults.standard.bool(forKey: storageKey)
-            return FollowedWriterNotification(id: sub.id, name: sub.title, subtitle: subtitle, feedURL: sub.feedURL, siteDomain: sub.siteDomain, category: category, isEnabled: isEnabled)
+            return FollowedWriterNotification(
+                id: sub.id, name: sub.title, subtitle: subtitle, feedURL: sub.feedURL,
+                siteDomain: sub.siteDomain, authorID: sub.authorID, authorAvatarURL: sub.authorAvatarURL,
+                category: category, isEnabled: isEnabled
+            )
         }
     }
 
     private static func classifyCategory(for sub: FeedSubscriptionItem) -> FeedCategory {
-        let lowerURL = sub.feedURL.lowercased()
-        let lowerDomain = sub.siteDomain.lowercased()
-        if lowerURL.contains("newsletter") || lowerDomain.contains("substack") || lowerDomain.contains("stratechery") {
-            return .newsletters
+        switch sub.sourceKind {
+        case .newsletter: return .newsletters
+        case .writer: return .writers
+        case .feed: return .feeds
         }
-        if lowerURL.contains("rss") || lowerURL.contains("atom") || lowerURL.contains("feed") {
-            return .feeds
-        }
-        return .writers
     }
 
     private var filteredWriters: [FollowedWriterNotification] {
@@ -495,8 +493,14 @@ struct WriterNotificationsListView: View {
                         Section {
                             ForEach(filteredWriters) { writer in
                                 HStack(spacing: DesignTokens.Spacing.md) {
-                                    SourceFaviconView(domain: writer.siteDomain, fallbackTitle: writer.name, size: 40, isCircular: true)
-                                        .accessibilityHidden(true)
+                                    switch writer.category {
+                                    case .writers:
+                                        AuthorPortraitAvatarView(authorName: writer.name, domain: writer.siteDomain, avatarURL: writer.authorAvatarURL.flatMap(URL.init(string:)), authorID: writer.authorID, size: 40, cornerRadius: 20, isCircular: true)
+                                    case .newsletters:
+                                        NewsletterSenderBadgeView(senderName: writer.name, domain: writer.siteDomain, size: 40, cornerRadius: 10)
+                                    case .feeds:
+                                        SourceFaviconView(domain: writer.siteDomain, fallbackTitle: writer.name, size: 40, cornerRadius: 10, preferSiteIconOnly: true)
+                                    }
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(writer.name).font(DesignTokens.Typography.body.weight(.medium)).foregroundStyle(DesignTokens.Colors.textPrimary).lineLimit(1)
                                         Text(writer.subtitle).font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)

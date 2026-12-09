@@ -16,6 +16,7 @@ import { handleEntityResolve } from "./entity-resolver";
 import {
   handleAuthorArticlesPage,
   handleAuthorAvatarServe,
+  handleAuthorBatchLookup,
   handleAuthorById,
   handleAuthorEnrichQueue,
   handleAuthorEnrichRequest,
@@ -3757,6 +3758,11 @@ export default {
       const avatarKey = url.pathname.slice("/v1/authors/avatar/".length).replace(/\/+$/, "");
       return handleAuthorAvatarServe(request, avatarKey, env);
     }
+    if (request.method === "POST" && url.pathname === "/v1/authors/batch") {
+      const limited = checkEdgeRateLimit(request, env, "authors");
+      if (limited) return limited;
+      return handleAuthorBatchLookup(request, env);
+    }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
@@ -3773,6 +3779,7 @@ export default {
           !authorId.includes("/") &&
           authorId !== "resolve" &&
           authorId !== "enrich" &&
+          authorId !== "batch" &&
           authorId !== "upsert" &&
           authorId !== "avatar"
         ) {
@@ -3784,6 +3791,7 @@ export default {
         !subPath.includes("/") &&
         subPath !== "resolve" &&
         subPath !== "enrich" &&
+        subPath !== "batch" &&
         subPath !== "upsert" &&
         subPath !== "avatar"
       ) {

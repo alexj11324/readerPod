@@ -94,6 +94,7 @@ public final class ReaderPodAppStore {
     public var pendingPaywallNoticeItem: LibraryItemViewModel? = nil
     public var isPresentingProPaywall: Bool = false
     public var isPresentingSubscriptions: Bool = false
+    public let sourceAddCoordinator = SourceAddCoordinator()
     public var isPresentingProfileSheet: Bool = false
     public var isPresentingOnboardingReplay: Bool = false
     public var isPresentingRootAudioSheet: Bool = false
@@ -2611,19 +2612,26 @@ public final class ReaderPodAppStore {
         subscriptions.insert(sub, at: 0)
     }
 
-    public func subscribeFeed(urlString: String, title: String? = nil) -> Bool {
+    public func subscribeFeed(
+        urlString: String,
+        title: String? = nil,
+        sourceKind: FollowedSourceKind? = nil,
+        authorID: String? = nil,
+        authorAvatarURL: String? = nil
+    ) -> Bool {
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: isOfflineMode)
+        let telemetrySourceType: ReliabilitySourceType = (sourceKind == .newsletter) ? .newsletter : .rss
         LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
             operationID: timer.operationID,
-            sourceType: .rss,
+            sourceType: telemetrySourceType,
             networkState: networkState
         )
         guard let url = normalizedWebURL(from: urlString),
               let host = url.host?.lowercased() else {
             LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
                 operationID: timer.operationID,
-                sourceType: .rss,
+                sourceType: telemetrySourceType,
                 errorCategory: .invalidInput,
                 durationMS: timer.elapsedMilliseconds(),
                 networkState: networkState
@@ -2632,19 +2640,41 @@ public final class ReaderPodAppStore {
             return false
         }
         let normalizedFeedURL = url.absoluteString
+        let normalizedFeedKey = AuthorIdentityMatcher.normalizedFeedURL(normalizedFeedURL)
         let cleanHost = host.replacingOccurrences(of: "www.", with: "")
         let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? cleanHost
+        let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveAuthorID = (cleanAuthorID?.isEmpty == false) ? cleanAuthorID : nil
+        let resolvedKind = sourceKind ?? AuthorIdentityMatcher.inferSourceKind(
+            feedURL: normalizedFeedURL,
+            siteDomain: cleanHost,
+            title: resolvedTitle,
+            authorID: effectiveAuthorID
+        )
 
         let subscriptionID: String
-        if let existing = subscriptions.first(where: { $0.feedURL.caseInsensitiveCompare(normalizedFeedURL) == .orderedSame }) {
-            subscriptionID = existing.id
+        if let existingIdx = subscriptions.firstIndex(where: {
+            AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) == normalizedFeedKey
+                || (effectiveAuthorID != nil && $0.authorID?.lowercased() == effectiveAuthorID)
+        }) {
+            subscriptionID = subscriptions[existingIdx].id
+            if subscriptions[existingIdx].authorID == nil, let effectiveAuthorID {
+                subscriptions[existingIdx].authorID = effectiveAuthorID
+                subscriptions[existingIdx].sourceKind = resolvedKind
+            }
+            if subscriptions[existingIdx].authorAvatarURL == nil, let authorAvatarURL, !authorAvatarURL.isEmpty {
+                subscriptions[existingIdx].authorAvatarURL = authorAvatarURL
+            }
         } else {
             let newSub = FeedSubscriptionItem(
                 feedURL: normalizedFeedURL,
                 title: resolvedTitle,
                 siteDomain: cleanHost,
-                status: .active
+                status: .active,
+                sourceKind: resolvedKind,
+                authorID: effectiveAuthorID,
+                authorAvatarURL: authorAvatarURL
             )
             subscriptions.insert(newSub, at: 0)
             subscriptionID = newSub.id
@@ -2775,6 +2805,17 @@ public final class ReaderPodAppStore {
             return 0
         }
         var existingCanonicalURLs = Set(items.map { $0.canonicalURL.lowercased() })
+        let existingDedupCandidates: [InboxDedupCandidate] = items.map { existing in
+            InboxDedupCandidate(
+                id: existing.id,
+                title: existing.title,
+                sourceDomain: existing.sourceDomain,
+                authors: existing.authors,
+                publishedAt: existing.publishedAt ?? existing.savedAt,
+                isAuthorizedNewsletter: Self.isEmailNewsletterItem(existing),
+                isUnreadInboxOnly: existing.state == .inbox && existing.progressRatio == 0 && existing.note.isEmpty
+            )
+        }
         var insertedCount = 0
         let feedDisplayName = (parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
         var nextInboxOrder = (items.filter { $0.state == .inbox }.map(\.queueOrder).min() ?? 1000.0) - 100.0
@@ -2783,10 +2824,23 @@ public final class ReaderPodAppStore {
             guard let entryURL = URL(string: entry.link) else { continue }
             let canonical = canonicalizeURLString(entryURL)
             guard !existingCanonicalURLs.contains(canonical.lowercased()) else { continue }
-            existingCanonicalURLs.insert(canonical.lowercased())
 
             let entryDomain = (entryURL.host?.lowercased().replacingOccurrences(of: "www.", with: "")) ?? fallbackDomain
             let authorName = entry.author ?? feedDisplayName
+            let incomingCandidate = InboxDedupCandidate(
+                id: canonical,
+                title: entry.title,
+                sourceDomain: entryDomain,
+                authors: [authorName],
+                publishedAt: entry.publishedAt ?? Date(),
+                isAuthorizedNewsletter: false,
+                isUnreadInboxOnly: true
+            )
+            // Zone B/C private dedup: if user already owns an authorized email newsletter for this exact issue, skip duplicate RSS copy.
+            if InboxNewsletterDeduplicator.shouldSkipPublicFeedEntry(incomingCandidate, existingItems: existingDedupCandidates) {
+                continue
+            }
+            existingCanonicalURLs.insert(canonical.lowercased())
             let stableID = "rss-\(UUID().uuidString.prefix(12))"
             let blocks = entry.contentBlocks(idPrefix: stableID)
             let wordCount = blocks.reduce(0) { $0 + $1.plainText.split(whereSeparator: \.isWhitespace).count }
@@ -3259,6 +3313,10 @@ private struct PersistedSubscriptionDTO: Codable {
     let lastErrorCode: String?
     let consecutiveFailures: Int
     let unreadInboxCount: Int
+    let sourceKindRaw: String?
+    let authorID: String?
+    let feedID: String?
+    let authorAvatarURL: String?
 
     init(from item: FeedSubscriptionItem) {
         self.id = item.id
@@ -3269,6 +3327,10 @@ private struct PersistedSubscriptionDTO: Codable {
         self.lastErrorCode = item.lastErrorCode
         self.consecutiveFailures = item.consecutiveFailures
         self.unreadInboxCount = item.unreadInboxCount
+        self.sourceKindRaw = item.sourceKind.rawValue
+        self.authorID = item.authorID
+        self.feedID = item.feedID
+        self.authorAvatarURL = item.authorAvatarURL
     }
 
     func toModel() -> FeedSubscriptionItem {
@@ -3280,7 +3342,11 @@ private struct PersistedSubscriptionDTO: Codable {
             status: FeedSubscriptionStatus(rawValue: statusRaw) ?? .active,
             lastErrorCode: lastErrorCode,
             consecutiveFailures: consecutiveFailures,
-            unreadInboxCount: unreadInboxCount
+            unreadInboxCount: unreadInboxCount,
+            sourceKind: sourceKindRaw.flatMap(FollowedSourceKind.init(rawValue:)),
+            authorID: authorID,
+            feedID: feedID,
+            authorAvatarURL: authorAvatarURL
         )
     }
 }

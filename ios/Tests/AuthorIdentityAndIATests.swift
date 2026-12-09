@@ -1,0 +1,228 @@
+import Foundation
+import ReaderPodCore
+import Testing
+@testable import ReaderPod
+
+@Suite("Author Identity, 4-Class Images & Converged Add Sources IA (#12 & #48)")
+@MainActor
+struct AuthorIdentityAndIATests {
+    @Test("ArticleEditorialMetadata.rowImageDescriptor enforces strict 4-class separation")
+    func fourClassRowImageDescriptorSeparation() throws {
+        let coverURL = try #require(URL(string: "https://cdn.example.org/hero.jpg"))
+        let writerAvatarURL = try #require(URL(string: "https://api.readerpod.app/v1/authors/avatar/annie.jpg"))
+
+        // 1. Class 4: Article Artwork wins when structural cover block exists
+        let articleWithCover = LibraryItemViewModel(
+            id: "item-cover",
+            articleID: "art-cover",
+            sourceType: .web,
+            canonicalURL: "https://www.theatlantic.com/ideas/archive/2026/01/sample/",
+            sourceDomain: "theatlantic.com",
+            title: "Sample Cover Feature",
+            authors: ["Annie Lowrey"],
+            summary: "Summary",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 6,
+            publishedAt: Date(),
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "b0", blockType: "cover", plainText: "", mediaRef: coverURL.absoluteString, position: 0)
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            authorID: AuthorIdentityMatcher.deterministicAuthorID(domain: "theatlantic.com", authorName: "Annie Lowrey"),
+            authorAvatarURL: writerAvatarURL.absoluteString
+        )
+        #expect(ArticleEditorialMetadata.rowImageDescriptor(for: articleWithCover) == .articleArtwork(coverURL))
+
+        // 2. Class 3: Newsletter Badge for authorized email newsletters without hero image
+        let emailNewsletter = LibraryItemViewModel(
+            id: "gmail-12345",
+            articleID: "gmail-12345",
+            sourceType: .web,
+            canonicalURL: "readerpod-mail://gmail/12345",
+            sourceDomain: "stratechery.com",
+            title: "Weekly Stratechery Update",
+            authors: ["Ben Thompson"],
+            summary: "Summary",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["Newsletter"],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 8,
+            publishedAt: Date(),
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+        if case .newsletterSender(_, let domain, _) = ArticleEditorialMetadata.rowImageDescriptor(for: emailNewsletter) {
+            #expect(domain == "stratechery.com")
+        } else {
+            Issue.record("Expected .newsletterSender for authorized Gmail newsletter")
+        }
+
+        // 3. Class 1: Writer Portrait when verified authorAvatarURL is present
+        let writerEssay = LibraryItemViewModel(
+            id: "item-writer",
+            articleID: "art-writer",
+            sourceType: .web,
+            canonicalURL: "https://www.theatlantic.com/ideas/archive/2026/02/essay/",
+            sourceDomain: "theatlantic.com",
+            title: "Writer Essay Without Hero",
+            authors: ["Annie Lowrey"],
+            summary: "Summary",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 7,
+            publishedAt: Date(),
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            authorID: AuthorIdentityMatcher.deterministicAuthorID(domain: "theatlantic.com", authorName: "Annie Lowrey"),
+            authorAvatarURL: writerAvatarURL.absoluteString
+        )
+        if case .writerPortrait(_, let authorName, let domain, let resolvedURL) = ArticleEditorialMetadata.rowImageDescriptor(for: writerEssay) {
+            #expect(authorName == "Annie Lowrey")
+            #expect(domain == "theatlantic.com")
+            #expect(resolvedURL == writerAvatarURL)
+        } else {
+            Issue.record("Expected .writerPortrait for writer essay with verified portrait URL")
+        }
+
+        // 4. Class 2: Publisher Logo when generic multi-author article has no cover and no verified writer portrait
+        let publisherItem = LibraryItemViewModel(
+            id: "item-pub",
+            articleID: "art-pub",
+            sourceType: .web,
+            canonicalURL: "https://sspai.com/post/120244",
+            sourceDomain: "sspai.com",
+            title: "Apple at Work",
+            authors: ["Unverified Contributor"],
+            summary: "Summary",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 5,
+            publishedAt: Date(),
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+        if case .publisherLogo(let domain, _) = ArticleEditorialMetadata.rowImageDescriptor(for: publisherItem) {
+            #expect(domain == "sspai.com")
+        } else {
+            Issue.record("Expected .publisherLogo for article with no cover and no verified writer portrait")
+        }
+    }
+
+    @Test("AuthorDirectory.findExistingSubscription isolates same-name writers across domains and matches by authorID")
+    func findExistingSubscriptionCanonicalIsolation() {
+        let atlanticAlexID = AuthorIdentityMatcher.deterministicAuthorID(domain: "theatlantic.com", authorName: "Alex Chen")
+        let sspaiAlexID = AuthorIdentityMatcher.deterministicAuthorID(domain: "sspai.com", authorName: "Alex Chen")
+
+        let atlanticSub = FeedSubscriptionItem(
+            feedURL: "https://www.theatlantic.com/feed/author/alex-chen/",
+            title: "Alex Chen",
+            siteDomain: "theatlantic.com",
+            sourceKind: .writer,
+            authorID: atlanticAlexID
+        )
+
+        // Exact authorID matches Atlantic Alex Chen
+        let matched = AuthorDirectory.findExistingSubscription(
+            in: [atlanticSub],
+            resolvedFeedURL: nil,
+            isMultiAuthorHost: true,
+            normalizedDomain: "theatlantic.com",
+            displayAuthorName: "Alex Chen",
+            authorName: "Alex Chen",
+            authorID: atlanticAlexID
+        )
+        #expect(matched?.id == atlanticSub.id)
+
+        // Same-name distinct writer on sspai.com MUST NOT match Atlantic Alex Chen's subscription!
+        let crossDomainMatch = AuthorDirectory.findExistingSubscription(
+            in: [atlanticSub],
+            resolvedFeedURL: nil,
+            isMultiAuthorHost: true,
+            normalizedDomain: "sspai.com",
+            displayAuthorName: "Alex Chen",
+            authorName: "Alex Chen",
+            authorID: sspaiAlexID
+        )
+        #expect(crossDomainMatch == nil)
+    }
+
+    @Test("SourceAddCoordinator enforces single-sheet depth across Inbox, Following, and Gmail entry points")
+    func sourceAddCoordinatorSingleSheetLifecycle() {
+        let coordinator = SourceAddCoordinator()
+        #expect(!coordinator.isPresenting)
+        #expect(coordinator.stateMachine.activeSheetDepth == 0)
+
+        coordinator.presentAddSources(tab: .feedsAndWriters, from: .inboxToolbar)
+        #expect(coordinator.isPresenting)
+        #expect(coordinator.activeRoute?.initialTab == .feedsAndWriters)
+        #expect(coordinator.stateMachine.activeSheetDepth == 1)
+
+        // Re-invoking from Following updates in-place with zero stacked sheets
+        coordinator.presentAddSources(tab: .newsletters, newsletterSubmode: .forwarding, from: .followingToolbar)
+        #expect(coordinator.stateMachine.activeSheetDepth == 1)
+        #expect(coordinator.activeRoute?.initialTab == .newsletters)
+
+        coordinator.dismiss()
+        #expect(!coordinator.isPresenting)
+        #expect(coordinator.stateMachine.activeSheetDepth == 0)
+    }
+
+    @Test("DiscoverWritersCatalog writers carry canonical cross-stack RFC-4122 UUID v5 authorIDs")
+    func discoverWritersCatalogCanonicalAuthorIDs() {
+        let annie = DiscoverWritersCatalog.all.first { $0.name == "Annie Lowrey" }
+        let derek = DiscoverWritersCatalog.all.first { $0.name == "Derek Thompson" }
+        let ezra = DiscoverWritersCatalog.all.first { $0.name == "Ezra Klein" }
+        let luttig = DiscoverWritersCatalog.all.first { $0.name == "John Luttig" }
+        let pg = DiscoverWritersCatalog.all.first { $0.name == "Paul Graham" }
+
+        #expect(annie?.canonicalAuthorID == "8df202c2-0637-5d5e-b30d-9c378744d786")
+        #expect(ezra?.canonicalAuthorID == "474b63a6-e462-59a2-930d-abb333a3e08a")
+        #expect(luttig?.canonicalAuthorID == "5b6f4a9d-f32b-5d92-8116-8b33bd84d743")
+        #expect(pg?.canonicalAuthorID == "a7618d94-72ce-5e98-a90a-1f0d92c4058b")
+        #expect(annie?.canonicalAuthorID != derek?.canonicalAuthorID)
+    }
+}
