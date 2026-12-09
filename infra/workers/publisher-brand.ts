@@ -193,7 +193,9 @@ interface PublisherBrandLockRecord {
 export interface PublisherCardBrandFields {
   publisher_site_name: string | null;
   publisher_brand_color: string | null;
+  publisher_dark_surface_color: string | null;
   publisher_logo_url: string | null;
+  publisher_logo_dark_url: string | null;
   publisher_logo_svg_url: string | null;
   publisher_icon_url: string | null;
 }
@@ -442,6 +444,44 @@ export function formatPublisherBrandResponse(
   };
 }
 
+function srgbRelativeLuminance(hex: string | null | undefined): number | null {
+  const rgb = hex ? hexToRgb(hex) : null;
+  if (!rgb) return null;
+  const linear = (channel: number): number => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+}
+
+export function resolvePublisherDarkSurfaceColor(
+  record: Pick<PublisherBrandRecord, "brand_color_hex" | "brand_colors">
+): string | null {
+  const primaryHex = normalizeHexColor(record.brand_color_hex);
+  const primaryLum = srgbRelativeLuminance(primaryHex);
+  if (primaryHex && primaryLum !== null && primaryLum <= 0.055) {
+    return primaryHex;
+  }
+  if (Array.isArray(record.brand_colors)) {
+    let neutralDarkFallback: string | null = null;
+    for (const swatch of record.brand_colors) {
+      const hex = normalizeHexColor(swatch?.hex);
+      const lum = srgbRelativeLuminance(hex);
+      if (!hex || lum === null || lum > 0.055) continue;
+      if (swatch?.is_chromatic) {
+        return hex;
+      }
+      if (!neutralDarkFallback && swatch?.role === "dark") {
+        neutralDarkFallback = hex;
+      }
+    }
+    if (neutralDarkFallback) {
+      return neutralDarkFallback;
+    }
+  }
+  return null;
+}
+
 export function resolvePublisherBrandSummaryForCard(
   record: PublisherBrandRecord,
   requestUrl?: string | null,
@@ -450,8 +490,14 @@ export function resolvePublisherBrandSummaryForCard(
   return {
     publisher_site_name: record.site_name ?? null,
     publisher_brand_color: record.brand_color_hex ?? null,
+    publisher_dark_surface_color: resolvePublisherDarkSurfaceColor(record),
     publisher_logo_url: resolvePublicPublisherAssetUrl(
       record.logo_light_r2_key || record.logo_dark_r2_key,
+      requestUrl,
+      env
+    ),
+    publisher_logo_dark_url: resolvePublicPublisherAssetUrl(
+      record.logo_dark_r2_key,
       requestUrl,
       env
     ),
@@ -1768,7 +1814,14 @@ export async function enrichPublisherBrand(
             record.brand_colors = Array.from(byHex.values());
           }
 
-          if (parsed.brand_color_hex && (!hasChromaticColor || forceRefresh)) {
+          // Domain-wide Brandfetch brand color is authoritative over single-article HTML `theme-color`
+          // hints (many publishers like Aeon assign per-section essay theme colors that differ from
+          // the publication's canonical brand identity).
+          const shouldUpgradeColorFromBrandfetch =
+            !hasChromaticColor ||
+            forceRefresh ||
+            record.brand_color_source === "first_party_html";
+          if (parsed.brand_color_hex && shouldUpgradeColorFromBrandfetch) {
             record.brand_color_hex = parsed.brand_color_hex;
             record.brand_color_source = "firecrawl_brandfetch";
           }

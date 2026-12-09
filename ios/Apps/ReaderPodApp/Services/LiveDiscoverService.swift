@@ -171,7 +171,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let reasonType: String?
     public let publisherSiteName: String?
     public let publisherBrandColor: String?
+    public let publisherDarkSurfaceColor: String?
     public let publisherLogoURL: String?
+    public let publisherLogoDarkURL: String?
     public let publisherLogoSVGURL: String?
     public let publisherIconURL: String?
 
@@ -244,7 +246,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case reasonType = "reason_type"
         case publisherSiteName = "publisher_site_name"
         case publisherBrandColor = "publisher_brand_color"
+        case publisherDarkSurfaceColor = "publisher_dark_surface_color"
         case publisherLogoURL = "publisher_logo_url"
+        case publisherLogoDarkURL = "publisher_logo_dark_url"
         case publisherLogoSVGURL = "publisher_logo_svg_url"
         case publisherIconURL = "publisher_icon_url"
     }
@@ -277,7 +281,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         reasonType: String? = nil,
         publisherSiteName: String? = nil,
         publisherBrandColor: String? = nil,
+        publisherDarkSurfaceColor: String? = nil,
         publisherLogoURL: String? = nil,
+        publisherLogoDarkURL: String? = nil,
         publisherLogoSVGURL: String? = nil,
         publisherIconURL: String? = nil
     ) {
@@ -308,7 +314,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.reasonType = reasonType
         self.publisherSiteName = publisherSiteName
         self.publisherBrandColor = publisherBrandColor
+        self.publisherDarkSurfaceColor = publisherDarkSurfaceColor
         self.publisherLogoURL = publisherLogoURL
+        self.publisherLogoDarkURL = publisherLogoDarkURL
         self.publisherLogoSVGURL = publisherLogoSVGURL
         self.publisherIconURL = publisherIconURL
     }
@@ -381,7 +389,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         }
         self.publisherSiteName = Self.firstString(in: container, keys: [.publisherSiteName])
         self.publisherBrandColor = Self.firstString(in: container, keys: [.publisherBrandColor])
+        self.publisherDarkSurfaceColor = Self.firstString(in: container, keys: [.publisherDarkSurfaceColor])
         self.publisherLogoURL = Self.firstString(in: container, keys: [.publisherLogoURL])
+        self.publisherLogoDarkURL = Self.firstString(in: container, keys: [.publisherLogoDarkURL])
         self.publisherLogoSVGURL = Self.firstString(in: container, keys: [.publisherLogoSVGURL])
         self.publisherIconURL = Self.firstString(in: container, keys: [.publisherIconURL])
     }
@@ -439,7 +449,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(reasonType, forKey: .reasonType)
         try container.encodeIfPresent(publisherSiteName, forKey: .publisherSiteName)
         try container.encodeIfPresent(publisherBrandColor, forKey: .publisherBrandColor)
+        try container.encodeIfPresent(publisherDarkSurfaceColor, forKey: .publisherDarkSurfaceColor)
         try container.encodeIfPresent(publisherLogoURL, forKey: .publisherLogoURL)
+        try container.encodeIfPresent(publisherLogoDarkURL, forKey: .publisherLogoDarkURL)
         try container.encodeIfPresent(publisherLogoSVGURL, forKey: .publisherLogoSVGURL)
         try container.encodeIfPresent(publisherIconURL, forKey: .publisherIconURL)
     }
@@ -498,7 +510,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             blocks: [],
             publisherSiteName: publisherSiteName,
             publisherBrandColor: publisherBrandColor,
+            publisherDarkSurfaceColor: publisherDarkSurfaceColor,
             publisherLogoURL: publisherLogoURL,
+            publisherLogoDarkURL: publisherLogoDarkURL,
             publisherLogoSVGURL: publisherLogoSVGURL,
             publisherIconURL: publisherIconURL
         )

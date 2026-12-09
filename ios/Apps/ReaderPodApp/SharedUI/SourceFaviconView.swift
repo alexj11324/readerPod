@@ -533,25 +533,15 @@ public enum EditorialDateFormatter {
     }
 }
 
-// MARK: - Signal-Driven Editorial Masthead Brand Color Extraction (Zero Hardcoded Publisher Palettes)
+// MARK: - Signal-Driven True Editorial Brand Color Extraction (Zero Hardcoded Publisher Palettes)
 
-/// Extracts a dignified, WCAG-AAA-contrasting editorial masthead banner color automatically from
-/// any publication's favicon or bundled brand mark, ignoring transparent pixels (`alpha < 180`)
-/// and neutral white/black mattes. Monochrome publications return `nil` so callers fall back
-/// cleanly to `DesignTokens.Colors.editorialMastheadFallback`.
+/// Extracts a publication's authentic unmodified chromatic brand hex (`#rrggbb`) from permanent R2
+/// brand metadata, bundled assets, or favicon hue clustering — NEVER artificially darkening bright
+/// brand colors into muddy tones. Surface polarity & WCAG contrast are decided downstream by
+/// `EditorialMastheadPolicy` in `ReaderPodCore`.
 public enum EditorialBrandColorExtractor {
-    private struct MastheadHSB: Sendable {
-        let hue: Double
-        let saturation: Double
-        let brightness: Double
-
-        var color: Color {
-            Color(hue: hue, saturation: saturation, brightness: brightness)
-        }
-    }
-
     private enum CacheEntry: Sendable {
-        case chromatic(MastheadHSB)
+        case chromatic(String)
         case monochrome
     }
 
@@ -571,42 +561,6 @@ public enum EditorialBrandColorExtractor {
         return URL(string: "https://www.google.com/s2/favicons?domain=\(encoded)&sz=128")
     }
 
-    /// Converts a verified first-party chromatic hex color (`#RRGGBB`) into a WCAG-AAA-contrasting
-    /// editorial print tone while preserving the publication's true brand hue.
-    private static func editorialHSB(fromHex hex: String) -> MastheadHSB? {
-        guard let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(hex),
-              let rgb = UInt32(normalized.dropFirst(), radix: 16) else {
-            return nil
-        }
-        let r = Double((rgb >> 16) & 0xFF) / 255.0
-        let g = Double((rgb >> 8) & 0xFF) / 255.0
-        let b = Double(rgb & 0xFF) / 255.0
-        let maxC = max(r, g, b)
-        let minC = min(r, g, b)
-        let delta = maxC - minC
-        let brightness = maxC
-        let saturation = maxC > 0 ? (delta / maxC) : 0
-        guard brightness >= 0.12, saturation >= 0.18 else { return nil }
-
-        var hue: Double
-        if delta == 0 {
-            hue = 0
-        } else if maxC == r {
-            hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) / 6.0
-        } else if maxC == g {
-            hue = (((b - r) / delta) + 2.0) / 6.0
-        } else {
-            hue = (((r - g) / delta) + 4.0) / 6.0
-        }
-        if hue < 0 { hue += 1.0 }
-
-        let isHighLuminanceHue = hue >= 0.11 && hue <= 0.48
-        let maxEditorialBrightness = isHighLuminanceHue ? 0.36 : 0.44
-        let normalizedSat = min(max(saturation, 0.54), 0.88)
-        let normalizedBri = min(max(brightness, 0.24), maxEditorialBrightness)
-        return MastheadHSB(hue: hue, saturation: normalizedSat, brightness: normalizedBri)
-    }
-
     private static func candidateBrandIconURLs(for domain: String) -> [URL] {
         var urls: [URL] = []
         if let r2URL = EditorialBrandMetadataCache.iconURL(for: domain) {
@@ -615,22 +569,19 @@ public enum EditorialBrandColorExtractor {
         return urls
     }
 
-    /// Synchronous Frame-0 lookup:
-    /// 1) Permanent R2 brand color or first-party HTML `theme-color` / `mask-icon` hex (`EditorialBrandMetadataCache`)
-    /// 2) In-memory brand cache
-    /// 3) Bundled `.xcassets`, permanent R2 icon, or cached Google favicon 36-hue clustering
-    public static func cachedBannerColor(for rawDomain: String) -> Color? {
+    /// Synchronous Frame-0 lookup of the publication's true unmodified chromatic hex (`#rrggbb`).
+    public static func cachedTrueBrandHex(for rawDomain: String) -> String? {
         let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !domain.isEmpty else { return nil }
 
-        if let firstPartyHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
-           let hsb = editorialHSB(fromHex: firstPartyHex) {
-            return cacheAndReturn(hsb, for: domain)
+        if let metadataHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
+           let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(metadataHex) {
+            return cacheHexAndReturn(normalized, for: domain)
         }
 
         if let hit = cacheLock.withLock({ $0[domain] }) {
             switch hit {
-            case .chromatic(let hsb): return hsb.color
+            case .chromatic(let hex): return hex
             case .monochrome: return nil
             }
         }
@@ -638,34 +589,34 @@ public enum EditorialBrandColorExtractor {
         #if canImport(UIKit)
         if let assetName = SourceFaviconView.bundledBrandAssetName(for: domain),
            let bundledImage = UIImage(named: assetName) {
-            return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
+            return cacheHexAndReturn(extractTrueDominantHex(from: bundledImage), for: domain)
         }
         for iconURL in candidateBrandIconURLs(for: domain) {
             if let cachedIcon = RemoteImageCache.shared.cachedImage(for: iconURL) {
-                return cacheAndReturn(extractEditorialHSB(from: cachedIcon), for: domain)
+                return cacheHexAndReturn(extractTrueDominantHex(from: cachedIcon), for: domain)
             }
         }
         if let url = faviconURL(for: domain),
            let cachedImage = RemoteImageCache.shared.cachedImage(for: url) {
-            return cacheAndReturn(extractEditorialHSB(from: cachedImage), for: domain)
+            return cacheHexAndReturn(extractTrueDominantHex(from: cachedImage), for: domain)
         }
         #endif
         return nil
     }
 
-    /// Asynchronous brand color extraction (permanent R2 / first-party hex -> R2 icon -> favicon clustering).
-    public static func resolveBannerColor(for rawDomain: String) async -> Color? {
+    /// Asynchronous extraction of the publication's true unmodified chromatic hex (`#rrggbb`).
+    public static func resolveTrueBrandHex(for rawDomain: String) async -> String? {
         let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !domain.isEmpty else { return nil }
 
-        if let firstPartyHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
-           let hsb = editorialHSB(fromHex: firstPartyHex) {
-            return cacheAndReturn(hsb, for: domain)
+        if let metadataHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
+           let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(metadataHex) {
+            return cacheHexAndReturn(normalized, for: domain)
         }
 
         if let hit = cacheLock.withLock({ $0[domain] }) {
             switch hit {
-            case .chromatic(let hsb): return hsb.color
+            case .chromatic(let hex): return hex
             case .monochrome: return nil
             }
         }
@@ -673,32 +624,55 @@ public enum EditorialBrandColorExtractor {
         #if canImport(UIKit)
         if let assetName = SourceFaviconView.bundledBrandAssetName(for: domain),
            let bundledImage = UIImage(named: assetName) {
-            return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
+            return cacheHexAndReturn(extractTrueDominantHex(from: bundledImage), for: domain)
         }
         for iconURL in candidateBrandIconURLs(for: domain) {
             if let iconImage = await RemoteImageCache.shared.image(for: iconURL) {
-                return cacheAndReturn(extractEditorialHSB(from: iconImage), for: domain)
+                return cacheHexAndReturn(extractTrueDominantHex(from: iconImage), for: domain)
             }
         }
         guard let url = faviconURL(for: domain),
               let image = await RemoteImageCache.shared.image(for: url) else {
             return nil
         }
-        return cacheAndReturn(extractEditorialHSB(from: image), for: domain)
+        return cacheHexAndReturn(extractTrueDominantHex(from: image), for: domain)
         #else
         return nil
         #endif
     }
 
-    private static func cacheAndReturn(_ hsb: MastheadHSB?, for domain: String) -> Color? {
-        cacheLock.withLock { state in
-            state[domain] = hsb.map(CacheEntry.chromatic) ?? .monochrome
+    /// Returns a SwiftUI `Color` only when the publication's true brand color is genuinely deep-dark
+    /// (`WCAG luminance <= 0.055`, e.g. deep teal `#00262F`), avoiding artificial darkening.
+    public static func cachedBannerColor(for rawDomain: String) -> Color? {
+        guard let hex = cachedTrueBrandHex(for: rawDomain),
+              let lum = EditorialMastheadPolicy.relativeLuminance(ofHex: hex),
+              lum <= EditorialMastheadPolicy.deepDarkBannerMaxLuminance else {
+            return nil
         }
-        return hsb?.color
+        return DesignTokens.Colors.color(fromVerifiedHex: hex)
+    }
+
+    /// Asynchronous counterpart to `cachedBannerColor(for:)`.
+    public static func resolveBannerColor(for rawDomain: String) async -> Color? {
+        guard let hex = await resolveTrueBrandHex(for: rawDomain),
+              let lum = EditorialMastheadPolicy.relativeLuminance(ofHex: hex),
+              lum <= EditorialMastheadPolicy.deepDarkBannerMaxLuminance else {
+            return nil
+        }
+        return DesignTokens.Colors.color(fromVerifiedHex: hex)
+    }
+
+    private static func cacheHexAndReturn(_ hex: String?, for domain: String) -> String? {
+        cacheLock.withLock { state in
+            state[domain] = hex.map(CacheEntry.chromatic) ?? .monochrome
+        }
+        return hex
     }
 
     #if canImport(UIKit)
-    private static func extractEditorialHSB(from image: UIImage) -> MastheadHSB? {
+    /// Extracts the true dominant chromatic `#rrggbb` hex via 36-bucket hue clustering without
+    /// artificially crushing brightness or saturation.
+    private static func extractTrueDominantHex(from image: UIImage) -> String? {
         guard let cgImage = image.cgImage else { return nil }
         let sampleSize = 24
         let bytesPerPixel = 4
@@ -725,14 +699,12 @@ public enum EditorialBrandColorExtractor {
         let bucketCount = 36
         var bucketWeight = [Double](repeating: 0, count: bucketCount)
         var bucketCountPixels = [Int](repeating: 0, count: bucketCount)
-        var bucketSinSum = [Double](repeating: 0, count: bucketCount)
-        var bucketCosSum = [Double](repeating: 0, count: bucketCount)
-        var bucketSatSum = [Double](repeating: 0, count: bucketCount)
-        var bucketBriSum = [Double](repeating: 0, count: bucketCount)
+        var bucketRedSum = [Double](repeating: 0, count: bucketCount)
+        var bucketGreenSum = [Double](repeating: 0, count: bucketCount)
+        var bucketBlueSum = [Double](repeating: 0, count: bucketCount)
 
         for i in stride(from: 0, to: pixels.count, by: 4) {
             let alpha = pixels[i + 3]
-            // Ignore transparent and anti-aliased fringe pixels cleanly
             guard alpha >= 180 else { continue }
             let alphaNorm = Double(alpha) / 255.0
             let r = min(1.0, (Double(pixels[i]) / 255.0) / alphaNorm)
@@ -745,7 +717,6 @@ public enum EditorialBrandColorExtractor {
             let brightness = maxC
             let saturation = maxC > 0 ? (delta / maxC) : 0
 
-            // Skip near-white mattes, near-black ink, and desaturated grays
             if brightness < 0.12 || (brightness > 0.92 && saturation < 0.14) || saturation < 0.18 {
                 continue
             }
@@ -764,14 +735,12 @@ public enum EditorialBrandColorExtractor {
 
             let idx = min(bucketCount - 1, max(0, Int(hue * Double(bucketCount))))
             let weight = saturation * saturation * (0.4 + 0.6 * brightness)
-            let angle = hue * 2.0 * Double.pi
 
             bucketWeight[idx] += weight
             bucketCountPixels[idx] += 1
-            bucketSinSum[idx] += sin(angle) * weight
-            bucketCosSum[idx] += cos(angle) * weight
-            bucketSatSum[idx] += saturation * weight
-            bucketBriSum[idx] += brightness * weight
+            bucketRedSum[idx] += r * weight
+            bucketGreenSum[idx] += g * weight
+            bucketBlueSum[idx] += b * weight
         }
 
         guard let bestIdx = bucketWeight.indices.max(by: { bucketWeight[$0] < bucketWeight[$1] }),
@@ -781,19 +750,11 @@ public enum EditorialBrandColorExtractor {
         }
 
         let totalW = bucketWeight[bestIdx]
-        var avgHue = atan2(bucketSinSum[bestIdx], bucketCosSum[bestIdx]) / (2.0 * Double.pi)
-        if avgHue < 0 { avgHue += 1.0 }
-        let avgSat = bucketSatSum[bestIdx] / totalW
-        let avgBri = bucketBriSum[bestIdx] / totalW
-
-        // Normalize into a rich, dignified editorial print tone with guaranteed WCAG AAA (>= 7:1) white-text contrast.
-        // Yellow/lime hues carry higher perceptual luminance so they clamp slightly deeper.
-        let isHighLuminanceHue = avgHue >= 0.11 && avgHue <= 0.48
-        let maxEditorialBrightness = isHighLuminanceHue ? 0.36 : 0.44
-        let normalizedSat = min(max(avgSat, 0.54), 0.88)
-        let normalizedBri = min(max(avgBri, 0.24), maxEditorialBrightness)
-
-        return MastheadHSB(hue: avgHue, saturation: normalizedSat, brightness: normalizedBri)
+        let avgR = Int((min(max(bucketRedSum[bestIdx] / totalW, 0), 1) * 255.0).rounded())
+        let avgG = Int((min(max(bucketGreenSum[bestIdx] / totalW, 0), 1) * 255.0).rounded())
+        let avgB = Int((min(max(bucketBlueSum[bestIdx] / totalW, 0), 1) * 255.0).rounded())
+        let hex = String(format: "#%02x%02x%02x", avgR, avgG, avgB)
+        return EditorialBrandMetadataCache.normalizedChromaticHex(hex)
     }
     #endif
 }
