@@ -1977,6 +1977,15 @@ public final class ReaderPodAppStore {
                 )
             }
         }
+        if let resolvedCanonicalURL = extracted.canonicalURL,
+           resolvedCanonicalURL.absoluteString != updated.canonicalURL {
+            updated.canonicalURL = resolvedCanonicalURL.absoluteString
+            if let resolvedHost = resolvedCanonicalURL.host?.lowercased() {
+                updated.sourceDomain = resolvedHost.hasPrefix("www.")
+                    ? String(resolvedHost.dropFirst(4))
+                    : resolvedHost
+            }
+        }
         updated = normalizeAuthors(for: updated)
         if !extracted.summary.isEmpty {
             updated.summary = extracted.summary
@@ -1988,7 +1997,15 @@ public final class ReaderPodAppStore {
         if isPaywallHandoff {
             updated.blocks = extracted.blocks
             updated.accessState = .paywallPreview
-            updated.fallbackReason = nil
+            updated.fallbackReason = extracted.fallbackReason
+        } else if extracted.accessState == .fetchFailed {
+            updated.blocks = []
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
+        } else if extracted.accessState == .partialExtraction {
+            updated.blocks = extracted.blocks
+            updated.accessState = .partialExtraction
+            updated.fallbackReason = extracted.fallbackReason ?? "http200_incomplete"
         } else {
             if !extracted.blocks.isEmpty {
                 updated.blocks = extracted.blocks
@@ -2013,7 +2030,9 @@ public final class ReaderPodAppStore {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty && seenSuggestedTags.insert($0).inserted }
         }
-        updated.importStatus = "ready"
+        updated.importStatus = updated.accessState == .fetchFailed
+            ? "failed"
+            : (updated.accessState == .paywallPreview || updated.accessState == .partialExtraction ? "fallback" : "ready")
         if extracted.isPodcast, let audioStreamURL = extracted.audioStreamURL {
             updated.sourceType = .podcast
             updated.canonicalURL = audioStreamURL.absoluteString

@@ -1059,11 +1059,11 @@ public struct ArticleReaderView: View {
         dismiss()
     }
 
+    private var canRunProseFeature: Bool {
+        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
     private func requestLiveTranslationsIfNeeded() async {
-        guard !displayBlocks.isEmpty,
-              !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck),
-              languageMode == .bilingual || languageMode == .fullTranslation,
-              LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) else { return }
+        guard canRunProseFeature, !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck), languageMode == .bilingual || languageMode == .fullTranslation, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) else { return }
         let anchorIdx = scrollMetrics.translationAnchorIndex(
             blocks: displayBlocks,
             fallbackLocatorID: firstVisibleBlockLocatorID ?? activeLocatorID
@@ -1097,6 +1097,7 @@ public struct ArticleReaderView: View {
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
+        guard canRunProseFeature else { return }
         let effectiveLocator = (locatorID == nil && liveItem.progressRatio >= 0.95) ? displayBlocks.first?.locatorID : locatorID
         let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage
             ? (languageMode == .original ? .original : .translated) : store.audioPlayer.audioMode
