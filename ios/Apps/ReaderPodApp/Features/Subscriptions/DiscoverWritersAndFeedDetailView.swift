@@ -144,6 +144,10 @@ struct DiscoverWritersView: View {
         .autocorrectionDisabled()
         .toolbarVisibility(.hidden, for: .tabBar)
         .task(id: trimmedQuery.isEmpty ? "catalog" : "search:\(trimmedQuery.lowercased())") {
+            if !trimmedQuery.isEmpty {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+            }
             let candidates = (trimmedQuery.isEmpty ? DiscoverWritersCatalog.all : matchingWriters).prefix(25).map(\.batchLookupItem)
             guard !candidates.isEmpty else { return }
             _ = await AuthorDirectory.hydrateWritersBatch(Array(candidates))

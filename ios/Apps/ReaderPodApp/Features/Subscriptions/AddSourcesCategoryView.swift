@@ -118,6 +118,11 @@ struct AddSourcesWriterCategoryView: View {
         resolvingIDs.insert(targetID)
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            networkState: networkState
+        )
         Task { @MainActor in
             defer { resolvingIDs.remove(targetID) }
             do {
@@ -135,7 +140,8 @@ struct AddSourcesWriterCategoryView: View {
                     title: writer.name,
                     sourceKind: .writer,
                     authorID: targetID,
-                    authorAvatarURL: cachedAvatar
+                    authorAvatarURL: cachedAvatar,
+                    telemetryTimer: timer
                 )
             } catch {
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(

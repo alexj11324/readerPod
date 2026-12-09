@@ -2617,16 +2617,19 @@ public final class ReaderPodAppStore {
         title: String? = nil,
         sourceKind: FollowedSourceKind? = nil,
         authorID: String? = nil,
-        authorAvatarURL: String? = nil
+        authorAvatarURL: String? = nil,
+        telemetryTimer: ReliabilityOperationTimer? = nil
     ) -> Bool {
-        let timer = ReliabilityOperationTimer()
+        let timer = telemetryTimer ?? ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: isOfflineMode)
         let telemetrySourceType: ReliabilitySourceType = (sourceKind == .newsletter) ? .newsletter : .rss
-        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
-            operationID: timer.operationID,
-            sourceType: telemetrySourceType,
-            networkState: networkState
-        )
+        if telemetryTimer == nil {
+            LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+                operationID: timer.operationID,
+                sourceType: telemetrySourceType,
+                networkState: networkState
+            )
+        }
         guard let url = normalizedWebURL(from: urlString),
               let host = url.host?.lowercased() else {
             LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
@@ -2695,7 +2698,7 @@ public final class ReaderPodAppStore {
             let addedCount = max(0, self.items.count - countBefore)
             LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(
                 operationID: timer.operationID,
-                sourceType: .rss,
+                sourceType: telemetrySourceType,
                 durationMS: timer.elapsedMilliseconds(),
                 itemsAdded: addedCount,
                 networkState: ReliabilityNetworkState(isOffline: self.isOfflineMode)

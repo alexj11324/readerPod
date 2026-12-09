@@ -404,9 +404,8 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.authorID = (cleanAuthorID?.isEmpty == false) ? cleanAuthorID : nil
         let cleanFeedID = feedID?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.feedID = (cleanFeedID?.isEmpty == false)
-            ? cleanFeedID!
-            : AuthorIdentityMatcher.canonicalFeedID(for: feedURL)
+        self.feedID = cleanFeedID.flatMap { $0.isEmpty ? nil : $0 }
+            ?? AuthorIdentityMatcher.canonicalFeedID(for: feedURL)
         self.sourceKind = sourceKind ?? AuthorIdentityMatcher.inferSourceKind(
             feedURL: feedURL,
             siteDomain: siteDomain,

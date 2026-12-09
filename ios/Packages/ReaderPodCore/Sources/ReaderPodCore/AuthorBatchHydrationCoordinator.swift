@@ -274,7 +274,7 @@ public final class AuthorBatchHydrationCoordinator: Sendable {
             let req = requestedByKey[result.key]
             let effectiveID = result.authorID ?? req?.authorID
             let effectiveName = req?.authorName ?? result.displayName ?? ""
-            let effectiveDomain = req?.domain.isEmpty == false ? req!.domain : result.domain
+            let effectiveDomain = (req?.domain.isEmpty == false ? req?.domain : nil) ?? result.domain
 
             if let verifiedURL = result.verifiedAvatarURL {
                 avatarStore.store(

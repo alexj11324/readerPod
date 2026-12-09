@@ -193,6 +193,10 @@ public struct AddSourcesView: View {
         }
         .task(id: hydrationBatchTaskID) {
             guard selectedTab == .feedsAndWriters else { return }
+            if !trimmedQuery.isEmpty {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+            }
             let candidates = visibleHydrationCandidates
             guard !candidates.isEmpty else { return }
             _ = await AuthorDirectory.hydrateWritersBatch(candidates)
@@ -901,6 +905,11 @@ public struct AddSourcesView: View {
         resolvingFeedKeys.insert(key)
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            networkState: networkState
+        )
 
         Task { @MainActor in
             defer { resolvingFeedKeys.remove(key) }
@@ -919,7 +928,8 @@ public struct AddSourcesView: View {
                     title: writer.name,
                     sourceKind: .writer,
                     authorID: writer.canonicalAuthorID,
-                    authorAvatarURL: cachedAvatar
+                    authorAvatarURL: cachedAvatar,
+                    telemetryTimer: timer
                 ) {
                     store.sourceAddCoordinator.notifySourceAdded(title: writer.name, kind: .writer)
                     showStatusBanner("Following \(writer.name)")
@@ -945,6 +955,11 @@ public struct AddSourcesView: View {
         resolvingFeedKeys.insert(key)
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            networkState: networkState
+        )
 
         Task { @MainActor in
             defer { resolvingFeedKeys.remove(key) }
@@ -954,7 +969,8 @@ public struct AddSourcesView: View {
                     maxEntries: 12
                 )
                 let title = parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let resolvedTitle = (title?.isEmpty == false) ? title! : (host.isEmpty ? resolvedURL.host ?? urlString : host)
+                let resolvedTitle = title.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? (host.isEmpty ? resolvedURL.host ?? urlString : host)
                 let inferredKind = AuthorIdentityMatcher.inferSourceKind(
                     feedURL: resolvedURL.absoluteString,
                     siteDomain: AuthorIdentityMatcher.normalizedDomain(from: resolvedURL.absoluteString),
@@ -963,7 +979,8 @@ public struct AddSourcesView: View {
                 if store.subscribeFeed(
                     urlString: resolvedURL.absoluteString,
                     title: resolvedTitle,
-                    sourceKind: inferredKind
+                    sourceKind: inferredKind,
+                    telemetryTimer: timer
                 ) {
                     store.sourceAddCoordinator.notifySourceAdded(title: resolvedTitle, kind: inferredKind)
                     showStatusBanner("Subscribed to \(resolvedTitle)")
