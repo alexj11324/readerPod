@@ -70,3 +70,22 @@ custom_rules:
     regex: 'as\?\s*UIApplication\b'
     message: "Do not walk UIResponder chains to cast UIApplication in extensions; use extensionContext?.open(url)."
     severity: error
+
+  no_nskeyedarchiver:
+    name: "No Legacy NSKeyedArchiver / NSKeyedUnarchiver"
+    regex: '\bNSKeyed(Un)?Archiver\b'
+    message: "Use Codable / GRDB instead of legacy NSKeyedArchiver / NSKeyedUnarchiver serialization."
+    severity: error
+
+  no_legacy_nsurlconnection:
+    name: "No Deprecated NSURLConnection"
+    regex: '\bNSURLConnection\b'
+    message: "NSURLConnection is deprecated; route all network calls through ReaderPodAPIClient / ResilientHTTPClient."
+    severity: error
+
+  no_uiwebview:
+    name: "No Rejected UIWebView API"
+    regex: '\bUIWebView\b'
+    message: "UIWebView is rejected by App Store Connect (ITMS-90809); use WKWebView."
+    severity: error
+

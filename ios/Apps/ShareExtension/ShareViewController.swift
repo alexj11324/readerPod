@@ -121,6 +121,7 @@ public final class ShareViewController: UIViewController {
         let isArchived = model.isArchived
         let appGroupID = Self.appGroupIdentifier
         do {
+            // detached-justification: Offloads synchronous App Group GRDB queue write off MainActor while awaiting completion.
             let result = try await Task.detached(priority: .userInitiated) {
                 try Self.enqueuePendingImport(
                     idempotencyKey: key,
@@ -180,6 +181,7 @@ public final class ShareViewController: UIViewController {
         Task { @MainActor [weak self] in
             await inFlight?.value
             do {
+                // detached-justification: Offloads synchronous App Group GRDB queue delete off MainActor before dismissing extension.
                 try await Task.detached(priority: .userInitiated) {
                     try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
                 }.value
