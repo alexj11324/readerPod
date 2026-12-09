@@ -2066,6 +2066,20 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": null
+    },
+    {
+      "id": "NO_SPARKLES_AI_SLOP",
+      "source": "scripts/ios-architecture-guard.sh",
+      "category": "static_guard",
+      "title": "Ban generic four-pointed 'sparkles' SF Symbol across iOS app UI in favor of domain-specific editorial icons",
+      "official_reference": "AGENTS.md D8 (Anti-AI-Slop)",
+      "scope": "ios/Apps/{ReaderPodApp,ShareExtension}/*.swift",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": null
     }
   ]
 }
