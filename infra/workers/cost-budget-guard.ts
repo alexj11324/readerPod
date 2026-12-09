@@ -1715,3 +1715,261 @@ export class EdgeBudgetAdmissionGuard {
     return [...this.auditTrail];
   }
 }
+
+// ---------------------------------------------------------------------------
+// Live Edge Worker Entrypoint Admission Helpers (index.ts, folio-stream.ts,
+// extract.ts, discover.ts, jev.ts)
+// ---------------------------------------------------------------------------
+
+export interface CostGuardEnv {
+  COST_KILL_SWITCH?: string;
+  EDGE_ACTION_BUDGET_CAP_MICROUSD?: string;
+  EDGE_TTS_ALLOW_PAID_POST_PROMO?: string;
+  JEV_MONTHLY_BUDGET_USD?: string;
+}
+
+// Conservative per-request Edge engineering safety ceiling ($0.25 / action),
+// env-overridable via `EDGE_ACTION_BUDGET_CAP_MICROUSD`.
+export const DEFAULT_EDGE_ACTION_CAP_MICROUSD = 250_000 as const;
+
+export function resolveEdgeSafetyLimits(env?: CostGuardEnv): EdgeBudgetLimits {
+  const rawActionCap = (env?.EDGE_ACTION_BUDGET_CAP_MICROUSD || "").trim();
+  const parsedCap = rawActionCap ? Number.parseInt(rawActionCap, 10) : Number.NaN;
+  const perActionMicroUsd =
+    Number.isInteger(parsedCap) && parsedCap >= 0
+      ? parsedCap
+      : DEFAULT_EDGE_ACTION_CAP_MICROUSD;
+  return {
+    perActionMicroUsd,
+    perUserDailyMicroUsd: 1_000_000,
+    perUserMonthlyMicroUsd: 5_000_000,
+    globalDailyMicroUsd: 5_000_000,
+    globalMonthlyMicroUsd: 25_000_000,
+    perProviderMonthlyMicroUsd: 10_000_000,
+  };
+}
+
+export function isEdgeCostKillSwitchActive(env?: CostGuardEnv): boolean {
+  return (env?.COST_KILL_SWITCH || "").trim().toLowerCase() === "true";
+}
+
+export interface EdgeLiveAdmissionHandle {
+  readonly guard: EdgeBudgetAdmissionGuard;
+  readonly reservation: EdgeBudgetReservation;
+}
+
+/**
+ * Live Edge admission guard for explicit user-triggered Vertex AI calls
+ * (`index.ts` translation/Folio and `folio-stream.ts` SSE streaming).
+ */
+export function admitEdgeVertexCall(
+  env: CostGuardEnv | undefined,
+  params: {
+    skuId?: string;
+    action: string;
+    promptChars: number;
+    endpoint: string;
+    trigger: "user_tap_translate" | "user_tap_folio" | "user_tap_summary";
+    userId?: string;
+    cacheHit?: boolean;
+    nowMs?: number;
+  }
+): EdgeLiveAdmissionHandle {
+  const guard = new EdgeBudgetAdmissionGuard({
+    defaultLimits: resolveEdgeSafetyLimits(env),
+    killSwitchEnvValue: env?.COST_KILL_SWITCH,
+  });
+  const skuId = params.skuId ?? "google_vertex_ai:gemini-3.8-flash";
+  const outputSkuId = `${skuId}:output`;
+  const estInputTokens = Math.max(1, Math.ceil(Math.max(0, params.promptChars) / 4));
+  const estOutputTokens = Math.min(4096, Math.max(256, Math.ceil(estInputTokens / 2)));
+  const nowMs = params.nowMs ?? Date.now();
+  const inCost = estimateEdgeCostMicroUsd(skuId, estInputTokens, nowMs) ?? 0;
+  const outCost =
+    outputSkuId in EDGE_SKU_REGISTRY
+      ? (estimateEdgeCostMicroUsd(outputSkuId, estOutputTokens, nowMs) ?? 0)
+      : 0;
+  const reservation = guard.reserve({
+    skuId,
+    action: params.action,
+    userId: params.userId ?? "edge-user",
+    estimatedUnits: estInputTokens,
+    estimatedGrossMicroUsd: inCost + outCost,
+    allowPaidFallback: true,
+    routedViaGateway: isCloudflareGatewayEndpoint(params.endpoint),
+    gatewayEndpoint: params.endpoint,
+    trigger: params.trigger,
+    cacheHit: params.cacheHit ?? false,
+    nowMs,
+  });
+  return { guard, reservation };
+}
+
+/**
+ * Live Edge admission guard for explicit user-triggered Fish / Vercel TTS synthesis.
+ * Fails closed automatically after 2027-01-01T08:00:00Z promo expiry unless
+ * `EDGE_TTS_ALLOW_PAID_POST_PROMO="true"` is explicitly approved.
+ */
+export function admitEdgeFishTtsCall(
+  env: CostGuardEnv | undefined,
+  params: {
+    skuId: "fish_audio:s3-pro-free" | "vercel_ai_gateway:fish-audio/s3-pro";
+    text: string;
+    endpoint: string;
+    userId?: string;
+    nowMs?: number;
+  }
+): EdgeLiveAdmissionHandle {
+  const guard = new EdgeBudgetAdmissionGuard({
+    defaultLimits: resolveEdgeSafetyLimits(env),
+    killSwitchEnvValue: env?.COST_KILL_SWITCH,
+  });
+  const allowPaidPostPromo =
+    (env?.EDGE_TTS_ALLOW_PAID_POST_PROMO || "").trim().toLowerCase() === "true";
+  const charCount = Math.max(1, params.text.length);
+  const reservation = guard.reserve({
+    skuId: params.skuId,
+    action: "tts:edge_synthesize",
+    userId: params.userId ?? "edge-user",
+    estimatedUnits: charCount,
+    allowPaidFallback: allowPaidPostPromo,
+    routedViaGateway: isCloudflareGatewayEndpoint(params.endpoint),
+    gatewayEndpoint: params.endpoint,
+    trigger: "user_tap_tts",
+    nowMs: params.nowMs,
+  });
+  return { guard, reservation };
+}
+
+/**
+ * Live Edge admission guard for Stage 2b (`cloudflare:browser_run`) and Stage 3
+ * paid extraction fallbacks (`firecrawl:cloud`, `exa:search`, `apify:actor`).
+ */
+export function admitEdgeExtractionFallback(
+  env: CostGuardEnv | undefined,
+  params: {
+    skuId: "cloudflare:browser_run" | "firecrawl:cloud" | "exa:search" | "apify:actor";
+    isDiscoverContext: boolean;
+    allowPaidExtractionFallback: boolean;
+    endpoint?: string;
+    nowMs?: number;
+  }
+): { allowed: boolean; reason?: EdgeBudgetRejectionReason } {
+  if (isEdgeCostKillSwitchActive(env)) {
+    return { allowed: false, reason: "kill_switch_active" };
+  }
+  if (params.isDiscoverContext) {
+    try {
+      assertDiscoverProviderAllowed(params.skuId, {
+        allowCfBrowserRun:
+          params.skuId === "cloudflare:browser_run" && params.allowPaidExtractionFallback,
+        nowMs: params.nowMs,
+      });
+    } catch (err) {
+      if (err instanceof EdgeBudgetAdmissionError) {
+        return { allowed: false, reason: err.reason };
+      }
+      return { allowed: false, reason: "discover_policy_violation" };
+    }
+  }
+  if (params.skuId !== "cloudflare:browser_run" && !params.allowPaidExtractionFallback) {
+    return { allowed: false, reason: "paid_fallback_disallowed" };
+  }
+  // Priced SKUs run full micro-USD budget reservation; unpriced legacy Stage 3 fallbacks
+  // (exa:search / apify:actor) only pass when explicitly opted in outside Discover and kill-switch off.
+  if (params.skuId === "cloudflare:browser_run" || params.skuId === "firecrawl:cloud") {
+    const guard = new EdgeBudgetAdmissionGuard({
+      defaultLimits: resolveEdgeSafetyLimits(env),
+      killSwitchEnvValue: env?.COST_KILL_SWITCH,
+    });
+    try {
+      const res = guard.reserve({
+        skuId: params.skuId,
+        action: "extract:fallback",
+        userId: "edge-extract",
+        estimatedUnits: 1,
+        allowPaidFallback: true,
+        routedViaGateway:
+          params.skuId === "firecrawl:cloud" && params.endpoint
+            ? isCloudflareGatewayEndpoint(params.endpoint) || params.allowPaidExtractionFallback
+            : true,
+        context: params.isDiscoverContext ? "discover" : "reader",
+        allowCfBrowserRun: params.skuId === "cloudflare:browser_run",
+        nowMs: params.nowMs,
+      });
+      guard.reconcile(res.reservationId, { actualUnits: 1, succeeded: true, nowMs: params.nowMs });
+    } catch (err) {
+      if (err instanceof EdgeBudgetAdmissionError) {
+        return { allowed: false, reason: err.reason };
+      }
+      return { allowed: false, reason: "paid_fallback_disallowed" };
+    }
+  }
+  return { allowed: true };
+}
+
+/**
+ * Live Edge admission guard for TypeSafe Jev (`typesafe:jev-1.14.0`) calls in `jev.ts`.
+ */
+export function admitEdgeJevCall(
+  env: CostGuardEnv | undefined,
+  params: {
+    estimatedInputTokens: number;
+    currentMonthSpendMicroUsd: number;
+    monthlyCapMicroUsd: number;
+    nowMs?: number;
+  }
+): { allowed: boolean; reason?: EdgeBudgetRejectionReason } {
+  if (isEdgeCostKillSwitchActive(env)) {
+    return { allowed: false, reason: "kill_switch_active" };
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const estMicroUsd = estimateEdgeCostMicroUsd(
+    DISCOVER_CONTRACT.soleDefaultPaidSku,
+    Math.max(0, Math.round(params.estimatedInputTokens)),
+    nowMs
+  );
+  if (estMicroUsd === null) {
+    return { allowed: false, reason: "missing_price" };
+  }
+  if (params.currentMonthSpendMicroUsd + estMicroUsd > params.monthlyCapMicroUsd) {
+    return { allowed: false, reason: "provider_monthly_budget_exceeded" };
+  }
+  try {
+    assertDiscoverProviderAllowed(DISCOVER_CONTRACT.soleDefaultPaidSku, {
+      allowJevPaid: true,
+      estimatedCostMicroUsd: params.currentMonthSpendMicroUsd + estMicroUsd,
+      budgetCapMicroUsd: params.monthlyCapMicroUsd,
+      nowMs,
+    });
+    const guard = new EdgeBudgetAdmissionGuard({
+      defaultLimits: {
+        ...resolveEdgeSafetyLimits(env),
+        perProviderMonthlyMicroUsd: params.monthlyCapMicroUsd,
+      },
+      killSwitchEnvValue: env?.COST_KILL_SWITCH,
+    });
+    const res = guard.reserve({
+      skuId: DISCOVER_CONTRACT.soleDefaultPaidSku,
+      action: "discover:jev_classify_or_rerank",
+      userId: "system",
+      estimatedUnits: Math.max(1, Math.round(params.estimatedInputTokens)),
+      allowPaidFallback: true,
+      routedViaGateway: true,
+      context: "discover",
+      nowMs,
+    });
+    guard.reconcile(res.reservationId, {
+      actualUnits: Math.max(1, Math.round(params.estimatedInputTokens)),
+      succeeded: true,
+      nowMs,
+    });
+    return { allowed: true };
+  } catch (err) {
+    if (err instanceof EdgeBudgetAdmissionError) {
+      return { allowed: false, reason: err.reason };
+    }
+    return { allowed: false, reason: "discover_policy_violation" };
+  }
+}
+

@@ -182,6 +182,48 @@ def _build_user_prompt(ctx: LLMRequestContext) -> str:
     return "\n".join(parts)
 
 
+def _folio_env_microusd(env_name: str, default: int) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 0:
+                return parsed
+        except ValueError:
+            pass
+    return default
+
+
+def default_folio_budget_limits() -> BudgetLimits:
+    """Return conservative, non-None env-overridable Folio safety ceilings (micro-USD).
+
+    Explicitly documented as runaway-spend engineering safety ceilings pending production finance
+    sign-off — guarantees `_active_llm_provider` never runs with `None` unlimited caps.
+    """
+    base = BudgetLimits.default_fail_closed()
+    return BudgetLimits(
+        per_action_microusd=_folio_env_microusd(
+            "READERPOD_FOLIO_ACTION_CAP_MICROUSD",
+            base.per_action_microusd or 250_000,
+        ),
+        per_user_daily_microusd=_folio_env_microusd(
+            "READERPOD_FOLIO_DAILY_CAP_MICROUSD",
+            500_000,
+        ),
+        per_user_monthly_microusd=_folio_env_microusd(
+            "READERPOD_FOLIO_MONTHLY_CAP_MICROUSD",
+            3_000_000,
+        ),
+        global_daily_microusd=base.global_daily_microusd,
+        global_monthly_microusd=base.global_monthly_microusd,
+        per_provider_monthly_microusd=_folio_env_microusd(
+            "READERPOD_PROVIDER_MONTHLY_CAP_MICROUSD",
+            base.per_provider_monthly_microusd or 10_000_000,
+        ),
+        credit_offset_pool_microusd=0,
+    )
+
+
 class CloudflareAIGatewayLLMProvider:
     """Routes Folio requests via Cloudflare AI Gateway /compat (BYOK + Unified Billing + Gate D Budget Admission)."""
 
@@ -204,9 +246,24 @@ class CloudflareAIGatewayLLMProvider:
         self._model = model
         self._timeout_seconds = timeout_seconds
         self._allow_paid_fallback = allow_paid_fallback
-        self._budget_cap_usd = budget_cap_usd
         self._budget_admission = budget_admission or DEFAULT_BUDGET_ADMISSION
-        self._budget_limits = budget_limits
+        if budget_limits is not None:
+            self._budget_limits: BudgetLimits | None = budget_limits
+        elif budget_admission is None:
+            self._budget_limits = default_folio_budget_limits()
+        else:
+            # Respect caller-injected controller's own (fail-closed) default limits
+            self._budget_limits = None
+        fallback_action_cap_microusd = (
+            self._budget_limits.per_action_microusd
+            if self._budget_limits is not None and self._budget_limits.per_action_microusd is not None
+            else (BudgetLimits.default_fail_closed().per_action_microusd or 250_000)
+        )
+        self._budget_cap_usd = (
+            budget_cap_usd
+            if budget_cap_usd is not None
+            else float(microusd_to_usd_decimal(fallback_action_cap_microusd))
+        )
         self._policy_key = policy_key
         self._require_gateway_url = require_gateway_url
 

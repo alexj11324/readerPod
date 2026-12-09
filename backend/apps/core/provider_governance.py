@@ -33,6 +33,7 @@ import os
 import threading
 import time
 import uuid
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -643,6 +644,29 @@ def assert_billing_allowed(
 # ---------------------------------------------------------------------------
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 0:
+                return parsed
+        except ValueError:
+            pass
+    return default
+
+
+# Conservative in-process engineering safety ceilings (micro-USD).
+# Explicitly documented as fail-closed runaway-spend circuit breakers — NOT approved finance/production
+# pricing caps (owner approval required before setting finance caps). All env-overridable.
+DEFAULT_FAIL_CLOSED_ACTION_CAP_MICROUSD = 250_000        # $0.25 / single action
+DEFAULT_FAIL_CLOSED_USER_DAILY_CAP_MICROUSD = 1_000_000  # $1.00 / user / UTC day
+DEFAULT_FAIL_CLOSED_USER_MONTHLY_CAP_MICROUSD = 5_000_000  # $5.00 / user / UTC month
+DEFAULT_FAIL_CLOSED_GLOBAL_DAILY_CAP_MICROUSD = 5_000_000  # $5.00 / worker / UTC day
+DEFAULT_FAIL_CLOSED_GLOBAL_MONTHLY_CAP_MICROUSD = 25_000_000  # $25.00 / worker / UTC month
+DEFAULT_FAIL_CLOSED_PROVIDER_MONTHLY_CAP_MICROUSD = 10_000_000  # $10.00 / provider / UTC month
+
+
 @dataclass(frozen=True)
 class BudgetLimits:
     """Explicit integer micro-USD budget & resource caps enforced atomically before outbound calls."""
@@ -659,6 +683,40 @@ class BudgetLimits:
     max_retries: int | None = None
     max_timeout_seconds: float | None = None
     credit_offset_pool_microusd: int = 0
+
+    @classmethod
+    def default_fail_closed(cls) -> BudgetLimits:
+        """Return conservative, non-None env-overridable fail-closed safety ceilings.
+
+        Guarantees no caller accidentally operates with unlimited (`None`) caps by default.
+        """
+        return cls(
+            per_action_microusd=_env_positive_int(
+                "READERPOD_ACTION_BUDGET_CAP_MICROUSD",
+                DEFAULT_FAIL_CLOSED_ACTION_CAP_MICROUSD,
+            ),
+            per_user_daily_microusd=_env_positive_int(
+                "READERPOD_USER_DAILY_CAP_MICROUSD",
+                DEFAULT_FAIL_CLOSED_USER_DAILY_CAP_MICROUSD,
+            ),
+            per_user_monthly_microusd=_env_positive_int(
+                "READERPOD_USER_MONTHLY_CAP_MICROUSD",
+                DEFAULT_FAIL_CLOSED_USER_MONTHLY_CAP_MICROUSD,
+            ),
+            global_daily_microusd=_env_positive_int(
+                "READERPOD_GLOBAL_DAILY_CAP_MICROUSD",
+                DEFAULT_FAIL_CLOSED_GLOBAL_DAILY_CAP_MICROUSD,
+            ),
+            global_monthly_microusd=_env_positive_int(
+                "READERPOD_GLOBAL_MONTHLY_CAP_MICROUSD",
+                DEFAULT_FAIL_CLOSED_GLOBAL_MONTHLY_CAP_MICROUSD,
+            ),
+            per_provider_monthly_microusd=_env_positive_int(
+                "READERPOD_PROVIDER_MONTHLY_CAP_MICROUSD",
+                DEFAULT_FAIL_CLOSED_PROVIDER_MONTHLY_CAP_MICROUSD,
+            ),
+            credit_offset_pool_microusd=0,
+        )
 
 
 @dataclass(frozen=True)
@@ -725,10 +783,9 @@ class BudgetSpendSummary:
     audit_record_count: int
 
 
-@dataclass
-class _ReservationLedgerState:
-    reservation: BudgetReservation
-    reconciled_record: BudgetAuditRecord | None = None
+DEFAULT_MAX_AUDIT_RECORDS = 2_000
+DEFAULT_MAX_SETTLED_CACHE = 2_000
+DEFAULT_MAX_BUCKET_ENTRIES = 1_024
 
 
 class BudgetAdmissionController:
@@ -736,12 +793,15 @@ class BudgetAdmissionController:
 
     All monetary figures use exact integer micro-USD (`1 USD = 1_000_000 microusd`).
     Guarantees:
+    - O(1) active inflight accounting + bounded LRU settled/idempotency caches + bounded ring-buffer
+      audit trail (`deque(maxlen=max_audit_records)`) so long-lived Gunicorn workers never leak memory.
+    - Non-`None` fail-closed safety ceilings (`BudgetLimits.default_fail_closed()`) whenever no explicit
+      `default_limits` are supplied.
     - Atomic check-and-reserve under `threading.RLock` preventing concurrent oversell / double-spend.
-    - Fail-closed on unknown SKU, missing price, expired promo, unapproved SKU, kill-switch, gateway bypass,
-      retry/size/timeout breaches, and per-action/user/day/month/provider budget exhaustion.
-    - Idempotent reconciliation: double reconcile returns the original record; cancel/failure refunds 100%;
-      succeeded calls with unknown actuals retain the conservative estimate; cache hits settle at 0 micro-USD.
-    - Immutable append-only audit trail separating gross spend, credit offset, and net spend.
+    - Multi-worker production note: this in-process controller guards per-worker concurrency & burst
+      spend in O(1); multi-worker / multi-container production deployments layer shared persistent
+      ledgers (PlanetScale Postgres `ProviderCallLedger` / `CoReaderUsageLedger` and R2 monthly ledgers)
+      so caps remain authoritative across container restarts and worker replicas.
     """
 
     def __init__(
@@ -749,21 +809,46 @@ class BudgetAdmissionController:
         *,
         registry: dict[str, SkuPricingSpec] | None = None,
         default_limits: BudgetLimits | None = None,
+        max_audit_records: int = DEFAULT_MAX_AUDIT_RECORDS,
+        max_settled_cache: int = DEFAULT_MAX_SETTLED_CACHE,
+        max_bucket_entries: int = DEFAULT_MAX_BUCKET_ENTRIES,
     ) -> None:
         self._registry = dict(registry) if registry is not None else dict(SKU_REGISTRY)
-        self._default_limits = default_limits or BudgetLimits()
+        self._default_limits = (
+            default_limits if default_limits is not None else BudgetLimits.default_fail_closed()
+        )
+        self._max_audit_records = max(1, int(max_audit_records))
+        self._max_settled_cache = max(1, int(max_settled_cache))
+        self._max_bucket_entries = max(16, int(max_bucket_entries))
+
         self._lock = threading.RLock()
         self._kill_switches: set[str] = set()
-        self._reservations: dict[str, _ReservationLedgerState] = {}
-        self._by_idempotency_key: dict[str, str] = {}
-        self._audit_trail: list[BudgetAuditRecord] = []
 
-        # Committed spend maps (settled + active inflight) keyed by scope tuple
-        self._settled_user_day: dict[tuple[str, str], int] = {}
-        self._settled_user_month: dict[tuple[str, str], int] = {}
-        self._settled_global_day: dict[str, int] = {}
-        self._settled_global_month: dict[str, int] = {}
-        self._settled_provider_month: dict[tuple[str, str], int] = {}
+        # Bounded reservation & audit stores:
+        # - `_active_reservations` holds ONLY inflight un-reconciled reservations.
+        # - `_settled_reservations` and `_by_idempotency_key` are bounded LRU OrderedDicts.
+        # - `_audit_trail` is a bounded ring buffer (`deque(maxlen=...)`).
+        self._active_reservations: dict[str, BudgetReservation] = {}
+        self._settled_reservations: OrderedDict[str, BudgetAuditRecord] = OrderedDict()
+        self._by_idempotency_key: OrderedDict[str, BudgetReservation] = OrderedDict()
+        self._audit_trail: deque[BudgetAuditRecord] = deque(maxlen=self._max_audit_records)
+
+        # O(1) inflight counters keyed by scope (decremented & pruned immediately on reconcile)
+        self._inflight_user_day: dict[tuple[str, str], int] = {}
+        self._inflight_user_month: dict[tuple[str, str], int] = {}
+        self._inflight_global_day: dict[str, int] = {}
+        self._inflight_global_month: dict[str, int] = {}
+        self._inflight_provider_month: dict[tuple[str, str], int] = {}
+        self._inflight_gross_total: int = 0
+        self._inflight_credit_offset_total: int = 0
+        self._inflight_net_total: int = 0
+
+        # Settled spend maps keyed by scope (bounded LRU eviction of oldest windows)
+        self._settled_user_day: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._settled_user_month: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._settled_global_day: OrderedDict[str, int] = OrderedDict()
+        self._settled_global_month: OrderedDict[str, int] = OrderedDict()
+        self._settled_provider_month: OrderedDict[tuple[str, str], int] = OrderedDict()
 
         self._gross_settled_total: int = 0
         self._credit_offset_settled_total: int = 0
@@ -773,9 +858,18 @@ class BudgetAdmissionController:
         """Reset all in-memory ledgers and kill-switches (intended for isolated unit tests)."""
         with self._lock:
             self._kill_switches.clear()
-            self._reservations.clear()
+            self._active_reservations.clear()
+            self._settled_reservations.clear()
             self._by_idempotency_key.clear()
             self._audit_trail.clear()
+            self._inflight_user_day.clear()
+            self._inflight_user_month.clear()
+            self._inflight_global_day.clear()
+            self._inflight_global_month.clear()
+            self._inflight_provider_month.clear()
+            self._inflight_gross_total = 0
+            self._inflight_credit_offset_total = 0
+            self._inflight_net_total = 0
             self._settled_user_day.clear()
             self._settled_user_month.clear()
             self._settled_global_day.clear()
@@ -802,6 +896,57 @@ class BudgetAdmissionController:
             or sku_id in self._kill_switches
             or provider in self._kill_switches
         )
+
+    def _put_lru(self, cache: OrderedDict[Any, Any], key: Any, value: Any, max_size: int) -> None:
+        if key in cache:
+            cache.move_to_end(key)
+        cache[key] = value
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+
+    def _add_inflight(self, r: BudgetReservation) -> None:
+        if r.reserved_gross_microusd > 0:
+            ud = (r.user_id, r.day_bucket)
+            um = (r.user_id, r.month_bucket)
+            pm = (r.provider, r.month_bucket)
+            self._inflight_user_day[ud] = self._inflight_user_day.get(ud, 0) + r.reserved_gross_microusd
+            self._inflight_user_month[um] = self._inflight_user_month.get(um, 0) + r.reserved_gross_microusd
+            self._inflight_global_day[r.day_bucket] = (
+                self._inflight_global_day.get(r.day_bucket, 0) + r.reserved_gross_microusd
+            )
+            self._inflight_global_month[r.month_bucket] = (
+                self._inflight_global_month.get(r.month_bucket, 0) + r.reserved_gross_microusd
+            )
+            self._inflight_provider_month[pm] = (
+                self._inflight_provider_month.get(pm, 0) + r.reserved_gross_microusd
+            )
+        self._inflight_gross_total += r.reserved_gross_microusd
+        self._inflight_credit_offset_total += r.reserved_credit_offset_microusd
+        self._inflight_net_total += r.reserved_net_microusd
+
+    def _release_inflight(self, r: BudgetReservation) -> None:
+        if r.reserved_gross_microusd > 0:
+            for mapping, key in (
+                (self._inflight_user_day, (r.user_id, r.day_bucket)),
+                (self._inflight_user_month, (r.user_id, r.month_bucket)),
+                (self._inflight_global_day, r.day_bucket),
+                (self._inflight_global_month, r.month_bucket),
+                (self._inflight_provider_month, (r.provider, r.month_bucket)),
+            ):
+                remaining = mapping.get(key, 0) - r.reserved_gross_microusd
+                if remaining <= 0:
+                    mapping.pop(key, None)
+                else:
+                    mapping[key] = remaining
+        self._inflight_gross_total = max(0, self._inflight_gross_total - r.reserved_gross_microusd)
+        self._inflight_credit_offset_total = max(
+            0, self._inflight_credit_offset_total - r.reserved_credit_offset_microusd
+        )
+        self._inflight_net_total = max(0, self._inflight_net_total - r.reserved_net_microusd)
+
+    def _add_settled_bucket(self, mapping: OrderedDict[Any, int], key: Any, delta: int) -> None:
+        new_val = mapping.get(key, 0) + delta
+        self._put_lru(mapping, key, new_val, self._max_bucket_entries)
 
     def _append_audit(
         self,
@@ -889,29 +1034,15 @@ class BudgetAdmissionController:
         day_bucket: str,
         month_bucket: str,
     ) -> tuple[int, int, int, int, int, int]:
-        """Compute inflight reserved micro-USD sums across all buckets + credit offset used."""
-        u_day = 0
-        u_month = 0
-        g_day = 0
-        g_month = 0
-        p_month = 0
-        inflight_credit_offset = 0
-        for state in self._reservations.values():
-            if state.reconciled_record is not None:
-                continue
-            r = state.reservation
-            if r.day_bucket == day_bucket:
-                g_day += r.reserved_gross_microusd
-                if r.user_id == user_id:
-                    u_day += r.reserved_gross_microusd
-            if r.month_bucket == month_bucket:
-                g_month += r.reserved_gross_microusd
-                if r.user_id == user_id:
-                    u_month += r.reserved_gross_microusd
-                if r.provider == provider:
-                    p_month += r.reserved_gross_microusd
-            inflight_credit_offset += r.reserved_credit_offset_microusd
-        return u_day, u_month, g_day, g_month, p_month, inflight_credit_offset
+        """O(1) lookup of inflight reserved micro-USD sums across all scopes + credit offset."""
+        return (
+            self._inflight_user_day.get((user_id, day_bucket), 0),
+            self._inflight_user_month.get((user_id, month_bucket), 0),
+            self._inflight_global_day.get(day_bucket, 0),
+            self._inflight_global_month.get(month_bucket, 0),
+            self._inflight_provider_month.get((provider, month_bucket), 0),
+            self._inflight_credit_offset_total,
+        )
 
     def reserve_budget(
         self,
@@ -952,9 +1083,10 @@ class BudgetAdmissionController:
             # Idempotent reuse for identical caller idempotency_key
             if idempotency_key:
                 idem_scope = f"{user_id}|{sku_id}|{idempotency_key}"
-                existing_id = self._by_idempotency_key.get(idem_scope)
-                if existing_id and existing_id in self._reservations:
-                    return self._reservations[existing_id].reservation
+                existing_res = self._by_idempotency_key.get(idem_scope)
+                if existing_res is not None:
+                    self._by_idempotency_key.move_to_end(idem_scope)
+                    return existing_res
 
             # 1. Registry lookup (fail-closed on unregistered SKU)
             spec = self._registry.get(sku_id)
@@ -1023,12 +1155,14 @@ class BudgetAdmissionController:
                     reason="authorized_cache_hit",
                     now=ref_now,
                 )
-                self._reservations[res_id] = _ReservationLedgerState(
-                    reservation=reservation,
-                    reconciled_record=audit,
-                )
+                self._put_lru(self._settled_reservations, res_id, audit, self._max_settled_cache)
                 if idempotency_key:
-                    self._by_idempotency_key[f"{user_id}|{sku_id}|{idempotency_key}"] = res_id
+                    self._put_lru(
+                        self._by_idempotency_key,
+                        f"{user_id}|{sku_id}|{idempotency_key}",
+                        reservation,
+                        self._max_settled_cache,
+                    )
                 return reservation
 
             # 4. Discover #11 zero-background-AI contract & implicit trigger check
@@ -1475,9 +1609,15 @@ class BudgetAdmissionController:
                 cache_hit=False,
                 created_at=ref_now,
             )
-            self._reservations[res_id] = _ReservationLedgerState(reservation=reservation)
+            self._active_reservations[res_id] = reservation
+            self._add_inflight(reservation)
             if idempotency_key:
-                self._by_idempotency_key[f"{user_id}|{sku_id}|{idempotency_key}"] = res_id
+                self._put_lru(
+                    self._by_idempotency_key,
+                    f"{user_id}|{sku_id}|{idempotency_key}",
+                    reservation,
+                    self._max_settled_cache,
+                )
 
             self._append_audit(
                 reservation_id=res_id,
@@ -1516,14 +1656,17 @@ class BudgetAdmissionController:
             ref_now = ref_now.replace(tzinfo=timezone.utc)
 
         with self._lock:
-            state = self._reservations.get(reservation_id)
-            if state is None:
-                raise KeyError(f"Unknown budget reservation '{reservation_id}'.")
-            # Strictly idempotent: repeated reconcile calls never double-refund or double-bill
-            if state.reconciled_record is not None:
-                return state.reconciled_record
+            # Strictly idempotent: repeated reconcile calls hit bounded settled LRU without double-mutating
+            existing_settled = self._settled_reservations.get(reservation_id)
+            if existing_settled is not None:
+                self._settled_reservations.move_to_end(reservation_id)
+                return existing_settled
 
-            r = state.reservation
+            r = self._active_reservations.pop(reservation_id, None)
+            if r is None:
+                raise KeyError(f"Unknown budget reservation '{reservation_id}'.")
+
+            self._release_inflight(r)
             spec = self._registry.get(r.sku_id)
 
             outcome: AuditOutcome
@@ -1573,20 +1716,12 @@ class BudgetAdmissionController:
             settled_net = settled_gross - settled_credit
 
             if settled_gross > 0:
-                self._settled_user_day[(r.user_id, r.day_bucket)] = (
-                    self._settled_user_day.get((r.user_id, r.day_bucket), 0) + settled_gross
-                )
-                self._settled_user_month[(r.user_id, r.month_bucket)] = (
-                    self._settled_user_month.get((r.user_id, r.month_bucket), 0) + settled_gross
-                )
-                self._settled_global_day[r.day_bucket] = (
-                    self._settled_global_day.get(r.day_bucket, 0) + settled_gross
-                )
-                self._settled_global_month[r.month_bucket] = (
-                    self._settled_global_month.get(r.month_bucket, 0) + settled_gross
-                )
-                self._settled_provider_month[(r.provider, r.month_bucket)] = (
-                    self._settled_provider_month.get((r.provider, r.month_bucket), 0) + settled_gross
+                self._add_settled_bucket(self._settled_user_day, (r.user_id, r.day_bucket), settled_gross)
+                self._add_settled_bucket(self._settled_user_month, (r.user_id, r.month_bucket), settled_gross)
+                self._add_settled_bucket(self._settled_global_day, r.day_bucket, settled_gross)
+                self._add_settled_bucket(self._settled_global_month, r.month_bucket, settled_gross)
+                self._add_settled_bucket(
+                    self._settled_provider_month, (r.provider, r.month_bucket), settled_gross
                 )
                 self._gross_settled_total += settled_gross
                 self._credit_offset_settled_total += settled_credit
@@ -1609,32 +1744,27 @@ class BudgetAdmissionController:
                 reason=eff_reason,
                 now=ref_now,
             )
-            state.reconciled_record = record
+            self._put_lru(
+                self._settled_reservations,
+                reservation_id,
+                record,
+                self._max_settled_cache,
+            )
             return record
 
     def get_spend_summary(self) -> BudgetSpendSummary:
         with self._lock:
-            inflight_gross = 0
-            inflight_credit = 0
-            inflight_net = 0
-            active_count = 0
-            for state in self._reservations.values():
-                if state.reconciled_record is None:
-                    active_count += 1
-                    inflight_gross += state.reservation.reserved_gross_microusd
-                    inflight_credit += state.reservation.reserved_credit_offset_microusd
-                    inflight_net += state.reservation.reserved_net_microusd
             return BudgetSpendSummary(
                 currency=CURRENCY_USD,
                 gross_settled_microusd=self._gross_settled_total,
                 credit_offset_settled_microusd=self._credit_offset_settled_total,
                 net_settled_microusd=self._net_settled_total,
-                gross_reserved_inflight_microusd=inflight_gross,
-                credit_offset_reserved_inflight_microusd=inflight_credit,
-                net_reserved_inflight_microusd=inflight_net,
-                total_committed_gross_microusd=self._gross_settled_total + inflight_gross,
-                total_committed_net_microusd=self._net_settled_total + inflight_net,
-                active_reservation_count=active_count,
+                gross_reserved_inflight_microusd=self._inflight_gross_total,
+                credit_offset_reserved_inflight_microusd=self._inflight_credit_offset_total,
+                net_reserved_inflight_microusd=self._inflight_net_total,
+                total_committed_gross_microusd=self._gross_settled_total + self._inflight_gross_total,
+                total_committed_net_microusd=self._net_settled_total + self._inflight_net_total,
+                active_reservation_count=len(self._active_reservations),
                 audit_record_count=len(self._audit_trail),
             )
 

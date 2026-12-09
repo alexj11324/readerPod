@@ -427,4 +427,121 @@ describe("Gate D Edge Cost Budget & Discover #11 Zero-Background-AI Hard Guards 
     assert.ok(k1.includes("zone_c:user:user-alice"));
     assert.ok(k2.includes("zone_c:user:user-bob"));
   });
+
+  it("Live Edge entrypoints (index.ts, folio-stream.ts, extract.ts, jev.ts) actively enforce COST_KILL_SWITCH with 0 outbound fetches", async () => {
+    const { handleLiveBlockTranslation, handleLiveCoReaderAsk } = await import("../index.ts");
+    const { handleFolioSseStream } = await import("../folio-stream.ts");
+    const { handleWebExtract } = await import("../extract.ts");
+    const { callJevSystemOne } = await import("../jev.ts");
+
+    let fetchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      // Allow stage-1 thin HTML response for extract.ts so Stage 3 paid fallback is actually reached
+      if (target.includes("paywalled-example.nytimes.com")) {
+        return new Response("<html><head><title>Short</title></head><body><p>Tiny.</p></body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        });
+      }
+      fetchCalls += 1;
+      return new Response("should not be called when COST_KILL_SWITCH=true", { status: 500 });
+    };
+
+    try {
+      // 1. Live translation endpoint fails closed with HTTP 503 & 0 upstream Vertex fetches
+      const trResp = await handleLiveBlockTranslation(
+        new Request("https://api.getreaderpod.app/v1/translations/blocks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_lang: "zh-Hans",
+            blocks: [{ locator_id: "b1", text: "Hello world translation." }],
+          }),
+        }),
+        { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" }
+      );
+      assert.equal(trResp.status, 503);
+      const trJson = await trResp.json();
+      assert.equal(trJson.code, "KILL_SWITCH_ACTIVE");
+
+      // 2. Live Folio Q&A endpoint fails closed with HTTP 503 & 0 upstream Vertex fetches
+      const folioResp = await handleLiveCoReaderAsk(
+        new Request("https://api.getreaderpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            article_title: "Test",
+            question: "What is the thesis?",
+            blocks: [{ locator_id: "b1", plain_text: "Thesis text." }],
+          }),
+        }),
+        { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
+        false
+      );
+      assert.equal(folioResp.status, 503);
+      const folioJson = await folioResp.json();
+      assert.equal(folioJson.code, "KILL_SWITCH_ACTIVE");
+
+      // 3. Live Folio SSE stream fails closed with HTTP 503 on kill-switch (unless serving 0-cost R2 cache hit)
+      const sseBlocked = await handleFolioSseStream({
+        env: { CF_AIG_TOKEN: "test-token", COST_KILL_SWITCH: "true" },
+        isSummaryMode: false,
+        systemInstruction: "sys",
+        userPrompt: "user",
+        enableGoogleSearch: false,
+        vertexModel: "gemini-3.8-flash",
+        blockTextById: new Map([["b1", "text"]]),
+        validIds: new Set(["b1"]),
+        extractInlineLocatorCitations: (md) => ({ cleanedMarkdown: md, citations: [] }),
+        extractSuggestedFollowUps: (md) => ({ cleanedMarkdown: md, followUps: [] }),
+      });
+      assert.equal(sseBlocked.status, 503);
+
+      // 4. Live extract Stage 3 paid fallback blocked by COST_KILL_SWITCH even with ALLOW_PAID_EXTRACTION_FALLBACK=true
+      const extResp = await handleWebExtract(
+        new Request("https://api.getreaderpod.app/v1/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://paywalled-example.nytimes.com/2026/12/test" }),
+        }),
+        {
+          EXA_API_KEY: "exa-should-not-run",
+          FIRECRAWL_API_KEY: "fc-should-not-run",
+          ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+          COST_KILL_SWITCH: "true",
+        }
+      );
+      assert.equal(extResp.status, 200);
+      const extJson = await extResp.json();
+      assert.ok(extJson.skipped_providers.includes("exa_contents"));
+      assert.ok(extJson.skipped_providers.includes("firecrawl"));
+
+      // 5. Live TypeSafe Jev call blocked by COST_KILL_SWITCH with 0 AI.run / fetch calls
+      let aiBindingCalls = 0;
+      const jevOut = await callJevSystemOne(
+        {
+          COST_KILL_SWITCH: "true",
+          AI: {
+            async run() {
+              aiBindingCalls += 1;
+              return {};
+            },
+          },
+        },
+        { title: "Example essay" },
+        {
+          keep: { type: "noul", instructions: "Worth reading?" },
+        }
+      );
+      assert.equal(jevOut.ok, false);
+      assert.equal(jevOut.unavailableReason, "budget_exceeded");
+      assert.equal(jevOut.errorDetail, "kill_switch_active");
+      assert.equal(aiBindingCalls, 0);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

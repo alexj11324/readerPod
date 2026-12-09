@@ -753,3 +753,70 @@ def test_unit_economics_dry_run_report_is_deterministic_and_never_fabricates_liv
     assert report["infrastructure_and_ci"]["planetscale_postgres"]["estimated_cost"]["microusd"] is None
     assert report["tts"]["xiaomi_mimo_v26_tts"]["microusd"] is None
     assert report["dry_run_admission_ledger_summary"]["active_reservations"] == 0
+
+
+def test_default_budget_limits_and_folio_singleton_enforce_non_none_safety_caps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proves neither BudgetAdmissionController nor production _active_llm_provider runs with None caps."""
+    from apps.ai_companion.service import _active_llm_provider, default_folio_budget_limits
+
+    defaults = BudgetLimits.default_fail_closed()
+    assert defaults.per_action_microusd is not None and defaults.per_action_microusd > 0
+    assert defaults.per_user_daily_microusd is not None and defaults.per_user_daily_microusd > 0
+    assert defaults.per_user_monthly_microusd is not None and defaults.per_user_monthly_microusd > 0
+    assert defaults.global_daily_microusd is not None and defaults.global_daily_microusd > 0
+    assert defaults.global_monthly_microusd is not None and defaults.global_monthly_microusd > 0
+    assert defaults.per_provider_monthly_microusd is not None and defaults.per_provider_monthly_microusd > 0
+
+    assert isinstance(_active_llm_provider, CloudflareAIGatewayLLMProvider)
+    assert _active_llm_provider._budget_cap_usd is not None and _active_llm_provider._budget_cap_usd > 0
+    assert _active_llm_provider._budget_limits is not None
+    assert _active_llm_provider._budget_limits.per_user_daily_microusd is not None
+    assert _active_llm_provider._budget_limits.per_provider_monthly_microusd is not None
+
+    # Env overrides apply cleanly
+    monkeypatch.setenv("READERPOD_FOLIO_DAILY_CAP_MICROUSD", "123456")
+    monkeypatch.setenv("READERPOD_PROVIDER_MONTHLY_CAP_MICROUSD", "987654")
+    overridden = default_folio_budget_limits()
+    assert overridden.per_user_daily_microusd == 123_456
+    assert overridden.per_provider_monthly_microusd == 987_654
+
+
+def test_bounded_o1_reservation_and_audit_ring_buffer_never_leaks_memory() -> None:
+    """Proves settled reservations and audit records evict cleanly under bounded caps."""
+    ctl = BudgetAdmissionController(
+        default_limits=BudgetLimits(
+            per_action_microusd=100_000,
+            per_user_daily_microusd=10_000_000,
+            per_user_monthly_microusd=10_000_000,
+            global_daily_microusd=10_000_000,
+            global_monthly_microusd=10_000_000,
+            per_provider_monthly_microusd=10_000_000,
+        ),
+        max_audit_records=50,
+        max_settled_cache=30,
+        max_bucket_entries=32,
+    )
+    for idx in range(200):
+        res = ctl.reserve_budget(
+            sku_id="firecrawl:cloud",
+            action="extract:bounded_stress",
+            user_id=f"user-{idx % 40}",
+            estimated_units=1,  # 1,000 microUSD
+            allow_paid_fallback=True,
+            idempotency_key=f"idem-{idx}",
+            now=PRE_PROMO,
+        )
+        ctl.reconcile_reservation(res.reservation_id, actual_units=1, succeeded=True, now=PRE_PROMO)
+
+    summary = ctl.get_spend_summary()
+    assert summary.gross_settled_microusd == 200_000
+    assert summary.gross_reserved_inflight_microusd == 0
+    assert summary.active_reservation_count == 0
+    assert len(ctl._active_reservations) == 0
+    assert len(ctl._settled_reservations) == 30
+    assert len(ctl._by_idempotency_key) == 30
+    assert len(ctl.get_audit_trail()) == 50
+    assert len(ctl._settled_user_day) <= 32
+

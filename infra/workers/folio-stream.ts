@@ -1,6 +1,11 @@
+import {
+  admitEdgeVertexCall,
+  isEdgeCostKillSwitchActive,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
 import { scheduleR2Write } from "./r2-cache";
 
-export interface FolioStreamEnv {
+export interface FolioStreamEnv extends CostGuardEnv {
   CF_ACCOUNT_ID?: string;
   CF_AIG_GATEWAY_ID?: string;
   CF_VERTEX_PROJECT_ID?: string;
@@ -194,6 +199,14 @@ async function openVertexFolioStream(
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${params.vertexModel}:streamGenerateContent?alt=sse`;
 
+  // Gate D live Edge budget & kill-switch admission BEFORE outbound Vertex fetch
+  const admission = admitEdgeVertexCall(env, {
+    action: "folio:sse_stream",
+    promptChars: params.systemInstruction.length + params.userPrompt.length,
+    endpoint,
+    trigger: "user_tap_folio",
+  });
+
   const requestBody: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: params.systemInstruction }] },
     contents: [{ role: "user", parts: [{ text: params.userPrompt }] }],
@@ -206,25 +219,49 @@ async function openVertexFolioStream(
     requestBody.tools = [{ googleSearch: {} }];
   }
 
-  const resp = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-      "cf-aig-authorization": `Bearer ${token}`,
-      "cf-aig-skip-cache": "true",
-    },
-    body: JSON.stringify(requestBody),
-    signal: params.signal,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "cf-aig-authorization": `Bearer ${token}`,
+        "cf-aig-skip-cache": "true",
+      },
+      body: JSON.stringify(requestBody),
+      signal: params.signal,
+    });
+  } catch (err) {
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: "vertex_stream_fetch_error",
+    });
+    throw err;
+  }
 
   if (!resp.ok) {
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: `vertex_stream_http_${resp.status}`,
+    });
     const errText = await resp.text().catch(() => "");
     throw new Error(`Vertex AI stream (${region}) HTTP ${resp.status}: ${errText.slice(0, 300)}`);
   }
   if (!resp.body) {
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: "vertex_stream_empty_body",
+    });
     throw new Error(`Vertex AI stream (${region}) returned empty response body`);
   }
+  admission.guard.reconcile(admission.reservation.reservationId, {
+    succeeded: true,
+    reason: "vertex_stream_admitted",
+  });
   return resp;
 }
 
@@ -485,8 +522,19 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
         "Cache-Control": "no-cache, no-transform",
         "X-Accel-Buffering": "no",
         "X-ReaderPod-Cache": "HIT",
+        "X-ReaderPod-Cost-MicroUSD": "0",
       },
     });
+  }
+
+  if (isEdgeCostKillSwitchActive(env)) {
+    return Response.json(
+      {
+        code: "KILL_SWITCH_ACTIVE",
+        message: "Edge cost kill-switch active for Folio streaming.",
+      },
+      { status: 503 }
+    );
   }
 
   let closed = false;
