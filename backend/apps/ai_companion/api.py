@@ -22,6 +22,7 @@ from apps.ai_companion.service import (
     send_co_reader_message,
     soft_delete_thread,
 )
+from apps.core.provider_governance import PaidFallbackNotApprovedError
 
 router = Router(tags=["co-reader"])
 
@@ -346,6 +347,17 @@ def send_co_reader_message_endpoint(
         )
     except CoReaderGatewayTimeoutError as exc:
         return Status(504, ErrorResponseSchema(code="gateway_timeout", message=str(exc)))
+    except PaidFallbackNotApprovedError as exc:
+        if getattr(exc, "http_status", 403) == 429:
+            return Status(
+                429,
+                CoReaderQuotaExceededErrorSchema(
+                    code="budget_exceeded",
+                    message=str(exc),
+                    quota=CoReaderQuotaSnapshotSchema(**get_co_reader_quota_snapshot(user)),
+                ),
+            )
+        return Status(502, ErrorResponseSchema(code="budget_rejected", message=str(exc)))
     except CoReaderGatewayError as exc:
         return Status(502, ErrorResponseSchema(code=exc.error_code, message=exc.message))
 
