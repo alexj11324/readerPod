@@ -31,6 +31,7 @@ public struct RSSFeedEntry: Sendable, Hashable {
     public let blocks: [RSSFeedBlock]
     public let author: String?
     public let publishedAt: Date?
+    public let coverImageURL: String?
 
     public init(
         title: String,
@@ -39,7 +40,8 @@ public struct RSSFeedEntry: Sendable, Hashable {
         paragraphs: [String],
         blocks: [RSSFeedBlock] = [],
         author: String?,
-        publishedAt: Date?
+        publishedAt: Date?,
+        coverImageURL: String? = nil
     ) {
         self.title = title
         self.link = link
@@ -48,6 +50,7 @@ public struct RSSFeedEntry: Sendable, Hashable {
         self.blocks = blocks
         self.author = author
         self.publishedAt = publishedAt
+        self.coverImageURL = coverImageURL
     }
 
     /// Converts structured RSS/Atom blocks into canonical `ContentBlock` values for the Reader.
@@ -908,6 +911,8 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
     private var entryAuthor: String = ""
     private var entryPublishedString: String = ""
     private var entryUpdatedString: String = ""
+    private var entryBestMediaURL: String = ""
+    private var entryBestMediaWidth: Int = 0
 
     init(baseURL: URL?, maxEntries: Int) {
         self.baseURL = baseURL
@@ -943,6 +948,8 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             entryAuthor = ""
             entryPublishedString = ""
             entryUpdatedString = ""
+            entryBestMediaURL = ""
+            entryBestMediaWidth = 0
             return
         }
 
@@ -960,6 +967,22 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
                 }
             } else if rel == "alternate" || siteURL == nil {
                 siteURL = resolveURL(href)
+            }
+        }
+
+        // Capture highest-resolution <media:content>, <media:thumbnail>, or image <enclosure>
+        if inEntry && (name == "content" || name == "thumbnail" || name == "enclosure") {
+            let rawURL = attributeDict["url"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let mime = (attributeDict["type"] ?? "").lowercased()
+            let isImageMedia = name != "enclosure" || mime.hasPrefix("image/")
+            if !rawURL.isEmpty && isImageMedia {
+                let resolved = Self.normalizedCoverURL(resolveURL(rawURL))
+                let declaredWidth = Int(attributeDict["width"] ?? "") ?? 0
+                let effectiveWidth = resolved.contains("i.guim.co.uk") ? max(declaredWidth, 1200) : declaredWidth
+                if entryBestMediaURL.isEmpty || effectiveWidth > entryBestMediaWidth {
+                    entryBestMediaURL = resolved
+                    entryBestMediaWidth = effectiveWidth
+                }
             }
         }
     }
@@ -1082,6 +1105,12 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             : structuredBlocks
 
         let rawDateString = entryPublishedString.isEmpty ? entryUpdatedString : entryPublishedString
+        let resolvedCoverURL: String? = {
+            if !entryBestMediaURL.isEmpty {
+                return entryBestMediaURL
+            }
+            return resolvedBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
+        }()
         let entry = RSSFeedEntry(
             title: cleanTitle,
             link: cleanLink,
@@ -1089,9 +1118,26 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             paragraphs: paragraphs.isEmpty ? [summaryText] : paragraphs,
             blocks: resolvedBlocks,
             author: entryAuthor.isEmpty ? nil : entryAuthor,
-            publishedAt: Self.parseDate(rawDateString)
+            publishedAt: Self.parseDate(rawDateString),
+            coverImageURL: resolvedCoverURL
         )
         entries.append(entry)
+    }
+
+    private static func normalizedCoverURL(_ raw: String) -> String {
+        guard var comps = URLComponents(string: raw) else { return raw }
+        if comps.scheme?.lowercased() == "http" {
+            comps.scheme = "https"
+        }
+        if comps.host?.lowercased() == "i.guim.co.uk", comps.path.contains("/img/media/") {
+            comps.queryItems = [
+                URLQueryItem(name: "width", value: "1200"),
+                URLQueryItem(name: "dpr", value: "1"),
+                URLQueryItem(name: "s", value: "none"),
+                URLQueryItem(name: "crop", value: "none")
+            ]
+        }
+        return comps.url?.absoluteString ?? raw
     }
 
     private func localName(_ elementName: String) -> String {

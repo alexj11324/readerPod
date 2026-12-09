@@ -189,6 +189,11 @@ public final class ReaderPodAppStore {
     private let syncEngine: OfflineImportSyncEngine?
     private var autoTagAttemptedItemIDs: Set<String> = []
     private var isBackfillingAutoTags: Bool = false
+    private var isHealingIncompleteQueueItems: Bool = false
+    private var healQueueAttemptedItemIDs: Set<String> = []
+    private var mediaHealAttemptedItemIDs: Set<String> = []
+    private var avatarHydrationAttemptedItemIDs: Set<String> = []
+    private var podcastArtworkAttemptedItemIDs: Set<String> = []
 
     public init(
         database: ReaderPodDatabase? = nil,
@@ -549,9 +554,15 @@ public final class ReaderPodAppStore {
                                 || remote.authorsDisplay.hasPrefix("http")
                                 || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
                                 || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
+                        let existingHasCover = existing.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                        let remoteHasCover = remote.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                        let existingImageCount = existing.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                        let remoteImageCount = remote.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
                         let keepLocalContent = isDirtyRemoteX
                             || existing.sourceType == .podcast
                             || existing.sourceType == .youtube
+                            || (existingHasCover && !remoteHasCover && existing.blocks.count > 3)
+                            || (existingImageCount > remoteImageCount && existing.blocks.count > 3)
                             || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
 
                         var updated = remote
@@ -1054,10 +1065,22 @@ public final class ReaderPodAppStore {
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
 
-                    if hasSafariCapture || backendTextCount < 2 || synced.accessState != .publicFull {
+                    let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                    let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                    if hasSafariCapture
+                        || backendTextCount < 2
+                        || synced.accessState != .publicFull
+                        || (synced.sourceType == .web && !backendHasCover) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                         case .success(let extracted):
-                            self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
+                            let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                            let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                            let extractedTextCount = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }.count
+                            let improvesMedia = (extractedHasCover && !backendHasCover)
+                                || (extractedImageCount > backendImageCount && extractedTextCount >= max(2, backendTextCount / 2))
+                            if hasSafariCapture || backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
+                                self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
+                            }
                         case .failure(let error):
                             if backendTextCount == 0 {
                                 self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
@@ -1314,11 +1337,16 @@ public final class ReaderPodAppStore {
     /// Automatically self-heals any existing Queue/Inbox items that still have numeric fallback titles
     /// (e.g. `Id1674008350`), `"Queued for extraction..."` placeholders, duplicates, or missing podcast artwork.
     public func healIncompleteQueueItems() async {
+        guard !isHealingIncompleteQueueItems else { return }
+        isHealingIncompleteQueueItems = true
+        defer { isHealingIncompleteQueueItems = false }
+
         purgePoisonedGmailItems()
         deduplicateLibraryItems()
 
         let candidates = items.filter { item in
             guard !Self.isEmailNewsletterItem(item) else { return false }
+            guard !healQueueAttemptedItemIDs.contains(item.id) else { return false }
             let hasNumericTitle = item.title.lowercased().hasPrefix("id")
                 && item.title.count > 2
                 && item.title.dropFirst(2).allSatisfy(\.isNumber)
@@ -1334,6 +1362,7 @@ public final class ReaderPodAppStore {
             return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape || isVideoArticleMissingVideoBlock
         }
         for candidate in candidates.prefix(6) {
+            healQueueAttemptedItemIDs.insert(candidate.id)
             await ensureExtractedIfPlaceholder(for: candidate.id)
         }
 
@@ -1342,11 +1371,13 @@ public final class ReaderPodAppStore {
 
         // Backfill real podcast show artwork (`artworkUrl600`) for existing podcast items missing cover art
         let podcastsMissingArtwork = items.filter { item in
-            (item.sourceType == .podcast || item.sourceDomain.contains("podcasts.apple.com"))
+            !podcastArtworkAttemptedItemIDs.contains(item.id)
+                && (item.sourceType == .podcast || item.sourceDomain.contains("podcasts.apple.com"))
                 && ArticleEditorialMetadata.heroImageURL(for: item) == nil
         }
         var didUpdateArtwork = false
         for pod in podcastsMissingArtwork.prefix(12) {
+            podcastArtworkAttemptedItemIDs.insert(pod.id)
             if let artworkURL = await LiveWebArticleExtractor.fetchPodcastArtworkURL(
                 title: pod.title,
                 author: pod.authorsDisplay,
@@ -1364,13 +1395,15 @@ public final class ReaderPodAppStore {
         // Universal avatar hydration (zero domain whitelists): works for ANY independent site,
         // newsroom, blog, or multi-author platform whose author/publication avatar isn't cached yet.
         let itemsMissingAvatar = items.filter { item in
-            item.sourceType != .podcast
+            !avatarHydrationAttemptedItemIDs.contains(item.id)
+                && item.sourceType != .podcast
                 && !Self.isEmailNewsletterItem(item)
                 && !item.canonicalURL.isEmpty
                 && AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
                 && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
+            avatarHydrationAttemptedItemIDs.insert(candidate.id)
             var resolvedAvatar: URL?
             var resolvedAuthor = candidate.authorsDisplay
             if let remoteProfile = await AuthorDirectory.resolveRemote(
@@ -1630,6 +1663,21 @@ public final class ReaderPodAppStore {
         let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
             && refreshedItemForCheck.transcriptSegments.isEmpty
             && !hasSubstantialContent
+        let existingHasCoverOrVideo = refreshedItemForCheck.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+        let existingImageCount = refreshedItemForCheck.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+        let hasCachedEditorialArtwork = PodcastArtworkCache.url(
+            itemID: refreshedItemForCheck.id,
+            canonicalURL: refreshedItemForCheck.canonicalURL,
+            title: refreshedItemForCheck.title
+        ) != nil
+        // One-time signal-driven self-heal for previously saved web articles missing their cover block or
+        // stripped of inline images by an earlier extractor version (zero hardcoded domain checks).
+        let needsMediaHeal = !isReadyPaywallHandoff
+            && refreshedItemForCheck.sourceType == .web
+            && hasSubstantialContent
+            && !existingHasCoverOrVideo
+            && !mediaHealAttemptedItemIDs.contains(itemID)
+            && (hasCachedEditorialArtwork || existingImageCount == 0)
         let needsExtraction = !isReadyPaywallHandoff && (isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || isVideoArticleMissingVideoBlock || (!hasSubstantialContent && (
             refreshedItemForCheck.importStatus == "queued"
                 || hasNumericFallbackTitle
@@ -1638,17 +1686,30 @@ public final class ReaderPodAppStore {
                 || refreshedItemForCheck.blocks.count <= 1
                 || totalTextLength < 180
         )))
-        if needsExtraction,
+        if (needsExtraction || needsMediaHeal),
            let url = URL(string: item.canonicalURL),
            let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
+            if needsMediaHeal {
+                mediaHealAttemptedItemIDs.insert(itemID)
+            }
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
-                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
+                let extractedHasCoverOrVideo = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                let improvesMedia = (extractedHasCoverOrVideo && !existingHasCoverOrVideo)
+                    || extractedImageCount > existingImageCount
+                if needsExtraction || improvesMedia {
+                    applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
+                }
             case .success:
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+                if needsExtraction {
+                    markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+                }
             case .failure(let error):
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
+                if needsExtraction {
+                    markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
+                }
             }
         }
 

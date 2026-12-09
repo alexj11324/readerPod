@@ -10,6 +10,7 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
     public let publishedAt: String?
     public let summary: String?
     public let sourceName: String?
+    public let coverImageURL: String?
 
     enum CodingKeys: String, CodingKey {
         case title
@@ -17,6 +18,7 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
         case publishedAt = "published_at"
         case summary
         case sourceName = "source_name"
+        case coverImageURL = "cover_image_url"
     }
 
     public init(
@@ -24,13 +26,15 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
         url: String,
         publishedAt: String? = nil,
         summary: String? = nil,
-        sourceName: String? = nil
+        sourceName: String? = nil,
+        coverImageURL: String? = nil
     ) {
         self.title = title
         self.url = url
         self.publishedAt = publishedAt
         self.summary = summary
         self.sourceName = sourceName
+        self.coverImageURL = coverImageURL
     }
 }
 
@@ -364,16 +368,27 @@ public enum AuthorDirectory {
         return curatedSeeds[domain]
     }
 
-    public static func profile(forAuthorName name: String) -> AuthorEntityProfile? {
+    public static func profile(forAuthorName name: String, domain rawDomain: String? = nil) -> AuthorEntityProfile? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        let needle = trimmed.lowercased()
+        let cache = loadCacheIfNeeded()
+
+        if let rawDomain {
+            let cleanDomain = normalizedDomain(from: rawDomain)
+            if !cleanDomain.isEmpty {
+                let compositeKey = writerCacheKey(domain: cleanDomain, authorName: trimmed)
+                if let exactWriter = cache[compositeKey] {
+                    return exactWriter
+                }
+            }
+        }
 
         if let byDomain = profile(forDomain: trimmed) {
             return byDomain
         }
 
-        let needle = trimmed.lowercased()
-        let cache = loadCacheIfNeeded()
         if let cachedMatch = cache.values
             .sorted(by: { $0.domain.count < $1.domain.count })
             .first(where: { $0.displayName.lowercased() == needle })
@@ -384,6 +399,34 @@ public enum AuthorDirectory {
         return curatedSeeds.values
             .sorted(by: { $0.domain.count < $1.domain.count })
             .first(where: { $0.displayName.lowercased() == needle })
+    }
+
+    private static func writerCacheKey(domain: String, authorName: String) -> String {
+        let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+        return "writer:\(domain):\(normAuthor)"
+    }
+
+    public static func recordWriterProfile(
+        domain: String,
+        authorName: String,
+        profile: AuthorEntityProfile
+    ) {
+        let cleanDomain = normalizedDomain(from: domain)
+        let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+        guard !cleanDomain.isEmpty, !normAuthor.isEmpty else { return }
+
+        let key = writerCacheKey(domain: cleanDomain, authorName: authorName)
+        var entries = loadCacheEntriesIfNeeded()
+        guard entries[key]?.profile != profile else { return }
+        let now = Date()
+        entries[key] = CachedAuthorEntry(
+            profile: profile,
+            cachedAt: now,
+            lastAccessedAt: now
+        )
+        let bounded = Self.pruneEntries(entries, now: now)
+        memoryCache = bounded
+        saveCache(bounded)
     }
 
     public static func recordDiscovered(
@@ -460,11 +503,16 @@ public enum AuthorDirectory {
     ) async -> AuthorEntityProfile? {
         let normalized = normalizedDomain(from: rawDomain)
         let isXAuthor = AuthorIdentityMatcher.isXHost(normalized)
-        guard !normalized.isEmpty, (!isSharedHostingDomain(normalized) || isXAuthor) else { return nil }
-
+        let isSharedHost = AuthorIdentityMatcher.isSharedHostingDomain(normalized)
         let cleanedAuthorHint = sampleTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isWriterDistinctFromDomain = (cleanedAuthorHint?.isEmpty == false)
+            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: cleanedAuthorHint!, domain: normalized)
         let cleanedHandle = AuthorIdentityMatcher.sanitizeXHandle(xHandle)
             ?? articleURL.flatMap(AuthorIdentityMatcher.extractXHandle(from:))
+        guard !normalized.isEmpty else { return nil }
+        if isSharedHost && !isXAuthor && (cleanedAuthorHint?.isEmpty ?? true) {
+            return nil
+        }
         if isXAuthor,
            (cleanedAuthorHint?.isEmpty ?? true),
            cleanedHandle == nil {
@@ -524,38 +572,52 @@ public enum AuthorDirectory {
                 ?? authorLabel
             let resolvedAvatar = decoded.avatar_url?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             let resolvedFeed = decoded.feed_url?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let avatarSource = (decoded.avatar_source ?? decoded.source ?? "").lowercased()
+            let hasVerifiedPersonalPortrait = resolvedAvatar != nil
+                && avatarSource != "multi_author_publication"
+                && avatarSource != "none"
 
-            if !isSharedHostingDomain(effectiveDomain) {
+            // Fail-closed: trust server-verified `is_personal_site` (never assume unknown host is single-author).
+            let verifiedPersonalSite = decoded.is_personal_site ?? isXAuthor
+            let entityProfile = AuthorEntityProfile(
+                domain: effectiveDomain,
+                displayName: resolvedDisplayName,
+                isPersonalSite: verifiedPersonalSite,
+                avatarURL: resolvedAvatar,
+                feedURL: resolvedFeed,
+                articles: decodedArticles
+            )
+
+            if !verifiedPersonalSite || isXAuthor || isWriterDistinctFromDomain {
+                recordWriterProfile(
+                    domain: effectiveDomain,
+                    authorName: resolvedDisplayName,
+                    profile: entityProfile
+                )
+            } else if !isSharedHostingDomain(effectiveDomain) {
                 recordDiscovered(
                     domain: effectiveDomain,
                     displayName: resolvedDisplayName,
                     avatarURL: resolvedAvatar,
                     feedURL: resolvedFeed,
-                    isPersonalSite: decoded.is_personal_site ?? false,
+                    isPersonalSite: true,
                     articles: decodedArticles
                 )
             }
 
-            if decoded.is_personal_site == true,
+            if (verifiedPersonalSite || hasVerifiedPersonalPortrait),
                let rawAvatar = resolvedAvatar,
                let avatarURL = URL(string: rawAvatar),
                !resolvedDisplayName.isEmpty {
                 AuthorAvatarCache.store(url: avatarURL, itemID: "", authorName: resolvedDisplayName)
             }
 
-            if !isSharedHostingDomain(effectiveDomain),
+            if verifiedPersonalSite && !isWriterDistinctFromDomain && !isSharedHostingDomain(effectiveDomain),
                let cached = profile(forDomain: effectiveDomain) {
                 return cached
             }
 
-            return AuthorEntityProfile(
-                domain: effectiveDomain,
-                displayName: resolvedDisplayName,
-                isPersonalSite: decoded.is_personal_site ?? isXAuthor,
-                avatarURL: resolvedAvatar,
-                feedURL: resolvedFeed,
-                articles: decodedArticles
-            )
+            return entityProfile
         } catch {
             logger.warning("Remote author resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
             LiveServicesManager.trackAuthorFeedLoadFailed(
@@ -696,6 +758,8 @@ private struct ResolveEntityResponse: Decodable {
     let is_personal_site: Bool?
     let avatar_url: String?
     let feed_url: String?
+    let source: String?
+    let avatar_source: String?
     let articles: [AuthorResolvedArticle]?
 }
 

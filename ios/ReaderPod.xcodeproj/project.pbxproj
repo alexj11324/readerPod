@@ -101,6 +101,7 @@
 		A9C917C5F2E71C64C93F5921 /* FolioSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 39D22123FF73BA159049CD0C /* FolioSheetView.swift */; };
 		AA46B837977AA61F32A0693D /* ProfileAppearanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9161B6E8B12F30430234031A /* ProfileAppearanceView.swift */; };
 		AAED5DB33A2DF5E6375E3CE3 /* MetricKitDiagnosticsMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43BB80D4524B7BA09EFDB841 /* MetricKitDiagnosticsMonitor.swift */; };
+		AC73BA4F482669E260752D02 /* DiscoverCardViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A74D69E64AF6AB929B6809C /* DiscoverCardViews.swift */; };
 		AEF1C09926CE190880C26920 /* Vollkorn-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = C388707C2A6E1753661DFA4B /* Vollkorn-Regular.ttf */; };
 		B098BC822A7DDF4B6FDDD092 /* fish_ko_jihoon.png in Resources */ = {isa = PBXBuildFile; fileRef = 424A7143536E9BFD57B12E80 /* fish_ko_jihoon.png */; };
 		B1064B47D537DD42E077A9B1 /* fish_en_adrian.png in Resources */ = {isa = PBXBuildFile; fileRef = A85F73231CD22ECCB363A832 /* fish_en_adrian.png */; };
@@ -215,6 +216,7 @@
 		23CB53A3921ED5C1201C2617 /* ReaderPodAppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodAppStore.swift; sourceTree = "<group>"; };
 		2606A9FC928A2CEA1E7831BB /* fish_en_max.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_max.png; sourceTree = "<group>"; };
 		26598D28961B762047DAC21D /* fish_en_atlas.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_atlas.png; sourceTree = "<group>"; };
+		2A74D69E64AF6AB929B6809C /* DiscoverCardViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverCardViews.swift; sourceTree = "<group>"; };
 		2AC62A641DD444E052F8BCA5 /* LiveWebArticleExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveWebArticleExtractor.swift; sourceTree = "<group>"; };
 		2CA91581E8EC9205EB1CE076 /* ReaderPodAppStore+Features.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ReaderPodAppStore+Features.swift"; sourceTree = "<group>"; };
 		2D457505897C8900A8ADB5C3 /* LXGWWenKaiTC-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "LXGWWenKaiTC-Regular.ttf"; sourceTree = "<group>"; };
@@ -697,6 +699,7 @@
 			children = (
 				CAF1AE841242EA283199228E /* AppearanceSheetView.swift */,
 				3FB5C19786C7B8F286F9EA48 /* AudioPlayerViews.swift */,
+				2A74D69E64AF6AB929B6809C /* DiscoverCardViews.swift */,
 				A7D688DF94E9E8EAF7B1C9B9 /* DiscoverView.swift */,
 				39D22123FF73BA159049CD0C /* FolioSheetView.swift */,
 				0175953B593BC2167E55A1DE /* LibrarySearchView.swift */,
@@ -973,6 +976,7 @@
 				6111E4C2089FF941900ADCDC /* BorderlessTabBar.swift in Sources */,
 				40749BEA7DD5998346EE1AE6 /* ClipboardLinkPromptBanner.swift in Sources */,
 				EEBB4E1955539BBF5133E202 /* DesignTokens.swift in Sources */,
+				AC73BA4F482669E260752D02 /* DiscoverCardViews.swift in Sources */,
 				BFC23E45CFBEA6925A7AA877 /* DiscoverCuratedCatalog.swift in Sources */,
 				33BDBA6CB6716DD9559ED061 /* DiscoverView.swift in Sources */,
 				823D4EF190679A2AF2C02EBF /* DiscoverWritersAndFeedDetailView.swift in Sources */,

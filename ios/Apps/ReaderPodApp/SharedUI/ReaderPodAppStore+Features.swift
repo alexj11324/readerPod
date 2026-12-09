@@ -462,7 +462,22 @@ public extension ReaderPodAppStore {
             title: newItem.title,
             sourceDomain: newItem.sourceDomain
         )
+        if let coverRaw = card.coverImageURL, let coverURL = URL(string: coverRaw) {
+            PodcastArtworkCache.store(
+                url: coverURL,
+                itemID: newItem.id,
+                canonicalURL: newItem.canonicalURL,
+                title: newItem.title
+            )
+            artworkRevision &+= 1
+        }
         persist(newItem, includeContent: !newItem.blocks.isEmpty)
+        if newItem.blocks.isEmpty {
+            let savedID = newItem.id
+            Task { [weak self] in
+                await self?.ensureExtractedIfPlaceholder(for: savedID)
+            }
+        }
         if !suppressBanner {
             bannerMessage = "Saved \"\(card.title)\" to Queue."
         }

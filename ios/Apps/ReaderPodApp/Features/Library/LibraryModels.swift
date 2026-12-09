@@ -403,14 +403,12 @@ public enum ContentCategoryFilter: String, CaseIterable, Identifiable, Sendable 
         let lowerDomain = item.sourceDomain.lowercased()
         let pathOnly = URL(string: lowerURL)?.path ?? lowerURL
         let isPDF = pathOnly.hasSuffix(".pdf")
-        let isNewsletter = lowerDomain.contains("substack.com")
+        let isNewsletter = lowerURL.hasPrefix("gmail://")
+            || lowerURL.hasPrefix("mailto:")
+            || lowerDomain.contains("substack.com")
             || lowerDomain.contains("beehiiv.com")
             || lowerDomain.contains("buttondown.")
             || lowerDomain.contains("ghost.io")
-            || lowerDomain.contains("stratechery.com")
-            || lowerDomain.contains("platformer.news")
-            || lowerDomain.contains("lennysnewsletter.com")
-            || lowerDomain.contains("pragmaticengineer.com")
             || item.tags.contains(where: { $0.localizedCaseInsensitiveContains("newsletter") })
         switch self {
         case .pdfs:

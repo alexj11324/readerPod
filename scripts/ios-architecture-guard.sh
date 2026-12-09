@@ -827,11 +827,85 @@ if os.path.exists(article_reader_view):
             1,
             "ArticleReaderView must drive ReaderTranslateToolbarButton.isTranslating from TranslationViewportPlanner.hasVisibleUntranslatedProse (never whole-article hasAnyTranslatedBlock)."
         )
+
+# Rule 53: Zero Hardcoded Publisher/Editorial Domain Lists & Fail-Closed Author Feed Guard (AGENTS.md D9)
+# Prevents agents from sneaking back hardcoded newspaper/magazine domain lists, social-only card domain
+# blacklists, duplicate bundled icon sets, or fail-open client-side `https://<domain>/feed` guessing.
+domain_guard_roots = [
+    app_dir,
+    ext_dir,
+    os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources"),
+]
+sanctioned_editorial_domain_files = {
+    # Sanctioned registries (bundled .xcassets icons, offline paywall compliance fallback, editorial seed catalogs)
+    "SourceFaviconView.swift",
+    "LiveWebArticleExtractor.swift",
+    "AuthorDirectory.swift",
+    "LibrarySeedCatalog.swift",
+    "SubscriptionsView.swift",
+    "ProfileGmailConnectionView.swift",
+}
+banned_domain_list_symbols = re.compile(
+    r"\b(multiAuthorDomains|multiAuthorPublicationDomains|socialOnlyCardDomains|bundledDomains)\b"
+)
+editorial_publisher_literal_re = re.compile(
+    r'"(?:theguardian\.com|nytimes\.com|theatlantic\.com|newyorker\.com|economist\.com|aeon\.co|quantamagazine\.org|noemamag\.com|longreads\.com|wired\.com|bbc\.com|bbc\.co\.uk|theverge\.com|techcrunch\.com|washingtonpost\.com|ft\.com)"'
+)
+for scan_root in domain_guard_roots:
+    if not os.path.isdir(scan_root):
+        continue
+    for path in sorted(glob.glob(f"{scan_root}/**/*.swift", recursive=True)):
+        basename = os.path.basename(path)
+        src_lines = open(path, encoding="utf-8").readlines()
+        for i, line in enumerate(src_lines, 1):
+            s = line.strip()
+            if s.startswith("//"):
+                continue
+            m = banned_domain_list_symbols.search(line)
+            if m:
+                emit(
+                    "NO_HARDCODED_PUBLISHER_DOMAIN_LISTS",
+                    path,
+                    i,
+                    f"Banned hardcoded domain list symbol '{m.group(1)}'; use signal-driven + fail-closed logic (AGENTS.md D9)."
+                )
+        if basename not in sanctioned_editorial_domain_files:
+            matched_domains = set()
+            first_match_line = 1
+            for i, line in enumerate(src_lines, 1):
+                s = line.strip()
+                if s.startswith("//"):
+                    continue
+                for dm in editorial_publisher_literal_re.findall(line):
+                    if not matched_domains:
+                        first_match_line = i
+                    matched_domains.add(dm)
+            if len(matched_domains) >= 3:
+                emit(
+                    "NO_HARDCODED_PUBLISHER_DOMAIN_LISTS",
+                    path,
+                    first_match_line,
+                    f"Logic file hardcodes {len(matched_domains)} editorial publisher domains ({', '.join(sorted(matched_domains))}); use signal-driven + fail-closed design instead of publisher whitelists/blacklists (AGENTS.md D9)."
+                )
+
+author_detail_view_path = os.path.join(app_dir, "Features", "Reader", "AuthorDetailView.swift")
+if os.path.exists(author_detail_view_path):
+    for i, line in enumerate(open(author_detail_view_path, encoding="utf-8").readlines(), 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if re.search(r'"https://\\\([^)]+\)/feed"', line):
+            emit(
+                "NO_FAIL_OPEN_FEED_GUESSING",
+                author_detail_view_path,
+                i,
+                "Never fabricate guessed `https://<domain>/feed` URLs on the client; resolved feeds must come from verified discovery or Edge /v1/authors/resolve."
+            )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (52 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (53 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

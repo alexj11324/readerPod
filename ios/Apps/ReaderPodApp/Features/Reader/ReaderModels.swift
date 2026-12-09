@@ -175,7 +175,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         return true
     }
 
-    /// Natural artwork aspect ratio (`width / height`) reported by the backend or inferred from publisher geometry.
+    /// Natural artwork aspect ratio (`width / height`) measured by the backend byte-probe
+    /// (zero hardcoded publisher domain guesses — falls back cleanly to neutral 4:3 framing).
     public var preferredArtworkAspectRatio: Double {
         if let ratio = coverImageAspectRatio, ratio > 0.3, ratio < 4.5 {
             return ratio
@@ -189,19 +190,6 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         let host = AuthorIdentityMatcher.normalizedDomain(from: sourceDomain)
         if AuthorIdentityMatcher.isXHost(host) {
             return 2.2
-        }
-        if host == "podcasts.apple.com" || host == "open.spotify.com" {
-            return 1.0
-        }
-        if host == "noemamag.com" {
-            return 2.0
-        }
-        if host == "theguardian.com" {
-            return 1.25
-        }
-        if host == "aeon.co" || host == "psyche.co" || host == "quantamagazine.org"
-            || host == "longreads.com" || host == "technologyreview.com" {
-            return 1.5
         }
         return 1.33
     }

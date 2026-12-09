@@ -554,3 +554,129 @@ def test_zone_a_b_c_tenant_isolation_and_content_endpoint(auth_client, users):
     assert content_store.get_json(r2_key) is None
     assert content_store.get_json(trn_key) is None
     assert ImportJob.objects.filter(id=alice_job_id, user=alice).exists()
+
+
+@pytest.mark.django_db
+def test_import_with_edge_preextracted_content_persists_cover_and_skips_scraper(
+    auth_client, monkeypatch
+):
+    from apps.extraction.service import ContentExtractionService
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "edge-ssot-secret-2026")
+
+    def _forbid_scraper(*args, **kwargs):
+        raise AssertionError("Django BeautifulSoup scraper must not execute when trusted Edge SSOT content is provided")
+
+    monkeypatch.setattr(ContentExtractionService, "extract", _forbid_scraper)
+
+    preextracted = {
+        "title": "How Space and Time Could Be a Quantum Error-Correcting Code",
+        "authors": ["Natalie Wolchover"],
+        "detected_language": "en",
+        "access_state": "public_full",
+        "word_count": 420,
+        "hero_image_url": "https://media.example.org/quantum-lede-2880x1220.jpg",
+        "extractor_provider": "dom_defuddle",
+        "blocks": [
+            {
+                "locator_id": "blk_v1_0000_1111aaaa",
+                "position": 0,
+                "block_type": "cover",
+                "plain_text": "Spacetime emerging from quantum entanglement.",
+                "media_ref": "https://media.example.org/quantum-lede-2880x1220.jpg",
+            },
+            {
+                "locator_id": "blk_v1_0001_2222bbbb",
+                "position": 1,
+                "block_type": "paragraph",
+                "plain_text": "Physicists have uncovered an astonishing connection between spacetime geometry and quantum error correction.",
+            },
+            {
+                "locator_id": "blk_v1_0002_3333cccc",
+                "position": 2,
+                "block_type": "image",
+                "plain_text": "Hyperbolic Escher tiling diagram",
+                "media_ref": "https://media.example.org/escher-tiling.png",
+            },
+            {
+                "locator_id": "blk_v1_0003_4444dddd",
+                "position": 3,
+                "block_type": "video",
+                "plain_text": "Holographic lecture clip",
+                "media_ref": "https://media.example.org/video-poster.jpg",
+            },
+            {
+                "locator_id": "blk_v1_0004_5555eeee",
+                "position": 4,
+                "block_type": "tweet",
+                "plain_text": "Quoted thread highlight",
+            },
+        ],
+    }
+
+    resp = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps(
+            {
+                "url": "https://www.quantamagazine.org/quantum-error-correcting-code-20190103/",
+                "saved_via": "manual",
+                "preextracted_content": preextracted,
+            }
+        ),
+        content_type="application/json",
+        **_headers(
+            "tok-alice",
+            HTTP_IDEMPOTENCY_KEY="idem-ssot-0001",
+            HTTP_X_WORKER_SECRET="edge-ssot-secret-2026",
+        ),
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    item_id = body["library_item"]["id"]
+    job_id = body["import_job_id"]
+    assert body["library_item"]["import_status"] == "ready"
+    assert body["library_item"]["article"]["title"] == preextracted["title"]
+    assert body["library_item"]["article"]["authors"] == ["Natalie Wolchover"]
+    assert body["library_item"]["article"]["word_count"] == 420
+
+    job = ImportJob.objects.get(id=job_id)
+    assert job.status == ImportJob.Status.COMPLETED
+    assert job.provider_used == "dom_defuddle"
+
+    content_resp = auth_client.get(f"/v1/library/items/{item_id}/content", **_headers("tok-alice"))
+    assert content_resp.status_code == 200
+    c_body = content_resp.json()
+    assert [b["block_type"] for b in c_body["blocks"]] == ["cover", "paragraph", "image", "video", "tweet"]
+    assert c_body["blocks"][0]["locator_id"] == "blk_v1_0000_1111aaaa"
+    assert c_body["blocks"][0]["media_ref"] == "https://media.example.org/quantum-lede-2880x1220.jpg"
+    assert c_body["blocks"][2]["media_ref"] == "https://media.example.org/escher-tiling.png"
+
+
+@pytest.mark.django_db
+def test_import_ignores_untrusted_preextracted_content_without_worker_secret(
+    auth_client, monkeypatch
+):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "edge-ssot-secret-2026")
+
+    resp = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps(
+            {
+                "url": "https://example.org/untrusted-spoof-check",
+                "saved_via": "manual",
+                "preextracted_content": {
+                    "title": "Spoofed Title",
+                    "authors": ["Attacker"],
+                    "blocks": [{"block_type": "paragraph", "plain_text": "Injected text"}],
+                },
+            }
+        ),
+        content_type="application/json",
+        **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY="idem-ssot-untrusted-01"),
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["library_item"]["import_status"] == "queued"
+    assert body["library_item"]["article"]["title"] != "Spoofed Title"
+    item_id = body["library_item"]["id"]
+    assert auth_client.get(f"/v1/library/items/{item_id}/content", **_headers("tok-alice")).status_code == 404

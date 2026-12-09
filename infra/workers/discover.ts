@@ -84,6 +84,7 @@ export interface DiscoverSourceDef {
     | "podcast_episodes";
   licenseStatus?: DiscoverSourceLicenseStatus;
   isActive?: boolean;
+  isLinkAggregator?: boolean;
   termsUrl?: string;
   blockerNote?: string;
 }
@@ -544,6 +545,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     sourceCategory: "independent_blog",
     licenseStatus: "verified_public_feed",
     isActive: true,
+    isLinkAggregator: true,
   },
   {
     slug: "longreads",
@@ -572,6 +574,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     sourceCategory: "cross_media_curated",
     licenseStatus: "verified_public_feed",
     isActive: true,
+    isLinkAggregator: true,
   },
   {
     slug: "techmeme",
@@ -586,6 +589,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     sourceCategory: "tech_community",
     licenseStatus: "verified_public_feed",
     isActive: true,
+    isLinkAggregator: true,
   },
   {
     slug: "lobsters",
@@ -600,6 +604,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     sourceCategory: "tech_community",
     licenseStatus: "verified_public_feed",
     isActive: true,
+    isLinkAggregator: true,
   },
   {
     slug: "hacker-news-top",
@@ -614,6 +619,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     sourceCategory: "tech_community",
     licenseStatus: "verified_free_api",
     isActive: true,
+    isLinkAggregator: true,
   },
   {
     slug: "apple-podcasts-top-episodes",
@@ -900,10 +906,25 @@ function parseUrlDimensionHints(urlStr: string): { width: number | null; height:
     const parsed = new URL(urlStr);
     let width: number | null = null;
     let height: number | null = null;
-    const wParam = parsed.searchParams.get("width") || parsed.searchParams.get("w");
-    const hParam = parsed.searchParams.get("height") || parsed.searchParams.get("h");
+    const wParam = parsed.searchParams.get("cropWidth") || parsed.searchParams.get("width") || parsed.searchParams.get("w");
+    const hParam = parsed.searchParams.get("cropHeight") || parsed.searchParams.get("height") || parsed.searchParams.get("h");
     if (wParam && /^\d+$/.test(wParam)) width = Number.parseInt(wParam, 10);
     if (hParam && /^\d+$/.test(hParam)) height = Number.parseInt(hParam, 10);
+
+    // Guardian crop path encodes exact natural aspect dimensions: `/94_0_4018_3214/master/4018.jpg`
+    const guimCropMatch = /\/\d+_\d+_(\d{3,5})_(\d{3,5})\/master\//i.exec(parsed.pathname);
+    if (guimCropMatch) {
+      const cw = Number.parseInt(guimCropMatch[1], 10);
+      const ch = Number.parseInt(guimCropMatch[2], 10);
+      if (cw > 0 && ch > 0) {
+        if (width && !height) {
+          height = Math.round((width * ch) / cw);
+        } else {
+          width = width ?? cw;
+          height = height ?? ch;
+        }
+      }
+    }
 
     const resizeOrFit = parsed.searchParams.get("resize") || parsed.searchParams.get("fit");
     if (resizeOrFit) {
@@ -954,10 +975,19 @@ export function normalizeCoverImageUrl(rawUrl: string | null | undefined): strin
       return clean.toString();
     }
 
-    // WordPress Jetpack CDN proxies for longreads.com (`i0.wp.com/longreads.com/...`) 404 on resize params;
-    // unwrap directly to the canonical origin asset.
-    if (/^i[0-2]\.wp\.com$/i.test(host) && parsed.pathname.startsWith("/longreads.com/")) {
-      return `https://${parsed.pathname.slice(1)}`;
+    // Generic WordPress Jetpack Photon CDN proxy (`i[0-2].wp.com/<origin-domain>/<path>`) — unwrap to
+    // the canonical origin asset for ANY publisher (zero single-site hardcoding) unless query params
+    // already indicate a tiny low-res badge/logo that should remain rejectable.
+    if (/^i[0-2]\.wp\.com$/i.test(host)) {
+      const hints = parseUrlDimensionHints(parsed.toString());
+      const isTinyHint =
+        (hints.width !== null && hints.width < MIN_DISCOVER_COVER_WIDTH) ||
+        (hints.height !== null && hints.height < MIN_DISCOVER_COVER_HEIGHT);
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      const originHost = segments[0] || "";
+      if (!isTinyHint && segments.length >= 2 && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(originHost)) {
+        return `https://${segments.join("/")}`;
+      }
     }
 
     // X / Twitter media: ensure crisp large format rather than `:thumb` or `name=small`
@@ -1321,14 +1351,6 @@ async function probeCoverImageDimensions(
     clearTimeout(timer);
   }
 }
-
-const LINK_AGGREGATOR_SLUGS = new Set([
-  "techmeme",
-  "arts-and-letters-daily",
-  "kagi-small-web",
-  "lobsters",
-  "hacker-news",
-]);
 
 function extractTechmemeTargetFromHtml(rawDesc: string): {
   targetUrl: string | null;
@@ -1795,10 +1817,10 @@ export function parseRssOrAtomFeed(
     const topics = normalizeTopics(source.topics, categories);
     const coverImageUrl = extractImageUrl(block, [rawContent, rawDesc]);
 
-    // For link aggregators (Techmeme, ALDaily, Kagi Small Web, Lobsters), store the REAL article's
+    // For link aggregators (declared via `source.isLinkAggregator`), store the REAL article's
     // host as `source_domain` so favicons, diversity caps, and publisher provenance match the actual article.
     let resolvedDomain = source.domain;
-    if (LINK_AGGREGATOR_SLUGS.has(source.slug)) {
+    if (source.isLinkAggregator) {
       try {
         const host = new URL(canonicalUrl).hostname.replace(/^www\./, "").toLowerCase();
         if (host) resolvedDomain = host;
@@ -2319,12 +2341,12 @@ export async function refreshDiscoverCatalog(
         }
       }
 
-      // Phase B: Verify reachability & natural pixel dimensions for up to 36 unprobed covers
+      // Phase B: Verify reachability & natural pixel dimensions for up to 150 unprobed covers lacking exact dimensions
       const probePool = items
         .filter((it) => Boolean(it.cover_image_url) && !it.cover_image_probed)
-        .slice(0, 36);
-      for (let i = 0; i < probePool.length; i += 6) {
-        const batch = probePool.slice(i, i + 6);
+        .slice(0, 150);
+      for (let i = 0; i < probePool.length; i += 10) {
+        const batch = probePool.slice(i, i + 10);
         const probeResults = await Promise.all(
           batch.map((it) => probeCoverImageDimensions(it.cover_image_url!))
         );
@@ -3072,7 +3094,8 @@ export async function handleDiscoverFeed(
 
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
-  const refreshSeed = userPullRefresh ? (nowMs ^ Math.floor(Math.random() * 0x7fffffff)) : null;
+  const randomEntropy = crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff;
+  const refreshSeed = userPullRefresh ? (nowMs ^ randomEntropy) : null;
   let rankingEngine: RankingEngineName = "sql_rules_hybrid";
 
   // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.

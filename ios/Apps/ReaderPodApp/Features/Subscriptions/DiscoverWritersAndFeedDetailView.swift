@@ -584,13 +584,6 @@ struct SoftBlueFollowPill: View {
 // MARK: - Feed URL Matching Helper
 
 private enum FeedURLMatcher {
-    static let multiAuthorDomains: Set<String> = [
-        "theatlantic.com",
-        "nytimes.com",
-        "medium.com",
-        "substack.com"
-    ]
-
     static func normalize(_ urlString: String) -> String {
         var normalized = urlString
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -602,19 +595,25 @@ private enum FeedURLMatcher {
     }
 
     static func normalizeDomain(_ domain: String) -> String {
-        domain
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .replacingOccurrences(of: "www.", with: "")
+        AuthorIdentityMatcher.normalizedDomain(from: domain)
     }
 
     static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
         let lower = feedURL.lowercased()
-        return lower.contains("/author/") || lower.contains("/column/")
+        return lower.contains("/author/")
+            || lower.contains("/authors/")
+            || lower.contains("/profile/")
+            || lower.contains("/column/")
     }
 
-    static func isMultiAuthorSource(domain: String, feedURL: String) -> Bool {
-        isMultiAuthorFeedURL(feedURL) || multiAuthorDomains.contains(normalizeDomain(domain))
+    static func isMultiAuthorSource(domain: String, feedURL: String, title: String = "") -> Bool {
+        if isMultiAuthorFeedURL(feedURL) || AuthorIdentityMatcher.isSharedHostingDomain(domain) {
+            return true
+        }
+        if !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: title, domain: domain)
+        }
+        return false
     }
 
     static func authorSlug(from feedURL: String) -> String? {
@@ -696,7 +695,7 @@ struct FeedDetailView: View {
             }
         case .customURL(let domain, _):
             let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
-            guard !cleanDomain.isEmpty, !FeedURLMatcher.multiAuthorDomains.contains(cleanDomain) else {
+            guard !cleanDomain.isEmpty, !AuthorIdentityMatcher.isSharedHostingDomain(cleanDomain) else {
                 return nil
             }
             return store.subscriptions.first {
@@ -712,25 +711,29 @@ struct FeedDetailView: View {
 
     private var matchingItems: [LibraryItemViewModel] {
         let targetDomain = FeedURLMatcher.normalizeDomain(target.domain)
-        let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(domain: target.domain, feedURL: target.feedURL)
+        let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(
+            domain: target.domain,
+            feedURL: target.feedURL,
+            title: targetTitle
+        )
         let slug = FeedURLMatcher.authorSlug(from: target.feedURL)
+        let targetNames: Set<String> = targetTitle.isEmpty ? [] : [targetTitle]
 
         return store.items.filter { item in
-            let itemDomain = FeedURLMatcher.normalizeDomain(item.sourceDomain)
             let itemCanonical = item.canonicalURL.lowercased()
-            let domainMatches = !targetDomain.isEmpty && !itemDomain.isEmpty && (
-                itemDomain == targetDomain
-                    || itemDomain.hasSuffix(".\(targetDomain)")
-                    || targetDomain.hasSuffix(".\(itemDomain)")
-            )
-            let slugMatches = slug.map { !itemCanonical.isEmpty && itemCanonical.contains($0) } ?? false
-            let authorMatches = !targetTitle.isEmpty && item.authorsDisplay.lowercased().contains(targetTitle)
-
-            if isMultiAuthor {
-                return slugMatches || authorMatches
+            if let slug, !itemCanonical.isEmpty, itemCanonical.contains(slug) {
+                return true
             }
-            return slugMatches || domainMatches || authorMatches
+            return AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetNames,
+                targetDomain: targetDomain,
+                isMultiAuthorHost: isMultiAuthor,
+                itemAuthors: item.authors,
+                itemAuthorsDisplay: item.authorsDisplay,
+                itemDomain: item.sourceDomain,
+                itemCanonicalURL: item.canonicalURL
+            )
         }
         .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
     }

@@ -16,7 +16,9 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> Running L1 Golden Extraction Regression Suite (infra/workers/extract.ts)..."
+echo "==> Running L1 Golden Extraction Regression & Anti-Hardcoding Architecture Guard Suite..."
 node --import ./workers/__tests__/ts-loader.mjs \
   --test \
-  ./workers/__tests__/golden-extraction-corpus.test.mjs
+  ./workers/__tests__/golden-extraction-corpus.test.mjs \
+  ./workers/__tests__/import-ssot.test.mjs \
+  ./workers/__tests__/architecture-guard.test.mjs

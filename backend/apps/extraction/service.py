@@ -1181,6 +1181,112 @@ class SemanticHTMLParser:
                 spans.append({"type": "link", "href": href, "text": text})
         return spans
 
+    @staticmethod
+    def _pick_best_srcset(srcset: str | None, base_url: str) -> str | None:
+        if not srcset:
+            return None
+        parts = re.split(r",(?=\s*(?:https?://|//|/|\.\.?/))", srcset.strip(), flags=re.I)
+        best_url: str | None = None
+        best_score = -1
+        for idx, raw in enumerate(parts, start=1):
+            tokens = raw.strip().split()
+            if not tokens:
+                continue
+            cand = urljoin(base_url, tokens[0])
+            if not cand.startswith(("http://", "https://")):
+                continue
+            score = idx
+            if len(tokens) > 1:
+                wm = re.match(r"^(\d+)w$", tokens[1], flags=re.I)
+                dm = re.match(r"^(\d+(?:\.\d+)?)x$", tokens[1], flags=re.I)
+                if wm:
+                    score = int(wm.group(1))
+                elif dm:
+                    score = int(float(dm.group(1)) * 1000)
+            if score == idx:
+                parsed = urlsplit(cand)
+                qs = dict(
+                    pair.split("=", 1) for pair in parsed.query.split("&") if "=" in pair
+                )
+                w_raw = qs.get("width") or qs.get("w")
+                dpr_raw = qs.get("dpr")
+                if w_raw and w_raw.isdigit():
+                    dpr = float(dpr_raw) if dpr_raw and re.match(r"^\d+(?:\.\d+)?$", dpr_raw) else 1.0
+                    score = int(int(w_raw) * max(1.0, min(3.0, dpr)))
+            if score >= best_score:
+                best_score = score
+                best_url = cand
+        return best_url
+
+    @classmethod
+    def _resolve_img_src(cls, node: Tag, base_url: str) -> str | None:
+        for attr in ("data-src", "data-original", "data-lazy-src", "data-actualsrc", "data-url"):
+            val = str(node.get(attr) or "").strip()
+            if val and not val.startswith("data:"):
+                resolved = urljoin(base_url, val)
+                if resolved.startswith(("http://", "https://")):
+                    return resolved
+        pic = node.find_parent("picture")
+        if pic is not None:
+            best_non_avif: str | None = None
+            best_w = -1
+            fallback: str | None = None
+            for src_tag in pic.find_all("source"):
+                srcset = src_tag.get("data-srcset") or src_tag.get("srcset")
+                cand = cls._pick_best_srcset(str(srcset) if srcset else None, base_url)
+                if not cand:
+                    continue
+                t_attr = str(src_tag.get("type") or "").lower()
+                if "avif" not in t_attr and not re.search(r"\.avif(?:[?#]|$)", cand, flags=re.I):
+                    parsed = urlsplit(cand)
+                    qs = dict(p.split("=", 1) for p in parsed.query.split("&") if "=" in p)
+                    w_raw = qs.get("width") or qs.get("w")
+                    dpr_raw = qs.get("dpr")
+                    w = 0
+                    if w_raw and w_raw.isdigit():
+                        dpr = float(dpr_raw) if dpr_raw and re.match(r"^\d+(?:\.\d+)?$", dpr_raw) else 1.0
+                        w = int(int(w_raw) * max(1.0, min(3.0, dpr)))
+                    if best_non_avif is None or w > best_w:
+                        best_non_avif = cand
+                        best_w = w
+                elif fallback is None:
+                    fallback = cand
+            if best_non_avif or fallback:
+                return best_non_avif or fallback
+        img_srcset = cls._pick_best_srcset(
+            str(node.get("data-srcset") or node.get("srcset") or "") or None, base_url
+        )
+        if img_srcset:
+            return img_srcset
+        src = str(node.get("src") or "").strip()
+        if src and not src.startswith("data:"):
+            resolved = urljoin(base_url, src)
+            if resolved.startswith(("http://", "https://")):
+                return resolved
+        return None
+
+    @staticmethod
+    def _opaque_media_id(url: str) -> tuple[str, str] | None:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        for seg in parsed.path.split("/"):
+            clean = re.sub(r"\.[a-z0-9]{2,5}$", "", seg, flags=re.I).lower()
+            if re.match(r"^[0-9a-f]{16,64}$", clean) or re.match(
+                r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", clean
+            ):
+                return (host, clean)
+        return None
+
+    @classmethod
+    def _images_match(cls, url_a: str, url_b: str) -> bool:
+        pa, pb = urlsplit(url_a), urlsplit(url_b)
+        ka = f"{(pa.hostname or '').lower().removeprefix('www.')}{pa.path.rstrip('/')}"
+        kb = f"{(pb.hostname or '').lower().removeprefix('www.')}{pb.path.rstrip('/')}"
+        if ka == kb:
+            return True
+        ida, idb = cls._opaque_media_id(url_a), cls._opaque_media_id(url_b)
+        return ida is not None and ida == idb
+
     def parse(
         self,
         *,
@@ -1197,6 +1303,14 @@ class SemanticHTMLParser:
         soup = BeautifulSoup(html or "", "html.parser")
         jsonld_free, duration_seconds = self._extract_jsonld_info(soup)
         title, authors, published_at, html_lang = self._extract_meta(soup, meta)
+        og_hero_url: str | None = None
+        for meta_key in ("og:image:secure_url", "og:image", "twitter:image"):
+            m = soup.find("meta", attrs={"property": meta_key}) or soup.find("meta", attrs={"name": meta_key})
+            if m and m.get("content"):
+                cand = urljoin(base_url, str(m["content"]).strip())
+                if cand.startswith(("http://", "https://")):
+                    og_hero_url = cand
+                    break
 
         # Capture full visible text before stripping for accurate paywall/cookie-wall detection
         soup_for_text = BeautifulSoup(html or "", "html.parser")
@@ -1288,11 +1402,8 @@ class SemanticHTMLParser:
                 if text:
                     raw_blocks.append({"block_type": "formula", "plain_text": text})
             elif node.name == "img":
-                src = str(node.get("src") or node.get("data-src") or "").strip()
-                if not src or src.startswith("data:"):
-                    continue
-                abs_src = urljoin(base_url, src)
-                if not abs_src.startswith(("http://", "https://")):
+                abs_src = self._resolve_img_src(node, base_url)
+                if not abs_src:
                     continue
                 caption = str(node.get("alt") or "").strip()
                 fig = node.find_parent("figure")
@@ -1308,11 +1419,46 @@ class SemanticHTMLParser:
             elif node.name == "hr":
                 raw_blocks.append({"block_type": "divider", "plain_text": "---"})
 
+        # Signal-driven DOM hero promotion (matches Edge extract.ts — zero CSS-class or domain whitelists)
+        if og_hero_url:
+            dom_hero_url: str | None = None
+            dom_hero_caption = ""
+            for img_node in soup.find_all("img"):
+                if img_node.find_parent(["nav", "footer", "aside"]):
+                    continue
+                resolved = self._resolve_img_src(img_node, base_url)
+                if resolved and self._images_match(resolved, og_hero_url):
+                    dom_hero_url = resolved
+                    fig = img_node.find_parent("figure")
+                    if fig and fig.find("figcaption"):
+                        dom_hero_caption = fig.find("figcaption").get_text(" ", strip=True)
+                    break
+            if dom_hero_url:
+                raw_blocks = [
+                    b
+                    for b in raw_blocks
+                    if not (
+                        b.get("block_type") == "image"
+                        and b.get("media_ref")
+                        and self._images_match(str(b["media_ref"]), dom_hero_url)
+                    )
+                ]
+                raw_blocks.insert(
+                    0,
+                    {
+                        "block_type": "cover",
+                        "plain_text": dom_hero_caption,
+                        "media_ref": dom_hero_url,
+                    },
+                )
+
         blocks = build_content_blocks(raw_blocks) if raw_blocks else []
         if not blocks and markdown:
             blocks = parse_markdown_to_blocks(markdown)
 
-        all_text = " ".join(b.plain_text for b in blocks if b.block_type not in {"image", "divider"})
+        all_text = " ".join(
+            b.plain_text for b in blocks if b.block_type not in {"image", "cover", "divider"}
+        )
         word_count = _count_words(all_text)
         detected_language = _detect_language(html_lang, all_text or title)
 
@@ -1384,7 +1530,7 @@ def classify_access_state(
         return "partial_extraction", "http200_incomplete"
 
     # Minimum substantive content thresholds by source type
-    substantive_blocks = [b for b in parsed.blocks if b.block_type not in {"image", "divider"}]
+    substantive_blocks = [b for b in parsed.blocks if b.block_type not in {"image", "cover", "divider"}]
     if source_type == "x_post":
         if parsed.word_count < 3 and not substantive_blocks:
             return "partial_extraction", "http200_incomplete"

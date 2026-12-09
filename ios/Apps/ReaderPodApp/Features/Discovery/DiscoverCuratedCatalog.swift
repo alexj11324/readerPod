@@ -9,6 +9,25 @@ public enum ArticleEditorialMetadata {
     /// structural cover/hero image (`blockType == "cover"`), or — for pre-existing/markdown-extracted
     /// articles with zero image blocks — falls back to the cached editorial cover artwork
     /// (excluding circular author avatars and social-share-only card domains).
+    private static func isLikelySocialShareCardURL(_ url: URL) -> Bool {
+        let lower = url.absoluteString.lowercased()
+        let host = url.host?.lowercased() ?? ""
+        if host.hasPrefix("opengraph.") {
+            return true
+        }
+        let path = url.path.lowercased()
+        if path.hasSuffix(".svg") || path.hasSuffix(".ico") {
+            return true
+        }
+        return lower.contains("/og-image")
+            || lower.contains("/og_image")
+            || lower.contains("social-card")
+            || lower.contains("share-card")
+            || lower.contains("site-logo")
+            || lower.contains("-logo.")
+            || lower.contains("/logo.")
+    }
+
     public static func heroBannerURL(for item: LibraryItemViewModel) -> URL? {
         if let coverBlock = item.blocks.first(where: { $0.blockType == "cover" }),
            let mediaRef = coverBlock.mediaRef,
@@ -17,16 +36,11 @@ public enum ArticleEditorialMetadata {
         }
         let hasInlineImage = item.blocks.contains(where: { $0.blockType == "image" })
         guard !hasInlineImage, !item.isTranscriptItem else { return nil }
-        let host = item.sourceDomain.lowercased()
-        let socialOnlyCardDomains = ["weixin.qq.com", "github.com", "arxiv.org", "news.ycombinator.com"]
-        if socialOnlyCardDomains.contains(where: { host == $0 || host.hasSuffix(".\($0)") }) {
-            return nil
-        }
         if let cached = PodcastArtworkCache.url(
             itemID: item.id,
             canonicalURL: item.canonicalURL,
             title: item.title
-        ) {
+        ), !isLikelySocialShareCardURL(cached) {
             let avatarURL = AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay)
             if cached != avatarURL {
                 return cached

@@ -119,6 +119,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let sourceName: String
     public let sourceDomain: String
     public let coverImageURL: String?
+    public let coverImageWidth: Int?
+    public let coverImageHeight: Int?
+    public let coverImageAspectRatio: Double?
     public let detectedLanguage: String
     public let topics: [String]
     public let readingTimeMinutes: Int
@@ -142,6 +145,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case sourceName = "source_name"
         case sourceDomain = "source_domain"
         case coverImageURL = "cover_image_url"
+        case coverImageWidth = "cover_image_width"
+        case coverImageHeight = "cover_image_height"
+        case coverImageAspectRatio = "cover_image_aspect_ratio"
         case detectedLanguage = "detected_language"
         case topics
         case readingTimeMinutes = "reading_time_minutes"
@@ -166,6 +172,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         sourceName: String,
         sourceDomain: String,
         coverImageURL: String? = nil,
+        coverImageWidth: Int? = nil,
+        coverImageHeight: Int? = nil,
+        coverImageAspectRatio: Double? = nil,
         detectedLanguage: String = "en",
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
@@ -188,6 +197,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.sourceName = sourceName
         self.sourceDomain = sourceDomain
         self.coverImageURL = coverImageURL
+        self.coverImageWidth = coverImageWidth
+        self.coverImageHeight = coverImageHeight
+        self.coverImageAspectRatio = coverImageAspectRatio
         self.detectedLanguage = detectedLanguage
         self.topics = topics
         self.readingTimeMinutes = max(1, readingTimeMinutes)
@@ -213,6 +225,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.sourceName = try container.decode(String.self, forKey: .sourceName)
         self.sourceDomain = try container.decode(String.self, forKey: .sourceDomain)
         self.coverImageURL = try container.decodeIfPresent(String.self, forKey: .coverImageURL)
+        self.coverImageWidth = try container.decodeIfPresent(Int.self, forKey: .coverImageWidth)
+        self.coverImageHeight = try container.decodeIfPresent(Int.self, forKey: .coverImageHeight)
+        self.coverImageAspectRatio = try container.decodeIfPresent(Double.self, forKey: .coverImageAspectRatio)
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.topics = try container.decodeIfPresent([String].self, forKey: .topics) ?? []
         self.readingTimeMinutes = try container.decode(Int.self, forKey: .readingTimeMinutes)

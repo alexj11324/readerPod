@@ -1,7 +1,9 @@
 import base64
+import hmac
 import ipaddress
 import json
 import os
+import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -13,7 +15,9 @@ from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
+from apps.accounts.auth import _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
+from apps.extraction.locators import ALLOWED_BLOCK_TYPES, LOCATOR_BLOCK_RE, build_content_blocks
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.extraction.security import (
     UnsafeURLError,
@@ -62,6 +66,9 @@ BlockTypeLiteral = Literal[
     "table",
     "formula",
     "image",
+    "cover",
+    "video",
+    "tweet",
     "divider",
 ]
 TranscriptSourceKindLiteral = Literal[
@@ -112,12 +119,35 @@ class LibraryItemSchema(Schema):
     article: ArticleSummarySchema
 
 
+class PreextractedBlockSchema(Schema):
+    locator_id: str | None = None
+    position: int | None = None
+    block_type: BlockTypeLiteral
+    level: int | None = None
+    plain_text: str = ""
+    media_ref: str | None = None
+
+
+class PreextractedContentSchema(Schema):
+    title: str | None = None
+    authors: list[str] = Field(default_factory=list)
+    published_at: datetime | None = None
+    detected_language: str | None = None
+    access_state: AccessStateLiteral = "public_full"
+    fallback_reason: str | None = None
+    word_count: int | None = None
+    hero_image_url: str | None = None
+    extractor_provider: str | None = None
+    blocks: list[PreextractedBlockSchema] = Field(default_factory=list)
+
+
 class ImportRequestSchema(Schema):
     url: str
     saved_via: SavedViaRequestLiteral
     tags: list[str] = Field(default_factory=list)
     note: str = Field(default="", max_length=4000)
     x_save_mode: Literal["post", "linked_article"] | None = None
+    preextracted_content: PreextractedContentSchema | None = None
 
 
 class ImportResponseSchema(Schema):
@@ -194,6 +224,136 @@ class ArticleContentPayloadSchema(Schema):
     detected_language: str
     blocks: list[ContentBlockSchema]
     transcript: TranscriptPayloadSchema | None = None
+
+
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _can_trust_preextracted_content(request: Any) -> bool:
+    """Only accept pre-extracted Zone A content from trusted Edge Worker calls when a shared secret is configured."""
+    expected_secret = _get_worker_shared_secret()
+    if not expected_secret:
+        return True
+    provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+    return bool(provided_secret) and hmac.compare_digest(provided_secret, expected_secret)
+
+
+def _infer_language_from_blocks(blocks: list[dict[str, Any]], fallback_title: str = "") -> str:
+    sample = " ".join(str(b.get("plain_text", "")) for b in blocks[:20]) or fallback_title
+    if not sample.strip():
+        return "en"
+    cjk_count = len(CJK_CHAR_RE.findall(sample))
+    return "zh-Hans" if cjk_count >= max(8, int(len(sample) * 0.12)) else "en"
+
+
+def _compute_word_count_from_blocks(blocks: list[dict[str, Any]]) -> int:
+    total = 0
+    for blk in blocks:
+        if blk.get("block_type") in ("image", "cover", "video", "divider"):
+            continue
+        text = str(blk.get("plain_text", "")).strip()
+        if not text:
+            continue
+        cjk = len(CJK_CHAR_RE.findall(text))
+        latin = len(re.findall(r"[A-Za-z0-9]+", text))
+        total += cjk + latin
+    return total
+
+
+def _apply_preextracted_content(
+    article: CanonicalArticle,
+    item: LibraryItem,
+    job: ImportJob,
+    preextracted: PreextractedContentSchema,
+) -> bool:
+    """Persist canonical Edge-extracted content directly into DB & R2 (ADR-0019 SSOT)."""
+    raw_blocks = [
+        {
+            "block_type": blk.block_type,
+            "plain_text": blk.plain_text,
+            "level": blk.level,
+            "media_ref": blk.media_ref,
+        }
+        for blk in preextracted.blocks
+        if blk.block_type in ALLOWED_BLOCK_TYPES
+    ]
+    if not raw_blocks and preextracted.access_state != "paywall_preview":
+        return False
+
+    built_blocks = build_content_blocks(raw_blocks)
+    serialized_blocks: list[dict[str, Any]] = []
+    for idx, built in enumerate(built_blocks):
+        block_dict = built.to_dict()
+        # Preserve Edge-computed locator_id if it already conforms to canonical locator format
+        incoming_locator = preextracted.blocks[idx].locator_id if idx < len(preextracted.blocks) else None
+        if incoming_locator and LOCATOR_BLOCK_RE.match(incoming_locator):
+            block_dict["locator_id"] = incoming_locator
+        serialized_blocks.append(block_dict)
+
+    detected_language = (
+        preextracted.detected_language.strip()
+        if preextracted.detected_language and preextracted.detected_language.strip()
+        else _infer_language_from_blocks(serialized_blocks, preextracted.title or article.title)
+    )
+    word_count = (
+        int(preextracted.word_count)
+        if preextracted.word_count is not None and preextracted.word_count >= 0
+        else _compute_word_count_from_blocks(serialized_blocks)
+    )
+    content_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "article_id": str(article.id),
+        "content_version": article.content_version,
+        "detected_language": detected_language,
+        "blocks": serialized_blocks,
+        "transcript": None,
+    }
+    r2_key = build_r2_content_key(
+        article_id=article.id,
+        content_version=article.content_version,
+        visibility_zone=article.visibility_zone,
+        owner_user_id=article.owner_user_id,
+    )
+    content_store.put_json(r2_key, content_payload)
+
+    article.title = (preextracted.title or "").strip() or article.title
+    article.authors = _normalize_authors(preextracted.authors)
+    if preextracted.published_at is not None:
+        article.published_at = preextracted.published_at
+    article.word_count = word_count
+    article.detected_language = detected_language
+    article.access_state = preextracted.access_state
+    article.fallback_reason = preextracted.fallback_reason
+    article.r2_content_key = r2_key
+    article.content_json = content_payload
+    article.save(
+        update_fields=[
+            "title",
+            "authors",
+            "published_at",
+            "word_count",
+            "detected_language",
+            "access_state",
+            "fallback_reason",
+            "r2_content_key",
+            "content_json",
+            "updated_at",
+        ]
+    )
+
+    is_fallback = preextracted.access_state in (
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+    )
+    item.import_status = (
+        LibraryItem.ImportStatus.FALLBACK if is_fallback else LibraryItem.ImportStatus.READY
+    )
+    item.save(update_fields=["import_status"])
+    job.status = ImportJob.Status.FALLBACK if is_fallback else ImportJob.Status.COMPLETED
+    job.provider_used = (preextracted.extractor_provider or "edge_preextracted")[:64]
+    job.completed_at = timezone.now()
+    job.save(update_fields=["status", "provider_used", "completed_at"])
+    return True
 
 
 def _get_current_user(request: Any) -> UserProfile:
@@ -483,9 +643,29 @@ def import_content_url(
         )
         item.article = article
 
-    # In live runtime (outside pytest unit tests), extract immediately so the iOS app
-    # receives real parsed title, author, reading time, and structured blocks right away.
-    if not os.environ.get("PYTEST_CURRENT_TEST") and not article.content_json:
+    # ADR-0019 Single Source of Truth (SSOT): When the Cloudflare Edge Gateway has already
+    # extracted canonical content via Defuddle/Readability/FxTwitter, persist it directly
+    # into PostgreSQL + R2 without running Django's secondary BeautifulSoup scraper.
+    persisted_from_edge = False
+    if (
+        payload.preextracted_content is not None
+        and payload.saved_via != LibraryItem.SavedVia.AUTHORIZED_WEB
+        and not article.content_json
+        and _can_trust_preextracted_content(request)
+    ):
+        try:
+            persisted_from_edge = _apply_preextracted_content(
+                article=article,
+                item=item,
+                job=job,
+                preextracted=payload.preextracted_content,
+            )
+        except Exception:
+            persisted_from_edge = False
+
+    # Fallback: in live runtime (outside pytest unit tests), extract directly if Edge SSOT
+    # payload was not provided (e.g. direct backend call or Edge timeout).
+    if not persisted_from_edge and not os.environ.get("PYTEST_CURRENT_TEST") and not article.content_json:
         try:
             extracted = ContentExtractionService().extract(canonical_url)
             content_payload = extracted.to_content_payload(

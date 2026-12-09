@@ -1,4 +1,5 @@
 import os
+import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -134,6 +135,15 @@ public struct SourceFaviconView: View {
         ("newyorker.com", "BrandNewYorker"),
         ("bloomberg.com", "BrandBloomberg")
     ]
+
+    /// Single source of truth for whether the app bundle ships a bespoke brand asset for `rawDomain`.
+    public static func hasBundledBrand(for rawDomain: String) -> Bool {
+        let normalized = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !normalized.isEmpty else { return false }
+        return bundledBrandMap.contains { suffix, _ in
+            normalized == suffix || normalized.hasSuffix(".\(suffix)")
+        }
+    }
 
     public init(
         domain: String,
@@ -328,6 +338,116 @@ public struct SourceFaviconView: View {
                 Image(systemName: "globe")
                     .font(.system(size: max(12, size * 0.44), weight: .medium))
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Canonical personal author avatar view used across Reader header and Author Detail screens.
+///
+/// Priority:
+/// 1. Real verified author portrait (`avatarURL`)
+/// 2. If representing an individual writer on a multi-author publication (`theguardian.com`, `nytimes.com`, `x.com`, etc.),
+///    a clean editorial initials monogram (e.g. `HW`) — NEVER misrepresenting the newspaper's logo (`G`, `T`) as the author's face.
+/// 3. Otherwise (for a publication or single-author blog site), `SourceFaviconView`.
+public struct AuthorPortraitAvatarView: View {
+    public let authorName: String
+    public let domain: String
+    public let avatarURL: URL?
+    public let isPersonalSite: Bool
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        authorName: String,
+        domain: String,
+        avatarURL: URL?,
+        isPersonalSite: Bool = false,
+        size: CGFloat = 82,
+        cornerRadius: CGFloat = 22
+    ) {
+        self.authorName = authorName
+        self.domain = domain
+        self.avatarURL = avatarURL
+        self.isPersonalSite = isPersonalSite
+        self.size = size
+        self.cornerRadius = cornerRadius
+    }
+
+    private var cleanDomain: String {
+        AuthorIdentityMatcher.normalizedDomain(from: domain)
+    }
+
+    /// Fail-closed signal: show personal monogram initials (never a newspaper/publication logo) whenever
+    /// `authorName` is an individual writer whose name does NOT match `cleanDomain` and the host is not
+    /// explicitly verified as a personal site — works for 100% of publications worldwide with zero domain lists.
+    private var shouldUsePersonalMonogramFallback: Bool {
+        guard !isPersonalSite else { return false }
+        let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(".") else { return false }
+        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain)
+    }
+
+    private var monogramText: String {
+        let cleaned = authorName
+            .replacingOccurrences(of: "@", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = cleaned.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+        if words.count >= 2,
+           let first = words.first?.first(where: { $0.isLetter || $0.isNumber }),
+           let last = words.last?.first(where: { $0.isLetter || $0.isNumber }) {
+            return "\(first)\(last)".uppercased()
+        }
+        if let first = cleaned.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(first).uppercased()
+        }
+        return "?"
+    }
+
+    private var monogramFont: Font {
+        size >= 64 ? .title.weight(.semibold) : .headline.weight(.semibold)
+    }
+
+    @ViewBuilder
+    private var fallbackView: some View {
+        if shouldUsePersonalMonogramFallback {
+            ZStack {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(DesignTokens.Colors.groupedSurface)
+                Text(monogramText)
+                    .font(monogramFont)
+                    .fontDesign(.rounded)
+                    .foregroundStyle(.secondary)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+            }
+            .frame(width: size, height: size)
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+            )
+        } else {
+            SourceFaviconView(domain: domain, fallbackTitle: authorName, size: size, cornerRadius: cornerRadius)
+        }
+    }
+
+    public var body: some View {
+        Group {
+            if let avatarURL {
+                FixedAspectImage(url: avatarURL, aspectRatio: 1, cornerRadius: cornerRadius) {
+                    fallbackView
+                } failure: {
+                    fallbackView
+                }
+                .frame(width: size, height: size)
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                )
+            } else {
+                fallbackView
             }
         }
     }

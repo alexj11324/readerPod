@@ -159,12 +159,6 @@ private struct GmailSenderIconView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let bundledDomains: Set<String> = [
-        "theatlantic.com", "substack.com", "x.com", "twitter.com",
-        "youtube.com", "youtu.be", "nytimes.com", "podcasts.apple.com",
-        "wordpress.com", "wsj.com", "economist.com", "newyorker.com", "bloomberg.com"
-    ]
-
     private static let mailRelaySubdomainPrefixes: [String] = [
         "updates.", "mail.", "edm.", "emcom.", "email.", "mg.", "bounce.",
         "send.", "mailer.", "e.", "m.", "mktg.", "notify.", "comms.",
@@ -185,10 +179,7 @@ private struct GmailSenderIconView: View {
     }
 
     private var hasBundledBrand: Bool {
-        guard !cleanDomain.isEmpty else { return false }
-        return Self.bundledDomains.contains { suffix in
-            cleanDomain == suffix || cleanDomain.hasSuffix(".\(suffix)")
-        }
+        SourceFaviconView.hasBundledBrand(for: cleanDomain)
     }
 
     private var isMailRelaySubdomain: Bool {

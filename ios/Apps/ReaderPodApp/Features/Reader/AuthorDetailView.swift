@@ -111,7 +111,7 @@ public struct AuthorDetailView: View {
     }
 
     private var localAuthorEssays: [DiscoverCardItem] {
-        store.items.compactMap { item in
+        let libraryMatches: [DiscoverCardItem] = store.items.compactMap { item in
             guard AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: targetAuthorNames,
                 targetDomain: normalizedDomain,
@@ -125,10 +125,8 @@ public struct AuthorDetailView: View {
                 return nil
             }
 
-            let rowAvatarURL = AuthorAvatarCache.url(
-                itemID: item.id,
-                authorName: item.authorsDisplay
-            )?.absoluteString
+            let rowArtworkURL = ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString
+                ?? AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay)?.absoluteString
 
             return DiscoverCardItem(
                 id: "local-\(item.id)",
@@ -143,7 +141,7 @@ public struct AuthorDetailView: View {
                 translatedTitle: nil,
                 translatedSummary: nil,
                 readingTimeMinutes: max(1, item.estimatedMinutes),
-                coverImageURL: rowAvatarURL,
+                coverImageURL: rowArtworkURL,
                 editorialTone: .slate,
                 topics: item.tags,
                 reasonKind: .favoriteAuthor,
@@ -152,6 +150,20 @@ public struct AuthorDetailView: View {
                 blocks: item.blocks
             )
         }
+        let discoverPool = store.liveDiscoverSections.flatMap(\.items) + store.discoverCatalog.flatMap(\.items)
+        let discoverMatches = discoverPool.filter { card in
+            AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetAuthorNames,
+                targetDomain: normalizedDomain,
+                targetXHandle: targetXHandle,
+                isMultiAuthorHost: isMultiAuthorHost,
+                itemAuthors: card.authors,
+                itemAuthorsDisplay: card.primaryAuthor,
+                itemDomain: card.sourceDomain,
+                itemCanonicalURL: card.canonicalURL
+            )
+        }
+        return libraryMatches + discoverMatches
     }
 
     private var combinedEssays: [DiscoverCardItem] {
@@ -242,13 +254,6 @@ public struct AuthorDetailView: View {
         return "readerpod.notifications.feed.\(key)"
     }
 
-    private static let multiAuthorDomains: Set<String> = [
-        "theatlantic.com",
-        "nytimes.com",
-        "medium.com",
-        "substack.com"
-    ]
-
     private static func normalizeFeedURL(_ raw: String) -> String {
         var normalized = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -261,7 +266,7 @@ public struct AuthorDetailView: View {
 
     private static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
         let lower = feedURL.lowercased()
-        return lower.contains("/author/") || lower.contains("/column/")
+        return lower.contains("/author/") || lower.contains("/authors/") || lower.contains("/profile/") || lower.contains("/column/")
     }
 
     private var resolvedFeedURL: String? {
@@ -269,30 +274,29 @@ public struct AuthorDetailView: View {
         if let profileFeed = resolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty {
             return profileFeed
         }
-        if !normalizedDomain.isEmpty, !AuthorDirectory.isSharedHostingDomain(normalizedDomain) {
-            return "https://\(normalizedDomain)/feed"
-        }
-        if let firstURLString = matchingStaticEssays.first?.canonicalURL,
-           let host = URL(string: firstURLString)?.host?.lowercased(),
-           !host.isEmpty, !AuthorDirectory.isSharedHostingDomain(host) {
-            return "https://\(host)/feed"
-        }
+        // Fail-closed: NEVER fabricate a guessed `https://<domain>/feed` URL on the client.
+        // Verified personal/author feeds come exclusively from Edge `/v1/authors/resolve` or RSS discovery.
         return nil
     }
 
     private var isMultiAuthorHost: Bool {
-        if AuthorDirectory.isSharedHostingDomain(normalizedDomain) {
+        if AuthorIdentityMatcher.isSharedHostingDomain(normalizedDomain) {
             return true
         }
-        if Self.multiAuthorDomains.contains(normalizedDomain) {
-            return true
+        if let profile = resolvedProfile {
+            if !profile.isPersonalSite {
+                return true
+            }
+            if let profileFeed = profile.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !profileFeed.isEmpty,
+               Self.isMultiAuthorFeedURL(profileFeed) {
+                return true
+            }
+            return false
         }
-        if let profileFeed = resolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !profileFeed.isEmpty,
-           Self.isMultiAuthorFeedURL(profileFeed) {
-            return true
-        }
-        return false
+        // Fail-closed while profile is unresolved: if the author's name does not match the domain brand,
+        // assume the domain may be a multi-author publication until server verification confirms otherwise.
+        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: normalizedDomain)
     }
 
     private var existingSubscription: FeedSubscriptionItem? {
@@ -450,23 +454,14 @@ public struct AuthorDetailView: View {
 
     private var authorHeaderView: some View {
         VStack(spacing: 10) {
-            let fallbackAvatar = SourceFaviconView(domain: primaryDomain, fallbackTitle: displayAuthorName, size: 82, cornerRadius: 22)
-            Group {
-                if let avatarURL = resolvedAvatarURL {
-                    FixedAspectImage(url: avatarURL, aspectRatio: 1, cornerRadius: 22) {
-                        fallbackAvatar
-                    } failure: {
-                        fallbackAvatar
-                    }
-                    .frame(width: 82, height: 82)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
-                    )
-                } else {
-                    fallbackAvatar
-                }
-            }
+            AuthorPortraitAvatarView(
+                authorName: displayAuthorName,
+                domain: primaryDomain,
+                avatarURL: resolvedAvatarURL,
+                isPersonalSite: !isMultiAuthorHost,
+                size: 82,
+                cornerRadius: 22
+            )
 
             VStack(spacing: 4) {
                 Text(displayAuthorName)
@@ -619,6 +614,12 @@ public struct AuthorDetailView: View {
                         if let cover = essay.coverImageURL, let coverURL = URL(string: cover) {
                             return coverURL
                         }
+                        // For multi-author publications without a cover thumbnail, show the publication mark (Figma 03C).
+                        if isMultiAuthorHost
+                            || AuthorIdentityMatcher.isSharedHostingDomain(essay.sourceDomain)
+                            || !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: essay.sourceDomain) {
+                            return nil
+                        }
                         if let cachedRowAvatar = AuthorAvatarCache.url(
                             itemID: essay.articleID,
                             authorName: essay.primaryAuthor
@@ -635,10 +636,7 @@ public struct AuthorDetailView: View {
                             itemDomain: essay.sourceDomain,
                             itemCanonicalURL: essay.canonicalURL
                         )
-                        if isVerifiedAuthorArticle {
-                            return resolvedAvatarURL
-                        }
-                        return nil
+                        return isVerifiedAuthorArticle ? resolvedAvatarURL : nil
                     }()
                     HStack(alignment: .top, spacing: 8) {
                         Button {
@@ -718,11 +716,11 @@ public struct AuthorDetailView: View {
         feedErrorMessage = nil
         defer { isLoadingFeed = false }
 
-        var profile = AuthorDirectory.profile(forAuthorName: authorName)
+        let hintDomain = sourceDomainHint.map(Self.cleanDomain) ?? ""
+        var profile = AuthorDirectory.profile(forAuthorName: authorName, domain: hintDomain.isEmpty ? nil : hintDomain)
             ?? (primaryDomain.isEmpty ? nil : AuthorDirectory.profile(forDomain: primaryDomain))
         resolvedProfile = profile
 
-        let hintDomain = sourceDomainHint.map(Self.cleanDomain) ?? ""
         let initialDomain: String = {
             let candidate = Self.cleanDomain(profile?.domain ?? primaryDomain)
             if !candidate.isEmpty {
@@ -892,7 +890,7 @@ public struct AuthorDetailView: View {
             translatedTitle: nil,
             translatedSummary: nil,
             readingTimeMinutes: 8,
-            coverImageURL: nil,
+            coverImageURL: article.coverImageURL,
             editorialTone: .slate,
             topics: [],
             reasonKind: .favoriteAuthor,
@@ -1027,7 +1025,7 @@ public struct AuthorDetailView: View {
             translatedTitle: nil,
             translatedSummary: nil,
             readingTimeMinutes: readingMinutes,
-            coverImageURL: nil,
+            coverImageURL: entry.coverImageURL,
             editorialTone: .slate,
             topics: [],
             reasonKind: .favoriteAuthor,

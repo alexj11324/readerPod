@@ -1,3 +1,4 @@
+import ReaderPodCore
 import SwiftUI
 
 /// Figma 04B · Following, Feeds & Writers (`28:307`):
@@ -604,32 +605,26 @@ public struct SubscriptionsView: View {
     }
 
     private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
-        let subDomain = subscription.siteDomain
-            .lowercased()
-            .replacingOccurrences(of: "www.", with: "")
-        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let subDomain = AuthorIdentityMatcher.normalizedDomain(from: subscription.siteDomain)
+        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let feedLower = subscription.feedURL.lowercased()
         let isMultiAuthorFeed = feedLower.contains("/author/")
+            || feedLower.contains("/authors/")
+            || feedLower.contains("/profile/")
             || feedLower.contains("/column/")
-            || subDomain == "theatlantic.com"
-            || subDomain == "nytimes.com"
-            || subDomain == "medium.com"
+            || AuthorIdentityMatcher.isSharedHostingDomain(subDomain)
+        let targetNames: Set<String> = subTitle.isEmpty ? [] : [subTitle]
 
         return store.items.filter { item in
-            let itemDomain = item.sourceDomain
-                .lowercased()
-                .replacingOccurrences(of: "www.", with: "")
-            let domainMatches = !subDomain.isEmpty && !itemDomain.isEmpty && (
-                itemDomain == subDomain
-                    || itemDomain.hasSuffix(".\(subDomain)")
-                    || subDomain.hasSuffix(".\(itemDomain)")
+            AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetNames,
+                targetDomain: subDomain,
+                isMultiAuthorHost: isMultiAuthorFeed,
+                itemAuthors: item.authors,
+                itemAuthorsDisplay: item.authorsDisplay,
+                itemDomain: item.sourceDomain,
+                itemCanonicalURL: item.canonicalURL
             )
-            let authorMatches = !subTitle.isEmpty && item.authorsDisplay.lowercased().contains(subTitle)
-
-            if isMultiAuthorFeed {
-                return authorMatches
-            }
-            return domainMatches || authorMatches
         }
     }
 

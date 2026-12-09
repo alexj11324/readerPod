@@ -327,7 +327,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.ok(dropEvent, `Expected PostHog extraction_image_drop event, got: ${JSON.stringify(posthogEvents)}`);
       assert.equal(dropEvent.properties.domain, "example.com");
       assert.equal(dropEvent.properties.raw_img_count, 1);
-      assert.equal(dropEvent.properties.extractor_provider, "dom_readability");
+      assert.equal(dropEvent.properties.extractor_provider, "dom_defuddle");
       assert.ok(dropEvent.properties.word_count > 0);
     } finally {
       globalThis.fetch = originalFetch;
@@ -605,5 +605,157 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       false,
       "five_min_reads must exclude video-only URLs"
     );
+  });
+
+  it("Fixture 19 (CSS-in-JS detached lead <figure><picture> + watermarked og:image): promotes clean un-watermarked high-res cover with zero CSS-class or domain whitelists, and rejects hidden social-only cards", async () => {
+    const guardianDcrLikeHtml = `<!doctype html>
+      <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <title>What are creators really selling? | Modern Magazine</title>
+        <meta property="og:title" content="What are creators really selling?">
+        <meta property="og:type" content="article">
+        <meta property="og:image" content="https://cdn.example-news.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=1200&amp;height=630&amp;overlay-align=bottom%2Cleft&amp;overlay-base64=L2ltZy9vdmVybGF5LnBuZw&amp;s=abc">
+      </head>
+      <body>
+        <main class="dcr-1989ovb">
+          <div class="dcr-headline-slot"><h1>What are creators really selling?</h1></div>
+          <div data-gu-name="media" class="dcr-9x8y7z">
+            <figure id="img-1" class="dcr-figure-box">
+              <picture>
+                <source srcSet="https://cdn.example-news.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/0_0_4018_3214/master/4018.jpg?width=1900&amp;dpr=1&amp;s=none 1900w, https://cdn.example-news.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/0_0_4018_3214/master/4018.jpg?width=620&amp;dpr=1&amp;s=none 620w" type="image/jpeg">
+                <img src="https://cdn.example-news.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/0_0_4018_3214/master/4018.jpg?width=445&amp;dpr=1&amp;s=none" alt="Lead editorial photograph">
+              </picture>
+              <figcaption>Photograph by Jane Doe for Modern Magazine</figcaption>
+            </figure>
+          </div>
+          <div data-gu-name="body" class="dcr-body-slot">
+            <p>Long-form sociological reporting reveals that the highest earners on creator subscription platforms rely far more on conversational intimacy and community building than outsiders typically assume.</p>
+            <p>Across three years of ethnographic interviews with dozens of creators, managers, and subscribers, patterns emerged that mirror hospitality and boutique service industries.</p>
+            <figure class="dcr-inline-fig">
+              <picture>
+                <source srcset="https://cdn.example-news.org/img/media/6990bd77d3a8a99be904ba15e42d5d11bd4acd96/0_0_3214_4500/master/3214.jpg?width=1000&amp;dpr=1&amp;s=none 1000w" type="image/jpeg">
+                <img src="https://cdn.example-news.org/img/media/6990bd77d3a8a99be904ba15e42d5d11bd4acd96/0_0_3214_4500/master/3214.jpg?width=120&amp;dpr=1&amp;s=none" alt="Inline studio portrait">
+              </picture>
+              <figcaption>Studio lighting setup</figcaption>
+            </figure>
+            <p>Subscribers repeatedly described returning for recurring check-ins, shared humor, and the feeling of personal recognition that mass social feeds rarely sustain over months.</p>
+          </div>
+        </main>
+      </body>
+      </html>`;
+
+    const extracted = await extractArticleFromHtml(
+      guardianDcrLikeHtml,
+      "https://example-news.org/2026/dec/08/what-are-creators-really-selling"
+    );
+
+    const coverBlocks = extracted.blocks.filter((b) => b.block_type === "cover");
+    const inlineImages = extracted.blocks.filter((b) => b.block_type === "image");
+
+    assert.equal(coverBlocks.length, 1, "Detached CSS-in-JS lead <figure><picture> must be promoted to cover block");
+    assert.equal(extracted.blocks[0].block_type, "cover", "Cover block must be placed at blocks[0]");
+    assert.ok(
+      coverBlocks[0].media_ref?.includes("width=1900"),
+      `Cover must select highest-res <picture><source> URL instead of 445px fallback or watermarked og:image; got ${coverBlocks[0].media_ref}`
+    );
+    assert.equal(
+      coverBlocks[0].media_ref?.includes("overlay-base64"),
+      false,
+      "Cover must prefer clean DOM photo over watermarked social og:image"
+    );
+    assert.equal(coverBlocks[0].plain_text, "Photograph by Jane Doe for Modern Magazine");
+    assert.equal(inlineImages.length, 1, "Inline body photo must remain without duplicating the lead cover");
+    assert.ok(
+      inlineImages[0].media_ref?.includes("width=1000"),
+      `Inline <picture><source> must pick high-res 1000w instead of tiny 120px fallback; got ${inlineImages[0].media_ref}`
+    );
+
+    // Hidden social-only og:image (not rendered inside article DOM) must NOT fabricate a cover block on ANY site
+    const hiddenSocialCardHtml = `<!doctype html>
+      <html>
+      <head>
+        <title>Plain Text Repository Notes</title>
+        <meta property="og:image" content="https://opengraph.example-codehost.org/social-preview/repo-123.png">
+      </head>
+      <body>
+        <article>
+          <h1>Plain Text Repository Notes</h1>
+          <p>This technical specification page contains pure text documentation without any editorial photographs rendered inside the article DOM.</p>
+          <p>Even though a social share preview image exists in Open Graph metadata, readers should not see a synthetic repository badge stretched across the top of the article.</p>
+          <p>Signal-driven DOM verification prevents this automatically without maintaining hardcoded domain lists.</p>
+        </article>
+      </body>
+      </html>`;
+
+    const plainExtracted = await extractArticleFromHtml(
+      hiddenSocialCardHtml,
+      "https://example-codehost.org/org/repo"
+    );
+    assert.equal(
+      plainExtracted.blocks.filter((b) => b.block_type === "cover").length,
+      0,
+      "Hidden social-only og:image not rendered in DOM must not emit a cover block"
+    );
+  });
+
+  it("Fixture 20 (ADR-0019 Defuddle primary + cross-CDN lead cover promotion + Tier-2 Readability fallback)", async () => {
+    // Part A: Quanta-style multi-figure article where og:image is on a separate social CDN
+    const multiFigureHtml = `<!doctype html>
+      <html>
+      <head>
+        <title>How Space and Time Could Be a Quantum Error-Correcting Code</title>
+        <meta property="og:title" content="How Space and Time Could Be a Quantum Error-Correcting Code">
+        <meta property="og:image" content="https://social-cdn.example-science.org/cards/quantum-social-1200x630.jpg">
+        <meta name="author" content="Natalie Wolchover">
+      </head>
+      <body>
+        <main>
+          <article>
+            <h1>How Space and Time Could Be a Quantum Error-Correcting Code</h1>
+            <figure class="lede-figure">
+              <img src="https://media.example-science.org/uploads/QuantumError_2880x1220-Lede.jpg" alt="Holographic spacetime illustration" width="2880" height="1220">
+              <figcaption>Spacetime geometry emerging from entangled quantum bits.</figcaption>
+            </figure>
+            <p>Physicists studying holography discovered a startling mathematical link between the geometry of space-time and the error-correcting codes that protect quantum computers from noise.</p>
+            <p>In a holographic universe, the bulk interior behaves like logical qubits encoded redundantly across a lower-dimensional boundary of entangled particles.</p>
+            <figure class="diagram-figure">
+              <img src="https://media.example-science.org/uploads/holographic-tiling-diagram.png" alt="Hyperbolic Escher tiling diagram" width="1400" height="900">
+              <figcaption>A hyperbolic tensor network tiling linking boundary regions to bulk points.</figcaption>
+            </figure>
+            <p>Even if part of the boundary is erased, operators deep inside the bulk can still be reconstructed from the remaining regions, mirroring threshold theorems in quantum error correction.</p>
+            <figure class="diagram-figure">
+              <img src="https://media.example-science.org/uploads/black-hole-entanglement-wedge.png" alt="Black hole entanglement wedge diagram" width="1400" height="900">
+              <figcaption>Entanglement wedges chart which interior points each boundary arc can reconstruct.</figcaption>
+            </figure>
+            <p>Recent experiments and toy tensor models continue to sharpen how gravity itself may arise from quantum information dynamics.</p>
+          </article>
+        </main>
+      </body>
+      </html>`;
+
+    const defuddleResult = await extractArticleFromHtml(
+      multiFigureHtml,
+      "https://example-science.org/articles/quantum-error-correcting-code"
+    );
+    assert.equal(defuddleResult.extractor_provider, "dom_defuddle");
+    assert.equal(defuddleResult.blocks[0].block_type, "cover");
+    assert.ok(
+      defuddleResult.blocks[0].media_ref?.includes("QuantumError_2880x1220-Lede.jpg"),
+      `Expected cross-CDN lede image promoted to cover, got ${defuddleResult.blocks[0].media_ref}`
+    );
+    const inlineImgs = defuddleResult.blocks.filter((b) => b.block_type === "image");
+    assert.equal(inlineImgs.length, 2, "Both inline scientific diagrams must be preserved");
+    assert.ok(inlineImgs.some((b) => b.media_ref?.includes("holographic-tiling-diagram.png")));
+    assert.ok(inlineImgs.some((b) => b.media_ref?.includes("black-hole-entanglement-wedge.png")));
+
+    // Part B: Static YouTube transcript fixture where Defuddle's built-in YouTube extractor yields
+    // empty prose must fall back cleanly to Tier-2 @mozilla/readability without dropping text.
+    const ytFallback = await extractArticleFromHtml(
+      loadFixture("youtube-transcript.html"),
+      "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    );
+    assert.equal(ytFallback.extractor_provider, "dom_readability");
+    assert.ok(ytFallback.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
   });
 });

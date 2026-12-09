@@ -6,8 +6,10 @@ import Foundation
 /// Prevents multi-author platforms (e.g. `x.com`, `medium.com`, `substack.com`, `github.com`) from
 /// matching articles written by completely different authors solely because they share the same host.
 public enum AuthorIdentityMatcher {
-    /// Canonical set of shared-hosting / multi-author domains.
-    /// Articles on these hosts MUST NEVER match an author purely by `sourceDomain`.
+    /// Canonical set of multi-tenant UGC hosting platform apexes (social networks, code hosts,
+    /// podcast directories, multi-user blogging platforms).
+    /// NEVER add editorial newspapers or magazines here — publications are isolated fail-closed via
+    /// explicit-author conflict checks in `matchesArticle(...)` and server-verified `isPersonalSite`.
     public static let sharedHostingDomains: Set<String> = [
         "x.com",
         "twitter.com",
@@ -96,6 +98,44 @@ public enum AuthorIdentityMatcher {
             return true
         }
         return false
+    }
+
+    /// Signal-driven check returning `true` when an author/publication name corresponds to the domain brand
+    /// itself (e.g. `"Paul Graham"` ↔ `"paulgraham.com"`, `"The Guardian"` ↔ `"theguardian.com"`),
+    /// and `false` for individual contributors on unrelated domains (e.g. `"Hannah Wohl"` ↔ `"theguardian.com"`).
+    public static func authorMatchesSiteDomain(authorName: String, domain rawDomain: String) -> Bool {
+        let cleanDomain = normalizedDomain(from: rawDomain)
+        let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDomain.isEmpty, !trimmed.isEmpty else { return false }
+        let lowerAuthor = trimmed.lowercased()
+        if lowerAuthor == cleanDomain || lowerAuthor == "www.\(cleanDomain)" {
+            return true
+        }
+        let domainCore = cleanDomain
+            .split(separator: ".")
+            .first
+            .map(String.init)?
+            .filter { $0.isLetter || $0.isNumber } ?? ""
+        guard domainCore.count >= 3 else { return false }
+        let strippedLeadingThe = lowerAuthor.hasPrefix("the ") ? String(lowerAuthor.dropFirst(4)) : lowerAuthor
+        let compact = strippedLeadingThe.filter { $0.isLetter || $0.isNumber }
+        guard compact.count >= 3 else { return false }
+        return compact == domainCore || compact.contains(domainCore) || domainCore.contains(compact)
+    }
+
+    /// Returns `true` when `candidate` is an explicit human/author byline rather than an empty value
+    /// or a raw domain/brand fallback string.
+    private static func isExplicitDistinctByline(_ candidate: String, domain: String) -> Bool {
+        let normalized = normalizedAuthorName(candidate)
+        guard !normalized.isEmpty else { return false }
+        let cleanDomain = normalizedDomain(from: domain)
+        if !cleanDomain.isEmpty && (normalized == cleanDomain || normalized == "www.\(cleanDomain)") {
+            return false
+        }
+        if normalized.contains(".") && !normalized.contains(" ") {
+            return false
+        }
+        return true
     }
 
     /// Returns `true` if `rawDomain` is X / Twitter (`x.com`, `twitter.com`, or their subdomains).
@@ -235,11 +275,24 @@ public enum AuthorIdentityMatcher {
             return true
         }
 
-        // 3. Domain match — STRICTLY FORBIDDEN on shared-hosting or multi-author hosts
+        // 3. Domain match — FAIL-CLOSED & SIGNAL-DRIVEN (ZERO hardcoded newspaper lists):
+        //    a) STRICTLY FORBIDDEN on shared-hosting platforms or explicit multi-author hosts.
+        //    b) STRICTLY FORBIDDEN whenever the item declares an explicit human byline that did NOT match
+        //       `targetAuthorNames` in Step 1 (prevents Lauren Almeida's Guardian article — or any writer
+        //       on ANY unknown publication worldwide — from ever matching Hannah Wohl by domain).
         let cleanTargetDomain = normalizedDomain(from: targetDomain)
         let cleanItemDomain = normalizedDomain(from: itemDomain)
         let urlHostDomain = normalizedDomain(from: itemCanonicalURL)
         let effectiveItemDomain = cleanItemDomain.isEmpty ? urlHostDomain : cleanItemDomain
+
+        if !normalizedTargets.isEmpty {
+            let hasConflictingExplicitAuthor = candidateAuthorStrings.contains {
+                isExplicitDistinctByline($0, domain: effectiveItemDomain)
+            }
+            if hasConflictingExplicitAuthor {
+                return false
+            }
+        }
 
         let domainIsSharedOrMulti = isMultiAuthorHost
             || isSharedHostingDomain(cleanTargetDomain)

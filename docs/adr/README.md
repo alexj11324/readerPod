@@ -32,3 +32,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0013` | `#13` | Accepted | [Ploy Marketing Site & Cloudflare Worker Same-Domain Reverse Proxy (`getreaderpod.app`)](ADR-0013-ploy-marketing-site-cloudflare-worker-proxy.md) |
 | `ADR-0014` | `#14` | Accepted | [Zone A Discover R2 Shared Caching & Official Media Pass-Through — No AI Pre-Warming](ADR-0014-zone-a-discover-r2-prewarm-tts-and-video-cdn.md) |
 | `ADR-0015` | `#15` | Accepted | [iOS 26 Native Liquid Glass HIG & 4-Layer Programmatic UI/Scroll Anti-Regression System](ADR-0015-ios26-native-hig-and-four-layer-anti-regression.md) |
+| `ADR-0019` | `#19` | Accepted | [Unified Defuddle HTML Extraction & Single Source of Truth (SSOT) Import Pipeline](ADR-0019-unified-defuddle-extraction-and-ssot.md) |

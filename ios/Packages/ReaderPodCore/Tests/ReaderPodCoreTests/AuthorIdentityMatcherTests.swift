@@ -142,4 +142,54 @@ struct AuthorIdentityMatcherTests {
         #expect(AuthorIdentityMatcher.extractXHandle(from: "https://x.com/explore") == nil)
         #expect(AuthorIdentityMatcher.extractXHandle(from: "https://dkundel.com/blog/post") == nil)
     }
+
+    @Test("Signal-driven fail-closed matching isolates writers on ANY multi-author publication without hardcoded domain lists")
+    func multiAuthorPublicationsIsolateWritersWithoutHardcodedLists() {
+        // Brand-vs-writer signal check works for ANY known or brand-new publication globally
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Paul Graham", domain: "paulgraham.com"))
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Hannah Wohl", domain: "hannahwohl.com"))
+        #expect(AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "The Guardian", domain: "theguardian.com"))
+        #expect(!AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Hannah Wohl", domain: "theguardian.com"))
+        #expect(!AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Claire Martin", domain: "lemonde.fr"))
+        #expect(!AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: "Alice Chen", domain: "brand-new-gazette-2030.org"))
+
+        // Lauren Almeida's Guardian news story MUST NOT match Hannah Wohl even when `isMultiAuthorHost == false`
+        let foreignGuardianMatch = AuthorIdentityMatcher.matchesArticle(
+            targetAuthorNames: ["Hannah Wohl"],
+            targetDomain: "theguardian.com",
+            targetXHandle: nil,
+            isMultiAuthorHost: false,
+            itemAuthors: ["Lauren Almeida"],
+            itemAuthorsDisplay: "Lauren Almeida",
+            itemDomain: "theguardian.com",
+            itemCanonicalURL: "https://www.theguardian.com/us-news/2026/dec/09/trump-aide"
+        )
+        #expect(!foreignGuardianMatch)
+
+        // Works identically for a completely unknown future publication (`brand-new-gazette-2030.org`)
+        let foreignUnknownPubMatch = AuthorIdentityMatcher.matchesArticle(
+            targetAuthorNames: ["Alice Chen"],
+            targetDomain: "brand-new-gazette-2030.org",
+            targetXHandle: nil,
+            isMultiAuthorHost: false,
+            itemAuthors: ["Bob Smith"],
+            itemAuthorsDisplay: "Bob Smith",
+            itemDomain: "brand-new-gazette-2030.org",
+            itemCanonicalURL: "https://brand-new-gazette-2030.org/world/story"
+        )
+        #expect(!foreignUnknownPubMatch)
+
+        // Hannah Wohl's own Guardian essay MUST match
+        let ownGuardianMatch = AuthorIdentityMatcher.matchesArticle(
+            targetAuthorNames: ["Hannah Wohl"],
+            targetDomain: "theguardian.com",
+            targetXHandle: nil,
+            isMultiAuthorHost: true,
+            itemAuthors: ["Hannah Wohl"],
+            itemAuthorsDisplay: "Hannah Wohl",
+            itemDomain: "theguardian.com",
+            itemCanonicalURL: "https://www.theguardian.com/news/2026/dec/08/what-are-onlyfans-creators-really-selling"
+        )
+        #expect(ownGuardianMatch)
+    }
 }

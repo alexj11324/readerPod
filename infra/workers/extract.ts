@@ -1,4 +1,5 @@
 import { Readability } from "@mozilla/readability";
+import Defuddle from "defuddle";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
@@ -22,6 +23,7 @@ function canonicalizeUrlForExtractCache(rawUrl: string): string {
 }
 
 export type ExtractorProvider =
+  | "dom_defuddle"
   | "dom_readability"
   | "fxtwitter"
   | "firecrawl_local"
@@ -381,9 +383,6 @@ const NOISE_CONTAINER_SELECTOR = [
 
 const NOISE_CLASS_ID_RE =
   /(?:^|[\s_-])(author[-_]?bio|author[-_]?card|author[-_]?box|author[-_]?info|writer[-_]?bio|about[-_]?author|byline[-_]?card|qrcode|qr[-_]?code|share[-_]?(?:bar|box|buttons?|links?)|social[-_]?(?:share|links?|bar)|related[-_]?(?:posts?|articles?|stories|links?)|recommended[-_]?(?:posts?|articles?)|more[-_]?stories|read[-_]?next|newsletter[-_]?(?:signup|box|form|cta)|subscribe[-_]?(?:box|form|banner|cta)|comments?[-_]?(?:section|list|area)|footer[-_]?widget|sidebar|promo[-_]?box|ad[-_]?slot|advertisement)(?:$|[\s_-])/i;
-
-const HERO_CONTAINER_RE =
-  /(?:^|[\s_-])(hero|cover|featured|lead[-_]?image|post[-_]?image|article[-_]?image|banner|masthead|entry[-_]?thumbnail|article[-_]?hero)(?:$|[\s_-])/i;
 
 const NOISE_IMAGE_ATTR_RE =
   /(作者头像|头像|二维码|avatar|head[-_]?img|profile[-_]?pic|author[-_]?photo|author[-_]?img|qrcode|qr[-_]?code|emoji|emoticon|favicon|site[-_]?logo|brand[-_]?logo|badge|spacer|pixel|tracking|1x1|blank\.gif)/i;
@@ -1000,59 +999,128 @@ function extractWeChatMetadata(
 
 function pickBestSrcsetUrl(srcset: string | null | undefined, baseUrl: string): string | null {
   if (!srcset) return null;
-  const entries = srcset
-    .split(",")
-    .map((part) => part.trim().split(/\s+/)[0])
-    .filter(Boolean);
-  // Prefer the last (typically highest-res) valid candidate
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const resolved = resolveHttpUrl(entries[i], baseUrl);
-    if (resolved) return resolved;
+  // Split srcset carefully: URLs themselves may contain commas inside CDN transforms (e.g. `f_auto,q_auto`)
+  // while candidate boundaries occur after whitespace + descriptor or before `https?://` / `/`
+  const rawParts = srcset.split(/,(?=\s*(?:https?:\/\/|\/\/|\/|\.\.?\/))/i);
+  let bestUrl: string | null = null;
+  let bestScore = -1;
+  let order = 0;
+
+  for (const rawPart of rawParts) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    const urlToken = tokens[0];
+    if (!urlToken) continue;
+    const resolved = resolveHttpUrl(urlToken, baseUrl);
+    if (!resolved) continue;
+
+    order += 1;
+    let score = order;
+    const descriptor = tokens[1] || "";
+    const widthMatch = /^(\d+)w$/i.exec(descriptor);
+    const densityMatch = /^(\d+(?:\.\d+)?)x$/i.exec(descriptor);
+    if (widthMatch) {
+      score = Number.parseInt(widthMatch[1], 10);
+    } else if (densityMatch) {
+      score = Math.round(Number.parseFloat(densityMatch[1]) * 1000);
+    } else {
+      // Fallback: inspect `?width=` / `?w=` (and optional `?dpr=`) query hints when descriptors are absent
+      try {
+        const u = new URL(resolved);
+        const wq = u.searchParams.get("width") || u.searchParams.get("w");
+        const dprRaw = u.searchParams.get("dpr");
+        const dpr = dprRaw && /^\d+(?:\.\d+)?$/.test(dprRaw) ? Math.min(3, Math.max(1, Number.parseFloat(dprRaw))) : 1;
+        if (wq && /^\d+$/.test(wq)) {
+          score = Math.round(Number.parseInt(wq, 10) * dpr);
+        }
+      } catch {
+        // Keep positional order score
+      }
+    }
+
+    if (score >= bestScore) {
+      bestScore = score;
+      bestUrl = resolved;
+    }
   }
-  return null;
+  return bestUrl;
+}
+
+function resolvePictureSourceUrl(img: Element, baseUrl: string): string | null {
+  const parent = img.closest("picture");
+  if (!parent) return null;
+  const sources = Array.from(parent.querySelectorAll("source"));
+  let bestNonAvif: string | null = null;
+  let bestNonAvifWidth = -1;
+  let fallbackUrl: string | null = null;
+
+  const extractHintWidth = (u: string): number => {
+    try {
+      const parsed = new URL(u);
+      const wq = parsed.searchParams.get("width") || parsed.searchParams.get("w");
+      const dprRaw = parsed.searchParams.get("dpr");
+      const dpr = dprRaw && /^\d+(?:\.\d+)?$/.test(dprRaw) ? Math.min(3, Math.max(1, Number.parseFloat(dprRaw))) : 1;
+      if (wq && /^\d+$/.test(wq)) return Math.round(Number.parseInt(wq, 10) * dpr);
+    } catch {
+      // ignore
+    }
+    return 0;
+  };
+
+  for (const source of sources) {
+    const typeAttr = (source.getAttribute("type") || "").toLowerCase();
+    // Note: linkedom's getAttribute() is case-sensitive, and React SSR / DCR often emits camelCase `srcSet`.
+    const rawSrcset =
+      source.getAttribute("data-srcset") ||
+      source.getAttribute("data-srcSet") ||
+      source.getAttribute("srcset") ||
+      source.getAttribute("srcSet");
+    const resolved = pickBestSrcsetUrl(rawSrcset, baseUrl);
+    if (!resolved) continue;
+    // Prefer universally decodable JPEG/PNG/WebP over AVIF when both are offered
+    if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(resolved)) {
+      const w = extractHintWidth(resolved);
+      if (!bestNonAvif || w > bestNonAvifWidth) {
+        bestNonAvif = resolved;
+        bestNonAvifWidth = w;
+      }
+    } else if (!fallbackUrl) {
+      fallbackUrl = resolved;
+    }
+  }
+  return bestNonAvif || fallbackUrl;
 }
 
 function resolveImgElementSrc(img: Element, baseUrl: string): string | null {
-  const candidates = [
+  // 1. Explicit lazy-loaded full-res attributes take priority (WeChat, WordPress, Substack, etc.)
+  const lazyCandidates = [
     img.getAttribute("data-src"),
     img.getAttribute("data-original"),
     img.getAttribute("data-lazy-src"),
     img.getAttribute("data-actualsrc"),
     img.getAttribute("data-url"),
-    img.getAttribute("src"),
   ];
-  for (const candidate of candidates) {
+  for (const candidate of lazyCandidates) {
     const resolved = resolveHttpUrl(candidate, baseUrl);
     if (resolved) return resolved;
   }
+
+  // 2. Responsive <picture><source srcset/srcSet=...> and <img srcset/srcSet=...> outperform low-res fallback <img src>
+  const fromPicture = resolvePictureSourceUrl(img, baseUrl);
+  if (fromPicture) return fromPicture;
+
   const fromImgSrcset = pickBestSrcsetUrl(
-    img.getAttribute("data-srcset") || img.getAttribute("srcset"),
+    img.getAttribute("data-srcset") ||
+      img.getAttribute("data-srcSet") ||
+      img.getAttribute("srcset") ||
+      img.getAttribute("srcSet"),
     baseUrl
   );
   if (fromImgSrcset) return fromImgSrcset;
 
-  // NYT and modern responsive publishers frequently wrap <img> inside <picture><source srcset=...></picture>
-  const parent = img.parentElement;
-  if (parent && parent.tagName.toLowerCase() === "picture") {
-    const sources = Array.from(parent.querySelectorAll("source"));
-    let fallbackUrl: string | null = null;
-    for (const source of sources) {
-      const typeAttr = (source.getAttribute("type") || "").toLowerCase();
-      const resolved = pickBestSrcsetUrl(
-        source.getAttribute("data-srcset") || source.getAttribute("srcset"),
-        baseUrl
-      );
-      if (!resolved) continue;
-      // Prefer universally decodable JPEG/PNG/WebP over AVIF when both are offered
-      if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(resolved)) {
-        return resolved;
-      }
-      if (!fallbackUrl) fallbackUrl = resolved;
-    }
-    if (fallbackUrl) return fallbackUrl;
-  }
-
-  return null;
+  // 3. Plain <img src> fallback
+  return resolveHttpUrl(img.getAttribute("src"), baseUrl);
 }
 
 function normalizedEditorialAssetStem(urlString: string): string {
@@ -1071,26 +1139,56 @@ function normalizedEditorialAssetStem(urlString: string): string {
   }
 }
 
+function extractOpaqueMediaId(urlString: string): { host: string; mediaId: string } | null {
+  try {
+    const u = new URL(urlString);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const segments = u.pathname.split("/").filter(Boolean);
+    for (const seg of segments) {
+      const clean = seg.replace(/\.[a-z0-9]{2,5}$/i, "").toLowerCase();
+      // Match SHA/MD5 content hashes (>= 16 hex chars) or standard UUIDs
+      if (
+        /^[0-9a-f]{16,64}$/.test(clean) ||
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(clean)
+      ) {
+        return { host, mediaId: clean };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
   if (normalizedImageDedupKey(urlA) === normalizedImageDedupKey(urlB)) return true;
   const stemA = normalizedEditorialAssetStem(urlA);
   const stemB = normalizedEditorialAssetStem(urlB);
-  return stemA.length > 0 && stemA === stemB;
+  if (stemA.length > 0 && stemA === stemB) return true;
+  // Same-host CDN crop variants sharing an opaque content hash or UUID (e.g. /img/media/<sha1>/<crop>/master/...)
+  const idA = extractOpaqueMediaId(urlA);
+  const idB = extractOpaqueMediaId(urlB);
+  return Boolean(idA && idB && idA.host === idB.host && idA.mediaId === idB.mediaId);
 }
 
-const SOCIAL_ONLY_CARD_DOMAINS = new Set([
-  "weixin.qq.com",
-  "github.com",
-  "arxiv.org",
-  "news.ycombinator.com",
-]);
+const SOCIAL_SHARE_CARD_URL_RE =
+  /(?:^https?:\/\/opengraph\.|\/(?:og[-_]?image|social[-_]?card|share[-_]?card|twitter[-_]?card)(?:\/|\.|$)|[-_/](?:site[-_]?)?logo(?:[-_.]|$))/i;
 
-function isSocialOnlyCardHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^www\./, "");
-  for (const domain of SOCIAL_ONLY_CARD_DOMAINS) {
-    if (host === domain || host.endsWith(`.${domain}`)) return true;
+function isLikelySocialShareCardUrl(urlString: string): boolean {
+  return NOISE_IMAGE_URL_RE.test(urlString) || SOCIAL_SHARE_CARD_URL_RE.test(urlString);
+}
+
+function hasSocialOverlayWatermark(urlString: string): boolean {
+  try {
+    const u = new URL(urlString);
+    const keys = Array.from(u.searchParams.keys()).map((k) => k.toLowerCase());
+    return (
+      keys.some((k) => k.startsWith("overlay-")) ||
+      /facebookjumbo/i.test(u.pathname)
+    );
+  } catch {
+    return false;
   }
-  return false;
 }
 
 function isNoiseImage(img: Element, resolvedUrl: string): boolean {
@@ -1114,30 +1212,73 @@ function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   return false;
 }
 
-function hasExplicitHeroImageInDom(doc: Document, heroUrl: string, baseUrl: string): boolean {
-  const containers = Array.from(doc.querySelectorAll("header, figure, div, section"));
-  for (const el of containers) {
-    const tag = el.tagName.toLowerCase();
-    const classAndId = `${el.getAttribute("class") || ""} ${el.getAttribute("id") || ""}`;
-    const testId = (el.getAttribute("data-testid") || "").toLowerCase();
-    const isHeroContainer =
-      tag === "header" ||
-      HERO_CONTAINER_RE.test(classAndId) ||
-      testId.includes("photoviewer") ||
-      testId.includes("hero") ||
-      testId.includes("lead");
-    if (!isHeroContainer) {
-      continue;
+function isInsideNoiseAncestor(el: Element): boolean {
+  let cur: Element | null = el.parentElement;
+  while (cur) {
+    const tag = cur.tagName.toLowerCase();
+    if (
+      tag === "nav" ||
+      tag === "footer" ||
+      tag === "aside" ||
+      tag === "template" ||
+      tag === "noscript"
+    ) {
+      return true;
     }
-    const imgs = Array.from(el.querySelectorAll("img"));
-    for (const img of imgs) {
-      const src = resolveImgElementSrc(img, baseUrl);
-      if (src && !isNoiseImage(img, src) && imagesMatchEditorialAsset(src, heroUrl)) {
+    const role = (cur.getAttribute("role") || "").toLowerCase();
+    if (role === "navigation" || role === "contentinfo" || role === "complementary") {
+      return true;
+    }
+    if ((cur.getAttribute("aria-hidden") || "").toLowerCase() === "true") {
+      return true;
+    }
+    const classAndId = `${cur.getAttribute("class") || ""} ${cur.getAttribute("id") || ""}`.trim();
+    if (classAndId && NOISE_CLASS_ID_RE.test(classAndId)) {
+      const textLen = (cur.textContent || "").trim().length;
+      if (textLen < 1200 && cur.id !== "js_content") {
         return true;
       }
     }
+    cur = cur.parentElement;
   }
   return false;
+}
+
+/**
+ * Signal-driven DOM hero detection (ZERO CSS-class whitelist, ZERO domain whitelist):
+ * Proves that `heroUrl` (from og:image / twitter:image) is an actual visible editorial photograph
+ * rendered inside the document's non-noise DOM — even on CSS-in-JS / Tailwind / React sites whose
+ * lead `<figure>` sits outside Readability's extracted body container.
+ * Also prefers the clean un-watermarked DOM image URL over social-share overlay variants.
+ */
+function findEditorialHeroInDom(
+  doc: Document,
+  heroUrl: string,
+  baseUrl: string
+): { mediaUrl: string; caption: string } | null {
+  const imgs = Array.from(doc.querySelectorAll("img"));
+  for (const img of imgs) {
+    if (isInsideNoiseAncestor(img)) continue;
+    const resolved = resolveImgElementSrc(img, baseUrl);
+    const rawSrc = resolveHttpUrl(img.getAttribute("src"), baseUrl);
+    const candidates = [resolved, rawSrc].filter((u): u is string => Boolean(u));
+    if (candidates.length === 0) continue;
+
+    const primaryUrl = candidates[0];
+    if (isNoiseImage(img, primaryUrl)) continue;
+
+    if (candidates.some((c) => imagesMatchEditorialAsset(c, heroUrl))) {
+      const figure = img.closest("figure");
+      const figcaption = figure?.querySelector("figcaption");
+      const caption = figcaption?.textContent ? cleanTextWhitespace(figcaption.textContent) : "";
+      const preferredUrl = hasSocialOverlayWatermark(heroUrl) ? primaryUrl : primaryUrl || heroUrl;
+      return {
+        mediaUrl: preferredUrl,
+        caption,
+      };
+    }
+  }
+  return null;
 }
 
 function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
@@ -1611,6 +1752,18 @@ function computeQualitySignals(
   };
 }
 
+function hasSufficientExtractedProse(blocks: RawBlock[]): boolean {
+  const proseBlocks = blocks.filter(
+    (b) =>
+      b.block_type === "paragraph" ||
+      b.block_type === "blockquote" ||
+      b.block_type === "list_item" ||
+      b.block_type === "code"
+  );
+  const words = countEffectiveWords(blocks);
+  return (proseBlocks.length >= 2 && words >= 25) || (proseBlocks.length >= 1 && words >= 35);
+}
+
 export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string): Promise<WebExtractResponse> {
   const parsedUrl = new URL(effectiveUrl);
   const cleanHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
@@ -1634,9 +1787,13 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const heroImageUrl = resolveHttpUrl(rawHero, effectiveUrl);
   const rawImgCount = countRawEditorialImages(rawHtml, effectiveUrl);
 
-  // Check structural hero container & primary hero video BEFORE Readability strips <header>/<iframe>
-  const hasExplicitHero = heroImageUrl ? hasExplicitHeroImageInDom(origDoc, heroImageUrl, effectiveUrl) : false;
-  const heroVideo = extractPrimaryHeroVideo(origDoc, effectiveUrl, jsonLd.videoObject, heroImageUrl);
+  // Check structural editorial hero image & primary hero video BEFORE Readability strips lead slots/<iframe>
+  const domHero = heroImageUrl ? findEditorialHeroInDom(origDoc, heroImageUrl, effectiveUrl) : null;
+  const effectiveHeroImageUrl =
+    domHero && heroImageUrl && hasSocialOverlayWatermark(heroImageUrl)
+      ? domHero.mediaUrl
+      : heroImageUrl;
+  const heroVideo = extractPrimaryHeroVideo(origDoc, effectiveUrl, jsonLd.videoObject, effectiveHeroImageUrl);
 
   // Published date
   const timeEl = origDoc.querySelector("time[datetime]");
@@ -1655,8 +1812,10 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     ) ||
     parseIsoDate(timeEl?.getAttribute("datetime"));
 
-  // 2. Isolate primary article DOM
+  // 2. Isolate primary article DOM (ADR-0019: Defuddle primary + Readability Tier-2 safety fallback)
   let articleRoot: Element | null = null;
+  let prewalkedBlocks: RawBlock[] | null = null;
+  let usedProvider: ExtractorProvider = "dom_readability";
   let readabilityTitle: string | null = null;
   let readabilityByline: string | null = null;
   let readabilityExcerpt: string | null = null;
@@ -1666,11 +1825,40 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     if (wechatContent) {
       normalizeLazyImagesAndStripNoise(wechatContent, effectiveUrl);
       articleRoot = wechatContent;
+      usedProvider = "dom_readability";
     }
   }
 
   if (!articleRoot) {
-    // Parse a dedicated copy for Readability (Readability mutates the DOM in place)
+    // Tier 1: Defuddle (MIT) on a fresh pre-normalized DOM copy
+    const { document: defuddleDoc } = parseHTML(rawHtml);
+    normalizeLazyImagesAndStripNoise(defuddleDoc, effectiveUrl);
+    try {
+      const defParsed = new Defuddle(defuddleDoc, {
+        url: effectiveUrl,
+      }).parse();
+      if (defParsed?.content) {
+        const { document: defContentDoc } = parseHTML(
+          `<!doctype html><html><body>${defParsed.content}</body></html>`
+        );
+        normalizeLazyImagesAndStripNoise(defContentDoc, effectiveUrl);
+        const defBlocks = walkDomToBlocks(defContentDoc.body, effectiveUrl);
+        if (hasSufficientExtractedProse(defBlocks)) {
+          articleRoot = defContentDoc.body;
+          prewalkedBlocks = defBlocks;
+          usedProvider = "dom_defuddle";
+          readabilityTitle = defParsed.title ? cleanTextWhitespace(defParsed.title) : null;
+          readabilityByline = defParsed.author ? cleanTextWhitespace(defParsed.author) : null;
+          readabilityExcerpt = defParsed.description ? cleanTextWhitespace(defParsed.description) : null;
+        }
+      }
+    } catch {
+      // Fall through cleanly to Tier-2 @mozilla/readability safety fallback
+    }
+  }
+
+  if (!articleRoot) {
+    // Tier 2: @mozilla/readability safety fallback (mutates DOM in place)
     const { document: readDoc } = parseHTML(rawHtml);
     normalizeLazyImagesAndStripNoise(readDoc, effectiveUrl);
 
@@ -1687,6 +1875,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         const { document: contentDoc } = parseHTML(`<!doctype html><html><body>${parsed.content}</body></html>`);
         normalizeLazyImagesAndStripNoise(contentDoc, effectiveUrl);
         articleRoot = contentDoc.body;
+        usedProvider = "dom_readability";
       }
     } catch {
       // Fall back to semantic container below
@@ -1699,6 +1888,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         origDoc.querySelector("main") ||
         origDoc.querySelector('[role="main"]') ||
         origDoc.body;
+      usedProvider = "dom_readability";
     }
   }
 
@@ -1757,7 +1947,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const authorAvatarUrl = wechatMeta.avatarUrl || jsonLd.authorAvatarUrl || null;
 
   // 5. Walk cleaned DOM tree in exact document order
-  let parsedBlocks: RawBlock[] = articleRoot ? walkDomToBlocks(articleRoot, effectiveUrl) : [];
+  let parsedBlocks: RawBlock[] =
+    prewalkedBlocks !== null
+      ? [...prewalkedBlocks]
+      : articleRoot
+        ? walkDomToBlocks(articleRoot, effectiveUrl)
+        : [];
 
   // Drop duplicate leading heading matching the article title
   if (
@@ -1770,6 +1965,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
   // 6. Universal hero promotion: playable `video` hero takes precedence over static `cover` photo
   const finalRawBlocks: RawBlock[] = [];
+  let promotedLeadCoverUrl: string | null = null;
   if (heroVideo) {
     finalRawBlocks.push({
       block_type: "video",
@@ -1787,32 +1983,71 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
       if (heroImageUrl && imagesMatchEditorialAsset(b.media_ref, heroImageUrl)) return false;
       return true;
     });
-  } else if (heroImageUrl) {
+  } else if (effectiveHeroImageUrl) {
     const firstIsMatchingHero =
       parsedBlocks.length > 0 &&
       parsedBlocks[0].block_type === "image" &&
       parsedBlocks[0].media_ref !== null &&
-      imagesMatchEditorialAsset(parsedBlocks[0].media_ref, heroImageUrl);
+      imagesMatchEditorialAsset(parsedBlocks[0].media_ref, effectiveHeroImageUrl);
 
     if (firstIsMatchingHero) {
       const lead = parsedBlocks.shift()!;
+      promotedLeadCoverUrl = lead.media_ref;
       finalRawBlocks.push({
         block_type: "cover",
         level: null,
-        plain_text: lead.plain_text,
+        plain_text: lead.plain_text || domHero?.caption || "",
         media_ref: lead.media_ref,
       });
-    } else if (hasExplicitHero) {
+    } else if (domHero) {
+      promotedLeadCoverUrl = domHero.mediaUrl;
       finalRawBlocks.push({
         block_type: "cover",
         level: null,
-        plain_text: "",
-        media_ref: heroImageUrl,
+        plain_text: domHero.caption,
+        media_ref: domHero.mediaUrl,
       });
       parsedBlocks = parsedBlocks.filter(
-        (b) => !(b.block_type === "image" && b.media_ref && imagesMatchEditorialAsset(b.media_ref, heroImageUrl))
+        (b) =>
+          !(
+            b.block_type === "image" &&
+            b.media_ref &&
+            (imagesMatchEditorialAsset(b.media_ref, domHero.mediaUrl) ||
+              imagesMatchEditorialAsset(b.media_ref, effectiveHeroImageUrl))
+          )
       );
+    } else if (
+      parsedBlocks.length > 0 &&
+      parsedBlocks[0].block_type === "image" &&
+      parsedBlocks[0].media_ref !== null &&
+      !NOISE_IMAGE_URL_RE.test(parsedBlocks[0].media_ref)
+    ) {
+      // Universal lead image promotion: when the first extracted block before prose is a real
+      // editorial photograph (e.g. cross-CDN lede photo where og:image lives on a social CDN),
+      // promote it directly to `cover` without site-specific domain whitelists.
+      const lead = parsedBlocks.shift()!;
+      promotedLeadCoverUrl = lead.media_ref;
+      finalRawBlocks.push({
+        block_type: "cover",
+        level: null,
+        plain_text: lead.plain_text || "",
+        media_ref: lead.media_ref,
+      });
     }
+  } else if (
+    parsedBlocks.length > 0 &&
+    parsedBlocks[0].block_type === "image" &&
+    parsedBlocks[0].media_ref !== null &&
+    !NOISE_IMAGE_URL_RE.test(parsedBlocks[0].media_ref)
+  ) {
+    const lead = parsedBlocks.shift()!;
+    promotedLeadCoverUrl = lead.media_ref;
+    finalRawBlocks.push({
+      block_type: "cover",
+      level: null,
+      plain_text: lead.plain_text || "",
+      media_ref: lead.media_ref,
+    });
   }
 
   for (const b of parsedBlocks) {
@@ -1876,7 +2111,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const rawSummary = firstPara || readabilityExcerpt || metaDescription || resolvedTitle;
   const summary = rawSummary.length > 280 ? `${rawSummary.slice(0, 277).trimEnd()}...` : rawSummary;
 
-  const effectiveHeroImage = heroImageUrl || heroVideo?.posterUrl || null;
+  const effectiveHeroImage = effectiveHeroImageUrl || promotedLeadCoverUrl || heroVideo?.posterUrl || null;
   const qualitySignals = computeQualitySignals(rawImgCount, blocks, effectiveHeroImage);
 
   return {
@@ -1899,6 +2134,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     estimated_reading_minutes: estimateReadingMinutes(finalRawBlocks),
     blocks,
     quality_signals: qualitySignals,
+    extractor_provider: usedProvider,
   };
 }
 
@@ -2079,8 +2315,8 @@ async function buildExtractResponseFromMarkdown(params: {
   const markdownImgMatches = params.markdown.match(/!\[[^\]]*\]\([^)]+\)/g) || [];
   const rawImgCount = markdownImgMatches.length;
 
-  // Promote editorial hero image to a top `cover` block (zero duplicate cover+body images)
-  if (resolvedHero && !NOISE_IMAGE_URL_RE.test(resolvedHero) && !isSocialOnlyCardHost(cleanHost)) {
+  // Promote editorial hero image to a top `cover` block (signal-based social-card filter, zero domain list)
+  if (resolvedHero && !isLikelySocialShareCardUrl(resolvedHero)) {
     const firstIsMatchingHero =
       rawBlocks.length > 0 &&
       rawBlocks[0].block_type === "image" &&
@@ -3275,7 +3511,7 @@ export async function handleWebExtract(
     if (bucket && !suppliedHtml.trim()) {
       const normalizedKeyUrl = canonicalizeUrlForExtractCache(effectiveUrl);
       const urlHash = await sha256Hex(normalizedKeyUrl);
-      extractCacheKey = `cache/extract/v1/${urlHash}.json`;
+      extractCacheKey = `cache/extract/v5/${urlHash}.json`;
       if (body.force_refresh !== true) {
         try {
           const cachedObj = await bucket.get(extractCacheKey);
@@ -3381,7 +3617,7 @@ export async function handleWebExtract(
       const domExtracted = await extractArticleFromHtml(html, effectiveUrl);
       stage1Result = {
         ...domExtracted,
-        extractor_provider: "dom_readability",
+        extractor_provider: domExtracted.extractor_provider ?? "dom_readability",
       };
     } catch (err) {
       if (err instanceof UnsupportedContentTypeError) {

@@ -88,6 +88,17 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
 
 public enum LiveWebArticleExtractor {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveWebArticleExtractor")
+    /// Dedicated non-retrying HTTP client for Edge `/v1/extract` so deterministic upstream publisher
+    /// blocks (HTTP 403/404 -> 502) fail over immediately to on-device extraction without amplifying
+    /// 3x retries or impacting `ResilientHTTPClient.shared`.
+    private static let edgeExtractHTTPClient = ResilientHTTPClient(
+        configuration: ResilientHTTPClientConfiguration(
+            defaultTimeout: 20,
+            maxRetries: 0,
+            circuitBreakerFailureThreshold: 10,
+            circuitBreakerCooldownSeconds: 15
+        )
+    )
     private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -366,7 +377,7 @@ public enum LiveWebArticleExtractor {
                 EdgeExtractRequest(url: url.absoluteString, html: html)
             )
 
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await edgeExtractHTTPClient.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }

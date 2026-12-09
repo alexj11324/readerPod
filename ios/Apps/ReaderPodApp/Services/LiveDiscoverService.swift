@@ -156,6 +156,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let sourceName: String
     public let sourceDomain: String
     public let coverImageURL: String?
+    public let coverImageWidth: Int?
+    public let coverImageHeight: Int?
+    public let coverImageAspectRatio: Double?
     public let topics: [String]
     public let readingTimeMinutes: Int
     public let publishedAt: String
@@ -202,6 +205,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case sourceDomain = "source_domain"
         case domain
         case coverImageURL = "cover_image_url"
+        case coverImageWidth = "cover_image_width"
+        case coverImageHeight = "cover_image_height"
+        case coverImageAspectRatio = "cover_image_aspect_ratio"
         case imageURL = "image_url"
         case coverImage = "cover_image"
         case topics
@@ -231,6 +237,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         sourceName: String,
         sourceDomain: String,
         coverImageURL: String? = nil,
+        coverImageWidth: Int? = nil,
+        coverImageHeight: Int? = nil,
+        coverImageAspectRatio: Double? = nil,
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
         publishedAt: String = Date().formatted(.iso8601),
@@ -252,6 +261,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.sourceName = sourceName
         self.sourceDomain = sourceDomain
         self.coverImageURL = coverImageURL
+        self.coverImageWidth = coverImageWidth
+        self.coverImageHeight = coverImageHeight
+        self.coverImageAspectRatio = coverImageAspectRatio
         self.topics = topics
         self.readingTimeMinutes = max(1, readingTimeMinutes)
         self.publishedAt = publishedAt
@@ -295,6 +307,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         let defaultSource = self.sourceDomain.isEmpty ? "ReaderPod" : self.sourceDomain
         self.sourceName = Self.firstString(in: container, keys: [.sourceName, .publisher, .source]) ?? defaultSource
         self.coverImageURL = Self.firstString(in: container, keys: [.coverImageURL, .imageURL, .coverImage])
+        self.coverImageWidth = Self.firstInt(in: container, keys: [.coverImageWidth])
+        self.coverImageHeight = Self.firstInt(in: container, keys: [.coverImageHeight])
+        self.coverImageAspectRatio = try? container.decodeIfPresent(Double.self, forKey: .coverImageAspectRatio)
         if let decodedTopics = try? container.decodeIfPresent([String].self, forKey: .topics) {
             self.topics = decodedTopics
         } else if let decodedTags = try? container.decodeIfPresent([String].self, forKey: .tags) {
@@ -359,6 +374,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encode(sourceName, forKey: .sourceName)
         try container.encode(sourceDomain, forKey: .sourceDomain)
         try container.encodeIfPresent(coverImageURL, forKey: .coverImageURL)
+        try container.encodeIfPresent(coverImageWidth, forKey: .coverImageWidth)
+        try container.encodeIfPresent(coverImageHeight, forKey: .coverImageHeight)
+        try container.encodeIfPresent(coverImageAspectRatio, forKey: .coverImageAspectRatio)
         try container.encode(topics, forKey: .topics)
         try container.encode(readingTimeMinutes, forKey: .readingTimeMinutes)
         try container.encode(publishedAt, forKey: .publishedAt)
@@ -408,6 +426,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             translatedSummary: translatedSummary,
             readingTimeMinutes: max(1, readingTimeMinutes),
             coverImageURL: coverImageURL,
+            coverImageWidth: coverImageWidth,
+            coverImageHeight: coverImageHeight,
+            coverImageAspectRatio: coverImageAspectRatio,
             editorialTone: tones[abs(index) % tones.count],
             topics: topics,
             reasonKind: resolvedReasonKind,
