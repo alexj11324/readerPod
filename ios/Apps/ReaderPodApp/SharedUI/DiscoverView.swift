@@ -164,7 +164,11 @@ public struct DiscoverView: View {
                 }
             }
             .refreshable {
-                await store.fetchDiscoverFromCloud(forceRefresh: true)
+                // Shield pull-to-refresh from SwiftUI's transient scroll-bounce task cancellation.
+                let refreshTask = Task {
+                    await store.fetchDiscoverFromCloud(forceRefresh: true)
+                }
+                await refreshTask.value
                 if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
                     showFeedbackToast(errorMessage, isError: true)
                 }

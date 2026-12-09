@@ -3,10 +3,13 @@ import { isBlocklistedDomain } from "./extract";
 import {
   classifyDiscoverArticleWithJev,
   isJevConfigured,
+  readJevBudgetLedger,
+  recordJevUsageBatch,
   rerankCandidatesWithJev,
   resolveJevTransport,
   type JevEnv,
   type JevRouteMode,
+  type JevUsage,
 } from "./jev";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
@@ -738,13 +741,11 @@ const TOPIC_SYNONYMS: Record<string, string> = {
   history: "history",
 };
 
-// In-memory isolate cache for sub-5ms warm reads
+// In-memory isolate cache for sub-5ms warm reads (plain data only — NEVER store Promises at module scope in CF Workers)
 let inMemoryCatalog: { snapshot: DiscoverCatalogSnapshot; loadedAt: number } | null = null;
-let inFlightRefresh: Promise<DiscoverCatalogSnapshot> | null = null;
 
 export function resetDiscoverCacheForTests(): void {
   inMemoryCatalog = null;
-  inFlightRefresh = null;
 }
 
 export function canonicalizeUrl(rawUrl: string): string | null {
@@ -1419,12 +1420,7 @@ export async function refreshDiscoverCatalog(
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
   options?: { dailyRunDate?: string; force?: boolean }
 ): Promise<DiscoverCatalogSnapshot> {
-  if (inFlightRefresh && sources === CURATED_DISCOVER_SOURCES && !options?.force) {
-    return inFlightRefresh;
-  }
-
-  const run = async (): Promise<DiscoverCatalogSnapshot> => {
-    const startedAt = Date.now();
+  const startedAt = Date.now();
     const nowIso = new Date().toISOString();
     const runDateUtc = options?.dailyRunDate || nowIso.slice(0, 10);
 
@@ -1551,17 +1547,23 @@ export async function refreshDiscoverCatalog(
         perSourcePicked.set(item.source_slug, cnt + 1);
         selected.push(item);
       }
+      const preloadedLedger = await readJevBudgetLedger(env);
+      const batchUsages: JevUsage[] = [];
       for (let i = 0; i < selected.length; i += 6) {
         const batch = selected.slice(i, i + 6);
         const decisions = await Promise.all(
           batch.map((item) =>
-            classifyDiscoverArticleWithJev(env, {
-              title: item.title,
-              summary: item.summary,
-              source_name: item.source_name,
-              source_domain: item.source_domain,
-              content_kind: item.content_kind,
-            })
+            classifyDiscoverArticleWithJev(
+              env,
+              {
+                title: item.title,
+                summary: item.summary,
+                source_name: item.source_name,
+                source_domain: item.source_domain,
+                content_kind: item.content_kind,
+              },
+              { preloadedLedger, skipBudgetWrite: true }
+            )
           )
         );
         let fatalErr = false;
@@ -1574,6 +1576,13 @@ export async function refreshDiscoverCatalog(
             continue;
           }
           jevEnrichedCount += 1;
+          batchUsages.push({
+            input_tokens: decision.inputTokens,
+            output_tokens: decision.outputTokens,
+          });
+          preloadedLedger.estimated_cost_usd = Number(
+            (preloadedLedger.estimated_cost_usd + decision.estimatedCostUsd).toFixed(8)
+          );
           item.jev_assessed = true;
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
@@ -1587,6 +1596,9 @@ export async function refreshDiscoverCatalog(
           }
         }
         if (fatalErr) break;
+      }
+      if (batchUsages.length > 0) {
+        await recordJevUsageBatch(env, batchUsages);
       }
     }
 
@@ -1670,25 +1682,18 @@ export async function refreshDiscoverCatalog(
     );
 
     return snapshot;
-  };
-
-  if (sources === CURATED_DISCOVER_SOURCES && !options?.force) {
-    inFlightRefresh = run().finally(() => {
-      inFlightRefresh = null;
-    });
-    return inFlightRefresh;
-  }
-  return run();
 }
+
+type CatalogLoadMode = "default" | "pull_refresh" | "force_sync";
 
 async function loadCatalogSnapshot(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
-  forceRefresh: boolean = false
+  mode: CatalogLoadMode = "default"
 ): Promise<{ snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" }> {
   const now = Date.now();
 
-  if (!forceRefresh && inMemoryCatalog) {
+  if (mode === "default" && inMemoryCatalog) {
     const age = now - inMemoryCatalog.loadedAt;
     if (age < CATALOG_TTL_MS && inMemoryCatalog.snapshot.items.length > 0) {
       return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "HIT" };
@@ -1699,7 +1704,10 @@ async function loadCatalogSnapshot(
     }
   }
 
-  if (!forceRefresh && env.CONTENT_BUCKET) {
+  // On user pull-to-refresh (`refresh=1`), bypass isolate memory and reload the latest R2 snapshot
+  // (~40ms) instead of blocking an interactive iOS pull-to-refresh on 31 upstream RSS scrapes (~15s).
+  // Full synchronous re-scrape is reserved for daily cron or explicit `?refresh=catalog` / `?force_sync=1`.
+  if (mode !== "force_sync" && env.CONTENT_BUCKET) {
     try {
       const obj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
       if (obj) {
@@ -1719,7 +1727,9 @@ async function loadCatalogSnapshot(
     }
   }
 
-  const fresh = await refreshDiscoverCatalog(env, ctx);
+  const fresh = await refreshDiscoverCatalog(env, ctx, CURATED_DISCOVER_SOURCES, {
+    force: mode === "force_sync",
+  });
   return { snapshot: fresh, cacheStatus: "MISS" };
 }
 
@@ -2138,6 +2148,15 @@ function parseTopicsParam(raw: string | null): Set<string> {
   return out;
 }
 
+function refreshExplorationBoost(canonicalUrl: string, seed: number): number {
+  let h = 2166136261 ^ (seed & 0xffffffff);
+  for (let i = 0; i < canonicalUrl.length; i += 1) {
+    h ^= canonicalUrl.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (((h >>> 0) % 1000) / 1000) * 0.22;
+}
+
 export async function handleDiscoverFeed(
   request: Request,
   env: DiscoverEnv,
@@ -2147,19 +2166,30 @@ export async function handleDiscoverFeed(
   const url = new URL(request.url);
   const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
   const userId = sanitizeUserId(url.searchParams.get("user_id"));
-  const forceRefresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+  const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
+  const forceCatalogSync =
+    refreshParam === "catalog" ||
+    url.searchParams.get("force_sync") === "1" ||
+    url.searchParams.get("force_sync") === "true";
+  const userPullRefresh = refreshParam === "1" || refreshParam === "true";
+  const loadMode: CatalogLoadMode = forceCatalogSync
+    ? "force_sync"
+    : userPullRefresh
+      ? "pull_refresh"
+      : "default";
   const limitPerSection = Math.min(
     Math.max(Number.parseInt(url.searchParams.get("limit_per_section") || "8", 10) || 8, 4),
     20
   );
 
   const [{ snapshot, cacheStatus }, profile] = await Promise.all([
-    loadCatalogSnapshot(env, ctx, forceRefresh),
+    loadCatalogSnapshot(env, ctx, loadMode),
     loadUserSignalProfile(env, userId),
   ]);
 
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
+  const refreshSeed = userPullRefresh ? (nowMs ^ Math.floor(Math.random() * 0x7fffffff)) : null;
   let rankingEngine: RankingEngineName = "sql_rules_hybrid";
 
   // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.
@@ -2167,18 +2197,29 @@ export async function handleDiscoverFeed(
   // budgeted, and user has explicit topics — using the full qualified catalog (never restricted to Top Picks).
   let jevRankOrder: Map<string, number> | null = null;
   if (snapshot.items.length > 0 && preferredTopics.size > 0) {
-    const preScoredForYou = buildSectionItems("for_you", snapshot.items, {
+    const rawForYouPool = buildSectionItems("for_you", snapshot.items, {
       nowMs,
       preferredTopics,
       profile,
-    })
-      .slice(0, 12)
-      .map((entry) => entry.item);
+    });
+    const rerankInputPool =
+      refreshSeed !== null
+        ? rawForYouPool
+            .slice(0, 28)
+            .map((entry) => ({
+              ...entry,
+              score: entry.score + refreshExplorationBoost(entry.item.canonical_url, refreshSeed),
+            }))
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 12)
+            .map((entry) => entry.item)
+        : rawForYouPool.slice(0, 12).map((entry) => entry.item);
     const rerankRes = await rerankCandidatesWithJev(
       env,
       Array.from(preferredTopics),
-      preScoredForYou,
-      8
+      rerankInputPool,
+      8,
+      ctx
     );
     if (rerankRes.usedJev) {
       rankingEngine = "jev_system_one";
@@ -2200,9 +2241,23 @@ export async function handleDiscoverFeed(
       profile,
       excludeUrls: slug === "for_you" || slug === "rising" ? usedInTopPicks : undefined,
     });
+    const scoredWithExploration =
+      refreshSeed !== null
+        ? scoredRaw
+            .map((entry, idx) => {
+              // Apply gentle bounded exploration only within the top qualified pool so pull-to-refresh
+              // surfaces fresh high-quality picks without ever promoting low-quality tail items.
+              const boost =
+                idx < 32
+                  ? refreshExplorationBoost(entry.item.canonical_url, refreshSeed + slug.length * 31)
+                  : 0;
+              return { ...entry, score: Number((entry.score + boost).toFixed(4)) };
+            })
+            .sort((a, b) => b.score - a.score)
+        : scoredRaw;
     const scored =
       slug === "for_you" && jevRankOrder
-        ? scoredRaw
+        ? scoredWithExploration
             .map((entry) => {
               const rankIdx = jevRankOrder!.get(entry.item.canonical_url);
               const jevBoost =
@@ -2210,7 +2265,7 @@ export async function handleDiscoverFeed(
               return { ...entry, score: Number((entry.score + jevBoost).toFixed(4)) };
             })
             .sort((a, b) => b.score - a.score)
-        : scoredRaw;
+        : scoredWithExploration;
 
     const diversified = applyPublisherDiversityCap(
       scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
@@ -2262,7 +2317,11 @@ export async function handleDiscoverFeed(
   );
 
   const cacheControl =
-    userId || forceRefresh ? "private, max-age=60" : "public, max-age=300, stale-while-revalidate=1500";
+    userPullRefresh || forceCatalogSync
+      ? "no-store"
+      : userId
+        ? "private, max-age=60"
+        : "public, max-age=300, stale-while-revalidate=1500";
 
   return Response.json(
     {
@@ -2314,7 +2373,7 @@ export async function handleDiscoverSectionPage(
   const offset = Math.max(0, Number.parseInt(cursorRaw, 10) || 0);
 
   const [{ snapshot }, profile] = await Promise.all([
-    loadCatalogSnapshot(env, ctx, false),
+    loadCatalogSnapshot(env, ctx, "default"),
     loadUserSignalProfile(env, userId),
   ]);
 
@@ -2474,7 +2533,7 @@ export async function handleDiscoverRelated(
     );
   }
 
-  const { snapshot, cacheStatus } = await loadCatalogSnapshot(env, ctx, false);
+  const { snapshot, cacheStatus } = await loadCatalogSnapshot(env, ctx, "default");
   const relatedCards = rankRelatedArticles(snapshot.items, {
     url: articleUrl || undefined,
     title: title || undefined,

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, it } from "node:test";
 
 import worker from "../index.ts";
@@ -635,6 +637,103 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(priv.unavailableReason, "privacy_violation");
     } finally {
       globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("pull-to-refresh (refresh=1) reloads fresh R2 snapshot without blocking on upstream source scrapes and returns Cache-Control: no-store", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const nowIso = new Date().toISOString();
+    const makeItem = (idx, title) => ({
+      id: `item_${idx}`,
+      article_id: `art_${idx}`,
+      canonical_url: `https://example.com/article-${idx}`,
+      title,
+      summary: `Substantive essay number ${idx} covering AI engineering and distributed systems.`,
+      authors: ["Test Author"],
+      source_slug: "test-source",
+      source_name: "Test Source",
+      source_domain: "example.com",
+      cover_image_url: null,
+      topics: ["ai", "engineering"],
+      reading_time_minutes: 6,
+      published_at: nowIso,
+      discovered_at: nowIso,
+      detected_language: "en",
+      content_kind: "article",
+      quality_weight: 0.9,
+      is_classic: false,
+    });
+
+    await bucket.put(
+      "discover/catalog_v1.json",
+      JSON.stringify({
+        version: 1,
+        generated_at: nowIso,
+        source_count: 1,
+        synced_sources: 1,
+        failed_sources: [],
+        item_count: 2,
+        items: [makeItem(1, "Old Cached Title"), makeItem(2, "Second Article")],
+      })
+    );
+
+    const originalFetch = globalThis.fetch;
+    let upstreamFetches = 0;
+    globalThis.fetch = async () => {
+      upstreamFetches += 1;
+      throw new Error("Upstream feed scrape must NOT run synchronously on end-user refresh=1");
+    };
+
+    try {
+      // Warm isolate memory first
+      const r1 = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai"),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(r1.status, 200);
+      assert.equal(upstreamFetches, 0);
+
+      // Update R2 snapshot behind isolate memory
+      await bucket.put(
+        "discover/catalog_v1.json",
+        JSON.stringify({
+          version: 1,
+          generated_at: nowIso,
+          source_count: 1,
+          synced_sources: 1,
+          failed_sources: [],
+          item_count: 2,
+          items: [makeItem(1, "Updated R2 Daily Snapshot Title"), makeItem(2, "Second Article")],
+        })
+      );
+
+      // End-user pull-to-refresh (?refresh=1) bypasses isolate memory, reads fresh R2, never crawls upstream, sets no-store
+      const r2 = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai&refresh=1"),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("cache-control"), "no-store");
+      assert.equal(upstreamFetches, 0);
+      const body2 = await r2.json();
+      const allTitles = body2.sections.flatMap((s) => s.cards.map((c) => c.title));
+      assert.ok(
+        allTitles.includes("Updated R2 Daily Snapshot Title"),
+        "refresh=1 must pick up the latest R2 catalog snapshot immediately"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("guards against module-scope Promise state in Discover/Jev Workers (Cloudflare Error 1101 prevention)", () => {
+    for (const relPath of ["../discover.ts", "../jev.ts"]) {
+      const src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), "utf8");
+      assert.equal(
+        /^(?:export\s+)?(?:let|const|var)\s+\w+\s*(?::\s*Promise<|=\s*Promise\.)/m.test(src),
+        false,
+        `${relPath} must never declare module-level Promise variables (causes Cloudflare Error 1101 across requests)`
+      );
     }
   });
 });

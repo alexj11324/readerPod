@@ -554,7 +554,8 @@ public actor LiveDiscoverService {
 
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
-        request.timeoutInterval = 15
+        request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        request.timeoutInterval = forceRefresh ? 25 : 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
