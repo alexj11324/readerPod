@@ -456,6 +456,22 @@ export async function handleLibraryImportWithEdgeSSOT(
 
       if (extractResp && extractResp.ok) {
         const extracted = (await extractResp.json()) as WebExtractResponse;
+        const resolvedCanonicalUrl =
+          typeof extracted.canonical_url === "string" ? extracted.canonical_url.trim() : "";
+        if (resolvedCanonicalUrl && resolvedCanonicalUrl !== rawUrl) {
+          try {
+            const resolvedParsed = new URL(resolvedCanonicalUrl);
+            if (resolvedParsed.protocol === "http:" || resolvedParsed.protocol === "https:") {
+              parsedBody.url = resolvedParsed.toString();
+              if (!parsedBody.original_url) {
+                parsedBody.original_url = rawUrl;
+              }
+            }
+          } catch {
+            // Keep rawUrl if canonical_url is malformed
+          }
+        }
+
         const normalizedBlocks = (Array.isArray(extracted.blocks) ? extracted.blocks : [])
           .filter((b) => PREEXTRACTED_ALLOWED_BLOCK_TYPES.has(b.block_type))
           .map((b, idx) => ({
@@ -481,8 +497,19 @@ export async function handleLibraryImportWithEdgeSSOT(
           }));
 
         const accessState =
-          extracted.access_state === "paywall_preview" ? "paywall_preview" : "public_full";
-        if (normalizedBlocks.length > 0 || accessState === "paywall_preview") {
+          extracted.access_state === "paywall_preview" || extracted.access_state === "paywall_direct"
+            ? "paywall_preview"
+            : extracted.access_state === "partial_extraction"
+              ? "partial_extraction"
+              : extracted.access_state === "fetch_failed"
+                ? "fetch_failed"
+                : "public_full";
+        const isTerminalNonFullState =
+          accessState === "paywall_preview" ||
+          accessState === "partial_extraction" ||
+          accessState === "fetch_failed";
+
+        if (normalizedBlocks.length > 0 || isTerminalNonFullState) {
           parsedBody.preextracted_content = {
             title: extracted.title || null,
             authors: Array.isArray(extracted.authors) ? extracted.authors : [],
@@ -490,9 +517,10 @@ export async function handleLibraryImportWithEdgeSSOT(
             detected_language: inferPreextractedLanguage(normalizedBlocks, extracted.title),
             access_state: accessState,
             fallback_reason:
-              extracted.paywall_policy === "allowlist_handoff"
+              extracted.fallback_reason ||
+              (extracted.paywall_policy === "allowlist_handoff"
                 ? "paywall_allowlist_handoff"
-                : null,
+                : null),
             word_count: extracted.quality_signals?.word_count ?? null,
             hero_image_url: extracted.hero_image_url || null,
             extractor_provider: extracted.extractor_provider || "dom_defuddle",

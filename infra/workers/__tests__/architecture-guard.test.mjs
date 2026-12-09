@@ -150,7 +150,7 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       "infra/workers/author-rsshub.ts",
       "infra/workers/discover.ts",
       "infra/workers/authors.ts",
-      "infra/workers/extract.ts",
+      "infra/workers/url-resolver.ts",
     ];
     for (const relPath of feedConsumers) {
       const src = readText(relPath);
@@ -164,6 +164,13 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
         `${relPath} must import parseCanonicalFeed from ./feed-parser`
       );
     }
+    assert.equal(
+      /\/<item\\b|\/<item>|\/<entry\\b|itemRegex\s*=\s*\/<item|entryRegex\s*=\s*\/<entry/.test(
+        readText("infra/workers/extract.ts")
+      ),
+      false,
+      "infra/workers/extract.ts must not use regex XML feed parsing"
+    );
 
     const integrationsSrc = readText("infra/workers/integrations.ts");
     assert.equal(

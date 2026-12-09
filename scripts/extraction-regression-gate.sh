@@ -21,5 +21,6 @@ node --import ./workers/__tests__/ts-loader.mjs \
   --test \
   ./workers/__tests__/golden-extraction-corpus.test.mjs \
   ./workers/__tests__/markdown-content.test.mjs \
+  ./workers/__tests__/url-resolver.test.mjs \
   ./workers/__tests__/import-ssot.test.mjs \
   ./workers/__tests__/architecture-guard.test.mjs

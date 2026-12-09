@@ -1476,6 +1476,19 @@ def classify_access_state(
 
     combined_text = parsed.raw_text_lower
 
+    # Reject Apple News / redirect interstitial shells (never classify as public_full)
+    if (
+        ("opening story" in combined_text and (
+            "learn more about apple news" in combined_text
+            or "if the story doesn" in combined_text
+            or "click here" in combined_text
+            or "tap here" in combined_text
+            or parsed.word_count < 80
+        ))
+        or (fetched.source_domain in {"apple.news", "www.apple.news"} and parsed.word_count < 120)
+    ):
+        return "fetch_failed", "apple_news_interstitial"
+
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
     if has_paywall_marker and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False):
