@@ -11,3 +11,6 @@ REVENUECAT_PUBLIC_API_KEY = appl_VNnegAOmHeEzbElZkhsihvhtafT
 BRANDFETCH_CLIENT_ID = $(READERPOD_BRANDFETCH_CLIENT_ID)
 
 DEBUG_INFORMATION_FORMAT = dwarf
+
+// Optional gitignored developer-local overrides (e.g. BRANDFETCH_CLIENT_ID)
+#include? "Local.xcconfig"
