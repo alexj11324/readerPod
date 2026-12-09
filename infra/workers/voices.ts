@@ -67,7 +67,7 @@ function paletteForKey(key: string): [[number, number, number], [number, number,
 }
 
 // Curated official Fish Audio & Xiaomi MiMo preset voices (supplementing 315+ live Edge Neural voices)
-const OFFICIAL_PARTNER_VOICES: CloudVoiceItem[] = [
+export const OFFICIAL_PARTNER_VOICES: CloudVoiceItem[] = [
   // Fish Audio English
   {
     id: "fish_en_aria",
