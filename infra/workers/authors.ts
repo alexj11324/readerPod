@@ -216,6 +216,7 @@ interface ExtractedPageSignals {
   twitterSiteHandle: string | null;
   githubProfileLinkUser: string | null;
   twitterProfileLinkHandle: string | null;
+  mastodonProfileLink: MastodonProfileRef | null;
   htmlAvatarImgUrl: string | null;
   htmlAvatarImgAlt: string | null;
   ogImageUrl: string | null;
@@ -720,6 +721,20 @@ function extractMastodonProfileFromUrl(rawUrl: string): MastodonProfileRef | nul
       host === "www.tiktok.com" ||
       host === "threads.net" ||
       host === "www.threads.net" ||
+      host === "threads.com" ||
+      host === "www.threads.com" ||
+      host === "instagram.com" ||
+      host === "www.instagram.com" ||
+      host === "x.com" ||
+      host === "twitter.com" ||
+      host === "github.com" ||
+      host === "linkedin.com" ||
+      host === "www.linkedin.com" ||
+      host === "bsky.app" ||
+      host === "facebook.com" ||
+      host === "www.facebook.com" ||
+      host === "reddit.com" ||
+      host === "www.reddit.com" ||
       host === "substack.com"
     ) {
       return null;
@@ -989,6 +1004,7 @@ function extractSignalsFromHtml(
   authorNameHint?: string | null
 ): ExtractedPageSignals {
   const jsonLd = extractJsonLdSignals(html, baseUrl);
+  const uncommentedHtml = html.replace(/<!--[\s\S]*?-->/g, " ");
 
   let metaAuthor: string | null = null;
   let metaDescription: string | null = null;
@@ -1003,6 +1019,7 @@ function extractSignalsFromHtml(
   const relMeUrlSet = new Set<string>();
   let githubProfileLinkUser: string | null = null;
   let twitterProfileLinkHandle: string | null = null;
+  let mastodonProfileLink: MastodonProfileRef | null = null;
   let htmlAvatarImgUrl: string | null = null;
   let htmlAvatarImgAlt: string | null = null;
   let appleTouchIconUrl: string | null = null;
@@ -1020,7 +1037,7 @@ function extractSignalsFromHtml(
 
   const metaRegex = /<meta\b[^>]*>/gi;
   let metaMatch: RegExpExecArray | null;
-  while ((metaMatch = metaRegex.exec(html)) !== null) {
+  while ((metaMatch = metaRegex.exec(uncommentedHtml)) !== null) {
     const attrs = parseHtmlAttributes(metaMatch[0]);
     const name = (attrs.name || attrs.property || "").toLowerCase();
     const content = attrs.content || "";
@@ -1045,7 +1062,7 @@ function extractSignalsFromHtml(
 
   const linkRegex = /<link\b[^>]*>/gi;
   let linkMatch: RegExpExecArray | null;
-  while ((linkMatch = linkRegex.exec(html)) !== null) {
+  while ((linkMatch = linkRegex.exec(uncommentedHtml)) !== null) {
     const attrs = parseHtmlAttributes(linkMatch[0]);
     const relTokens = (attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
     const href = attrs.href;
@@ -1089,18 +1106,19 @@ function extractSignalsFromHtml(
     }
   }
 
-  const anchorRegex = /<a\b[^>]*>/gi;
+  const anchorRegex = /<(?:a|area)\b[^>]*>/gi;
   let anchorMatch: RegExpExecArray | null;
-  while ((anchorMatch = anchorRegex.exec(html)) !== null) {
+  while ((anchorMatch = anchorRegex.exec(uncommentedHtml)) !== null) {
     const tag = anchorMatch[0];
     const hasRelMe = /\brel\s*=\s*["'][^"']*\bme\b/i.test(tag);
     const hasGithub = /github\.com\//i.test(tag);
     const hasTwitter = /(?:twitter\.com|x\.com)\//i.test(tag);
+    const hasMastodonHint = /\/@[a-zA-Z0-9_.-]{1,64}(?:\/|["'?#\s>]|$)/i.test(tag);
     const hasIndexHint =
-      /href\s*=\s*["'][^"']*\/(?:posts|articles|essays|writing|blog|archive|notes|dispatches|columns|articles\.html)(?:\/|["'?#])/i.test(
+      /href\s*=\s*["'](?:[^"']*\/)?(?:posts|articles|essays|writing|blog|archive|notes|dispatches|columns|articles\.html)(?:\/|["'?#])/i.test(
         tag
       );
-    if (!hasRelMe && !hasGithub && !hasTwitter && !hasIndexHint) continue;
+    if (!hasRelMe && !hasGithub && !hasTwitter && !hasMastodonHint && !hasIndexHint) continue;
 
     const attrs = parseHtmlAttributes(tag);
     if (!attrs.href) continue;
@@ -1136,6 +1154,11 @@ function extractSignalsFromHtml(
       if (tw) twitterProfileLinkHandle = tw;
     }
 
+    if (hasMastodonHint && !mastodonProfileLink) {
+      const masto = extractMastodonProfileFromUrl(abs);
+      if (masto) mastodonProfileLink = masto;
+    }
+
     if (hasIndexHint && baseHost) {
       try {
         const parsed = new URL(abs);
@@ -1159,7 +1182,7 @@ function extractSignalsFromHtml(
     .toLowerCase();
   const imgRegex = /<img\b[^>]*>/gi;
   let imgMatch: RegExpExecArray | null;
-  while ((imgMatch = imgRegex.exec(html)) !== null) {
+  while ((imgMatch = imgRegex.exec(uncommentedHtml)) !== null) {
     const attrs = parseHtmlAttributes(imgMatch[0]);
     const src = attrs.src || attrs["data-src"] || attrs["data-image"] || "";
     if (!src) continue;
@@ -1191,7 +1214,7 @@ function extractSignalsFromHtml(
     }
   }
 
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(uncommentedHtml);
   const title = titleMatch ? cleanPageTitle(titleMatch[1]) : null;
   const displayName = jsonLd.authorName || metaAuthor || ogSiteName || title || null;
 
@@ -1218,6 +1241,7 @@ function extractSignalsFromHtml(
     twitterSiteHandle,
     githubProfileLinkUser,
     twitterProfileLinkHandle,
+    mastodonProfileLink,
     htmlAvatarImgUrl,
     htmlAvatarImgAlt,
     ogImageUrl: ogImageUrl ?? twitterImageUrl,
@@ -1251,6 +1275,7 @@ function emptySignals(): ExtractedPageSignals {
     twitterSiteHandle: null,
     githubProfileLinkUser: null,
     twitterProfileLinkHandle: null,
+    mastodonProfileLink: null,
     htmlAvatarImgUrl: null,
     htmlAvatarImgAlt: null,
     ogImageUrl: null,
@@ -1290,6 +1315,7 @@ function mergeSignals(
     twitterSiteHandle: primary.twitterSiteHandle ?? secondary.twitterSiteHandle,
     githubProfileLinkUser: primary.githubProfileLinkUser ?? secondary.githubProfileLinkUser,
     twitterProfileLinkHandle: primary.twitterProfileLinkHandle ?? secondary.twitterProfileLinkHandle,
+    mastodonProfileLink: primary.mastodonProfileLink ?? secondary.mastodonProfileLink,
     htmlAvatarImgUrl: primary.htmlAvatarImgUrl ?? secondary.htmlAvatarImgUrl,
     htmlAvatarImgAlt: primary.htmlAvatarImgAlt ?? secondary.htmlAvatarImgAlt,
     ogImageUrl: primary.ogImageUrl ?? secondary.ogImageUrl,
@@ -1934,7 +1960,7 @@ async function resolveWikipediaPortrait(
         .map((n) => n.trim())
         .filter((n) => n.length >= 4 && !n.includes(".") && n.split(/\s+/).length >= 2)
     )
-  ).slice(0, 3);
+  ).slice(0, 4);
   const disambiguationCandidates: string[] = [];
 
   for (const name of uniqueNames) {
@@ -2732,6 +2758,7 @@ async function discoverPersonalWebsiteForWriter(
 
   let avatarUrl: string | null = null;
   let avatarSource: AuthorAvatarSource = "none";
+  let verifiedMastodonUrl: string | null = null;
   if (signals.jsonLdAuthorImage) {
     avatarUrl = signals.jsonLdAuthorImage;
     avatarSource = "json_ld_author_image";
@@ -2741,6 +2768,14 @@ async function discoverPersonalWebsiteForWriter(
   } else if (signals.htmlAvatarImgUrl) {
     avatarUrl = signals.htmlAvatarImgUrl;
     avatarSource = "html_avatar_img";
+  } else if (signals.relMeMastodon || signals.mastodonProfileLink) {
+    const mastoRef = signals.relMeMastodon || signals.mastodonProfileLink!;
+    const masto = await resolveMastodonAvatar(mastoRef);
+    if (masto) {
+      avatarUrl = masto.avatarUrl;
+      avatarSource = "rel_me_mastodon";
+      verifiedMastodonUrl = `${mastoRef.origin}/@${mastoRef.username}`;
+    }
   } else if (signals.relMeTwitterHandle) {
     avatarUrl = `https://unavatar.io/x/${signals.relMeTwitterHandle}`;
     avatarSource = "rel_me_x";
@@ -2753,7 +2788,12 @@ async function discoverPersonalWebsiteForWriter(
   }
 
   const sameAs = Array.from(
-    new Set([`https://${candidateDomain}`, ...signals.jsonLdSameAs, ...signals.relMeUrls])
+    new Set([
+      `https://${candidateDomain}`,
+      ...signals.jsonLdSameAs,
+      ...signals.relMeUrls,
+      ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
+    ])
   );
   let bio = signals.jsonLdAuthorBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl || null;
@@ -3917,6 +3957,7 @@ async function enrichPersonalSiteAuthor(
   let avatarLicense: AvatarLicense | null = null;
   let avatarAttribution: string | null = null;
   let mastodonDisplayName: string | null = null;
+  let verifiedMastodonUrl: string | null = null;
   let wikipediaDisplayName: string | null = null;
   let wikipediaPageUrl: string | null = null;
   let wikipediaBio: string | null = null;
@@ -3935,6 +3976,7 @@ async function enrichPersonalSiteAuthor(
     if (masto) {
       avatarUrl = masto.avatarUrl;
       mastodonDisplayName = masto.displayName;
+      verifiedMastodonUrl = `${signals.relMeMastodon.origin}/@${signals.relMeMastodon.username}`;
       source = "rel_me_mastodon";
     }
   }
@@ -3960,12 +4002,21 @@ async function enrichPersonalSiteAuthor(
     avatarUrl = signals.htmlAvatarImgUrl;
     source = "html_avatar_img";
   }
+  if (!avatarUrl && signals.mastodonProfileLink) {
+    const masto = await resolveMastodonAvatar(signals.mastodonProfileLink);
+    if (masto) {
+      avatarUrl = masto.avatarUrl;
+      if (!mastodonDisplayName) mastodonDisplayName = masto.displayName;
+      verifiedMastodonUrl = `${signals.mastodonProfileLink.origin}/@${signals.mastodonProfileLink.username}`;
+      source = "rel_me_mastodon";
+    }
+  }
   if (!avatarUrl) {
     const wikiCandidates = [
       signals.jsonLdAuthorName,
-      signals.ogSiteName,
-      signals.displayName,
       rawAuthor,
+      signals.displayName,
+      signals.ogSiteName,
     ].filter((c): c is string => Boolean(c));
     const wikiLookup = await resolveWikipediaPortrait(wikiCandidates);
     if (wikiLookup.disambiguationCandidates.length > 0) {
@@ -4031,6 +4082,7 @@ async function enrichPersonalSiteAuthor(
     ...(signals.jsonLdAuthorUrl ? [signals.jsonLdAuthorUrl] : []),
     ...signals.jsonLdSameAs,
     ...signals.relMeUrls,
+    ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
     ...(wikipediaPageUrl ? [wikipediaPageUrl] : []),
   ]);
 

@@ -422,4 +422,162 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("resolves classic image-map personal site via <area> Mastodon link + native RSS with 0 Firecrawl credits and ignores commented-out rel='me' links", async () => {
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("api.firecrawl.dev") || url.includes("gateway.ai.cloudflare.com")) {
+          firecrawlCalls += 1;
+          throw new Error("Firecrawl must NOT run when personal site resolves avatar + >= 5 RSS essays natively");
+        }
+        if (url === "https://classic-essays.example/" || url === "https://www.classic-essays.example/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Ada Essayist</title>
+            </head><body>
+              <map name="navmap">
+                <area shape="rect" coords="0,0,50,20" href="articles.html" />
+                <area shape="rect" coords="0,20,50,40" href="https://twitter.com/adaessayist" />
+                <area shape="rect" coords="0,40,50,60" href="https://mas.to/@adaessayist" />
+              </map>
+              <link rel="alternate" type="application/rss+xml" title="RSS" href="https://feeds.classic-essays.example/essays.rss" />
+              <!-- <a href="http://dead-claim.example/old" rel="me">Old Commented Claim</a> -->
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://mas.to/api/v1/accounts/lookup?acct=adaessayist") {
+          return Response.json({
+            id: "12345",
+            username: "adaessayist",
+            display_name: "Ada Essayist",
+            avatar_static: "https://media.mas.to/accounts/avatars/ada.jpeg",
+          });
+        }
+        if (url === "https://feeds.classic-essays.example/essays.rss") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Ada Essayist: Essays</title>
+              <item><title>Superlinear Returns</title><link>https://classic-essays.example/superlinear.html</link></item>
+              <item><title>How to Do Great Work</title><link>https://classic-essays.example/greatwork.html</link></item>
+              <item><title>Beating the Averages</title><link>https://classic-essays.example/avg.html</link></item>
+              <item><title>The Need to Read</title><link>https://classic-essays.example/read.html</link></item>
+              <item><title>How to Get New Ideas</title><link>https://classic-essays.example/getideas.html</link></item>
+              <item><title>Founder Mode</title><link>https://classic-essays.example/foundermode.html</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=classic-essays.example&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-must-not-run" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(firecrawlCalls, 0, "Must spend 0 Firecrawl credits when native Mastodon portrait + >=5 RSS essays succeed");
+      assert.equal(data.display_name, "Ada Essayist");
+      assert.equal(data.avatar_url, "https://media.mas.to/accounts/avatars/ada.jpeg");
+      assert.equal(data.avatar_source, "rel_me_mastodon");
+      assert.equal(data.enrichment_layer, "native_rss");
+      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.articles.length, 6);
+      assert.ok(data.same_as.includes("https://mas.to/@adaessayist"));
+      assert.equal(
+        data.same_as.some((u) => u.includes("dead-claim.example")),
+        false,
+        "Commented-out HTML links must never leak into same_as"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prioritizes rawAuthor ahead of brand ogSiteName in Wikipedia lookup on branded personal sites and avoids Firecrawl when >= 5 RSS works exist", async () => {
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    const wikiRequestedSlugs = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("api.firecrawl.dev")) {
+          firecrawlCalls += 1;
+          throw new Error("Firecrawl must NOT run once Wikipedia resolves portrait + >= 5 RSS essays exist");
+        }
+        if (url === "https://branded-notes.example/" || url === "https://www.branded-notes.example/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Weekly Tech Dispatch</title>
+              <meta property="og:site_name" content="Brand Tech Notes" />
+              <link rel="alternate" type="application/rss+xml" href="https://branded-notes.example/rss.xml" />
+            </head><body><p>Essays</p></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://branded-notes.example/rss.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Brand Tech Notes</title>
+              <item><title>Note 1</title><link>https://branded-notes.example/n1</link><dc:creator>Ada Lovelace</dc:creator></item>
+              <item><title>Note 2</title><link>https://branded-notes.example/n2</link><dc:creator>Ada Lovelace</dc:creator></item>
+              <item><title>Note 3</title><link>https://branded-notes.example/n3</link><dc:creator>Ada Lovelace</dc:creator></item>
+              <item><title>Note 4</title><link>https://branded-notes.example/n4</link><dc:creator>Ada Lovelace</dc:creator></item>
+              <item><title>Note 5</title><link>https://branded-notes.example/n5</link><dc:creator>Ada Lovelace</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.startsWith("https://en.wikipedia.org/api/rest_v1/page/summary/")) {
+          const slug = url.split("/summary/")[1];
+          wikiRequestedSlugs.push(slug);
+          if (slug === "Ada_Lovelace") {
+            return Response.json({
+              type: "standard",
+              title: "Ada Lovelace",
+              description: "English mathematician and writer",
+              thumbnail: { source: "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg" },
+              content_urls: { desktop: { page: "https://en.wikipedia.org/wiki/Ada_Lovelace" } },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        }
+        if (url.startsWith("https://commons.wikimedia.org/w/api.php")) {
+          return Response.json({
+            query: {
+              pages: {
+                "1": {
+                  imageinfo: [
+                    { extmetadata: { LicenseShortName: { value: "Public domain" }, Artist: { value: "Portraitist" } } },
+                  ],
+                },
+              },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=branded-notes.example&author=Ada%20Lovelace&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-must-not-run" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(wikiRequestedSlugs[0], "Ada_Lovelace", "rawAuthor must be tried BEFORE brand ogSiteName in Wikipedia lookup");
+      assert.equal(firecrawlCalls, 0);
+      assert.equal(data.avatar_url, "https://upload.wikimedia.org/wikipedia/commons/a/a4/Ada_Lovelace_portrait.jpg");
+      assert.equal(data.enrichment_layer, "native_rss");
+      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.articles.length, 5);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

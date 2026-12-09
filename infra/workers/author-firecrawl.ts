@@ -373,7 +373,16 @@ const TRACKING_QUERY_PARAMS = new Set<string>([
 const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
 const NON_ARTICLE_DIRECTORY_PATH_RE =
-  /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|signin|sign-in|signup|sign-up|login|logout|account|privacy|terms|legal|cookies|help|support|careers|jobs|advertise|press|shop|store|cart|checkout|donate|sponsors?)(?:\/|$)/i;
+  /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register)(?:\/|$)/i;
+const BARE_SECTION_INDEX_PATH_RE =
+  /^\/(?:issues|articles|essays|posts|books|newsletters|podcasts|videos|research|news|opinion|features|magazine|archive|archives|writing|blog|reviews|fiction|poetry|culture|politics|science|business|world|sport|lifestyle)\/?$/i;
+const CHROME_SUBDOMAIN_RE =
+  /^(?:support|help|helpdesk|shop|store|subscribe|subscriptions|account|myaccount|login|auth|careers|jobs|donate|press|events|admissions|checkout|cart|orders)\./i;
+const HELPDESK_SAAS_SUFFIXES = [
+  "zendesk.com",
+  "freshdesk.com",
+  "helpscoutdocs.com",
+] as const;
 const CONTRIBUTOR_DIRECTORY_TITLE_RE = /\|\s*contributors?\b|\bcontributors?\s+index\b/i;
 const ARCHIVE_PAGINATION_RE =
   /(?:[?&](?:page|p|paged|offset|cursor|after|start)=[^&#]+|\/page\/\d+(?:\/|$)|\/p\/\d+(?:\/|$)|\/archive\/?|\/writing\/?|\/essays\/?|\/articles\/?|\/posts\/?)/i;
@@ -389,7 +398,16 @@ const FEED_URL_HINT_RE =
 const AVATAR_URL_HINT_RE = /(?:avatar|portrait|headshot|profile|author|bio[-_]?pic|mugshot)/i;
 const LOGO_OR_ICON_URL_RE = /(?:logo|favicon|apple-touch-icon|brand[-_]?card|default[-_]?og|sprite|placeholder|\.svg(?:$|[?#]))/i;
 const BOILERPLATE_TEXT_RE =
-  /^(?:skip to|accept cookies|we use cookies|sign up for|subscribe to|already a subscriber|log in|sign in|share on|follow us|copyright\s*©|all rights reserved)/i;
+  /^(?:skip to|accept cookies|we use cookies|sign up(?:\s+for)?|subscribe(?:\s+(?:now|today|to))?|already a subscriber|log\s*in|sign\s*in|share on|follow us|copyright\s*©|all rights reserved|manage\s+(?:cookies|preferences|subscription)|your\s+privacy\s+choices)/i;
+const CHROME_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:browse|explore|view|see|shop)\s+(?:all\s+)?(?:issues?|books?|genres?|imprints?|topics?|categories|collections?|catalog|archives?|articles?|reading\s+lists?|programs?|courses?|departments?)$/i,
+  /^(?:accessibility|privacy|cookie|editorial|diversity|inclusion|nondiscrimination)\s+(?:statement|policy|notice|guidelines)$/i,
+  /^(?:(?:ecommerce|e-commerce|online|customer|reader|subscriber|member|technical|billing|account)\s+)?(?:order\s+)?(?:support|help|help\s+center|faqs?|service|portal)$/i,
+  /^(?:press|media|publicity|rights|permissions|sales|advertising|marketing|academic|faculty|student|alumni|research)\s*(?:&|and|\/)\s*(?:publicity|media|press|permissions|rights|inquiries|events|resources|services|support)$/i,
+  /^contact\s+(?:us|me|our\s+\w+|the\s+(?:editors?|newsroom|team|press)|support|press|media|editorial|sales|publicity|permissions|customer\s+(?:service|support)|[a-z0-9]{2,6})$/i,
+  /^\d{1,3}\s+years?\s+of\s+(?:the\s+)?[a-z0-9&.\-]{2,16}$/i,
+  /^(?:research|program|department|faculty|course|degree|academic|curriculum|graduate|undergraduate)\s+(?:overview|directory|areas?|programs?|courses?|requirements?|handbook|resources?|guide)$/i,
+];
 
 // Protocol / platform adapters sanctioned by AGENTS.md D9 §3 (ZERO editorial newspapers/magazines)
 const PODCAST_PLATFORM_HOSTS = new Set<string>([
@@ -431,8 +449,14 @@ const SOCIAL_SHARE_HOSTS_OR_PATHS_RE =
 const NON_ARTICLE_TITLES = new Set<string>([
   "about",
   "about me",
+  "accessibility",
+  "accessibility statement",
+  "admissions",
+  "advertise",
+  "advertise with us",
   "all",
   "all articles",
+  "all issues",
   "all posts",
   "archive",
   "archives",
@@ -441,29 +465,55 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "back to top",
   "blog",
   "books",
+  "browse",
+  "browse all",
+  "browse all issues",
   "buy now",
+  "careers",
+  "catalog",
   "categories",
   "click here",
+  "collections",
   "contact",
   "contact me",
+  "contact us",
   "continue reading",
   "contributors",
   "cookie policy",
+  "cookie settings",
   "cookies",
+  "courses",
+  "departments",
+  "donate",
+  "editorial policy",
   "essays",
   "events",
+  "faculty",
+  "faculty directory",
   "faq",
+  "faqs",
   "feed",
   "follow",
+  "genres",
+  "graduate",
+  "graduate program",
   "help",
   "home",
+  "imprints",
+  "issues",
+  "jobs",
   "latest",
   "learn more",
   "load more",
   "log in",
   "login",
+  "manage subscription",
+  "masthead",
+  "media kit",
+  "membership",
   "menu",
   "more",
+  "my account",
   "newsletter",
   "newsletters",
   "next",
@@ -471,14 +521,31 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "older",
   "older posts",
   "order now",
+  "order support",
+  "our team",
+  "people",
+  "permissions",
   "podcast",
   "podcasts",
   "posts",
+  "press",
+  "press & publicity",
+  "press and publicity",
   "previous",
   "previous page",
   "privacy",
   "privacy policy",
+  "programs",
   "read more",
+  "reading list",
+  "reading lists",
+  "register",
+  "research",
+  "research areas",
+  "research overview",
+  "rights",
+  "rights & permissions",
+  "rights and permissions",
   "rss",
   "search",
   "see more",
@@ -486,15 +553,28 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "shop",
   "sign in",
   "sign up",
+  "sitemap",
   "skip to content",
   "speaking",
+  "staff",
+  "staff directory",
   "store",
+  "submissions",
   "subscribe",
+  "subscribe now",
+  "subscription",
+  "subscriptions",
   "support",
   "terms",
+  "terms & conditions",
+  "terms and conditions",
   "terms of service",
+  "terms of use",
   "topics",
+  "undergraduate",
+  "undergraduate program",
   "videos",
+  "work with us",
   "writing",
 ]);
 
@@ -1187,14 +1267,132 @@ function isGoodAvatarCandidateUrl(imgUrl: string, alt: string, authorName?: stri
   return false;
 }
 
+function isChromeOrHelpdeskHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().replace(/^www\./, "");
+  if (!host) return false;
+  if (CHROME_SUBDOMAIN_RE.test(host)) return true;
+  return HELPDESK_SAAS_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+}
+
+function isChromeOrBoilerplateTitle(title: string): boolean {
+  const clean = title.trim();
+  if (!clean) return true;
+  const lower = clean.toLowerCase();
+  if (NON_ARTICLE_TITLES.has(lower)) return true;
+  if (PAGINATION_LABEL_RE.test(clean)) return true;
+  if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(clean)) return true;
+  if (BOILERPLATE_TEXT_RE.test(clean)) return true;
+  return CHROME_TITLE_PATTERNS.some((re) => re.test(clean));
+}
+
+function isPureTaxonomyLabel(title: string): boolean {
+  const clean = title.trim();
+  if (!clean) return false;
+  // Headlines with sentence punctuation are not bare taxonomy/category labels
+  if (/[?!:—–"“”']/.test(clean)) return false;
+
+  // Comma-separated short taxonomy list (e.g. "Mind, Body, Spirit", "Race, Ethnicity, Nation")
+  if (clean.includes(",")) {
+    const parts = clean
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2 && parts.length <= 4) {
+      const allShortNounPhrases = parts.every((part) => {
+        const words = part
+          .replace(/^(?:and|&)\s+/i, "")
+          .split(/\s+/)
+          .filter(Boolean);
+        return words.length >= 1 && words.length <= 2;
+      });
+      if (allShortNounPhrases) return true;
+    }
+  }
+
+  // Short "X & Y" / "X and Y" / "X / Y" category pairs (e.g. "Biography & Memoir", "Gender and Sexuality")
+  const pairParts = clean
+    .split(/\s*(?:&|\/)\s*|\s+and\s+/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (pairParts.length >= 2 && pairParts.length <= 3) {
+    const allShort = pairParts.every((part) => {
+      const words = part.split(/\s+/).filter(Boolean);
+      return words.length >= 1 && words.length <= 2;
+    });
+    if (allShort) return true;
+  }
+
+  return false;
+}
+
+function hasDescriptiveHeadline(title: string): boolean {
+  const clean = title.trim();
+  if (!clean || isPureTaxonomyLabel(clean)) return false;
+  const cjkChars = clean.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+  if (cjkChars && cjkChars.length >= 8) return true;
+  const realWords = clean
+    .split(/\s+/)
+    .map((w) => w.replace(/^[^a-zA-Z0-9\u4e00-\u9fff]+|[^a-zA-Z0-9\u4e00-\u9fff]+$/g, ""))
+    .filter((w) => w.length > 0 && w !== "&");
+  return realWords.length >= 4;
+}
+
+function hasDatedArticleUrl(url: string): boolean {
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, "");
+    return (
+      /\/(?:19|20)\d{2}(?:\/|$)/.test(pathname) ||
+      /\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b/.test(pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasDatedOrDeepArticleSlug(url: string): boolean {
+  if (hasDatedArticleUrl(url)) return true;
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, "");
+    const segs = pathname.split("/").filter(Boolean);
+    const leaf = segs[segs.length - 1] || "";
+    const cleanLeaf = leaf.replace(/\.[a-z0-9]{1,5}$/i, "");
+    const hyphenWords = cleanLeaf
+      .split(/[-_]+/)
+      .filter((w) => w.length >= 2 && /[a-z0-9]/i.test(w));
+    return hyphenWords.length >= 3;
+  } catch {
+    return false;
+  }
+}
+
+function hasGenuineMultiAuthorWorkSignal(input: {
+  title: string;
+  url: string;
+  publishedAt: string | null;
+  summary: string | null;
+  contentKind: FirecrawlContentKind;
+}): boolean {
+  if (input.publishedAt !== null) return true;
+  if (input.summary !== null) return true;
+  if (
+    input.contentKind === "podcast" ||
+    input.contentKind === "video" ||
+    input.contentKind === "x_article"
+  ) {
+    return true;
+  }
+  if (isPureTaxonomyLabel(input.title)) {
+    return hasDatedArticleUrl(input.url);
+  }
+  if (hasDescriptiveHeadline(input.title)) return true;
+  if (hasDatedOrDeepArticleSlug(input.url)) return true;
+  return false;
+}
+
 function isLikelyArticleTitle(title: string): boolean {
   const clean = title.trim();
   if (!clean || clean.length > 200) return false;
-  const lower = clean.toLowerCase();
-  if (NON_ARTICLE_TITLES.has(lower)) return false;
-  if (PAGINATION_LABEL_RE.test(clean)) return false;
-  if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(clean)) return false;
-  if (BOILERPLATE_TEXT_RE.test(clean)) return false;
+  if (isChromeOrBoilerplateTitle(clean)) return false;
   const hasCjk = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(clean);
   if (hasCjk) {
     return clean.length >= 4;
@@ -1212,6 +1410,7 @@ function isValidWorkUrl(candidateUrl: string, pageUrl: string): boolean {
 
   try {
     const parsed = new URL(candidateUrl);
+    if (isChromeOrHelpdeskHost(parsed.hostname)) return false;
     const pathname = parsed.pathname.replace(/\/+$/, "");
     if (!pathname || pathname === "/") return false;
     if (STATIC_ASSET_EXT_RE.test(pathname)) return false;
@@ -1223,6 +1422,7 @@ function isValidWorkUrl(candidateUrl: string, pageUrl: string): boolean {
       return true;
     }
 
+    if (BARE_SECTION_INDEX_PATH_RE.test(pathname)) return false;
     if (NON_ARTICLE_DIRECTORY_PATH_RE.test(pathname)) return false;
     return true;
   } catch {
@@ -1230,14 +1430,55 @@ function isValidWorkUrl(candidateUrl: string, pageUrl: string): boolean {
   }
 }
 
-function extractSummaryAfterToken(markdown: string, endOffset: number): string | null {
-  const slice = markdown.slice(endOffset, Math.min(markdown.length, endOffset + 420));
+function extractImmediateTrailingText(
+  markdown: string,
+  endOffset: number,
+  nextTokenStart?: number
+): string {
+  const hardEnd = Math.min(
+    markdown.length,
+    endOffset + 260,
+    nextTokenStart !== undefined && nextTokenStart >= endOffset ? nextTokenStart : markdown.length
+  );
+  const slice = markdown.slice(endOffset, hardEnd);
   const lines = slice.split(/\r?\n/);
+  const kept: string[] = [];
+  let blankLines = 0;
+  for (let i = 0; i < Math.min(lines.length, 4); i += 1) {
+    const raw = lines[i].trim();
+    if (!raw) {
+      blankLines += 1;
+      if (kept.length > 0 || blankLines >= 2) break;
+      continue;
+    }
+    if (/^(?:#{1,6}\s|!\[|\[|[-*+]\s|---+$|\*\*\*+$)/.test(raw)) break;
+    kept.push(raw);
+  }
+  return kept.join("\n");
+}
+
+function extractSummaryAfterToken(
+  markdown: string,
+  endOffset: number,
+  nextTokenStart?: number
+): string | null {
+  const hardEnd = Math.min(
+    markdown.length,
+    endOffset + 420,
+    nextTokenStart !== undefined && nextTokenStart >= endOffset ? nextTokenStart : markdown.length
+  );
+  const slice = markdown.slice(endOffset, hardEnd);
+  const lines = slice.split(/\r?\n/);
+  let blankLines = 0;
   for (let idx = 0; idx < Math.min(lines.length, 4); idx += 1) {
     const raw = lines[idx].trim();
-    if (!raw) continue;
-    // Stop if we hit another heading, list link, markdown link, or image
-    if (/^(?:#{1,6}\s|!\[|\[|[-*]\s*\[|---+$|\*\*\*+$)/.test(raw)) break;
+    if (!raw) {
+      blankLines += 1;
+      if (blankLines >= 2) break;
+      continue;
+    }
+    // Stop if we hit another heading, list item, markdown link, or image
+    if (/^(?:#{1,6}\s|!\[|\[|[-*+]\s|---+$|\*\*\*+$)/.test(raw)) break;
     // Strip leading punctuation / date prefix like "Nov 24, 2026 — Actual summary..."
     const afterDash = raw.replace(
       /^(?:(?:published|updated)\s*:?\s*)?(?:20\d{2}-\d{2}-\d{2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+20\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+20\d{2})\s*[—–•|:-]+\s*/i,
@@ -1392,7 +1633,9 @@ export function parseArchivePageMarkdownAndLinks(input: {
   const articleIndexByCanon = new Map<string, number>();
   let lastStandaloneImg: { url: string; end: number } | null = null;
 
-  for (const tok of tokens) {
+  for (let tokIdx = 0; tokIdx < tokens.length; tokIdx += 1) {
+    const tok = tokens[tokIdx];
+    const nextTokenStart = tokens[tokIdx + 1]?.start;
     if (tok.kind === "image") {
       const imgAbs = sanitizeHttpUrl(tok.rawHref, pageUrl);
       if (imgAbs && !LOGO_OR_ICON_URL_RE.test(imgAbs)) {
@@ -1452,7 +1695,7 @@ export function parseArchivePageMarkdownAndLinks(input: {
     const canonHref = canonicalizeFirecrawlUrl(absHref);
     if (!canonHref) continue;
 
-    const trailingContext = markdown.slice(tok.end, Math.min(markdown.length, tok.end + 260));
+    const trailingContext = extractImmediateTrailingText(markdown, tok.end, nextTokenStart);
     const innerExtraLines = labelLines.slice(titleLineIdx + 1);
     const innerText = innerExtraLines.join(" ");
 
@@ -1468,7 +1711,7 @@ export function parseArchivePageMarkdownAndLinks(input: {
       }
     }
     if (!summary) {
-      summary = extractSummaryAfterToken(markdown, tok.end);
+      summary = extractSummaryAfterToken(markdown, tok.end, nextTokenStart);
     }
 
     let coverImageUrl = coverByCanonUrl.get(canonHref) || null;
@@ -1481,6 +1724,19 @@ export function parseArchivePageMarkdownAndLinks(input: {
     const audioUrl = AUDIO_EXT_RE.test(absHref) ? absHref : null;
     const sourceDomain = extractDomainFromUrl(absHref);
     const contentKind = classifyFirecrawlContentKind(absHref, titleCandidate, summary, audioUrl);
+
+    if (
+      !isPersonalSite &&
+      !hasGenuineMultiAuthorWorkSignal({
+        title: titleCandidate,
+        url: absHref,
+        publishedAt,
+        summary,
+        contentKind,
+      })
+    ) {
+      continue;
+    }
 
     const existingIdx = articleIndexByCanon.get(canonHref);
     if (existingIdx !== undefined) {
@@ -1940,7 +2196,7 @@ export async function firecrawlScrapeAuthor(
     body: {
       url: cleanUrl,
       formats,
-      onlyMainContent: false,
+      onlyMainContent: true,
     },
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   });
@@ -2108,7 +2364,7 @@ export async function firecrawlBatchScrape(
     body: {
       urls: unseenUrls,
       formats,
-      onlyMainContent: false,
+      onlyMainContent: true,
     },
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   });
@@ -2264,7 +2520,7 @@ export async function firecrawlCrawl(
     maxDiscoveryDepth: discoveryDepth,
     scrapeOptions: {
       formats,
-      onlyMainContent: false,
+      onlyMainContent: true,
     },
   };
   if (options.includePaths && options.includePaths.length > 0) {
@@ -2396,7 +2652,107 @@ function namesRoughlyMatch(targetName: string, candidateName: string): boolean {
   return tokensA.every((tok) => tokensB.has(tok));
 }
 
+function profileUrlMatchesAuthorTokens(url: string, authorName: string): boolean {
+  const cleanAuthor = authorName.trim().toLowerCase();
+  if (!cleanAuthor) return false;
+  const slug = cleanAuthor.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const compact = cleanAuthor.replace(/[^a-z0-9]+/g, "");
+  const tokens = cleanAuthor
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  try {
+    const parsed = new URL(url);
+    const path = parsed.pathname.toLowerCase().replace(/\/+$/, "");
+    const pathCompact = path.replace(/[^a-z0-9]+/g, "");
+    if (slug.length >= 4 && (path.includes(slug) || pathCompact.includes(compact))) {
+      return true;
+    }
+    if (tokens.length >= 2 && tokens.every((tok) => path.includes(tok))) {
+      return true;
+    }
+    const segs = path.split("/").filter(Boolean);
+    const leaf = segs[segs.length - 1] || "";
+    const leafCompact = leaf.replace(/[^a-z0-9]+/g, "");
+    if (tokens.some((tok) => tok.length >= 4 && (leaf === tok || leafCompact === tok))) {
+      return true;
+    }
+    if (!path || path === "/") {
+      const hostStem =
+        parsed.hostname
+          .toLowerCase()
+          .replace(/^www\./, "")
+          .split(".")[0]
+          ?.replace(/[^a-z0-9]/g, "") || "";
+      if (compact.length >= 6 && hostStem.includes(compact)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function scoreDiscoveredProfileUrl(
+  url: string,
+  cleanDomain: string,
+  cleanAuthor: string
+): number {
+  let score = 0;
+  const host = extractDomainFromUrl(url) || "";
+  if (isChromeOrHelpdeskHost(host)) return -1000;
+  let pathname = "/";
+  try {
+    pathname = new URL(url).pathname.toLowerCase().replace(/\/+$/, "") || "/";
+  } catch {
+    return -1000;
+  }
+
+  if (cleanDomain && host === cleanDomain) {
+    score += 1000;
+  }
+  if (cleanAuthor && profileUrlMatchesAuthorTokens(url, cleanAuthor)) {
+    score += 120;
+  }
+  if (FEED_URL_HINT_RE.test(url)) {
+    score -= 300;
+  } else if (STRICT_PAGINATION_URL_RE.test(url)) {
+    score -= 150;
+  } else {
+    score += 50;
+  }
+
+  if (
+    /\/(?:profile|profiles|author|authors|writer|writers|columnist|columnists|journalist|journalists|by)\/[^/?#]+/i.test(
+      pathname
+    )
+  ) {
+    score += 80;
+  } else if (NEWSLETTER_PLATFORM_SUFFIXES.some((s) => host.endsWith(s)) && pathname === "/") {
+    score += 60;
+  } else if (/\/(?:people|staff|faculty)\/[^/?#]+/i.test(pathname)) {
+    score -= 40;
+  } else if (/\/contributors?\/[^/?#]+/i.test(pathname)) {
+    score -= 80;
+  }
+
+  if (host.endsWith(".edu") || /\.ac\.[a-z]{2}$/.test(host)) {
+    score -= 60;
+  }
+  if (
+    /(?:book(?:s|group|shop|store)?|publish(?:ing|er)?|store|shop)/i.test(host) &&
+    host !== cleanDomain
+  ) {
+    score -= 60;
+  }
+
+  return score;
+}
+
 function isProfilePageCandidate(url: string, authorName: string): boolean {
+  const host = extractDomainFromUrl(url);
+  if (!host || isChromeOrHelpdeskHost(host)) return false;
+  if (FEED_URL_HINT_RE.test(url)) return false;
+  if (/\/index\/contributors?(?:\/|$)/i.test(url)) return false;
   if (PROFILE_URL_SEGMENT_RE.test(url)) return true;
   const slug = authorName
     .trim()
@@ -2407,7 +2763,7 @@ function isProfilePageCandidate(url: string, authorName: string): boolean {
   if (slug.length >= 5) {
     try {
       const parsed = new URL(url);
-      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      const parsedHost = parsed.hostname.toLowerCase().replace(/^www\./, "");
       const path = parsed.pathname.toLowerCase().replace(/\/+$/, "");
       if (path.endsWith(`/${slug}`) || path.includes(`/${slug}/`)) {
         return true;
@@ -2417,8 +2773,8 @@ function isProfilePageCandidate(url: string, authorName: string): boolean {
       }
       // Substack or personal site root matching author name
       if (path === "" || path === "/") {
-        const stem = host.split(".")[0]?.replace(/[^a-z0-9]/g, "") || "";
-        if (compact.length >= 6 && (stem === compact || (NEWSLETTER_PLATFORM_SUFFIXES.some((s) => host.endsWith(s)) && stem.includes(compact)))) {
+        const stem = parsedHost.split(".")[0]?.replace(/[^a-z0-9]/g, "") || "";
+        if (compact.length >= 6 && (stem === compact || (NEWSLETTER_PLATFORM_SUFFIXES.some((s) => parsedHost.endsWith(s)) && stem.includes(compact)))) {
           return true;
         }
       }
@@ -2434,23 +2790,41 @@ function isArticleOwnedByAuthor(
   input: Pick<FirecrawlAuthorEnrichmentInput, "authorName" | "domain" | "isPersonalSite" | "handle">
 ): boolean {
   const artHost = extractDomainFromUrl(article.url);
-  if (!artHost) return false;
+  if (!artHost || isChromeOrHelpdeskHost(artHost)) return false;
   const cleanDomain = input.domain.toLowerCase().replace(/^www\./, "");
 
-  // Reject bare homepage links and directory/profile/contributor index pages as articles
+  // Reject bare homepage links, chrome subdomains, section indexes, and directory/profile pages as articles
+  let kind: FirecrawlContentKind = "article";
   try {
     const p = new URL(article.url);
-    if (!p.pathname || p.pathname === "/") return false;
-    const kind = article.content_kind || classifyFirecrawlContentKind(article.url, article.title, article.summary, article.audio_url);
+    if (isChromeOrHelpdeskHost(p.hostname)) return false;
+    const cleanPath = p.pathname.replace(/\/+$/, "");
+    if (!cleanPath || cleanPath === "/") return false;
+    kind =
+      article.content_kind ||
+      classifyFirecrawlContentKind(article.url, article.title, article.summary, article.audio_url);
     if (kind !== "podcast" && kind !== "video" && kind !== "x_article") {
-      if (NON_ARTICLE_DIRECTORY_PATH_RE.test(p.pathname)) return false;
+      if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
+      if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
     }
   } catch {
     return false;
   }
 
-  if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(article.title)) return false;
+  if (isChromeOrBoilerplateTitle(article.title)) return false;
   if (input.authorName && isBookReviewAboutAuthor(article.title, input.authorName)) {
+    return false;
+  }
+  if (
+    !input.isPersonalSite &&
+    isPureTaxonomyLabel(article.title) &&
+    !article.published_at &&
+    !article.summary &&
+    kind !== "podcast" &&
+    kind !== "video" &&
+    kind !== "x_article" &&
+    !hasDatedArticleUrl(article.url)
+  ) {
     return false;
   }
 
@@ -2952,6 +3326,51 @@ export async function enrichAuthorViaFirecrawl(
         audio_url: audioUrl,
       });
     }
+
+    // Primary-domain profile discovery: when cross-web Search didn't return a profile URL on
+    // `cleanDomain`, try ONE lightweight `/v2/map` (1 credit) on `https://<cleanDomain>` so the
+    // author's primary publication profile takes priority over third-party storefront/contributor pages.
+    const hasPrimaryDomainProfile = discoveredProfileUrls.some(
+      (u) => extractDomainFromUrl(u) === cleanDomain
+    );
+    if (
+      !input.isPersonalSite &&
+      !isX &&
+      cleanDomain &&
+      cleanAuthor &&
+      !profileUrl &&
+      !hasPrimaryDomainProfile
+    ) {
+      endpointsUsed.add("map");
+      const primaryMapRes = await firecrawlMap(env, `https://${cleanDomain}`, {
+        search: cleanAuthor,
+        limit: 10,
+      });
+      if (!primaryMapRes.ok && primaryMapRes.error) {
+        errors.push(`map:${primaryMapRes.error}`);
+      } else if (primaryMapRes.links.length > 0) {
+        for (const link of primaryMapRes.links) {
+          if (extractDomainFromUrl(link) !== cleanDomain) continue;
+          if (!isProfilePageCandidate(link, cleanAuthor)) continue;
+          if (!profileUrlMatchesAuthorTokens(link, cleanAuthor)) continue;
+          const canonLink = canonicalizeFirecrawlUrl(link);
+          if (
+            canonLink &&
+            !discoveredProfileUrls.some((u) => canonicalizeFirecrawlUrl(u) === canonLink)
+          ) {
+            discoveredProfileUrls.unshift(link);
+          }
+        }
+      }
+    }
+
+    // Prioritize primary-domain profiles first and journalism /profile/ or /author/ pages ahead
+    // of storefront/book-publisher /contributor/ or academic /people/ pages.
+    discoveredProfileUrls.sort(
+      (a, b) =>
+        scoreDiscoveredProfileUrl(b, cleanDomain, cleanAuthor) -
+        scoreDiscoveredProfileUrl(a, cleanDomain, cleanAuthor)
+    );
 
     // Optional secondary podcast/cross-platform search ONLY when explicitly requested OR
     // primary search yielded almost nothing (strictly within credit budget: limit=5 -> <= 2 credits)

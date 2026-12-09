@@ -89,7 +89,7 @@ _TRACKING_QUERY_PARAMS = frozenset(
     }
 )
 _STRICT_PAGINATION_URL_RE = re.compile(
-    r"(?:[?&](?:page|p|paged|offset|cursor|after|start)=[^&#]+|/page/\d+(?:/|$)|/p/\d+(?:/|$))",
+    r"(?:[?&](?:page|p|paged|offset|cursor|after|start)=[^&#]+|/page/\d+(?:/|$)|/p/\d{1,3}(?:/|$))",
     re.IGNORECASE,
 )
 _PAGINATION_LABEL_RE = re.compile(
@@ -114,9 +114,36 @@ _LOGO_OR_ICON_URL_RE = re.compile(
 _NON_ARTICLE_DIRECTORY_PATH_RE = re.compile(
     r"(?:^|/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|"
     r"index/contributors|topics?|tags?|category|categories|section|sections|search|about|"
-    r"contact|subscribe|signin|sign-in|signup|sign-up|login|logout|account|privacy|terms|"
-    r"legal|cookies|help|support|careers|jobs|advertise|press|shop|store|cart|checkout|donate|sponsors?)(?:/|$)",
+    r"contact|contact-us|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|"
+    r"register|account|privacy|privacy-policy|terms|terms-of-service|terms-of-use|legal|"
+    r"cookies|cookie-policy|help|help-center|support|order-support|careers|jobs|advertise|"
+    r"press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|"
+    r"checkout|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|"
+    r"catalog|catalogue|membership|accessibility|accessibility-statement|events?|faculty|"
+    r"departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|"
+    r"research-areas?|people|staff|sitemap|faqs?)(?:/|$)",
     re.IGNORECASE,
+)
+_BARE_INDEX_SECTION_PATH_RE = re.compile(
+    r"^/(?:issues|articles|essays|posts|books|newsletters|podcasts|videos|research|"
+    r"news|opinion|features|magazine|archive|archives|writing|blog|reviews|fiction|"
+    r"poetry|culture|politics|science|business|world|sport|sports|lifestyle)/?$",
+    re.IGNORECASE,
+)
+_CHROME_SUBDOMAIN_RE = re.compile(
+    r"^(?:support|help|helpdesk|shop|store|subscribe|subscriptions|account|myaccount|"
+    r"login|auth|careers|jobs|donate|press|events|admissions|checkout|cart|orders)\.",
+    re.IGNORECASE,
+)
+# Sanctioned helpdesk SaaS platforms (never editorial articles)
+_HELPDESK_SAAS_SUFFIXES = (
+    "zendesk.com",
+    "freshdesk.com",
+    "helpscoutdocs.com",
+)
+_CONTRIBUTOR_PATH_RE = re.compile(r"(?:^|/)contributors?(?:/|$)", re.IGNORECASE)
+_NON_PROFILE_SLUG_WORDS = frozenset(
+    {"index", "all", "directory", "list", "search", "page", "rss", "feed"}
 )
 _SOCIAL_SHARE_URL_RE = re.compile(
     r"(?:twitter\.com/intent/|x\.com/intent/|twitter\.com/share|facebook\.com/sharer|"
@@ -161,8 +188,13 @@ _NON_ARTICLE_TITLES = frozenset(
     {
         "about",
         "about me",
+        "academics",
+        "accessibility",
+        "accessibility statement",
+        "admissions",
         "all",
         "all articles",
+        "all issues",
         "all posts",
         "archive",
         "archives",
@@ -171,23 +203,45 @@ _NON_ARTICLE_TITLES = frozenset(
         "back to top",
         "blog",
         "books",
+        "browse",
+        "browse all",
+        "browse all issues",
+        "catalog",
+        "catalogue",
         "categories",
+        "collections",
         "contact",
+        "contact us",
         "continue reading",
         "contributors",
         "cookie policy",
+        "courses",
+        "departments",
+        "directory",
+        "ecommerce order support",
         "essays",
         "events",
+        "faculty",
+        "faculty directory",
         "faq",
+        "faqs",
         "feed",
         "follow",
+        "genres",
+        "graduate",
         "help",
+        "help center",
         "home",
+        "imprints",
+        "issues",
         "latest",
         "learn more",
         "load more",
         "log in",
         "login",
+        "masthead",
+        "media kit",
+        "membership",
         "menu",
         "more",
         "newsletter",
@@ -196,14 +250,31 @@ _NON_ARTICLE_TITLES = frozenset(
         "next page",
         "older",
         "older posts",
+        "order support",
+        "people",
+        "permissions",
         "podcast",
         "podcasts",
         "posts",
+        "press",
+        "press & publicity",
+        "press and publicity",
         "previous",
         "previous page",
         "privacy",
         "privacy policy",
+        "programs",
+        "publicity",
         "read more",
+        "reading list",
+        "reading lists",
+        "register",
+        "research",
+        "research areas",
+        "research overview",
+        "rights",
+        "rights & permissions",
+        "rights and permissions",
         "rss",
         "search",
         "see more",
@@ -211,15 +282,110 @@ _NON_ARTICLE_TITLES = frozenset(
         "shop",
         "sign in",
         "sign up",
+        "site map",
+        "sitemap",
         "skip to content",
+        "staff",
+        "staff directory",
         "store",
+        "submissions",
         "subscribe",
+        "subscribe now",
+        "subscriptions",
         "support",
         "terms",
         "terms of service",
         "topics",
+        "undergraduate",
         "videos",
         "writing",
+    }
+)
+_BOILERPLATE_TITLE_RE = re.compile(
+    r"^(?:"
+    r"(?:subscribe|sign\s+(?:up|in)|log\s+in|register|join|donate|support\s+us)"
+    r"(?:\s+(?:now|today|here|free|for\s+free|to\s+\S+(?:\s+\S+){0,3}))?|"
+    r"browse(?:\s+all)?(?:\s+\S+){0,3}|"
+    r"reading\s+lists?|"
+    r"all\s+(?:issues|articles|posts|books|genres|imprints|collections|topics|categories|authors|contributors)|"
+    r"accessibility(?:\s+statement|\s+policy)?|"
+    r"privacy(?:\s+policy|\s+notice)?|"
+    r"terms(?:\s+of\s+(?:service|use))?|"
+    r"cookie(?:\s+policy|\s+settings|\s+preferences)?|"
+    r"(?:rights\s+(?:&|and)\s+permissions|permissions\s+(?:&|and)\s+rights)|"
+    r"(?:press\s+(?:&|and)\s+publicity|publicity\s+(?:&|and)\s+press|media\s+kit|press\s+(?:room|kit|inquiries|releases?))|"
+    r"(?:(?:e-?commerce\s+)?order\s+support|customer\s+(?:support|service)|help\s+(?:center|desk))|"
+    r"contact(?:\s+us|\s+[a-z0-9.&'-]{1,24}(?:\s+[a-z0-9.&'-]{1,24})?)?|"
+    r"research\s+overview|"
+    r"(?:faculty|staff|people)(?:\s+directory|\s+profiles?|\s+list)?|"
+    r"department(?:al)?\s+(?:overview|directory|news|events)|"
+    r"(?:academic|undergraduate|graduate)\s+programs?|"
+    r"course\s+(?:catalog|offerings|schedule)|"
+    r"submission\s+guidelines|"
+    r"editorial\s+masthead|"
+    r"do\s+not\s+sell(?:\s+my\s+(?:personal\s+)?info(?:rmation)?)?|"
+    r"site\s*map|"
+    r"\d+\+?\s+years?\s+of\s+[a-z0-9.&'-]+(?:\s+[a-z0-9.&'-]+){0,2}|"
+    r"(?:skip\s+to|accept\s+cookies|we\s+use\s+cookies|already\s+a\s+subscriber|all\s+rights\s+reserved)\b.*"
+    r")$",
+    re.IGNORECASE,
+)
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
+_TRAILING_CARD_BREAK_RE = re.compile(
+    r"(?:\r?\n\s*#{1,6}\s|\r?\n\s*(?:[-*+•]\s*)?!?\[|\s+[|·•]\s+!?\[)"
+)
+_TAXONOMY_NON_LABEL_WORDS = frozenset(
+    {
+        "a",
+        "an",
+        "are",
+        "at",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "has",
+        "have",
+        "her",
+        "his",
+        "how",
+        "i",
+        "in",
+        "is",
+        "it",
+        "its",
+        "my",
+        "not",
+        "of",
+        "on",
+        "our",
+        "should",
+        "that",
+        "the",
+        "their",
+        "these",
+        "they",
+        "this",
+        "those",
+        "to",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
     }
 )
 _MONTH_MAP = {
@@ -1368,6 +1534,157 @@ def _scan_markdown_links(markdown: str) -> list[dict[str, Any]]:
     return tokens
 
 
+def _is_chrome_or_helpdesk_host(url_or_host: str) -> bool:
+    """Reject storefront, support, auth, events subdomains and third-party helpdesk SaaS hosts."""
+    host = normalize_domain(url_or_host)
+    if not host:
+        return False
+    if _CHROME_SUBDOMAIN_RE.match(host):
+        return True
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in _HELPDESK_SAAS_SUFFIXES)
+
+
+def _is_chrome_or_boilerplate_title(title: str) -> bool:
+    """Reject site chrome, CTA, legal, storefront, promo, and academic-directory link labels."""
+    clean = re.sub(r"\s+", " ", (title or "")).strip()
+    if not clean:
+        return True
+    lower = clean.lower()
+    if (
+        lower in _NON_ARTICLE_TITLES
+        or "| contributor" in lower
+        or bool(re.search(r"\bcontributors?\s+index\b", lower))
+        or bool(_PAGINATION_LABEL_RE.match(clean))
+        or bool(_BOILERPLATE_TITLE_RE.match(clean))
+    ):
+        return True
+    return False
+
+
+def _is_taxonomy_or_category_title(title: str) -> bool:
+    """Detect pure storefront/department category labels ('X & Y', 'X and Y', 'A, B, C')."""
+    clean = re.sub(r"\s+", " ", (title or "")).strip()
+    if not clean or len(clean) > 64:
+        return False
+    if any(ch in clean for ch in (":", "?", "!", "—", "–", "|", ";")):
+        return False
+
+    # Comma-separated taxonomy list ("Mind, Body, Spirit", "Race, Ethnicity, Nation")
+    if "," in clean:
+        raw_parts = [p.strip() for p in re.split(r"\s*(?:,|&)\s*", clean) if p.strip()]
+        parts: list[str] = []
+        for idx, part in enumerate(raw_parts):
+            p = (
+                re.sub(r"^and\s+", "", part, flags=re.IGNORECASE).strip()
+                if idx == len(raw_parts) - 1
+                else part
+            )
+            if p:
+                parts.append(p)
+        if 3 <= len(parts) <= 5:
+            total_words = 0
+            all_short = True
+            for part in parts:
+                words = _WORD_TOKEN_RE.findall(part)
+                if not words or len(words) > 2 or any(w.lower() in _TAXONOMY_NON_LABEL_WORDS for w in words):
+                    all_short = False
+                    break
+                total_words += len(words)
+            if all_short and total_words <= 6:
+                return True
+        return False
+
+    # Ampersand category pair ("Biography & Memoir", "Health & Wellness", "Sci-Fi & Fantasy")
+    if "&" in clean:
+        parts = [p.strip() for p in re.split(r"\s*&\s*", clean) if p.strip()]
+        if 2 <= len(parts) <= 3:
+            total_words = 0
+            all_short = True
+            for part in parts:
+                words = _WORD_TOKEN_RE.findall(part)
+                if not words or len(words) > 2 or any(w.lower() in _TAXONOMY_NON_LABEL_WORDS for w in words):
+                    all_short = False
+                    break
+                total_words += len(words)
+            if all_short and total_words <= 4:
+                return True
+        return False
+
+    # Short "X and Y" category pair ("Gender and Sexuality", "Law and Society")
+    if re.search(r"\band\b", clean, re.IGNORECASE):
+        parts = [p.strip() for p in re.split(r"\s+\band\b\s+", clean, flags=re.IGNORECASE) if p.strip()]
+        if len(parts) == 2:
+            total_words = 0
+            all_short = True
+            for part in parts:
+                words = _WORD_TOKEN_RE.findall(part)
+                if not words or len(words) > 2 or any(w.lower() in _TAXONOMY_NON_LABEL_WORDS for w in words):
+                    all_short = False
+                    break
+                total_words += len(words)
+            if all_short and total_words <= 3:
+                return True
+
+    return False
+
+
+def _has_genuine_article_work_signal(
+    *,
+    url: str,
+    title: str,
+    published_at: str | None,
+    summary: str,
+    content_kind: str,
+) -> bool:
+    """Require at least one genuine article/work signal on scraped multi-author archive pages."""
+    if published_at:
+        return True
+    if content_kind in {"podcast", "video", "x_article"}:
+        return True
+
+    path = urlsplit(url).path.rstrip("/")
+    has_dated_path = bool(re.search(r"/20\d{2}(?:/|$)", path))
+
+    # Pure undated category/taxonomy labels (e.g. "Biography & Memoir", "Mind, Body, Spirit",
+    # "Gender and Sexuality", "Race, Ethnicity, Nation") are navigation chrome unless dated.
+    if _is_taxonomy_or_category_title(title):
+        return has_dated_path
+
+    if (summary or "").strip():
+        return True
+
+    # Descriptive headline (>= 4 words excluding '&', or >= 8 CJK chars)
+    if len(_CJK_CHAR_RE.findall(title)) >= 8:
+        return True
+    words = [w for w in _WORD_TOKEN_RE.findall(title) if w != "&"]
+    if len(words) >= 4:
+        return True
+
+    # Dated (/20xx/) or deep article URL slug (>= 3 hyphenated words in leaf slug)
+    if has_dated_path:
+        return True
+    leaf = path.rsplit("/", 1)[-1] if "/" in path else path
+    leaf = re.sub(r"\.[a-z0-9]{1,5}$", "", leaf, flags=re.IGNORECASE)
+    slug_parts = [p for p in leaf.split("-") if p and re.search(r"[a-z0-9]", p, re.IGNORECASE)]
+    return len(slug_parts) >= 3
+
+
+def _profile_slug_matches_author(slug: str, author_name: str) -> bool:
+    """Check whether a profile URL slug plausibly matches the target author name."""
+    clean_slug = re.sub(r"[^a-z0-9]+", "", (slug or "").lower())
+    norm_name = normalize_author_name(author_name)
+    if not clean_slug or not norm_name:
+        return True
+    tokens = [re.sub(r"[^a-z0-9]+", "", tok) for tok in norm_name.split()]
+    tokens = [t for t in tokens if len(t) >= 2]
+    if not tokens:
+        return True
+    joined = "".join(tokens)
+    if joined in clean_slug or clean_slug in joined:
+        return True
+    return any(tok in clean_slug for tok in tokens)
+
+
 def _is_book_review_about_author(title: str, author_name: str) -> bool:
     clean_title = (title or "").strip()
     clean_author = (author_name or "").strip()
@@ -1404,7 +1721,7 @@ def _is_pagination_candidate(
     under_same_prefix = (
         (
             is_personal_site
-            or bool(re.match(r"^/(?:page/\d+|p/\d+|archive|writing|essays|articles|posts)", cand_path))
+            or bool(re.match(r"^/(?:page/\d+|p/\d{1,3}(?:/|$)|archive|writing|essays|articles|posts)", cand_path))
             or bool(_STRICT_PAGINATION_URL_RE.search(candidate_url))
         )
         if page_path == "/"
@@ -1544,10 +1861,18 @@ def parse_firecrawl_archive_markdown_and_links(
         canon_h = canonicalize_firecrawl_url(abs_href)
         if not canon_h or canon_h == canon_page or canon_h in seen_art_canon:
             continue
+        if _is_chrome_or_helpdesk_host(abs_href):
+            continue
 
         parsed_h = urlsplit(abs_href)
         h_path = parsed_h.path.rstrip("/")
-        if not h_path or h_path == "/" or _STATIC_ASSET_EXT_RE.search(h_path) or _FEED_URL_HINT_RE.search(abs_href):
+        if (
+            not h_path
+            or h_path == "/"
+            or _STATIC_ASSET_EXT_RE.search(h_path)
+            or _FEED_URL_HINT_RE.search(abs_href)
+            or _BARE_INDEX_SECTION_PATH_RE.match(h_path)
+        ):
             continue
         if _STRICT_PAGINATION_URL_RE.search(abs_href):
             continue
@@ -1559,13 +1884,16 @@ def parse_firecrawl_archive_markdown_and_links(
         else:
             extra_lines = lines[1:]
 
-        lower_title = title.lower().strip()
+        cjk_len = len(_CJK_CHAR_RE.findall(title))
+        too_short = (
+            (cjk_len < 4 and len(title) < 4)
+            if is_personal_site
+            else (cjk_len < 8 and len(title) < 10)
+        )
         if (
-            len(title) < 10
+            too_short
             or len(title) > 200
-            or lower_title in _NON_ARTICLE_TITLES
-            or "| contributor" in lower_title
-            or _PAGINATION_LABEL_RE.match(title)
+            or _is_chrome_or_boilerplate_title(title)
             or _is_book_review_about_author(title, author_name)
         ):
             continue
@@ -1575,13 +1903,24 @@ def parse_firecrawl_archive_markdown_and_links(
         if content_kind not in {"podcast", "video", "x_article"} and _NON_ARTICLE_DIRECTORY_PATH_RE.search(h_path):
             continue
 
-        trailing = (markdown or "")[tok["end"] : tok["end"] + 260]
+        raw_trailing = (markdown or "")[tok["end"] : tok["end"] + 260]
+        break_match = _TRAILING_CARD_BREAK_RE.search(raw_trailing)
+        trailing = raw_trailing[: break_match.start()] if break_match else raw_trailing
         published_at = _extract_date_from_url_or_text(abs_href, f"{' '.join(extra_lines)}\n{trailing}")
         summary = ""
         for extra in extra_lines:
             if len(extra) >= 24:
                 summary = extra[:320]
                 break
+
+        if not is_personal_site and not _has_genuine_article_work_signal(
+            url=abs_href,
+            title=title,
+            published_at=published_at,
+            summary=summary,
+            content_kind=content_kind,
+        ):
+            continue
 
         item_domain = normalize_domain(abs_href)
         seen_art_canon.add(canon_h)
@@ -1874,7 +2213,7 @@ class FirecrawlCloudAuthorClient:
         body: dict[str, Any] = {
             "url": safe_url,
             "formats": formats,
-            "onlyMainContent": False,
+            "onlyMainContent": True,
         }
         if include_change_tracking:
             body["changeTrackingOptions"] = {
@@ -1954,7 +2293,7 @@ class FirecrawlCloudAuthorClient:
         body: dict[str, Any] = {
             "urls": safe_urls,
             "formats": formats,
-            "onlyMainContent": False,
+            "onlyMainContent": True,
         }
         resp = self._request_json("POST", "/batch/scrape", payload=body)
         if not resp:
@@ -2004,7 +2343,7 @@ class FirecrawlCloudAuthorClient:
             "maxDiscoveryDepth": max(1, min(max_discovery_depth, 3)),
             "scrapeOptions": {
                 "formats": formats,
-                "onlyMainContent": False,
+                "onlyMainContent": True,
             },
         }
         if include_paths:
@@ -2421,33 +2760,62 @@ def run_layer2_firecrawl(
             elif isinstance(rows_raw, list):
                 rows = rows_raw
 
-            for row in rows:
+            profile_candidates: list[tuple[int, str, str]] = []
+            for idx, row in enumerate(rows):
                 if not isinstance(row, dict):
                     continue
                 r_url = str(row.get("url") or "").strip()
                 r_title = str(row.get("title") or "").strip()
                 if not r_url.startswith(("http://", "https://")):
                     continue
-                r_path = urlsplit(r_url).path
-                if not merged.profile_url and _AUTHOR_PATH_SEGMENT_RE.search(r_path):
-                    merged.profile_url = r_url
-                    slug_match = _AUTHOR_PATH_SEGMENT_RE.search(r_path)
-                    if slug_match and not merged.profile_slug:
-                        merged.profile_slug = normalize_profile_slug(slug_match.group(1))
+                if _is_chrome_or_helpdesk_host(r_url):
                     continue
+                r_path = urlsplit(r_url).path
+                slug_match = _AUTHOR_PATH_SEGMENT_RE.search(r_path)
+                if slug_match:
+                    cand_slug = normalize_profile_slug(slug_match.group(1))
+                    if cand_slug and cand_slug not in _NON_PROFILE_SLUG_WORDS:
+                        profile_candidates.append((idx, r_url, cand_slug))
+                        continue
                 if not r_title:
                     continue
+                r_path_clean = r_path.rstrip("/")
+                if (
+                    not r_path_clean
+                    or r_path_clean == "/"
+                    or _STATIC_ASSET_EXT_RE.search(r_path_clean)
+                    or _FEED_URL_HINT_RE.search(r_url)
+                    or _BARE_INDEX_SECTION_PATH_RE.match(r_path_clean)
+                ):
+                    continue
                 item_domain = normalize_domain(r_url)
+                r_summary = str(row.get("description") or "").strip()
+                r_published = (
+                    row.get("published_at")
+                    or row.get("date")
+                    or _extract_date_from_url_or_text(r_url, r_summary)
+                )
                 audio_url = r_url if _AUDIO_EXT_RE.search(r_url) else ""
                 content_kind = classify_firecrawl_content_kind(
                     r_url,
                     title=r_title,
-                    summary=str(row.get("description") or ""),
+                    summary=r_summary,
                     audio_url=audio_url,
                 )
                 if content_kind not in {"podcast", "video", "x_article"} and _NON_ARTICLE_DIRECTORY_PATH_RE.search(r_path):
                     continue
-                if "| contributor" in r_title.lower() or _is_book_review_about_author(r_title, effective_name):
+                if (
+                    _is_chrome_or_boilerplate_title(r_title)
+                    or _is_book_review_about_author(r_title, effective_name)
+                ):
+                    continue
+                if not is_personal_site and not _has_genuine_article_work_signal(
+                    url=r_url,
+                    title=r_title,
+                    published_at=r_published,
+                    summary=r_summary,
+                    content_kind=content_kind,
+                ):
                     continue
                 c_art = canonicalize_firecrawl_url(r_url)
                 if not c_art or c_art in existing_canon_articles:
@@ -2456,8 +2824,8 @@ def run_layer2_firecrawl(
                     {
                         "title": r_title,
                         "url": r_url,
-                        "summary": str(row.get("description") or "").strip(),
-                        "published_at": row.get("published_at") or row.get("date"),
+                        "summary": r_summary,
+                        "published_at": r_published,
                         "cover_image_url": str(row.get("imageUrl") or "").strip(),
                         "source_domain": item_domain,
                         "source_name": item_domain,
@@ -2467,6 +2835,34 @@ def run_layer2_firecrawl(
                         "acquisition_layer": "firecrawl",
                     }
                 )
+
+            if not merged.profile_url and profile_candidates:
+                def _profile_candidate_rank(entry: tuple[int, str, str]) -> tuple[int, int, int, int]:
+                    cand_idx, cand_url, cand_slug = entry
+                    cand_domain = normalize_domain(cand_url)
+                    on_effective_domain = bool(
+                        effective_domain
+                        and (
+                            cand_domain == effective_domain
+                            or cand_domain.endswith(f".{effective_domain}")
+                        )
+                    )
+                    matches_author = _profile_slug_matches_author(cand_slug, effective_name)
+                    is_contributor_storefront = bool(_CONTRIBUTOR_PATH_RE.search(urlsplit(cand_url).path))
+                    return (
+                        0 if matches_author else 1,
+                        0 if on_effective_domain else 1,
+                        1 if is_contributor_storefront else 0,
+                        cand_idx,
+                    )
+
+                _, best_profile_url, best_profile_slug = min(
+                    profile_candidates,
+                    key=_profile_candidate_rank,
+                )
+                merged.profile_url = best_profile_url
+                if best_profile_slug and not merged.profile_slug:
+                    merged.profile_slug = best_profile_slug
 
     # 2C. Scrape newly discovered profile_url FIRST via 1-credit `/v2/scrape` (`markdown`+`links`)
     if merged.profile_url:
@@ -2483,13 +2879,18 @@ def run_layer2_firecrawl(
                 p_host = normalize_domain(merged.profile_url)
                 if p_host:
                     scraped_profile_domains.add(p_host)
+                profile_is_personal = (
+                    is_personal_site
+                    and not bool(_AUTHOR_PATH_SEGMENT_RE.search(urlsplit(merged.profile_url).path))
+                    and (not effective_domain or p_host == effective_domain)
+                )
                 _merge_firecrawl_structured(
                     merged,
                     _extract_structured_from_firecrawl_item(
                         scrape_resp,
                         fallback_url=merged.profile_url,
                         author_name=effective_name,
-                        is_personal_site=is_personal_site,
+                        is_personal_site=profile_is_personal,
                         fetched_page_urls=fetched_ledger,
                     ),
                 )
@@ -2540,13 +2941,18 @@ def run_layer2_firecrawl(
                 _mark_fetched(u)
             for idx, b_item in enumerate(batch_items):
                 fallback_u = unseen_paginated[idx] if idx < len(unseen_paginated) else map_base
+                batch_is_personal = (
+                    is_personal_site
+                    and not bool(_AUTHOR_PATH_SEGMENT_RE.search(urlsplit(fallback_u).path))
+                    and (not effective_domain or normalize_domain(fallback_u) == effective_domain)
+                )
                 _merge_firecrawl_structured(
                     merged,
                     _extract_structured_from_firecrawl_item(
                         b_item,
                         fallback_url=fallback_u,
                         author_name=effective_name,
-                        is_personal_site=is_personal_site,
+                        is_personal_site=batch_is_personal,
                         fetched_page_urls=fetched_ledger,
                     ),
                 )

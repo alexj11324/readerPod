@@ -303,6 +303,279 @@ def test_run_layer2_firecrawl_v2_cross_web_dedup_and_incremental_pagination():
     assert recorded == []
 
 
+def test_firecrawl_v2_only_main_content_true_on_scrape_batch_and_crawl():
+    recorded: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        url_str = str(request.url)
+        recorded.append((url_str, body))
+        if url_str.endswith("/v2/scrape"):
+            return httpx.Response(200, json={"success": True, "data": {"markdown": "", "links": []}})
+        if url_str.endswith("/v2/batch/scrape"):
+            return httpx.Response(200, json={"success": True, "data": [{"markdown": "", "links": []}]})
+        if url_str.endswith("/v2/crawl"):
+            return httpx.Response(200, json={"success": True, "data": [{"markdown": "", "links": []}]})
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc = FirecrawlCloudAuthorClient(
+        api_key="fc-only-main-test",
+        cf_aig_token="",
+        cf_aig_firecrawl_provider="",
+        http_client=mock_client,
+    )
+
+    fc.scrape_author("https://example-daily.org/profile/oliver-bullough", author_name="Oliver Bullough")
+    fc.batch_scrape(
+        ["https://example-daily.org/profile/oliver-bullough?page=2"],
+        author_name="Oliver Bullough",
+    )
+    fc.crawl_archive("https://example-daily.org/profile/oliver-bullough?page=3")
+
+    assert len(recorded) == 3
+    assert recorded[0][0] == "https://api.firecrawl.dev/v2/scrape"
+    assert recorded[0][1]["onlyMainContent"] is True
+    assert recorded[0][1]["formats"] == ["markdown", "links"]
+
+    assert recorded[1][0] == "https://api.firecrawl.dev/v2/batch/scrape"
+    assert recorded[1][1]["onlyMainContent"] is True
+    assert recorded[1][1]["formats"] == ["markdown", "links"]
+
+    assert recorded[2][0] == "https://api.firecrawl.dev/v2/crawl"
+    assert recorded[2][1]["scrapeOptions"]["onlyMainContent"] is True
+    assert recorded[2][1]["scrapeOptions"]["formats"] == ["markdown", "links"]
+
+
+def test_parse_firecrawl_rejects_live_navbar_storefront_and_department_junk_while_keeping_real_works():
+    junk_titles = [
+        "Reading Lists",
+        "50 Years of BR",
+        "Browse All Issues",
+        "Subscribe now",
+        "Biography & Memoir",
+        "Health & Wellness",
+        "Mind, Body, Spirit",
+        "Mystery & Thriller",
+        "Sci-Fi & Fantasy",
+        "Accessibility Statement",
+        "Press & Publicity",
+        "eCommerce Order Support",
+        "Contact HBG",
+        "Research Overview",
+        "Conversation Analysis",
+        "Gender and Sexuality",
+        "Global Studies",
+        "Race, Ethnicity, Nation",
+    ]
+    markdown = "\n".join(
+        [
+            "# Oliver Bullough | Example Daily",
+            "",
+            "![Oliver Bullough](https://cdn.example-daily.org/portraits/oliver-bullough.jpg)",
+            "",
+            # Navbar / storefront / helpdesk / academic-department junk (including tricky URLs)
+            "- [Reading Lists](https://review-site.example/reading-lists)",
+            "- [50 Years of BR](https://review-site.example/50-years-of-br)",
+            "- [Browse All Issues](https://review-site.example/issues)",
+            "- [Subscribe now](https://subscribe.review-site.example/offer)",
+            "- [Biography & Memoir](https://book-store.example/books/biography-and-memoir)",
+            "- [Health & Wellness](https://book-store.example/genres/health-wellness)",
+            "- [Mind, Body, Spirit](https://book-store.example/books/mind-body-spirit)",
+            "- [Mystery & Thriller](https://book-store.example/books/mystery-and-thriller)",
+            "- [Sci-Fi & Fantasy](https://book-store.example/books/sci-fi-and-fantasy)",
+            "- [Accessibility Statement](https://book-store.example/accessibility-statement)",
+            "- [Press & Publicity](https://book-store.example/publicity)",
+            "- [eCommerce Order Support](https://support.book-store.example/order-support)",
+            "- [Order Tracking Helpdesk](https://bookstore.zendesk.com/hc/en-us/articles/998877-order-tracking-help)",
+            "- [Customer Portal Guide](https://portal.freshdesk.com/support/solutions/articles/12345-customer-guide)",
+            "- [Help Documentation Home](https://org.helpscoutdocs.com/article/42-getting-started-guide)",
+            "- [Contact HBG](https://book-store.example/contact)",
+            "- [Research Overview](https://dept.univ.example/research/overview)",
+            "- [Conversation Analysis](https://dept.univ.example/research/conversation-analysis)",
+            "- [Gender and Sexuality](https://dept.univ.example/research/gender-and-sexuality)",
+            "- [Global Studies](https://dept.univ.example/research/global-studies)",
+            "- [Race, Ethnicity, Nation](https://dept.univ.example/research/race-ethnicity-nation)",
+            "- [Department Faculty Directory](https://dept.univ.example/faculty/directory)",
+            "- [Explore Opinion Section](https://example-daily.org/opinion)",
+            "- [Explore Culture Section](https://example-daily.org/culture)",
+            "- [Explore Books Section](https://example-daily.org/books)",
+            "- [Explore Research Section](https://dept.univ.example/research)",
+            "",
+            # Genuine multi-author works that MUST pass
+            "## [How Offshore Shell Companies Evade Western Sanctions](https://example-daily.org/world/2026/nov/14/offshore-shell-companies)",
+            "Nov 14, 2026 — Investigative report on kleptocratic money pipelines.",
+            "",
+            "## [Why Global Enablers Keep Dirty Money Moving](https://example-daily.org/investigations/global-enablers)",
+            "",
+            "## [Dark Money Pipelines](https://example-daily.org/investigations/how-dark-money-pipelines-work)",
+            "",
+            "## [全球离岸金融网络如何规避跨境监管审查](https://example-cn.example/p/88412)",
+            "",
+            "## [能源转型深度分析](https://example-cn.example/articles/grid-cn)",
+            "",
+            "- [Butler to the World Podcast Episode](https://podcasts.apple.com/us/podcast/moneyland/id991?i=42)",
+            "- [Investigative Journalism Lecture](https://www.youtube.com/watch?v=abc123xyz)",
+            "- [Sanctions Enforcement Thread](https://x.com/oliverbullough/status/1900000000000000777)",
+            "",
+            "[Next page](https://example-daily.org/profile/oliver-bullough?page=2)",
+        ]
+    )
+
+    parsed = parse_firecrawl_archive_markdown_and_links(
+        page_url="https://example-daily.org/profile/oliver-bullough",
+        markdown=markdown,
+        links=["https://example-daily.org/profile/oliver-bullough?page=2"],
+        metadata={"title": "Oliver Bullough | Example Daily"},
+        author_name="Oliver Bullough",
+        is_personal_site=False,
+    )
+
+    extracted_titles = {a["title"] for a in parsed["articles"]}
+    for junk in junk_titles:
+        assert junk not in extracted_titles, f"Live junk title leaked into articles: {junk!r}"
+    assert "Order Tracking Helpdesk" not in extracted_titles
+    assert "Customer Portal Guide" not in extracted_titles
+    assert "Help Documentation Home" not in extracted_titles
+    assert "Department Faculty Directory" not in extracted_titles
+    assert "Explore Opinion Section" not in extracted_titles
+    assert "Explore Culture Section" not in extracted_titles
+    assert "Explore Books Section" not in extracted_titles
+    assert "Explore Research Section" not in extracted_titles
+
+    assert extracted_titles == {
+        "How Offshore Shell Companies Evade Western Sanctions",
+        "Why Global Enablers Keep Dirty Money Moving",
+        "Dark Money Pipelines",
+        "全球离岸金融网络如何规避跨境监管审查",
+        "能源转型深度分析",
+        "Butler to the World Podcast Episode",
+        "Investigative Journalism Lecture",
+        "Sanctions Enforcement Thread",
+    }
+    assert parsed["next_archive_urls"] == ["https://example-daily.org/profile/oliver-bullough?page=2"]
+
+    # Personal-site short essay titles MUST still pass when is_personal_site=True, while chrome is rejected
+    personal_md = "\n".join(
+        [
+            "# Indie Essayist",
+            "",
+            "- [Beating the Averages](https://indie-essays.example/avg.html)",
+            "- [Life is Short](https://indie-essays.example/vb.html)",
+            "- [Taste for Makers](https://indie-essays.example/taste.html)",
+            "- [Subscribe now](https://indie-essays.example/subscribe)",
+            "- [Accessibility Statement](https://indie-essays.example/accessibility)",
+            "- [Reading Lists](https://indie-essays.example/reading-lists)",
+            "- [Contact Us](https://indie-essays.example/contact)",
+        ]
+    )
+    personal_parsed = parse_firecrawl_archive_markdown_and_links(
+        page_url="https://indie-essays.example/",
+        markdown=personal_md,
+        links=[],
+        author_name="Indie Essayist",
+        is_personal_site=True,
+    )
+    assert {a["title"] for a in personal_parsed["articles"]} == {
+        "Beating the Averages",
+        "Life is Short",
+        "Taste for Makers",
+    }
+
+
+def test_run_layer2_firecrawl_prefers_effective_domain_profile_over_third_party_contributor_storefront():
+    scraped_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        if url_str == "https://api.firecrawl.dev/v2/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "web": [
+                            # Third-party book-publisher storefront /contributor/ comes FIRST
+                            {
+                                "url": "https://book-storefront.example/contributor/oliver-bullough",
+                                "title": "Oliver Bullough | Book Storefront",
+                            },
+                            {
+                                "url": "https://other-review.example/contributor/oliver-bullough",
+                                "title": "Oliver Bullough — Contributor",
+                            },
+                            # Primary effective_domain profile comes AFTER third-party /contributor/
+                            {
+                                "url": "https://example-daily.org/profile/oliver-bullough",
+                                "title": "Oliver Bullough | Example Daily",
+                            },
+                            # Junk storefront/helpdesk/category search rows MUST be filtered out too
+                            {
+                                "url": "https://book-storefront.example/books/biography-and-memoir",
+                                "title": "Biography & Memoir",
+                                "description": "Browse bestselling biography and memoir titles.",
+                            },
+                            {
+                                "url": "https://support.book-storefront.example/order-support",
+                                "title": "eCommerce Order Support",
+                                "description": "Track your bookstore order.",
+                            },
+                            {
+                                "url": "https://other-review.example/50-years-of-br",
+                                "title": "50 Years of BR",
+                                "description": "Celebrating fifty years of publishing.",
+                            },
+                        ],
+                        "news": [],
+                    },
+                },
+            )
+        if url_str == "https://api.firecrawl.dev/v2/scrape":
+            target = body.get("url", "")
+            scraped_urls.append(target)
+            assert body.get("onlyMainContent") is True
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "markdown": _sample_archive_markdown(1, 20, domain="example-daily.org"),
+                        "links": [],
+                        "metadata": {"sourceURL": target, "author": "Oliver Bullough"},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc = FirecrawlCloudAuthorClient(
+        api_key="fc-profile-priority",
+        cf_aig_token="",
+        cf_aig_firecrawl_provider="",
+        http_client=mock_client,
+    )
+    layer1 = AuthorAcquisitionResult(
+        display_name="Oliver Bullough",
+        domain="example-daily.org",
+        is_multi_author_signal=True,
+    )
+    res = run_layer2_firecrawl(
+        layer1=layer1,
+        author_name="Oliver Bullough",
+        domain="example-daily.org",
+        firecrawl_client=fc,
+    )
+
+    assert res.profile_url == "https://example-daily.org/profile/oliver-bullough"
+    assert scraped_urls == ["https://example-daily.org/profile/oliver-bullough"]
+    titles = {a["title"] for a in res.articles}
+    assert "Biography & Memoir" not in titles
+    assert "eCommerce Order Support" not in titles
+    assert "50 Years of BR" not in titles
+    assert len(res.articles) >= 20
+
+
 def test_author_enrichment_static_d9_and_v2_guards():
     src = (Path(__file__).resolve().parent.parent / "author_enrichment.py").read_text(encoding="utf-8").lower()
     assert "api.firecrawl.dev/v1" not in src
@@ -316,5 +589,8 @@ def test_author_enrichment_static_d9_and_v2_guards():
         "theatlantic.com",
         "washingtonpost.com",
         "wsj.com",
+        "bostonreview.net",
+        "hachettebookgroup.com",
+        "soc.ucsb.edu",
     ):
         assert forbidden not in src
