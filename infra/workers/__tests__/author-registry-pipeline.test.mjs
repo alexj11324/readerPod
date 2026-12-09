@@ -142,7 +142,6 @@ function createWaitUntilCtx() {
     waitUntil(p) {
       pending.push(Promise.resolve(p));
     },
-    passThroughOnException() {},
     async flush() {
       await Promise.all(pending);
     },
