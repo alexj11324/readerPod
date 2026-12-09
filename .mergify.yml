@@ -1,0 +1,74 @@
+# Mergify Merge Queue & PR Automation for ReaderPod
+# Aligned 1:1 with GitHub `main` Repository Ruleset (#29108623):
+# - Default path: apply `ready-to-merge` (or `urgent` for hotfixes) to enter the Mergify Merge Queue.
+# - All 4 always-reporting GitHub Actions gates must pass on the speculative queue branch before squash-merging.
+# - Repository Admins retain emergency PR bypass (`gh pr merge --admin`) directly via GitHub Ruleset.
+
+queue_rules:
+  - name: urgent
+    merge_method: squash
+    batch_size: 1
+    speculative_checks: 1
+    queue_conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - -closed
+      - -label = do-not-merge
+      - label = urgent
+    merge_conditions:
+      - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
+      - check-success = SwiftLint Strict Gate (macOS)
+      - check-success = Backend CI Gate
+      - check-success = iOS Core & Build Gate
+
+  - name: default
+    merge_method: squash
+    batch_size: 3
+    batch_max_wait_time: 2 min
+    speculative_checks: 2
+    queue_conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - -closed
+      - -label = do-not-merge
+      - label = ready-to-merge
+      - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
+      - check-success = SwiftLint Strict Gate (macOS)
+      - check-success = Backend CI Gate
+      - check-success = iOS Core & Build Gate
+    merge_conditions:
+      - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
+      - check-success = SwiftLint Strict Gate (macOS)
+      - check-success = Backend CI Gate
+      - check-success = iOS Core & Build Gate
+
+pull_request_rules:
+  - name: Queue urgent hotfix PRs into urgent merge queue
+    conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - -label = do-not-merge
+      - label = urgent
+    actions:
+      queue:
+        name: urgent
+
+  - name: Queue ready PRs into default merge queue
+    conditions:
+      - base = main
+      - -draft
+      - -conflict
+      - -label = do-not-merge
+      - label = ready-to-merge
+    actions:
+      queue:
+        name: default
+
+  - name: Clean up head branch after merge
+    conditions:
+      - merged
+    actions:
+      delete_head_branch: {}

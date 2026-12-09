@@ -2,14 +2,6 @@ name: Backend CI
 
 on:
   pull_request:
-    paths:
-      - "backend/**"
-      - "infra/**"
-      - "evals/**"
-      - "scripts/extraction-regression-gate.sh"
-      - "scripts/ai-eval-gate.mjs"
-      - "scripts/contract-check.sh"
-      - ".github/workflows/backend-ci.yml"
   push:
     branches: ["main", "001-article-import-and-library"]
     paths:
@@ -22,8 +14,34 @@ on:
       - ".github/workflows/backend-ci.yml"
 
 jobs:
+  changes:
+    name: Detect Backend & Edge Changes
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+          CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
+          if echo "$CHANGED" | grep -qE '^(backend/|infra/|evals/|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|\.github/workflows/backend-ci\.yml)'; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   worker-guard:
     name: Cloudflare Worker Guard, Golden Corpus & AI Eval Gate
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +82,8 @@ jobs:
 
   backend-test:
     name: Django Backend Lint, Postgres 16 Tests & Contract Gate
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -131,3 +151,26 @@ jobs:
       - name: Client–Server OpenAPI & Edge Contract Gate (P0-6)
         working-directory: .
         run: bash scripts/contract-check.sh
+
+  backend-ci-gate:
+    name: Backend CI Gate
+    needs: [changes, worker-guard, backend-test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate Backend & Edge CI Gate
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Change detection failed (${{ needs.changes.result }})."
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.changes.outputs.should_run }}" != "true" ]; then
+            echo "PASS: No backend/infra files changed in this PR — skipping heavy suites safely."
+            exit 0
+          fi
+          if [ "${{ needs.worker-guard.result }}" != "success" ] || [ "${{ needs.backend-test.result }}" != "success" ]; then
+            echo "::error::Backend CI Gate failed (worker-guard=${{ needs.worker-guard.result }}, backend-test=${{ needs.backend-test.result }})."
+            exit 1
+          fi
+          echo "PASS: Backend CI Gate green (worker-guard + Django Postgres 16 + Contract Gate)."

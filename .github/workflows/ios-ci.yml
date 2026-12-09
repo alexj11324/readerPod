@@ -2,10 +2,6 @@ name: iOS CI & Architecture Guard
 
 on:
   pull_request:
-    paths:
-      - "ios/**"
-      - "scripts/ios-architecture-guard.sh"
-      - ".github/workflows/ios-ci.yml"
   push:
     branches: ["main", "001-article-import-and-library"]
     paths:
@@ -14,8 +10,34 @@ on:
       - ".github/workflows/ios-ci.yml"
 
 jobs:
+  changes:
+    name: Detect iOS Changes
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}" || true
+          CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
+          if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|\.github/workflows/ios-ci\.yml)'; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
   architecture-guard:
     name: SwiftUI Layout-Stability & Architecture Guard
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,6 +54,8 @@ jobs:
 
   swift-package-tests:
     name: ReaderPodCore Swift Package Tests (TSan)
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -42,7 +66,8 @@ jobs:
   ios-app-build:
     name: Build ReaderPodApp (iOS Simulator)
     runs-on: macos-26
-    needs: [architecture-guard]
+    needs: [changes, architecture-guard]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     steps:
       - uses: actions/checkout@v4
       - name: Install XcodeGen & SwiftLint
@@ -66,7 +91,8 @@ jobs:
   ios-ui-tests:
     name: Run ReaderPodUITests (iOS Simulator)
     runs-on: macos-26
-    needs: [architecture-guard]
+    needs: [changes, architecture-guard]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -121,3 +147,28 @@ jobs:
           name: ReaderPodUITests-xcresult
           path: build/ReaderPodUITests.xcresult
           if-no-files-found: ignore
+
+  ios-ci-gate:
+    name: iOS Core & Build Gate
+    needs: [changes, architecture-guard, swift-package-tests, ios-app-build]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Evaluate iOS Core & Build Gate
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::iOS change detection failed (${{ needs.changes.result }})."
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ "${{ needs.changes.outputs.should_run }}" != "true" ]; then
+            echo "PASS: No iOS files changed in this PR — skipping macOS build safely."
+            exit 0
+          fi
+          if [ "${{ needs.architecture-guard.result }}" != "success" ] \
+            || [ "${{ needs.swift-package-tests.result }}" != "success" ] \
+            || [ "${{ needs.ios-app-build.result }}" != "success" ]; then
+            echo "::error::iOS Core & Build Gate failed (architecture-guard=${{ needs.architecture-guard.result }}, swift-package-tests=${{ needs.swift-package-tests.result }}, ios-app-build=${{ needs.ios-app-build.result }})."
+            exit 1
+          fi
+          echo "PASS: iOS Core & Build Gate green (53-rule guard + TSan + SwiftLint + Simulator build)."
