@@ -276,7 +276,7 @@ if [[ "${MODE}" == "self-test" ]]; then
     <row metric="peak_memory_mb" value="162.5" unit="MB" samples="5"/>
     <row metric="memory_post_pop_retention_mb" value="8.0" unit="MB" samples="5"/>
     <row metric="feed_detail_open_duplicate_requests" value="1" unit="count" samples="5"/>
-    <row metric="reader_open_p95_ms" value="220" unit="ms" samples="5"/>
+    <row metric="reader_open_p95_ms" value="220" unit="ms" samples="10"/>
   </node>
 </trace-query-result>
 XML

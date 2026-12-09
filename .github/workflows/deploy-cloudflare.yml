@@ -253,7 +253,15 @@ jobs:
           curl -fsS https://api.getreaderpod.app/health | grep -q '"status":"ok"'
           echo "==> Checking deep Django -> PlanetScale Postgres -> R2 readiness (/v1/health/deep)"
           DEEP_BODY="$(mktemp)"
-          DEEP_STATUS="$(curl -sS --max-time 30 -o "${DEEP_BODY}" -w '%{http_code}' https://api.getreaderpod.app/v1/health/deep || echo "000")"
+          DEEP_STATUS="000"
+          for attempt in 1 2 3 4; do
+            DEEP_STATUS="$(curl -sS --max-time 30 -o "${DEEP_BODY}" -w '%{http_code}' https://api.getreaderpod.app/v1/health/deep || echo "000")"
+            if [ "${DEEP_STATUS}" = "200" ] || [ "${DEEP_STATUS}" = "503" ]; then
+              break
+            fi
+            echo "  Attempt ${attempt}/4 returned HTTP ${DEEP_STATUS} (container cold start); retrying in 5s..."
+            sleep 5
+          done
           cat "${DEEP_BODY}"
           echo ""
           if [ "${REQUIRE_DEEP_HEALTH:-true}" != "false" ]; then

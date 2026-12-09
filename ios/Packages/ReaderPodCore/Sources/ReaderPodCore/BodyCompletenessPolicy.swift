@@ -65,14 +65,14 @@ public enum BodyCompletenessPolicy {
         let trimmedText = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else { return false }
 
-        let suffixRegex = /(?:\.\.\.|…|\[\.\.\.\]|\[…\]|\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*)\s*$/.ignoresCase()
+        let suffixRegex = #/(?:\.\.\.|…|\[\.\.\.\]|\[…\]|\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*)\s*$/#.ignoresCase()
         if trimmedText.firstMatch(of: suffixRegex) != nil {
             return true
         }
 
         if let rawHTML {
             let trimmedHTML = rawHTML.trimmingCharacters(in: .whitespacesAndNewlines)
-            let linkRegex = /<a\b[^>]*>\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*\s*<\/a>\s*(?:<\/(?:p|div|span)>\s*)*$/.ignoresCase()
+            let linkRegex = #/<a\b[^>]*>\s*(?:查看全文|阅读全文|阅读原文|继续阅读|read\s+more|continue\s+reading|view\s+full\s+(?:post|article)|keep\s+reading)\s*[»›→]*\s*<\/a>\s*(?:<\/(?:p|div|span)>\s*)*$/#.ignoresCase()
             if trimmedHTML.firstMatch(of: linkRegex) != nil {
                 return true
             }

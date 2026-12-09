@@ -364,6 +364,7 @@ struct ArticlePublicationMastheadView: View {
 struct ArticleReaderHeroMediaSection: View {
     let heroVideo: ArticleHeroVideoDescriptor?
     let heroBannerURL: URL?
+    var articleRefererURL: URL? = nil
     let heroLoadFailed: Bool
     let caption: String?
     let theme: ReaderTheme
@@ -392,6 +393,7 @@ struct ArticleReaderHeroMediaSection: View {
         } else if let heroBannerURL, !heroLoadFailed {
             ArticleHeroBannerView(
                 url: heroBannerURL,
+                refererURL: articleRefererURL,
                 caption: caption,
                 theme: theme,
                 horizontalPadding: 0,
@@ -404,6 +406,7 @@ struct ArticleReaderHeroMediaSection: View {
 
 struct ArticleHeroBannerView: View {
     let url: URL
+    var refererURL: URL? = nil
     let caption: String?
     let theme: ReaderTheme
     let horizontalPadding: CGFloat
@@ -417,6 +420,7 @@ struct ArticleHeroBannerView: View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             FixedAspectImage(
                 url: url,
+                refererURL: refererURL,
                 aspectRatio: 1.5,
                 cornerRadius: DesignTokens.Radius.md,
                 contentMode: .fill,

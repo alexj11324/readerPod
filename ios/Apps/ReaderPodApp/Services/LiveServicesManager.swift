@@ -259,10 +259,44 @@ public enum LiveServicesManager {
         PostHogSDK.shared.reloadFeatureFlags()
     }
 
-    /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Folio, audio) into PostHog.
+    private static let forbiddenLegacyTelemetryKeys: Set<String> = [
+        "url", "raw_url", "canonical_url", "feed_url", "image_url", "avatar_url",
+        "title", "article_title", "body", "content", "markdown", "html",
+        "summary", "excerpt", "quote", "quoted_text", "selection",
+        "note", "note_body", "prompt", "folio_prompt",
+        "email", "sender", "sender_email", "author", "author_name",
+        "token", "authorization", "cookie", "api_key", "password",
+        "error", "error_message", "raw_error", "stack", "stack_trace",
+        "path", "file_path", "query_string"
+    ]
+
+    /// Captures structured privacy-sanitized telemetry into PostHog.
+    /// Rejects forbidden keys and raw URLs/emails/tokens/stack traces even on legacy call sites.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
         guard isPostHogConfigured, isTelemetryEnabled else { return }
-        PostHogSDK.shared.capture(event, properties: properties)
+        var sanitized: [String: Any] = [:]
+        sanitized.reserveCapacity(properties.count)
+        for (key, value) in properties {
+            let lowerKey = key.lowercased()
+            if forbiddenLegacyTelemetryKeys.contains(lowerKey) {
+                continue
+            }
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if lowerKey == "reason" || lowerKey == "termination_reason" {
+                    sanitized[key] = ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary(trimmed)
+                } else if ReliabilityPrivacySanitizer.isSafeStringValue(trimmed) {
+                    sanitized[key] = trimmed
+                }
+            } else if let num = value as? Int {
+                sanitized[key] = num
+            } else if let dbl = value as? Double, dbl.isFinite {
+                sanitized[key] = dbl
+            } else if let flag = value as? Bool {
+                sanitized[key] = flag
+            }
+        }
+        PostHogSDK.shared.capture(event, properties: sanitized)
     }
 
     /// Captures privacy-sanitized author feed/profile resolution failures into PostHog without leaking raw error text or PII.
