@@ -3083,6 +3083,10 @@ public final class ReaderPodAppStore {
         persist(item, includeContent: includeContent)
     }
 
+    func deletePersistedItem(id: String) {
+        try? libraryStore?.deleteItem(id: id)
+    }
+
     func persist(_ item: LibraryItemViewModel, includeContent: Bool = false) {
         guard let store = libraryStore else { return }
         var record = item.toLocalRecord

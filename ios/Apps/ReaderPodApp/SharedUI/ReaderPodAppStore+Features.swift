@@ -1167,7 +1167,7 @@ public extension ReaderPodAppStore {
                     for tag in dupItem.tags where !inheritedTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
                         inheritedTags.append(tag)
                     }
-                    try? libraryStore?.deleteItem(id: dupItem.id)
+                    deletePersistedItem(id: dupItem.id)
                 }
             case .insertFresh:
                 break
