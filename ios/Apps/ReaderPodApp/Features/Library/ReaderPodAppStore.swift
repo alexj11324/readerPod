@@ -188,6 +188,10 @@ public final class ReaderPodAppStore {
 
     public var newsletterForwardingAddress: String = ReaderPodAppStore.loadOrCreateForwardingAddress()
     public var lastExportStatusMessage: String? = nil
+    public var isSpotlightIndexingEnabled: Bool = false
+    public var includePrivateSpotlightContent: Bool = false
+    public var isUpdatingSpotlightIndex: Bool = false
+    public var spotlightStatusMessage: String? = nil
 
     public nonisolated static func generateForwardingAlias() -> String {
         let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
@@ -212,6 +216,9 @@ public final class ReaderPodAppStore {
     private let authTokenProvider: (any AuthTokenProvider)?
     private let apiClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
+    internal let spotlightIndexService: CoreSpotlightIndexService
+    @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
+    @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
     private var autoTagAttemptedItemIDs: Set<String> = []
     private var isBackfillingAutoTags: Bool = false
     private var isHealingIncompleteQueueItems: Bool = false
@@ -226,13 +233,25 @@ public final class ReaderPodAppStore {
         subscriptions: [FeedSubscriptionItem] = [],
         apiBaseURL: URL? = LiveServicesManager.apiBaseURL,
         authTokenProvider: (any AuthTokenProvider)? = nil,
-        overrideOnboardingCompleted: Bool? = nil
+        overrideOnboardingCompleted: Bool? = nil,
+        spotlightIndexService: CoreSpotlightIndexService = .shared,
+        spotlightAccountIDProvider: (@MainActor () -> String?)? = nil
     ) {
         let resolvedDatabase = database ?? Self.openPersistentDatabase()
         self.database = resolvedDatabase
         self.libraryStore = resolvedDatabase.map { LibraryStore(database: $0) }
         self.apiBaseURL = apiBaseURL
         self.authTokenProvider = authTokenProvider
+        self.spotlightIndexService = spotlightIndexService
+        self.spotlightAccountIDProvider = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
+        if spotlightIndexService === CoreSpotlightIndexService.shared {
+            self.isSpotlightIndexingEnabled = UserDefaults.standard.bool(
+                forKey: SpotlightPrivacySettings.enabledDefaultsKey
+            )
+            self.includePrivateSpotlightContent = UserDefaults.standard.bool(
+                forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey
+            )
+        }
         if let apiBaseURL {
             let client = ReaderPodAPIClient(
                 baseURL: apiBaseURL,
@@ -358,6 +377,7 @@ public final class ReaderPodAppStore {
     public func reconcileAuthenticationState() {
         LiveServicesManager.configureIfNeeded()
         let signedIn = LiveServicesManager.isSignedIn
+        let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -367,6 +387,13 @@ public final class ReaderPodAppStore {
         } else {
             UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
         }
+        let currentAccountID = signedIn ? activeSpotlightAccountID : nil
+        lastReconciledSpotlightAccountID = currentAccountID
+        scheduleSpotlightAccountReconciliation(
+            previousAccountID: previousAccountID,
+            currentAccountID: currentAccountID,
+            isAuthorized: isAuthorizedForSpotlight
+        )
     }
 
     public func completeSignIn() {
@@ -390,12 +417,27 @@ public final class ReaderPodAppStore {
     }
 
     public func signOut() async {
+        let previousAccountID = lastReconciledSpotlightAccountID ?? activeSpotlightAccountID
+        lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
         await LiveServicesManager.signOut()
         isAuthenticated = false
         isProEntitled = false
         hasCompletedOnboarding = false
+        isSpotlightIndexingEnabled = false
+        includePrivateSpotlightContent = false
+        spotlightStatusMessage = nil
+        _ = await spotlightIndexService.updateSettings(
+            SpotlightPrivacySettings(
+                isSpotlightIndexingEnabled: false,
+                includePrivateNewslettersAndDocs: false
+            ),
+            activeAccountID: nil,
+            isAuthorized: false,
+            currentCandidates: []
+        )
+        _ = await spotlightIndexService.handleSignOut(previousAccountID: previousAccountID)
         try? database?.wipeAllTables()
         items = []
         subscriptions = []
@@ -1444,6 +1486,7 @@ public final class ReaderPodAppStore {
         for id in poisonedIDs {
             try? libraryStore?.deleteItem(id: id)
         }
+        scheduleSpotlightDelete(canonicalIDs: Array(poisonedIDs) + Array(poisonedArticleIDs))
         return poisonedIDs.count
     }
 
@@ -2251,6 +2294,7 @@ public final class ReaderPodAppStore {
             selectedArticleID = nil
         }
         try? libraryStore?.deleteItem(id: id)
+        scheduleSpotlightDelete(canonicalIDs: [id, removedArticleID].compactMap { $0 })
         if let apiClient {
             Task {
                 try? await apiClient.deleteLibraryItem(itemID: id)
@@ -2393,6 +2437,7 @@ public final class ReaderPodAppStore {
             selectedArticleID = nil
         }
         _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
+        scheduleSpotlightDelete(canonicalIDs: Array(ids) + Array(removedArticleIDs))
         if let apiClient {
             let itemIDs = Array(ids)
             Task {
@@ -2408,8 +2453,12 @@ public final class ReaderPodAppStore {
         let currentIDs = Set(items.map(\.id))
         let restoredIDs = Set(snapshot.previousItems.map(\.id))
         let idsToDelete = currentIDs.subtracting(restoredIDs)
+        let deletedArticleIDs = items.filter { idsToDelete.contains($0.id) }.map(\.articleID)
         for id in idsToDelete {
             try? libraryStore?.deleteItem(id: id)
+        }
+        if !idsToDelete.isEmpty {
+            scheduleSpotlightDelete(canonicalIDs: Array(idsToDelete) + deletedArticleIDs)
         }
         items = snapshot.previousItems
         if let previousAnnotations = undoPreviousAnnotations {
@@ -3047,6 +3096,9 @@ public final class ReaderPodAppStore {
             if !item.transcriptSegments.isEmpty {
                 try? store.saveTranscriptSegments(articleID: item.articleID, segments: item.transcriptSegments)
             }
+        }
+        if !isHydratingPersistedState {
+            scheduleSpotlightUpsert(for: item)
         }
     }
 

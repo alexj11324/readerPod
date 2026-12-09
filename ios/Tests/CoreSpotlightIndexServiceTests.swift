@@ -522,4 +522,154 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         _ = SystemDictionaryVerification.dictionaryHasNativeDefinition(for: "serendipity")
         _ = SystemDictionaryVerification.dictionaryHasNativeDefinition(for: "阅读")
     }
+
+    // MARK: - 5. End-to-End ReaderPodAppStore Wiring, Deep-Link Auth & GRDB FTS5 Non-Regression
+
+    @MainActor
+    func testAppStoreSpotlightLifecycleDeepLinkAuthAndFTS5NonRegression() async throws {
+        let client = MockSpotlightIndexClient(isIndexingAvailable: true)
+        let settingsStore = InMemorySpotlightSettingsStore()
+        let service = CoreSpotlightIndexService(
+            client: client,
+            settingsStore: settingsStore,
+            debounceDuration: .milliseconds(10)
+        )
+
+        var activeAccountID: String? = "acct-alpha"
+        let db = try ReaderPodDatabase.inMemory()
+        let publicRecord = LocalLibraryRecord(
+            id: "lib-fts-1",
+            articleID: "art-fts-1",
+            canonicalURL: "https://example.org/sqlite-fts5-architecture",
+            sourceDomain: "example.org",
+            title: "SQLite FTS5 Offline Search Architecture",
+            authorsText: "Donald Knuth",
+            tagsText: "databases search",
+            note: "FTS5 must remain primary in-app search.",
+            accessState: "public_full",
+            importStatus: "ready",
+            cachedContentText: "Deterministic full-text indexing with GRDB and WAL mode."
+        )
+        let privateNewsletterRecord = LocalLibraryRecord(
+            id: "gmail-sec-1",
+            articleID: "gmail-sec-1",
+            canonicalURL: "readerpod-mail://gmail/sec-1",
+            sourceDomain: "mail.google.com",
+            title: "Private Board Briefing",
+            accessState: "authorized_full",
+            importStatus: "ready"
+        )
+        let secondPublicRecord = LocalLibraryRecord(
+            id: "lib-fts-2",
+            articleID: "art-fts-2",
+            canonicalURL: "https://example.org/second-essay",
+            sourceDomain: "example.org",
+            title: "Second Public Essay",
+            accessState: "public_full",
+            importStatus: "ready"
+        )
+
+        try db.upsert(publicRecord)
+        try db.upsert(privateNewsletterRecord)
+        try db.upsert(secondPublicRecord)
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true,
+            spotlightIndexService: service,
+            spotlightAccountIDProvider: { activeAccountID }
+        )
+        store.isAuthenticated = true
+
+        // 1. Default state: Spotlight OFF (0 indexed), GRDB FTS5 search works immediately.
+        XCTAssertFalse(store.isSpotlightIndexingEnabled)
+        XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
+        XCTAssertEqual(store.searchResults(for: "FTS5").map(\.id), ["lib-fts-1"])
+
+        // 2. Opt into Spotlight (private content still OFF) -> indexes ONLY 2 public items, never private Gmail.
+        let optInReport = await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: false)
+        XCTAssertEqual(optInReport.indexedItemsCount, 2)
+        XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
+        XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:gmail-sec-1"])
+
+        // 3. Metadata update (setTags) updates Spotlight asynchronously off MainActor.
+        store.setTags(["swift6", "spotlight"], for: "lib-fts-1")
+        for _ in 0..<40 {
+            _ = await store.flushSpotlightIndexing()
+            if client.snapshot().activeDocumentsByID["article:art-fts-1"]?.keywords.contains("swift6") == true {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(
+            client.snapshot().activeDocumentsByID["article:art-fts-1"]?.keywords.contains("swift6") == true
+        )
+
+        // 4. Authorized Spotlight continuation & readerpod://article/<id> route into store.selectedArticleID.
+        let openResult = await store.handleSpotlightIdentifier("article:art-fts-1")
+        XCTAssertEqual(
+            openResult,
+            .openArticle(
+                articleID: "lib-fts-1",
+                deepLinkURL: try XCTUnwrap(URL(string: "readerpod://article/art-fts-1"))
+            )
+        )
+        XCTAssertEqual(store.selectedArticleID, "lib-fts-1")
+
+        // 5. Cross-account deep link (active account changed to acct-beta while domain is acct-alpha) -> denied & pruned!
+        store.selectedArticleID = nil
+        activeAccountID = "acct-beta"
+        let crossAccountURL = try XCTUnwrap(URL(string: "readerpod://article/art-fts-1"))
+        let deniedResult = await store.handleSpotlightDeepLinkURL(crossAccountURL)
+        XCTAssertEqual(
+            deniedResult,
+            .denied(reason: .accountMismatch, staleSpotlightIdentifier: "article:art-fts-1")
+        )
+        XCTAssertNil(store.selectedArticleID)
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
+
+        // Restore acct-alpha & re-index for delete / clear / signOut checks.
+        activeAccountID = "acct-alpha"
+        _ = await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: false)
+        _ = await service.reindexLibrary(
+            candidates: store.items.map(CoreSpotlightIndexService.makeCandidate(from:)),
+            accountID: "acct-alpha",
+            isAuthorized: true
+        )
+        XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
+
+        // 6. Single article delete removes item from Spotlight immediately.
+        store.deleteItem("lib-fts-2")
+        for _ in 0..<40 {
+            if client.snapshot().activeDocumentsByID["article:art-fts-2"] == nil {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
+
+        // 7. Clear Spotlight Index wipes Spotlight while GRDB FTS5 search remains 100% intact!
+        let clearReport = await store.clearSpotlightIndex()
+        XCTAssertTrue(clearReport.didDeleteAll)
+        XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
+        XCTAssertEqual(store.searchResults(for: "FTS5").map(\.id), ["lib-fts-1"])
+
+        // 8. Sign-out wipes Spotlight AND resets opt-in flags to fail-closed false so next account never inherits opt-in.
+        await store.signOut()
+        XCTAssertFalse(store.isSpotlightIndexingEnabled)
+        XCTAssertFalse(store.includePrivateSpotlightContent)
+        XCTAssertFalse(settingsStore.loadSettings().isSpotlightIndexingEnabled)
+        XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
+
+        // Signed-out Spotlight tap must be denied cleanly.
+        let signedOutTap = await store.handleSpotlightIdentifier("article:art-fts-1")
+        XCTAssertEqual(
+            signedOutTap,
+            .denied(reason: .unauthenticated, staleSpotlightIdentifier: "article:art-fts-1")
+        )
+        XCTAssertNil(store.selectedArticleID)
+    }
 }
