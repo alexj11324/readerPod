@@ -15,6 +15,7 @@
  */
 
 import { parseFeed } from "feedsmith";
+import { parseHTML } from "linkedom/worker";
 
 export const FEED_PARSER_VERSION = "feedsmith_v1" as const;
 export const MAX_FEED_INPUT_CHARS = 4 * 1024 * 1024; // 4 MiB hard cap
@@ -121,32 +122,43 @@ export function resolveFeedUrl(raw: unknown, baseUrl: string): string | null {
   }
 }
 
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+};
+
 function decodeHtmlEntitiesBasic(raw: string): string {
-  return raw
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&#(\d+);/g, (_, dec) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    })
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+  return raw.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (match, hex?: string, dec?: string, named?: string) => {
+    if (hex) {
       const code = Number.parseInt(hex, 16);
       return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
-    });
+    }
+    if (dec) {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    }
+    if (named) {
+      const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+      if (mapped !== undefined) return mapped;
+    }
+    return match;
+  });
 }
 
 export function stripHtmlToPlainText(raw: string | null | undefined): string {
   if (!raw) return "";
-  return decodeHtmlEntitiesBasic(
-    raw
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-  )
+  if (!raw.includes("<")) {
+    return decodeHtmlEntitiesBasic(raw).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  }
+  const { document } = parseHTML(`<!DOCTYPE html><html><body>${raw}</body></html>`);
+  for (const el of Array.from(document.querySelectorAll("script, style, noscript"))) {
+    el.remove();
+  }
+  return (document.body?.textContent || "")
     .replace(/\u00a0/g, " ")
     .replace(/\s+/g, " ")
     .trim();

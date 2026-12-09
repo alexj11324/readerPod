@@ -34,7 +34,7 @@ const REAL_DIGEST_HTML = `<!DOCTYPE html>
       <td>
         <p><a href="https://digest.example.com/view">View this email in your browser</a></p>
         <h2>Morning Markets &amp; AI Digest</h2>
-        <p>Cloud infrastructure spending accelerated in Q4. Read the <a href="https://research.example.com/reports/q4-cloud?token=eyJhbGciOiJIUzI1NiJ9.signature&amp;ref=digest">Q4 Cloud Report</a> for the full breakdown, and see <a href="https://benchmarks.example.com/v8-isolates?utm_source=newsletter&amp;sig=9988">Isolate Latency Notes</a>.</p>
+        <p>Cloud infrastructure spending accelerated in Q4. Read the <a href="https://research.example.com/reports/q4-cloud?digest_id=q4_cloud_report_2026_ref&amp;ref=digest">Q4 Cloud Report</a> for the full breakdown, and see <a href="https://benchmarks.example.com/v8-isolates?utm_source=newsletter&amp;sig=9988">Isolate Latency Notes</a>.</p>
         <table>
           <thead>
             <tr><th>Metric</th><th>Q3</th><th>Q4</th></tr>
@@ -61,7 +61,7 @@ const REAL_DIGEST_HTML = `<!DOCTYPE html>
 
 const REAL_DIGEST_PLAIN = `Morning Markets & AI Digest
 
-Cloud infrastructure spending accelerated in Q4. Read the Q4 Cloud Report (https://research.example.com/reports/q4-cloud?token=eyJhbGciOiJIUzI1NiJ9.signature&ref=digest) for the full breakdown.
+Cloud infrastructure spending accelerated in Q4. Read the Q4 Cloud Report (https://research.example.com/reports/q4-cloud?digest_id=q4_cloud_report_2026_ref&ref=digest) for the full breakdown.
 
 Unsubscribe at any time.`;
 
@@ -167,19 +167,19 @@ describe("Canonical Newsletter MIME & Semantic Parser (Content G — Issue #38, 
       assert.ok(tableBlock, "Expected structured table block");
       assert.ok(tableBlock.plain_text.includes("Global Revenue | $1.1B | $1.4B"));
 
-      // Verify clickable short anchor links with full destination href (including token/sig params)
+      // Verify clickable short anchor links with full destination href (including query params)
       // AND zero raw URL leakage into visible plain_text!
       const introBlock = gmailDoc.blocks.find((b) => b.plain_text.includes("Q4 Cloud Report"));
       assert.ok(introBlock, "Expected intro paragraph block");
       assert.equal(introBlock.plain_text.includes("https://"), false, "Raw URL must NOT appear in visible body text");
-      assert.equal(introBlock.plain_text.includes("eyJhbGci"), false, "Tracking token must NOT leak into visible body text");
+      assert.equal(introBlock.plain_text.includes("q4_cloud_report_2026_ref"), false, "Query param must NOT leak into visible body text");
       const reportLink = (introBlock.rich_spans || []).find(
         (s) => s.kind === "link" && introBlock.plain_text.slice(s.start, s.end) === "Q4 Cloud Report"
       );
       assert.ok(reportLink, "Expected clickable rich_span for Q4 Cloud Report");
       assert.equal(
         reportLink.href,
-        "https://research.example.com/reports/q4-cloud?token=eyJhbGciOiJIUzI1NiJ9.signature&ref=digest"
+        "https://research.example.com/reports/q4-cloud?digest_id=q4_cloud_report_2026_ref&ref=digest"
       );
 
       // Verify hidden preheader, tracking pixel, and unsubscribe chrome were stripped
