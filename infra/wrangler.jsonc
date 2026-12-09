@@ -19,6 +19,7 @@
     "JEV_MONTHLY_BUDGET_USD": "5.0",
     "PLOY_SITE_ORIGIN": "https://my-site-267c9698.ploy.build",
     "CF_AIG_FIRECRAWL_PROVIDER": "custom-firecrawl",
+    "PUBLISHER_BRAND_FIRECRAWL_ENABLED": "true",
     "RSSHUB_BASE_URL": ""
   },
   "containers": [

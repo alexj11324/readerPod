@@ -1,0 +1,820 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+
+import {
+  buildAuthorSlug,
+  buildStandardCmsAuthorFeedCandidates,
+  deriveProfileUrlFromAuthorFeedUrl,
+  discoverAuthorViaLayer1,
+  extractFeedItemCoverImage,
+  fetchAndParseFeedWithPagination,
+  parseFeedDocument,
+} from "../author-rsshub.ts";
+import {
+  backfillMissingArticleCovers,
+  extractAuthorPortraitImgFromHtml,
+  extractProfileBioFromHtml,
+  handleAuthorResolve,
+  isUsableArticleCoverUrl,
+} from "../authors.ts";
+
+function buildRssPageXml({ channelTitle, channelImageUrl, channelImageSize, items }) {
+  const imageXml = channelImageUrl
+    ? `<image>
+        <url>${channelImageUrl}</url>
+        <title>${channelTitle}</title>
+        <link>https://www.science-journal.example/</link>
+        ${channelImageSize ? `<width>${channelImageSize}</width><height>${channelImageSize}</height>` : ""}
+      </image>`
+    : "";
+  const itemsXml = items
+    .map(
+      (item) => `<item>
+        <title><![CDATA[${item.title}]]></title>
+        <link>${item.url}</link>
+        <pubDate>${item.pubDate || "Tue, 08 Dec 2026 10:00:00 GMT"}</pubDate>
+        <dc:creator><![CDATA[${item.author || "Erica Klarreich"}]]></dc:creator>
+        <description><![CDATA[<p>${item.summary || "Long-form science reporting."}</p>]]></description>
+        ${
+          item.coverUrl
+            ? `<media:content url="${item.coverUrl}" medium="image" width="1200" height="675"><media:description type="plain">Hero artwork</media:description></media:content>`
+            : ""
+        }
+      </item>`
+    )
+    .join("\n");
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/">
+      <channel>
+        <title>${channelTitle}</title>
+        <description>Illuminating science and mathematics.</description>
+        ${imageXml}
+        ${itemsXml}
+      </channel>
+    </rss>`;
+}
+
+function createCatalogBucket(items) {
+  const store = new Map();
+  store.set("discover/catalog_v1.json", JSON.stringify({ items }));
+  return {
+    store,
+    async get(key) {
+      const val = store.get(key);
+      if (val === undefined) return null;
+      return {
+        key,
+        async json() {
+          return JSON.parse(typeof val === "string" ? val : new TextDecoder().decode(val));
+        },
+        async text() {
+          return typeof val === "string" ? val : new TextDecoder().decode(val);
+        },
+        async arrayBuffer() {
+          if (val instanceof Uint8Array) {
+            return val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength);
+          }
+          const enc = new TextEncoder().encode(String(val));
+          return enc.buffer;
+        },
+      };
+    },
+    async put(key, value) {
+      store.set(key, value);
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+  };
+}
+
+describe("Author Registry V2 — Native CMS Author RSS Discovery & Pagination", () => {
+  it("builds accent-safe slugs, CMS feed candidates, and parent profile URLs generically", () => {
+    assert.equal(buildAuthorSlug("Erica Klarreich"), "erica-klarreich");
+    assert.equal(buildAuthorSlug("José Álvarez"), "jose-alvarez");
+    assert.equal(buildAuthorSlug("Sarah O'Connor"), "sarah-oconnor");
+
+    const candidates = buildStandardCmsAuthorFeedCandidates(
+      "science-journal.example",
+      "Erica Klarreich"
+    );
+    const candidateSet = new Set(candidates);
+    assert.ok(candidateSet.has("https://science-journal.example/authors/erica-klarreich/feed/"));
+    assert.ok(candidateSet.has("https://science-journal.example/author/erica-klarreich/feed/"));
+    assert.ok(candidateSet.has("https://www.science-journal.example/authors/erica-klarreich/feed/"));
+    assert.ok(candidateSet.has("https://science-journal.example/author/erica-klarreich/rss/"));
+
+    assert.equal(
+      deriveProfileUrlFromAuthorFeedUrl("https://www.science-journal.example/authors/erica-klarreich/feed/"),
+      "https://www.science-journal.example/authors/erica-klarreich/"
+    );
+    assert.equal(
+      deriveProfileUrlFromAuthorFeedUrl("https://www.science-journal.example/profile/jane-doe/rss"),
+      "https://www.science-journal.example/profile/jane-doe/"
+    );
+    assert.equal(
+      deriveProfileUrlFromAuthorFeedUrl("https://www.science-journal.example/feed/"),
+      null,
+      "Root site feed must never derive a fake profile URL"
+    );
+  });
+
+  it("discovers standard CMS author slug RSS (/authors/erica-klarreich/feed/) + ?paged=2..3 pagination, stops cleanly on 404, fetches profile portrait, and skips Firecrawl completely", async () => {
+    const originalFetch = globalThis.fetch;
+    const requestedUrls = [];
+    let firecrawlCalls = 0;
+
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requestedUrls.push(url);
+
+        if (url.includes("api.firecrawl.dev")) {
+          firecrawlCalls += 1;
+          throw new Error("Firecrawl MUST be skipped when Layer 1 native RSS + profile HTML already succeed");
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich – Science Journal",
+              // WordPress 32x32 site favicon in channel <image> must NOT hijack the author's real portrait!
+              channelImageUrl: "https://cdn.science-journal.example/uploads/cropped-site-icon-32x32.png",
+              channelImageSize: 32,
+              items: Array.from({ length: 6 }, (_, i) => ({
+                title: `Mathematics Story ${i + 1}`,
+                url: `https://www.science-journal.example/2026/math-story-${i + 1}/`,
+                pubDate: `Tue, 0${6 - i} Dec 2026 10:00:00 GMT`,
+                coverUrl: `https://cdn.science-journal.example/covers/math-${i + 1}.jpg`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=2") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich – Science Journal",
+              items: Array.from({ length: 6 }, (_, i) => ({
+                title: `Mathematics Story ${i + 7}`,
+                url: `https://www.science-journal.example/2026/math-story-${i + 7}/`,
+                pubDate: `Tue, 0${6 - i} Nov 2026 10:00:00 GMT`,
+                coverUrl: `https://cdn.science-journal.example/covers/math-${i + 7}.jpg`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=3") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich – Science Journal",
+              items: Array.from({ length: 6 }, (_, i) => ({
+                title: `Mathematics Story ${i + 13}`,
+                url: `https://www.science-journal.example/2026/math-story-${i + 13}/`,
+                pubDate: `Tue, 0${6 - i} Oct 2026 10:00:00 GMT`,
+                coverUrl: `https://cdn.science-journal.example/covers/math-${i + 13}.jpg`,
+              })),
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/feed/?paged=4") {
+          return new Response("Not Found", { status: 404 });
+        }
+
+        if (url === "https://www.science-journal.example/authors/erica-klarreich/") {
+          // Profile HTML has NO og:image, only a square name-token portrait <img> + bio paragraph
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Erica Klarreich | Science Journal</title>
+              <meta name="description" content="Articles by Erica Klarreich" />
+            </head><body>
+              <header><img class="site-logo" src="https://cdn.science-journal.example/assets/journal-logo.png" alt="Science Journal Logo" /></header>
+              <main>
+                <div class="css-hashed-wrapper">
+                  <img src="https://cdn.science-journal.example/uploads/2017/05/Klarreich_Erica1-520x520.jpg" alt="" />
+                  <p class="css-hashed-bio">Erica Klarreich is a journalist and mathematician who writes about mathematics, computer science, and physics.</p>
+                </div>
+              </main>
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const bucket = createCatalogBucket([
+        {
+          canonical_url: "https://www.science-journal.example/2026/math-story-1/",
+          title: "Mathematics Story 1",
+          author_name: "Erica Klarreich",
+          source_domain: "science-journal.example",
+          source_name: "Science Journal",
+        },
+        {
+          canonical_url: "https://www.science-journal.example/2026/other-writer-piece/",
+          title: "Other Writer Piece",
+          author_name: "Charlie Wood",
+          source_domain: "science-journal.example",
+          source_name: "Science Journal",
+        },
+      ]);
+
+      // Cold miss WITHOUT url= parameter!
+      const req = new Request(
+        "https://api.readerpod.app/v1/authors/resolve?domain=science-journal.example&author=Erica%20Klarreich&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        CONTENT_BUCKET: bucket,
+        FIRECRAWL_API_KEY: "fc-must-not-be-called",
+      });
+
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(firecrawlCalls, 0, "Firecrawl must be skipped when Layer 1 + profile HTML succeed");
+      assert.equal(data.enrichment_layer, "native_rss");
+      assert.equal(data.enrichment_status, "completed");
+      assert.equal(
+        data.feed_url,
+        "https://www.science-journal.example/authors/erica-klarreich/feed/"
+      );
+      assert.equal(
+        data.avatar_url,
+        "https://cdn.science-journal.example/uploads/2017/05/Klarreich_Erica1-520x520.jpg"
+      );
+      assert.equal(data.avatar_source, "html_avatar_img");
+      assert.ok(
+        data.bio && data.bio.includes("journalist and mathematician"),
+        `Expected real profile bio (not boilerplate), got: ${data.bio}`
+      );
+      assert.equal(data.articles.length, 18, "Should paginate 3 pages x 6 items = 18 articles");
+      assert.equal(
+        data.articles.every((a) => Boolean(a.cover_image_url && a.published_at)),
+        true,
+        "Every paginated RSS article must have cover_image_url and published_at"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("stops RSS pagination immediately on 404 or duplicate page-2 items without issuing page 3+", async () => {
+    const originalFetch = globalThis.fetch;
+    const requested404 = [];
+    const requestedDup = [];
+
+    try {
+      // Case A: ?paged=2 returns 404 -> ?paged=3 MUST NOT be fetched
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        requested404.push(url);
+        if (url === "https://blog.example/authors/ada-lovelace/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Ada Lovelace",
+              items: [
+                { title: "Note A", url: "https://blog.example/note-a", author: "Ada Lovelace" },
+                { title: "Note B", url: "https://blog.example/note-b", author: "Ada Lovelace" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res404 = await fetchAndParseFeedWithPagination(
+        "https://blog.example/authors/ada-lovelace/feed/"
+      );
+      assert.equal(res404?.articles.length, 2);
+      assert.ok(requested404.includes("https://blog.example/authors/ada-lovelace/feed/?paged=2"));
+      assert.equal(
+        requested404.some((u) => u.includes("paged=3")),
+        false,
+        "Must stop immediately on ?paged=2 404"
+      );
+
+      // Case B: Server ignores ?paged=2 and returns duplicate page-1 items -> ?paged=3 MUST NOT be fetched
+      const page1Xml = buildRssPageXml({
+        channelTitle: "Ada Lovelace",
+        items: [
+          { title: "Note A", url: "https://blog.example/note-a", author: "Ada Lovelace" },
+          { title: "Note B", url: "https://blog.example/note-b", author: "Ada Lovelace" },
+        ],
+      });
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        requestedDup.push(url);
+        if (url.startsWith("https://blog.example/authors/ada-lovelace/feed/")) {
+          return new Response(page1Xml, {
+            status: 200,
+            headers: { "Content-Type": "application/rss+xml" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resDup = await fetchAndParseFeedWithPagination(
+        "https://blog.example/authors/ada-lovelace/feed/"
+      );
+      assert.equal(resDup?.articles.length, 2, "Must deduplicate repeated page items");
+      assert.equal(
+        requestedDup.some((u) => u.includes("paged=3")),
+        false,
+        "Must stop immediately when ?paged=2 yields zero new articles"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects misconfigured CMS feeds that serve unrelated site-wide authors on an author slug URL", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://misconfigured.example/authors/alice-chen/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Site Wide Feed",
+              items: [
+                { title: "Story 1", url: "https://misconfigured.example/1", author: "Bob Smith" },
+                { title: "Story 2", url: "https://misconfigured.example/2", author: "Carol Jones" },
+                { title: "Story 3", url: "https://misconfigured.example/3", author: "Dave Brown" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await discoverAuthorViaLayer1({
+        domain: "misconfigured.example",
+        authorName: "Alice Chen",
+        isPersonalSite: false,
+      });
+      assert.equal(res.layer, "none", "Must reject site-wide feed masquerading on author slug");
+      assert.equal(res.articles.length, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Author Registry V2 — Feed Item Media Thumbnail Extraction", () => {
+  it("extracts thumbnails from paired <media:content>, <media:group> (choosing highest resolution), video+<media:thumbnail>, image <enclosure>, and HTML body fallback", () => {
+    // 1. Paired <media:content> tag with nested <media:description>
+    const pairedMediaBlock = `
+      <title>Paired Media</title>
+      <media:content url="https://cdn.example/paired-hero.jpg" medium="image" width="1200" height="675">
+        <media:description type="plain">Caption text</media:description>
+      </media:content>
+    `;
+    assert.equal(
+      extractFeedItemCoverImage(pairedMediaBlock, "https://example.org/p1"),
+      "https://cdn.example/paired-hero.jpg"
+    );
+
+    // 2. <media:group> with multiple sizes -> picks widest editorial image (1200 over 140)
+    const mediaGroupBlock = `
+      <media:group>
+        <media:content url="https://cdn.example/thumb-140.jpg" medium="image" width="140" height="84" />
+        <media:content url="https://cdn.example/hero-1200.jpg" medium="image" width="1200" height="720"></media:content>
+        <media:thumbnail url="https://cdn.example/small-thumb.jpg" width="120" />
+      </media:group>
+    `;
+    assert.equal(
+      extractFeedItemCoverImage(mediaGroupBlock, "https://example.org/p2"),
+      "https://cdn.example/hero-1200.jpg"
+    );
+
+    // 3. <media:group> with video <media:content> + poster <media:thumbnail> -> skips video, picks thumbnail
+    const videoWithThumbBlock = `
+      <media:group>
+        <media:content url="https://cdn.example/clip.mp4" medium="video" type="video/mp4" />
+        <media:thumbnail url="https://cdn.example/video-poster.jpg" width="640" height="360" />
+      </media:group>
+    `;
+    assert.equal(
+      extractFeedItemCoverImage(videoWithThumbBlock, "https://example.org/p3"),
+      "https://cdn.example/video-poster.jpg"
+    );
+
+    // 4. Audio enclosure rejected while image enclosure is accepted
+    const audioAndImageEnclosure = `
+      <enclosure url="https://cdn.example/episode.mp3" type="audio/mpeg" length="123456" />
+      <enclosure url="https://cdn.example/episode-art.webp" type="image/webp" length="54321" />
+    `;
+    assert.equal(
+      extractFeedItemCoverImage(audioAndImageEnclosure, "https://example.org/p4"),
+      "https://cdn.example/episode-art.webp"
+    );
+
+    // 5. <content:encoded> has no <img>, falls through to <description> with lazy data-src <img> (skipping 1x1 pixel)
+    const htmlFallbackBlock = `
+      <content:encoded><![CDATA[<p>Plain text body without images.</p>]]></content:encoded>
+      <description><![CDATA[
+        <img src="https://track.example/pixel.gif?1x1" width="1" height="1" />
+        <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="https://cdn.example/desc-hero.png" width="900" height="500" />
+      ]]></description>
+    `;
+    assert.equal(
+      extractFeedItemCoverImage(htmlFallbackBlock, "https://example.org/p5"),
+      "https://cdn.example/desc-hero.png"
+    );
+
+    // 6. Verify WordPress 32x32 channel <image> favicon is rejected by parseFeedDocument
+    const wpRss = buildRssPageXml({
+      channelTitle: "Writer Feed",
+      channelImageUrl: "https://cdn.example/cropped-favicon-32x32.png",
+      channelImageSize: 32,
+      items: [{ title: "Post 1", url: "https://example.org/1", coverUrl: "https://cdn.example/c1.jpg" }],
+    });
+    const parsed = parseFeedDocument(wpRss, "https://example.org/authors/writer/feed/", "application/rss+xml");
+    assert.equal(parsed?.avatarUrl, null, "WordPress 32x32 channel site icon must not be treated as author avatar");
+    assert.equal(parsed?.articles[0].cover_image_url, "https://cdn.example/c1.jpg");
+  });
+});
+
+describe("Author Registry V2 — Profile HTML Portrait & Bio Extraction", () => {
+  it("extracts square author portrait matching name tokens while rejecting publisher logos and article card thumbnails", () => {
+    const profileHtml = `<!doctype html><html><head>
+      <title>Erica Klarreich | Example Science</title>
+    </head><body>
+      <header>
+        <img src="https://cdn.example/brand/publisher-logo.svg" alt="Example Science" class="site-logo" />
+        <img src="https://cdn.example/brand/site-logo-dark.png" alt="Example Science Logo" />
+      </header>
+      <section class="css-19abc">
+        <img src="https://d2r55xnwy6nx47.cloudfront.net/uploads/2017/05/Klarreich_Erica1-520x520.jpg" alt="" />
+        <p class="css-77xyz">Erica Klarreich is a journalist and mathematician whose writing has appeared in numerous science publications.</p>
+      </section>
+      <section class="articles">
+        <article>
+          <img class="article-card-image" src="https://cdn.example/uploads/2026/05/PrimeGaps-1200x630.jpg" alt="Prime Gaps Illustration" width="1200" height="630" />
+        </article>
+      </section>
+    </body></html>`;
+
+    const portrait = extractAuthorPortraitImgFromHtml(
+      profileHtml,
+      "https://www.example.org/authors/erica-klarreich/",
+      "Erica Klarreich",
+      ["https://cdn.example/brand/site-logo-dark.png"]
+    );
+    assert.equal(
+      portrait?.url,
+      "https://d2r55xnwy6nx47.cloudfront.net/uploads/2017/05/Klarreich_Erica1-520x520.jpg"
+    );
+
+    const bio = extractProfileBioFromHtml(profileHtml, "Erica Klarreich");
+    assert.ok(bio && bio.startsWith("Erica Klarreich is a journalist and mathematician"));
+  });
+
+  it("extracts lazy-loaded Next.js /_next/image and srcset author portraits and rejects publisher logo fallback", () => {
+    const nextHtml = `<!doctype html><html><body>
+      <img src="https://example.org/images/logos/masthead.png" alt="Masthead" />
+      <img
+        src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+        srcset="/_next/image?url=https%3A%2F%2Fcdn.example.org%2FKlarreich_Erica-300x300.jpg&w=384 384w, /_next/image?url=https%3A%2F%2Fcdn.example.org%2FKlarreich_Erica-520x520.jpg&w=640 640w"
+        alt="Erica Klarreich"
+      />
+    </body></html>`;
+
+    const portrait = extractAuthorPortraitImgFromHtml(
+      nextHtml,
+      "https://example.org/authors/erica-klarreich/",
+      "Erica Klarreich"
+    );
+    assert.equal(
+      portrait?.url,
+      "https://example.org/_next/image?url=https%3A%2F%2Fcdn.example.org%2FKlarreich_Erica-520x520.jpg&w=640"
+    );
+
+    const logoOnlyHtml = `<!doctype html><html><body>
+      <img class="avatar" src="https://example.org/assets/site-logo.png" alt="Example Logo" />
+      <img src="https://example.org/favicon.ico" alt="Erica Klarreich" />
+    </body></html>`;
+    assert.equal(
+      extractAuthorPortraitImgFromHtml(
+        logoOnlyHtml,
+        "https://example.org/authors/erica-klarreich/",
+        "Erica Klarreich"
+      ),
+      null,
+      "Must reject logo and favicon URLs even when class/alt mention avatar or author"
+    );
+  });
+});
+
+describe("Author Registry V2 — Post-Firecrawl Profile Feedback Loop", () => {
+  it("feeds Firecrawl-discovered non-standard profileUrl back into Layer 1 native RSS (+ pagination) and HTML portrait extraction to upgrade bare search snippets", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+        // Layer 2 Firecrawl Search discovers non-standard `/contributors/e-klarreich/` + bare search snippets
+        if (url === "https://api.firecrawl.dev/v1/search") {
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "Erica Klarreich | Custom Journal",
+                url: "https://custom-journal.example/contributors/e-klarreich/",
+              },
+              {
+                title: "Bare Snippet Story 1",
+                url: "https://custom-journal.example/2026/story-1/",
+                description: "Bare search snippet with no cover or date.",
+              },
+              {
+                title: "Bare Snippet Story 2",
+                url: "https://custom-journal.example/2026/story-2/",
+              },
+            ],
+          });
+        }
+
+        // Firecrawl Scrape returns sparse data (missing avatar, only 2 articles without covers/dates)
+        if (url === "https://api.firecrawl.dev/v1/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              json: {
+                display_name: "Erica Klarreich",
+                articles: [
+                  {
+                    title: "Bare Snippet Story 1",
+                    url: "https://custom-journal.example/2026/story-1/",
+                  },
+                  {
+                    title: "Bare Snippet Story 2",
+                    url: "https://custom-journal.example/2026/story-2/",
+                  },
+                ],
+              },
+            },
+          });
+        }
+
+        if (url === "https://api.firecrawl.dev/v1/map") {
+          return Response.json({ success: true, links: [] });
+        }
+
+        // Post-Firecrawl feedback loop fetches `<profileUrl>` HTML -> real portrait + bio!
+        if (url === "https://custom-journal.example/contributors/e-klarreich/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Erica Klarreich – Custom Journal</title>
+            </head><body>
+              <img src="https://cdn.custom-journal.example/portraits/Klarreich_Erica1-520x520.jpg" alt="Erica Klarreich" />
+              <div class="author-bio">Erica Klarreich is a mathematician and veteran science writer.</div>
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+
+        // Post-Firecrawl feedback loop probes `<profileUrl>/feed/` + `?paged=2`!
+        if (url === "https://custom-journal.example/contributors/e-klarreich/feed/") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich",
+              items: [
+                {
+                  title: "Bare Snippet Story 1",
+                  url: "https://custom-journal.example/2026/story-1/",
+                  pubDate: "Tue, 08 Dec 2026 10:00:00 GMT",
+                  coverUrl: "https://cdn.custom-journal.example/covers/story-1.jpg",
+                  summary: "Full RSS summary for Story 1.",
+                },
+                {
+                  title: "Bare Snippet Story 2",
+                  url: "https://custom-journal.example/2026/story-2/",
+                  pubDate: "Mon, 07 Dec 2026 10:00:00 GMT",
+                  coverUrl: "https://cdn.custom-journal.example/covers/story-2.jpg",
+                  summary: "Full RSS summary for Story 2.",
+                },
+                {
+                  title: "Story 3 From Native RSS",
+                  url: "https://custom-journal.example/2026/story-3/",
+                  pubDate: "Sun, 06 Dec 2026 10:00:00 GMT",
+                  coverUrl: "https://cdn.custom-journal.example/covers/story-3.jpg",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        if (url === "https://custom-journal.example/contributors/e-klarreich/feed/?paged=2") {
+          return new Response(
+            buildRssPageXml({
+              channelTitle: "Erica Klarreich",
+              items: [
+                {
+                  title: "Story 4 From Page 2",
+                  url: "https://custom-journal.example/2026/story-4/",
+                  pubDate: "Sat, 05 Dec 2026 10:00:00 GMT",
+                  coverUrl: "https://cdn.custom-journal.example/covers/story-4.jpg",
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const bucket = createCatalogBucket([
+        {
+          canonical_url: "https://custom-journal.example/2026/story-1/",
+          title: "Bare Snippet Story 1",
+          author_name: "Erica Klarreich",
+          source_domain: "custom-journal.example",
+          source_name: "Custom Journal",
+        },
+        {
+          canonical_url: "https://custom-journal.example/2026/other-author/",
+          title: "Other Author Story",
+          author_name: "Alex Rivera",
+          source_domain: "custom-journal.example",
+          source_name: "Custom Journal",
+        },
+      ]);
+
+      const req = new Request(
+        "https://api.readerpod.app/v1/authors/resolve?domain=custom-journal.example&author=Erica%20Klarreich&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        CONTENT_BUCKET: bucket,
+        FIRECRAWL_API_KEY: "fc-feedback-test",
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(data.enrichment_layer, "rsshub_and_firecrawl");
+      assert.equal(
+        data.feed_url,
+        "https://custom-journal.example/contributors/e-klarreich/feed/"
+      );
+      assert.equal(
+        data.avatar_url,
+        "https://cdn.custom-journal.example/portraits/Klarreich_Erica1-520x520.jpg"
+      );
+      assert.equal(data.avatar_source, "html_avatar_img");
+      assert.ok(data.bio && data.bio.includes("mathematician and veteran science writer"));
+      assert.equal(data.articles.length, 4);
+      // Verify Story 1 (originally bare in catalog!) was upgraded with cover_image_url + published_at!
+      const story1 = data.articles.find((a) => a.url.endsWith("/story-1/"));
+      assert.equal(story1?.cover_image_url, "https://cdn.custom-journal.example/covers/story-1.jpg");
+      assert.equal(story1?.published_at, "2026-12-08T10:00:00.000Z");
+      assert.equal(
+        data.articles.every((a) => Boolean(a.cover_image_url && a.published_at)),
+        true,
+        "All upgraded articles must carry covers and publication timestamps"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Author Registry V2 — Bounded <head> og:image Cover Backfill", () => {
+  it("backfills missing cover_image_url & published_at from bounded <=32KB <head> stream, rejects favicons/logos/tracking pixels, and enforces maxProbes", async () => {
+    assert.equal(isUsableArticleCoverUrl("https://cdn.example/uploads/2026/prime-hero.jpg"), true);
+    assert.equal(isUsableArticleCoverUrl("https://example.org/favicon.ico"), false);
+    assert.equal(isUsableArticleCoverUrl("https://example.org/apple-touch-icon.png"), false);
+    assert.equal(isUsableArticleCoverUrl("https://example.org/assets/site-logo-dark.png"), false);
+    assert.equal(isUsableArticleCoverUrl("https://track.example/1x1-pixel.gif"), false);
+    assert.equal(isUsableArticleCoverUrl("https://example.org/brand/mark.svg"), false);
+
+    const originalFetch = globalThis.fetch;
+    const probedUrls = [];
+    let streamCancelled = false;
+    let chunksPulledFromHugeStream = 0;
+
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        probedUrls.push(url);
+
+        if (url === "https://pub.example/art-1") {
+          // Huge multi-chunk stream: verify reader stops right after </head> and cancels cleanly!
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream(
+            {
+              pull(controller) {
+                chunksPulledFromHugeStream += 1;
+                if (chunksPulledFromHugeStream === 1) {
+                  controller.enqueue(
+                    encoder.encode(
+                      `<!doctype html><html><head>
+                        <meta property="og:image" content="https://cdn.pub.example/hero-1.jpg" />
+                        <meta property="article:published_time" content="2026-11-12T08:00:00Z" />
+                      </head><body>`
+                    )
+                  );
+                } else {
+                  // Would produce megabytes if not aborted!
+                  controller.enqueue(encoder.encode("x".repeat(65_536)));
+                }
+              },
+              cancel() {
+                streamCancelled = true;
+              },
+            },
+            { highWaterMark: 0 }
+          );
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        }
+
+        if (url === "https://pub.example/art-2") {
+          // og:image is a favicon/logo (must be rejected!), falls back to twitter:image hero!
+          return new Response(
+            `<!doctype html><html><head>
+              <meta property="og:image" content="https://pub.example/assets/site-logo.png" />
+              <meta name="twitter:image" content="https://cdn.pub.example/twitter-hero-2.webp" />
+            </head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+
+        if (url === "https://pub.example/art-3") {
+          // Only has a tracking pixel -> must remain null!
+          return new Response(
+            `<!doctype html><html><head>
+              <meta property="og:image" content="https://beacon.example/1x1-pixel.png" />
+            </head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+
+        if (url === "https://pub.example/art-4") {
+          return new Response("Internal Server Error", { status: 500 });
+        }
+
+        return new Response(
+          `<!doctype html><html><head><meta property="og:image" content="https://cdn.pub.example/hero-extra.jpg" /></head><body></body></html>`,
+          { status: 200, headers: { "Content-Type": "text/html" } }
+        );
+      };
+
+      const articles = [
+        {
+          title: "Already Has Cover",
+          url: "https://pub.example/already-covered",
+          cover_image_url: "https://cdn.pub.example/existing.jpg",
+          published_at: "2026-12-01T00:00:00Z",
+        },
+        { title: "Article 1", url: "https://pub.example/art-1", cover_image_url: null, published_at: null },
+        { title: "Article 2", url: "https://pub.example/art-2", cover_image_url: null, published_at: null },
+        { title: "Article 3", url: "https://pub.example/art-3", cover_image_url: null, published_at: null },
+        { title: "Article 4", url: "https://pub.example/art-4", cover_image_url: null, published_at: null },
+        { title: "Article 5 (Over maxProbes)", url: "https://pub.example/art-5", cover_image_url: null, published_at: null },
+      ];
+
+      const enriched = await backfillMissingArticleCovers(articles, {
+        maxProbes: 4,
+        timeoutMs: 2_500,
+      });
+
+      const probedSet = new Set(probedUrls);
+      assert.equal(probedUrls.length, 4, "Must strictly cap probes at maxProbes=4");
+      assert.equal(
+        probedSet.has("https://pub.example/already-covered"),
+        false,
+        "Must NOT probe articles that already have a cover"
+      );
+      assert.equal(
+        probedSet.has("https://pub.example/art-5"),
+        false,
+        "Must NOT probe articles beyond maxProbes"
+      );
+      assert.equal(streamCancelled, true, "Must cancel HTML response stream after reading </head>");
+      assert.equal(chunksPulledFromHugeStream, 1, "Must stop immediately upon seeing </head>");
+
+      assert.equal(enriched[0].cover_image_url, "https://cdn.pub.example/existing.jpg");
+      assert.equal(enriched[1].cover_image_url, "https://cdn.pub.example/hero-1.jpg");
+      assert.equal(enriched[1].published_at, "2026-11-12T08:00:00.000Z");
+      assert.equal(enriched[2].cover_image_url, "https://cdn.pub.example/twitter-hero-2.webp");
+      assert.equal(enriched[3].cover_image_url, null, "Tracking pixel og:image must be rejected");
+      assert.equal(enriched[4].cover_image_url, null, "500 error must fail safely to null");
+      assert.equal(enriched[5].cover_image_url, null, "Item beyond maxProbes stays null");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

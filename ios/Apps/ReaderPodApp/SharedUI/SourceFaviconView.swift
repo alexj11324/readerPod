@@ -311,9 +311,9 @@ public struct SourceFaviconView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFill()
-        } else if let brandfetchIconURL = BrandfetchLogoService.iconURL(for: cleanDomain) {
+        } else if let r2IconURL = EditorialBrandMetadataCache.iconURL(for: cleanDomain) {
             CachedRemoteImage(
-                url: brandfetchIconURL,
+                url: r2IconURL,
                 content: { image in
                     image
                         .resizable()
@@ -607,10 +607,18 @@ public enum EditorialBrandColorExtractor {
         return MastheadHSB(hue: hue, saturation: normalizedSat, brightness: normalizedBri)
     }
 
+    private static func candidateBrandIconURLs(for domain: String) -> [URL] {
+        var urls: [URL] = []
+        if let r2URL = EditorialBrandMetadataCache.iconURL(for: domain) {
+            urls.append(r2URL)
+        }
+        return urls
+    }
+
     /// Synchronous Frame-0 lookup:
-    /// 1) First-party HTML `theme-color` / `mask-icon` hex (`EditorialBrandMetadataCache`)
+    /// 1) Permanent R2 brand color or first-party HTML `theme-color` / `mask-icon` hex (`EditorialBrandMetadataCache`)
     /// 2) In-memory brand cache
-    /// 3) Bundled `.xcassets`, Brandfetch cached icon, or cached Google favicon 36-hue clustering
+    /// 3) Bundled `.xcassets`, permanent R2 icon, or cached Google favicon 36-hue clustering
     public static func cachedBannerColor(for rawDomain: String) -> Color? {
         let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !domain.isEmpty else { return nil }
@@ -632,9 +640,10 @@ public enum EditorialBrandColorExtractor {
            let bundledImage = UIImage(named: assetName) {
             return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
         }
-        if let bfURL = BrandfetchLogoService.iconURL(for: domain),
-           let cachedBF = RemoteImageCache.shared.cachedImage(for: bfURL) {
-            return cacheAndReturn(extractEditorialHSB(from: cachedBF), for: domain)
+        for iconURL in candidateBrandIconURLs(for: domain) {
+            if let cachedIcon = RemoteImageCache.shared.cachedImage(for: iconURL) {
+                return cacheAndReturn(extractEditorialHSB(from: cachedIcon), for: domain)
+            }
         }
         if let url = faviconURL(for: domain),
            let cachedImage = RemoteImageCache.shared.cachedImage(for: url) {
@@ -644,7 +653,7 @@ public enum EditorialBrandColorExtractor {
         return nil
     }
 
-    /// Asynchronous brand color extraction (first-party `theme-color` -> Brandfetch icon -> favicon clustering).
+    /// Asynchronous brand color extraction (permanent R2 / first-party hex -> R2 icon -> favicon clustering).
     public static func resolveBannerColor(for rawDomain: String) async -> Color? {
         let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !domain.isEmpty else { return nil }
@@ -666,9 +675,10 @@ public enum EditorialBrandColorExtractor {
            let bundledImage = UIImage(named: assetName) {
             return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
         }
-        if let bfURL = BrandfetchLogoService.iconURL(for: domain),
-           let bfImage = await RemoteImageCache.shared.image(for: bfURL) {
-            return cacheAndReturn(extractEditorialHSB(from: bfImage), for: domain)
+        for iconURL in candidateBrandIconURLs(for: domain) {
+            if let iconImage = await RemoteImageCache.shared.image(for: iconURL) {
+                return cacheAndReturn(extractEditorialHSB(from: iconImage), for: domain)
+            }
         }
         guard let url = faviconURL(for: domain),
               let image = await RemoteImageCache.shared.image(for: url) else {

@@ -875,7 +875,7 @@ struct FeedDetailView: View {
 
                             LazyVStack(spacing: 14) {
                                 ForEach(matchingItems) { item in
-                                    let highlightCount = store.annotations(for: item.id).count
+                                    let highlightCount = store.annotationCount(for: item.id)
                                     Button {
                                         openLibraryItem(item)
                                     } label: {
@@ -1106,7 +1106,10 @@ struct FeedDetailView: View {
     }
 
     private func isPreviewEntrySaved(_ entry: RSSFeedEntry, index: Int) -> Bool {
-        store.isDiscoverCardSaved(makePreviewCard(for: entry, index: index))
+        if !entry.link.isEmpty {
+            return store.isCanonicalURLSaved(entry.link)
+        }
+        return store.isArticleIDSaved("feed-\(target.domain)-\(index)")
     }
 
     private func makePreviewCard(for entry: RSSFeedEntry, index: Int) -> DiscoverCardItem {

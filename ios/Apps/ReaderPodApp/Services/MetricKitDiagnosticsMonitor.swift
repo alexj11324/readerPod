@@ -1,7 +1,11 @@
 import Foundation
+import os
 import OSLog
 #if canImport(MetricKit)
 import MetricKit
+#endif
+#if DEBUG && canImport(UIKit)
+import UIKit
 #endif
 
 /// Apple + X-style out-of-process crash, hang, CPU/disk exception, and launch/hitch/memory
@@ -17,6 +21,10 @@ public final class MetricKitDiagnosticsMonitor: NSObject, @unchecked Sendable {
         category: "MetricKit"
     )
 
+    /// Scroll hitch time ratio thresholds (ms of hitch per second of scrolling).
+    private static let scrollHitchGreenCeilingMSPerSec: Double = 5.0
+    private static let scrollHitchFailThresholdMSPerSec: Double = 10.0
+
     private let stateLock = NSLock()
     private var isStarted = false
 
@@ -24,7 +32,8 @@ public final class MetricKitDiagnosticsMonitor: NSObject, @unchecked Sendable {
         super.init()
     }
 
-    /// Registers this monitor with `MXMetricManager.shared` once per process lifetime.
+    /// Registers this monitor with `MXMetricManager.shared` once per process lifetime
+    /// and starts the DEBUG-only main-thread hitch watchdog.
     public func start() {
         stateLock.lock()
         guard !isStarted else {
@@ -37,6 +46,10 @@ public final class MetricKitDiagnosticsMonitor: NSObject, @unchecked Sendable {
         #if canImport(MetricKit)
         MXMetricManager.shared.add(self)
         Self.logger.info("MetricKitDiagnosticsMonitor registered with MXMetricManager.")
+        #endif
+
+        #if DEBUG
+        MainThreadHitchWatchdog.shared.start()
         #endif
     }
 
@@ -92,9 +105,31 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
                 }
             }
 
+            if let responsivenessMetrics = payload.applicationResponsivenessMetrics,
+               let avgHangMS = averageDurationMilliseconds(
+                   from: responsivenessMetrics.histogrammedApplicationHangTime
+               ) {
+                properties["responsiveness_hang_time_ms"] = formatMetric(avgHangMS)
+            }
+
             if let animationMetrics = payload.animationMetrics {
-                let hitchRatio = animationMetrics.scrollHitchTimeRatio.value
-                properties["scroll_hitch_time_ratio"] = formatMetric(hitchRatio)
+                let hitchMeasurement = animationMetrics.scrollHitchTimeRatio
+                let hitchRatio = hitchMeasurement.value
+                let hitchUnit = hitchMeasurement.unit.symbol
+                let formattedHitch = formatMetric(hitchRatio)
+                let budgetStatus = scrollHitchBudgetStatus(for: hitchRatio)
+
+                properties["scroll_hitch_time_ratio"] = formattedHitch
+                properties["scroll_hitch_time_ratio_unit"] = hitchUnit
+                properties["scroll_hitch_budget_status"] = budgetStatus
+
+                processScrollHitchMetric(
+                    hitchRatio: hitchRatio,
+                    formattedRatio: formattedHitch,
+                    unitSymbol: hitchUnit,
+                    budgetStatus: budgetStatus,
+                    payload: payload
+                )
             }
 
             if let memoryMetrics = payload.memoryMetrics {
@@ -106,9 +141,53 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
             }
 
             Self.logger.info(
-                "MetricKit metrics received: version=\(payload.latestApplicationVersion, privacy: .public) peak_mb=\(properties["peak_memory_mb"] ?? "n/a", privacy: .public) hitch=\(properties["scroll_hitch_time_ratio"] ?? "n/a", privacy: .public)"
+                "MetricKit metrics received: version=\(payload.latestApplicationVersion, privacy: .public) peak_mb=\(properties["peak_memory_mb"] ?? "n/a", privacy: .public) hitch=\(properties["scroll_hitch_time_ratio"] ?? "n/a", privacy: .public) hitch_status=\(properties["scroll_hitch_budget_status"] ?? "n/a", privacy: .public) hang_ms=\(properties["responsiveness_hang_time_ms"] ?? "n/a", privacy: .public)"
             )
             forwardToPostHog(event: "ios_metrickit_metrics", properties: properties)
+        }
+    }
+
+    // MARK: - Animation Hitch Metric Processor
+
+    private func scrollHitchBudgetStatus(for hitchRatioMSPerSec: Double) -> String {
+        if hitchRatioMSPerSec < Self.scrollHitchGreenCeilingMSPerSec {
+            return "green"
+        }
+        if hitchRatioMSPerSec < Self.scrollHitchFailThresholdMSPerSec {
+            return "warning"
+        }
+        return "exceeded"
+    }
+
+    private func processScrollHitchMetric(
+        hitchRatio: Double,
+        formattedRatio: String,
+        unitSymbol: String,
+        budgetStatus: String,
+        payload: MXMetricPayload
+    ) {
+        let appVersion = payload.latestApplicationVersion
+        let osVersion = payload.metaData?.osVersion ?? "unknown"
+        let deviceType = payload.metaData?.deviceType ?? "unknown"
+
+        if hitchRatio >= Self.scrollHitchFailThresholdMSPerSec {
+            Self.logger.warning(
+                "MetricKit scroll hitch budget exceeded: scroll_hitch_time_ratio=\(formattedRatio, privacy: .public) unit=\(unitSymbol, privacy: .public) status=\(budgetStatus, privacy: .public) version=\(appVersion, privacy: .public) os=\(osVersion, privacy: .public) device=\(deviceType, privacy: .public)"
+            )
+            let diagnosticProperties: [String: String] = [
+                "diagnostic_kind": "scroll_hitch_regression",
+                "scroll_hitch_time_ratio": formattedRatio,
+                "scroll_hitch_time_ratio_unit": unitSymbol,
+                "scroll_hitch_budget_status": budgetStatus,
+                "app_version": appVersion,
+                "os_version": osVersion,
+                "device_type": deviceType
+            ]
+            forwardToPostHog(event: "ios_metrickit_diagnostic", properties: diagnosticProperties)
+        } else {
+            Self.logger.info(
+                "MetricKit scroll hitch metric: scroll_hitch_time_ratio=\(formattedRatio, privacy: .public) unit=\(unitSymbol, privacy: .public) status=\(budgetStatus, privacy: .public) version=\(appVersion, privacy: .public)"
+            )
         }
     }
 
@@ -230,6 +309,279 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         return String(trimmed.prefix(160))
+    }
+}
+#endif
+
+#if DEBUG
+/// Lightweight DEBUG-only main-thread hitch & responsiveness watchdog.
+///
+/// Runs a 50 ms `.utility`-QoS `DispatchSourceTimer` on a dedicated private background queue
+/// and pings the MainActor with a monotonic `ContinuousClock` timestamp. If the main thread
+/// fails to respond within `100 ms` while foregrounded, emits a throttled (<= 1 per 2 s)
+/// structured `os.Logger` warning/fault and an `OSSignposter` `MainThreadHitch` event.
+///
+/// Automatically pauses on `UIApplication.didEnterBackgroundNotification` and resumes on
+/// `UIApplication.willEnterForegroundNotification` so iOS process suspension never emits
+/// false-positive hitch logs. Compiled out completely in Release builds.
+public final class MainThreadHitchWatchdog: Sendable {
+    public static let shared = MainThreadHitchWatchdog()
+
+    private static let logger = Logger(
+        subsystem: "app.readerpod.ios",
+        category: "MainThreadHitchWatchdog"
+    )
+    private static let signposter = OSSignposter(logger: logger)
+
+    private static let pingInterval: DispatchTimeInterval = .milliseconds(50)
+    private static let hitchThreshold: Duration = .milliseconds(100)
+    private static let hangFaultThresholdMS: Double = 250.0
+    private static let reportThrottleInterval: Duration = .seconds(2)
+
+    private struct WatchdogState: Sendable {
+        var isStarted = false
+        var isPausedForBackground = false
+        var pingGeneration: UInt64 = 0
+        var pendingPingStart: ContinuousClock.Instant? = nil
+        var pendingPingGeneration: UInt64 = 0
+        var lastReportedAt: ContinuousClock.Instant? = nil
+    }
+
+    private struct ResourceState: @unchecked Sendable {
+        var timer: DispatchSourceTimer? = nil
+        var isTimerSuspended = false
+        var notificationTokens: [any NSObjectProtocol] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: WatchdogState())
+    private let resources = OSAllocatedUnfairLock(initialState: ResourceState())
+    private let watchdogQueue = DispatchQueue(
+        label: "app.readerpod.ios.hitch-watchdog",
+        qos: .utility
+    )
+    private let clock = ContinuousClock()
+
+    private init() {}
+
+    deinit {
+        stop()
+    }
+
+    /// Starts the DEBUG main-thread watchdog once per process lifetime.
+    public func start() {
+        let shouldStart = state.withLock { s -> Bool in
+            guard !s.isStarted else { return false }
+            s.isStarted = true
+            s.isPausedForBackground = false
+            s.pendingPingStart = nil
+            s.pingGeneration &+= 1
+            return true
+        }
+        guard shouldStart else { return }
+
+        let timer = DispatchSource.makeTimerSource(flags: [], queue: watchdogQueue)
+        timer.schedule(
+            deadline: .now() + Self.pingInterval,
+            repeating: Self.pingInterval,
+            leeway: .milliseconds(10)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.handleTimerTick()
+        }
+
+        let tokens: [any NSObjectProtocol]
+        #if canImport(UIKit)
+        let center = NotificationCenter.default
+        let bgToken = center.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.pauseForBackground()
+        }
+        let fgToken = center.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.resumeForForeground()
+        }
+        tokens = [bgToken, fgToken]
+        #else
+        tokens = []
+        #endif
+
+        resources.withLockUnchecked { res in
+            res.timer = timer
+            res.isTimerSuspended = false
+            res.notificationTokens = tokens
+        }
+        timer.resume()
+
+        Self.logger.info("MainThreadHitchWatchdog started (interval=50ms threshold=100ms throttle=2s).")
+    }
+
+    /// Stops the watchdog and releases timer and lifecycle notification observers.
+    public func stop() {
+        let wasStarted = state.withLock { s -> Bool in
+            guard s.isStarted else { return false }
+            s.isStarted = false
+            s.isPausedForBackground = false
+            s.pendingPingStart = nil
+            s.pingGeneration &+= 1
+            return true
+        }
+        guard wasStarted else { return }
+
+        let removedTokens: [any NSObjectProtocol] = resources.withLockUnchecked { res in
+            if let timer = res.timer {
+                if res.isTimerSuspended {
+                    timer.resume()
+                    res.isTimerSuspended = false
+                }
+                timer.setEventHandler {}
+                timer.cancel()
+                res.timer = nil
+            }
+            let tokens = res.notificationTokens
+            res.notificationTokens.removeAll(keepingCapacity: false)
+            return tokens
+        }
+        for token in removedTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    // MARK: - Lifecycle Pause / Resume
+
+    private func pauseForBackground() {
+        state.withLock { s in
+            guard s.isStarted else { return }
+            s.isPausedForBackground = true
+            s.pendingPingStart = nil
+            s.pingGeneration &+= 1
+        }
+        resources.withLock { res in
+            if let timer = res.timer, !res.isTimerSuspended {
+                timer.suspend()
+                res.isTimerSuspended = true
+            }
+        }
+    }
+
+    private func resumeForForeground() {
+        state.withLock { s in
+            guard s.isStarted else { return }
+            s.pendingPingStart = nil
+            s.pingGeneration &+= 1
+            s.isPausedForBackground = false
+        }
+        resources.withLock { res in
+            if let timer = res.timer, res.isTimerSuspended {
+                timer.resume()
+                res.isTimerSuspended = false
+            }
+        }
+    }
+
+    // MARK: - Watchdog Ping / Pong
+
+    private func handleTimerTick() {
+        let now = clock.now
+        enum TickAction: Sendable {
+            case ignore
+            case sendPing(generation: UInt64)
+            case reportOngoingStall(durationMS: Double)
+        }
+
+        let action = state.withLock { s -> TickAction in
+            guard s.isStarted, !s.isPausedForBackground else {
+                return .ignore
+            }
+            if let pendingStart = s.pendingPingStart {
+                let elapsed = pendingStart.duration(to: now)
+                if elapsed > Self.hitchThreshold,
+                   Self.shouldReport(now: now, lastReportedAt: s.lastReportedAt) {
+                    s.lastReportedAt = now
+                    return .reportOngoingStall(durationMS: Self.milliseconds(from: elapsed))
+                }
+                return .ignore
+            }
+
+            s.pingGeneration &+= 1
+            let generation = s.pingGeneration
+            s.pendingPingStart = now
+            s.pendingPingGeneration = generation
+            return .sendPing(generation: generation)
+        }
+
+        switch action {
+        case .ignore:
+            break
+        case .reportOngoingStall(let durationMS):
+            emitHitchAlert(durationMS: durationMS, source: "watchdog_timer")
+        case .sendPing(let generation):
+            Task(priority: .high) { @MainActor [weak self] in
+                self?.handleMainThreadPong(generation: generation)
+            }
+        }
+    }
+
+    @MainActor
+    private func handleMainThreadPong(generation: UInt64) {
+        let now = clock.now
+        let stallDurationMS = state.withLock { s -> Double? in
+            guard s.isStarted,
+                  !s.isPausedForBackground,
+                  s.pendingPingGeneration == generation,
+                  let pendingStart = s.pendingPingStart else {
+                return nil
+            }
+            s.pendingPingStart = nil
+
+            let elapsed = pendingStart.duration(to: now)
+            guard elapsed > Self.hitchThreshold,
+                  Self.shouldReport(now: now, lastReportedAt: s.lastReportedAt) else {
+                return nil
+            }
+            s.lastReportedAt = now
+            return Self.milliseconds(from: elapsed)
+        }
+
+        if let stallDurationMS {
+            emitHitchAlert(durationMS: stallDurationMS, source: "main_thread_pong")
+        }
+    }
+
+    private func emitHitchAlert(durationMS: Double, source: String) {
+        let formattedMS = String(format: "%.1f", durationMS)
+        Self.signposter.emitEvent(
+            "MainThreadHitch",
+            "duration_ms=\(formattedMS, privacy: .public) source=\(source, privacy: .public)"
+        )
+        if durationMS >= Self.hangFaultThresholdMS {
+            Self.logger.fault(
+                "MainThreadHitch severe stall: duration_ms=\(formattedMS, privacy: .public) threshold_ms=100.0 source=\(source, privacy: .public)"
+            )
+        } else {
+            Self.logger.warning(
+                "MainThreadHitch detected: duration_ms=\(formattedMS, privacy: .public) threshold_ms=100.0 source=\(source, privacy: .public)"
+            )
+        }
+    }
+
+    private static func shouldReport(
+        now: ContinuousClock.Instant,
+        lastReportedAt: ContinuousClock.Instant?
+    ) -> Bool {
+        guard let lastReportedAt else { return true }
+        return lastReportedAt.duration(to: now) >= reportThrottleInterval
+    }
+
+    private static func milliseconds(from duration: Duration) -> Double {
+        let components = duration.components
+        return Double(components.seconds) * 1_000.0
+            + Double(components.attoseconds) / 1_000_000_000_000_000.0
     }
 }
 #endif

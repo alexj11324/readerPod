@@ -169,6 +169,11 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let durationSeconds: Int?
     public let reasonLabel: String?
     public let reasonType: String?
+    public let publisherSiteName: String?
+    public let publisherBrandColor: String?
+    public let publisherLogoURL: String?
+    public let publisherLogoSVGURL: String?
+    public let publisherIconURL: String?
 
     private struct AuthorObject: Codable {
         let name: String
@@ -237,6 +242,11 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case reason
         case reasonLabel = "reason_label"
         case reasonType = "reason_type"
+        case publisherSiteName = "publisher_site_name"
+        case publisherBrandColor = "publisher_brand_color"
+        case publisherLogoURL = "publisher_logo_url"
+        case publisherLogoSVGURL = "publisher_logo_svg_url"
+        case publisherIconURL = "publisher_icon_url"
     }
 
     public init(
@@ -264,7 +274,12 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         audioEnclosureURL: String? = nil,
         durationSeconds: Int? = nil,
         reasonLabel: String? = nil,
-        reasonType: String? = nil
+        reasonType: String? = nil,
+        publisherSiteName: String? = nil,
+        publisherBrandColor: String? = nil,
+        publisherLogoURL: String? = nil,
+        publisherLogoSVGURL: String? = nil,
+        publisherIconURL: String? = nil
     ) {
         self.catalogItemID = catalogItemID
         self.articleID = articleID
@@ -291,6 +306,11 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.durationSeconds = durationSeconds
         self.reasonLabel = reasonLabel
         self.reasonType = reasonType
+        self.publisherSiteName = publisherSiteName
+        self.publisherBrandColor = publisherBrandColor
+        self.publisherLogoURL = publisherLogoURL
+        self.publisherLogoSVGURL = publisherLogoSVGURL
+        self.publisherIconURL = publisherIconURL
     }
 
     public init(from decoder: any Decoder) throws {
@@ -359,6 +379,11 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             self.reasonLabel = Self.firstString(in: container, keys: [.reasonLabel])
             self.reasonType = Self.firstString(in: container, keys: [.reasonType])
         }
+        self.publisherSiteName = Self.firstString(in: container, keys: [.publisherSiteName])
+        self.publisherBrandColor = Self.firstString(in: container, keys: [.publisherBrandColor])
+        self.publisherLogoURL = Self.firstString(in: container, keys: [.publisherLogoURL])
+        self.publisherLogoSVGURL = Self.firstString(in: container, keys: [.publisherLogoSVGURL])
+        self.publisherIconURL = Self.firstString(in: container, keys: [.publisherIconURL])
     }
 
     private static func firstString(
@@ -412,6 +437,11 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(durationSeconds, forKey: .durationSeconds)
         try container.encodeIfPresent(reasonLabel, forKey: .reasonLabel)
         try container.encodeIfPresent(reasonType, forKey: .reasonType)
+        try container.encodeIfPresent(publisherSiteName, forKey: .publisherSiteName)
+        try container.encodeIfPresent(publisherBrandColor, forKey: .publisherBrandColor)
+        try container.encodeIfPresent(publisherLogoURL, forKey: .publisherLogoURL)
+        try container.encodeIfPresent(publisherLogoSVGURL, forKey: .publisherLogoSVGURL)
+        try container.encodeIfPresent(publisherIconURL, forKey: .publisherIconURL)
     }
 
     public func toDiscoverCardItem(index: Int, sectionKey: String = "top_picks") -> DiscoverCardItem {
@@ -465,7 +495,12 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             publishedAt: parsedDate,
             // Leave blocks empty before on-demand extraction so ArticleReaderView shows its native loading skeleton
             // instead of flashing a truncated RSS snippet or colliding on a shared placeholder locator ID.
-            blocks: []
+            blocks: [],
+            publisherSiteName: publisherSiteName,
+            publisherBrandColor: publisherBrandColor,
+            publisherLogoURL: publisherLogoURL,
+            publisherLogoSVGURL: publisherLogoSVGURL,
+            publisherIconURL: publisherIconURL
         )
     }
 }

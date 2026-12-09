@@ -34,3 +34,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0015` | `#15` | Accepted | [iOS 26 Native Liquid Glass HIG & 4-Layer Programmatic UI/Scroll Anti-Regression System](ADR-0015-ios26-native-hig-and-four-layer-anti-regression.md) |
 | `ADR-0019` | `#19` | Accepted | [Unified Defuddle HTML Extraction & Single Source of Truth (SSOT) Import Pipeline](ADR-0019-unified-defuddle-extraction-and-ssot.md) |
 | `ADR-0020` | `#20` | Accepted | [Author Registry V2 — Two-Layer Acquisition (RSSHub + Firecrawl Cloud) & Persistent Multi-Author Registry](ADR-0020-author-registry-rsshub-firecrawl.md) |
+| `ADR-0021` | `#21` | Accepted | [Publisher Brand Registry V2 — Permanent Cloudflare R2 Store, Two-Path Acquisition & Deterministic Firecrawl Enrichment](ADR-0021-publisher-brand-registry-r2-and-firecrawl.md) |

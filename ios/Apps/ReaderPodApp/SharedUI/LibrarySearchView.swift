@@ -248,7 +248,7 @@ public struct LibrarySearchView: View {
             } label: {
                 let noteOnlyCount = store.items.filter { item in
                     !item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && store.annotations(for: item.id).isEmpty
+                        && !store.hasAnnotations(for: item.id)
                 }.count
                 quickCollectionCard(title: "Highlights", systemImage: "quote.opening", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount)
             }
@@ -913,7 +913,7 @@ private struct SearchCollectionListView: View {
                     }
 
                     ForEach(displayedItems) { item in
-                        let highlightCount = store.annotations(for: item.id).count
+                        let highlightCount = store.annotationCount(for: item.id)
                         Button {
                             if usesSplitDetailSelection {
                                 store.selectedArticleID = item.id
