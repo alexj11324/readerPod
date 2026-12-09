@@ -35,12 +35,41 @@ jobs:
     name: Validate Apple Diagnostics Registry & Self-Test
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      run_simulator: ${{ steps.resolve_plans.outputs.run_simulator }}
+      plans_json: ${{ steps.resolve_plans.outputs.plans_json }}
     steps:
       - uses: actions/checkout@v7
       - name: Run Apple Diagnostics Gate Validator
         run: bash scripts/verify-apple-gates.sh --validate-only
       - name: Run Apple Diagnostics Gate Fail-Closed Self-Test
         run: bash scripts/verify-apple-gates.sh --self-test
+      - name: Resolve Nightly Diagnostic Matrix Plans
+        id: resolve_plans
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SELECTED_PLANS: ${{ inputs.plans }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ] || [ -z "$SELECTED_PLANS" ] || [ "$SELECTED_PLANS" = "all" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["RuntimeAPI","ASan","TSan","UBSan"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "runtime-api" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["RuntimeAPI"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "asan" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["ASan"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "tsan" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["TSan"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "ubsan" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["UBSan"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run_simulator=false' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["RuntimeAPI"]' >> "$GITHUB_OUTPUT"
+          fi
 
   core-sanitizers:
     name: ReaderPodCore SwiftPM Sanitizers (ASan / TSan / UBSan)
@@ -87,23 +116,13 @@ jobs:
   ios-simulator-diagnostics:
     name: iOS Simulator Test Plan (${{ matrix.plan }})
     needs: [validate-apple-gate-registry]
-    if: |
-      github.event_name == 'schedule' ||
-      inputs.plans == 'all' ||
-      (inputs.plans == 'runtime-api' && matrix.plan == 'RuntimeAPI') ||
-      (inputs.plans == 'asan' && matrix.plan == 'ASan') ||
-      (inputs.plans == 'tsan' && matrix.plan == 'TSan') ||
-      (inputs.plans == 'ubsan' && matrix.plan == 'UBSan')
+    if: needs.validate-apple-gate-registry.outputs.run_simulator == 'true'
     runs-on: macos-26
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        plan:
-          - RuntimeAPI
-          - ASan
-          - TSan
-          - UBSan
+        plan: ${{ fromJson(needs.validate-apple-gate-registry.outputs.plans_json) }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"

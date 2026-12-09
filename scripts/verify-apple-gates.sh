@@ -627,10 +627,21 @@ if nightly_err:
     errors.append(f"[ci_nightly] {nightly_err}")
 else:
     raw_nightly = open(nightly_ci_path, encoding="utf-8").read()
-    for token in ("RuntimeAPI", "ASan", "TSan", "UBSan", "actions/upload-artifact@v7", "verify-apple-gates.sh"):
+    for token in ("RuntimeAPI", "ASan", "TSan", "UBSan", "actions/upload-artifact@v7", "verify-apple-gates.sh", "fromJson("):
         if token not in raw_nightly:
             ci_ok = False
             errors.append(f"[ci_nightly] ios-diagnostics-nightly.yml missing required token '{token}'")
+
+# Permanent anti-regression guard: GitHub Actions evaluates job-level `if:` BEFORE matrix expansion,
+# so referencing `matrix.*` inside `jobs.<id>.if` invalidates the workflow at runtime.
+for wf_name, wf_doc in (("ios-ci.yml", ios_ci_doc), ("ios-diagnostics-nightly.yml", nightly_doc)):
+    if isinstance(wf_doc, dict):
+        for job_id, job_cfg in (wf_doc.get("jobs") or {}).items():
+            if isinstance(job_cfg, dict) and re.search(r"\bmatrix\.", str(job_cfg.get("if", ""))):
+                ci_ok = False
+                errors.append(
+                    f"[ci_invalid_job_matrix_if] {wf_name} job '{job_id}' references matrix.* inside job-level `if:` (evaluated before matrix expansion)"
+                )
 
 record_check("ci_workflow_wiring", ci_ok, "ios-ci.yml and ios-diagnostics-nightly.yml verified")
 
@@ -698,7 +709,7 @@ PYEOF
 }
 
 run_self_test() {
-  echo "=== [Self-Test 0/10] Live repository baseline MUST PASS ==="
+  echo "=== [Self-Test 0/11] Live repository baseline MUST PASS ==="
   run_validation "$REPO_ROOT" "" "0"
 
   local sandbox
@@ -737,13 +748,13 @@ run_self_test() {
   local s1="$sandbox/case1"
   copy_sandbox "$s1"
   printf '{ broken json' > "$s1/docs/governance/apple-diagnostics-gate-registry.json"
-  expect_fail "1/10 malformed registry JSON" "$s1" "0"
+  expect_fail "1/11 malformed registry JSON" "$s1" "0"
 
   # 2. Missing Test Plan referenced by registry & project.yml
   local s2="$sandbox/case2"
   copy_sandbox "$s2"
   rm -f "$s2/ios/TestPlans/TSan.xctestplan"
-  expect_fail "2/10 missing TSan.xctestplan" "$s2" "0"
+  expect_fail "2/11 missing TSan.xctestplan" "$s2" "0"
 
   # 3. Downgraded Main Thread Checker severity in RuntimeAPI.xctestplan
   local s3="$sandbox/case3"
@@ -755,7 +766,7 @@ d = json.load(open(p))
 d["defaultOptions"]["mainThreadCheckerDetectionPolicy"] = {"severity": "warning"}
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "3/10 disabled/warning MTC in RuntimeAPI.xctestplan" "$s3" "0"
+  expect_fail "3/11 disabled/warning MTC in RuntimeAPI.xctestplan" "$s3" "0"
 
   # 4. Retry masking enabled in RuntimeAPI.xctestplan
   local s4="$sandbox/case4"
@@ -767,7 +778,7 @@ d = json.load(open(p))
 d["defaultOptions"]["testRepetitionMode"] = "retryOnFailure"
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "4/10 retryOnFailure masking in RuntimeAPI.xctestplan" "$s4" "0"
+  expect_fail "4/11 retryOnFailure masking in RuntimeAPI.xctestplan" "$s4" "0"
 
   # 5. ASan + TSan enabled simultaneously
   local s5="$sandbox/case5"
@@ -779,7 +790,7 @@ d = json.load(open(p))
 d["defaultOptions"]["threadSanitizerEnabled"] = True
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "5/10 simultaneous ASan+TSan mutex violation" "$s5" "0"
+  expect_fail "5/11 simultaneous ASan+TSan mutex violation" "$s5" "0"
 
   # 6. Sanitizer enabled inside ReleasePerformance.xctestplan
   local s6="$sandbox/case6"
@@ -791,7 +802,7 @@ d = json.load(open(p))
 d["defaultOptions"]["addressSanitizer"] = {"enabled": True}
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "6/10 sanitizer enabled in ReleasePerformance.xctestplan" "$s6" "0"
+  expect_fail "6/11 sanitizer enabled in ReleasePerformance.xctestplan" "$s6" "0"
 
   # 7. Expired exception + wildcard suppression in registry
   local s7="$sandbox/case7"
@@ -809,7 +820,7 @@ d["rules"][0]["exception_policy"]["active_exceptions"] = [{
 }]
 json.dump(d, open(p, "w"), indent=2)
 PY
-  expect_fail "7/10 expired exception & wildcard scope in registry" "$s7" "0"
+  expect_fail "7/11 expired exception & wildcard scope in registry" "$s7" "0"
 
   # 8. Weakened SWIFT_STRICT_CONCURRENCY in ios/project.yml
   local s8="$sandbox/case8"
@@ -820,19 +831,33 @@ p = sys.argv[1]
 txt = open(p, encoding="utf-8").read().replace("SWIFT_STRICT_CONCURRENCY: complete", "SWIFT_STRICT_CONCURRENCY: minimal")
 open(p, "w", encoding="utf-8").write(txt)
 PY
-  expect_fail "8/10 weakened SWIFT_STRICT_CONCURRENCY in ios/project.yml" "$s8" "0"
+  expect_fail "8/11 weakened SWIFT_STRICT_CONCURRENCY in ios/project.yml" "$s8" "0"
 
   # 9. Missing .xcresult bundle in --ci-mode
   local s9="$sandbox/case9"
   copy_sandbox "$s9"
-  expect_fail "9/10 missing .xcresult artifact in --ci-mode" "$s9" "1" --xcresult "build/DoesNotExist.xcresult"
+  expect_fail "9/11 missing .xcresult artifact in --ci-mode" "$s9" "1" --xcresult "build/DoesNotExist.xcresult"
 
   # 10. Missing required tool in --ci-mode
   local s10="$sandbox/case10"
   copy_sandbox "$s10"
-  expect_fail "10/10 missing required tool in --ci-mode" "$s10" "1" --tool "nonexistent_apple_xcodebuild_tool_xyz"
+  expect_fail "10/11 missing required tool in --ci-mode" "$s10" "1" --tool "nonexistent_apple_xcodebuild_tool_xyz"
 
-  echo "PASS: All 10 fail-closed negative self-tests exited non-zero and live repository passed."
+  # 11. Invalid matrix.* reference inside job-level if: in ios-diagnostics-nightly.yml
+  local s11="$sandbox/case11"
+  copy_sandbox "$s11"
+  python3 - "$s11/.github/workflows/ios-diagnostics-nightly.yml" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding="utf-8").read().replace(
+    "if: needs.validate-apple-gate-registry.outputs.run_simulator == 'true'",
+    "if: matrix.plan == 'RuntimeAPI'",
+)
+open(p, "w", encoding="utf-8").write(txt)
+PY
+  expect_fail "11/11 invalid matrix.* inside job-level if: in ios-diagnostics-nightly.yml" "$s11" "0"
+
+  echo "PASS: All 11 fail-closed negative self-tests exited non-zero and live repository passed."
 }
 
 if [[ "$SELF_TEST" -eq 1 ]]; then
