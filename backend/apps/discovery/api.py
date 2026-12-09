@@ -93,6 +93,8 @@ optional_clerk_auth = OptionalClerkBearerAuth()
 class AuthorSchema(Schema):
     name: str
     slug: str
+    author_id: UUID | None = None
+    avatar_url: str | None = None
 
 
 class RecommendationReasonSchema(Schema):
@@ -112,6 +114,8 @@ class DiscoverCardSchema(Schema):
     translated_summary: str | None = None
     translation_disclosure: str | None = None
     authors: list[AuthorSchema]
+    primary_author_id: UUID | None = None
+    author_avatar_url: str | None = None
     source_name: str
     source_domain: str
     cover_image_url: str | None = None

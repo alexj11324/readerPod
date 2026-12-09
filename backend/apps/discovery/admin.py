@@ -8,6 +8,9 @@ from apps.discovery.models import (
     ArticleDecision,
     ArticleDiscoveryEvidence,
     ArticlePairRelation,
+    AuthorArticle,
+    AuthorEnrichmentJob,
+    AuthorIdentity,
     AuthorProfile,
     CatalogItem,
     CuratorProfile,
@@ -142,15 +145,73 @@ class ProviderCallLedgerAdmin(admin.ModelAdmin):
 
 @admin.register(AuthorProfile)
 class AuthorProfileAdmin(admin.ModelAdmin):
-    list_display = ("display_name", "primary_domain", "identity_conflict", "verified_at")
-    list_filter = ("identity_conflict",)
+    list_display = (
+        "display_name",
+        "primary_domain",
+        "enrichment_layer",
+        "enrichment_status",
+        "article_count",
+        "identity_conflict",
+        "last_enriched_at",
+        "verified_at",
+    )
+    list_filter = ("identity_conflict", "enrichment_layer", "enrichment_status")
     search_fields = ("display_name", "normalized_name", "primary_domain")
+    readonly_fields = ("created_at", "updated_at")
 
 
 @admin.register(PublisherProfile)
 class PublisherProfileAdmin(admin.ModelAdmin):
-    list_display = ("display_name", "domain", "verified_at")
-    search_fields = ("display_name", "domain")
+    list_display = ("display_name", "domain", "is_multi_author", "rsshub_namespace", "verified_at")
+    list_filter = ("is_multi_author",)
+    search_fields = ("display_name", "domain", "rsshub_namespace")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(AuthorIdentity)
+class AuthorIdentityAdmin(admin.ModelAdmin):
+    list_display = (
+        "author",
+        "domain",
+        "platform",
+        "profile_slug",
+        "rsshub_route",
+        "verified_at",
+    )
+    list_filter = ("platform",)
+    search_fields = ("author__display_name", "domain", "profile_slug", "profile_url", "rsshub_route")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(AuthorArticle)
+class AuthorArticleAdmin(admin.ModelAdmin):
+    list_display = (
+        "title",
+        "author",
+        "source_domain",
+        "acquisition_layer",
+        "published_at",
+        "reading_time_minutes",
+    )
+    list_filter = ("acquisition_layer",)
+    search_fields = ("title", "canonical_url", "source_domain", "author__display_name")
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(AuthorEnrichmentJob)
+class AuthorEnrichmentJobAdmin(admin.ModelAdmin):
+    list_display = (
+        "requested_name",
+        "requested_domain",
+        "status",
+        "layer_used",
+        "articles_discovered",
+        "started_at",
+        "completed_at",
+    )
+    list_filter = ("status", "layer_used")
+    search_fields = ("requested_name", "requested_domain", "requested_article_url", "idempotency_key")
+    readonly_fields = ("created_at",)
 
 
 admin.site.register(CuratorProfile)

@@ -1,20 +1,36 @@
-"""Author & Publisher Registry entity resolution and disambiguation helpers."""
+"""Author & Publisher Registry V2 SSOT: entity resolution, isolation, and bibliography helpers."""
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
-from django.db import transaction
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.db.models import F
+from django.utils import timezone
 
-from apps.discovery.models import AuthorProfile, PublisherProfile
+from apps.discovery.models import (
+    AuthorArticle,
+    AuthorIdentity,
+    AuthorProfile,
+    CatalogItem,
+    PublisherProfile,
+)
+from apps.extraction.security import UnsafeURLError, assert_safe_public_url, canonicalize_url
+from apps.library.models import CanonicalArticle
 
 _WHITESPACE_RE = re.compile(r"\s+")
+_SLUG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
+DEFAULT_STALE_AFTER_HOURS = 24
 
 
 def normalize_author_name(name: str) -> str:
@@ -37,7 +53,7 @@ def normalize_domain(domain_or_url: str | None) -> str:
 
 
 def normalize_identity_url(url: str | None) -> str:
-    """Canonicalize a same_as identity URL for reliable overlap detection."""
+    """Canonicalize an identity or same_as URL for reliable overlap & hash matching."""
     raw = (url or "").strip()
     if not raw:
         return ""
@@ -53,6 +69,35 @@ def normalize_identity_url(url: str | None) -> str:
     netloc = host if (port is None or default_port) else f"{host}:{port}"
     path = parsed.path.rstrip("/")
     return urlunsplit((scheme, netloc, path, parsed.query, ""))
+
+
+def normalize_profile_slug(slug: str | None) -> str:
+    """Normalize an author profile slug (strip leading @ or slashes)."""
+    raw = unicodedata.normalize("NFKC", slug or "").strip().lower()
+    raw = raw.lstrip("@/")
+    raw = raw.rstrip("/")
+    return _SLUG_CLEAN_RE.sub("-", raw).strip("-")
+
+
+def hash_identity_url(url: str | None) -> str:
+    """Return SHA-256 hex digest of a normalized identity URL (or empty string if blank)."""
+    norm = normalize_identity_url(url)
+    if not norm:
+        return ""
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def parse_uuid(value: UUID | str | None) -> UUID | None:
+    """Safely parse a UUID or string representation without raising."""
+    if isinstance(value, UUID):
+        return value
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return UUID(raw)
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def _dedupe_urls(urls: Iterable[str] | None) -> list[str]:
@@ -83,6 +128,119 @@ def _merge_social_handles(
     return merged
 
 
+def _parse_optional_datetime(value: datetime | str | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt
+    except ValueError:
+        return None
+
+
+def is_domain_multi_author(domain: str | None) -> bool:
+    """Signal-driven check for whether a domain hosts multiple independent writers.
+
+    NEVER relies on hardcoded newspaper/publication lists (AGENTS.md D9):
+      1. PublisherProfile.is_multi_author flag set by editorial/web signals.
+      2. Cardinality signal: >= 2 distinct AuthorProfile or AuthorIdentity authors on this domain.
+    """
+    norm_domain = normalize_domain(domain)
+    if not norm_domain:
+        return False
+
+    pub = PublisherProfile.objects.filter(domain=norm_domain).only("is_multi_author").first()
+    if pub is not None and pub.is_multi_author:
+        return True
+
+    primary_author_ids = set(
+        AuthorProfile.objects.filter(primary_domain=norm_domain).values_list("id", flat=True)[:3]
+    )
+    if len(primary_author_ids) >= 2:
+        return True
+
+    identity_author_ids = set(
+        AuthorIdentity.objects.filter(domain=norm_domain).values_list("author_id", flat=True)[:3]
+    )
+    return len(primary_author_ids | identity_author_ids) >= 2
+
+
+def _sync_publisher_multi_author_signal(domain: str) -> None:
+    """If a PublisherProfile exists for `domain` and >= 2 distinct authors exist, mark is_multi_author."""
+    norm_domain = normalize_domain(domain)
+    if not norm_domain:
+        return
+    pub = PublisherProfile.objects.filter(domain=norm_domain).first()
+    if pub is None or pub.is_multi_author:
+        return
+    if is_domain_multi_author(norm_domain):
+        pub.is_multi_author = True
+        pub.save(update_fields=["is_multi_author", "updated_at"])
+
+
+def is_author_personal_site(author: AuthorProfile, domain: str | None = None) -> bool:
+    """Signal-driven determination of whether `domain` is this author's own personal site."""
+    norm_domain = normalize_domain(domain or author.primary_domain or author.personal_website)
+    if not norm_domain:
+        return False
+    if is_domain_multi_author(norm_domain):
+        return False
+    personal_host = normalize_domain(author.personal_website)
+    if personal_host and personal_host == norm_domain:
+        return True
+    if author.primary_domain and author.primary_domain == norm_domain:
+        pub = PublisherProfile.objects.filter(domain=norm_domain).first()
+        if pub is not None and pub.is_multi_author:
+            return False
+        other_author_exists = (
+            AuthorProfile.objects.filter(primary_domain=norm_domain)
+            .exclude(id=author.id)
+            .exists()
+            or AuthorIdentity.objects.filter(domain=norm_domain)
+            .exclude(author_id=author.id)
+            .exists()
+        )
+        return not other_author_exists
+    return False
+
+
+def resolve_author_avatar_url(author: AuthorProfile) -> str | None:
+    """Resolve the best client-usable avatar URL for an AuthorProfile (R2 CDN -> source URL)."""
+    r2_key = (author.avatar_r2_key or "").strip()
+    source_url = (author.avatar_source_url or "").strip()
+
+    if r2_key:
+        if r2_key.startswith(("http://", "https://")):
+            return r2_key
+        public_base = (
+            getattr(settings, "R2_PUBLIC_BASE_URL", "")
+            or os.environ.get("R2_PUBLIC_BASE_URL", "")
+        ).strip().rstrip("/")
+        if public_base:
+            return f"{public_base}/{r2_key.lstrip('/')}"
+        if r2_key.startswith("/v1/authors/avatar/"):
+            return r2_key
+        if not source_url:
+            clean_key = r2_key.lstrip("/")
+            if clean_key.startswith("authors/avatars/"):
+                clean_key = clean_key[len("authors/avatars/") :]
+            return f"/v1/authors/avatar/{clean_key}"
+
+    if source_url.startswith(("http://", "https://")):
+        return source_url
+    return None
+
+
 @dataclass(frozen=True)
 class AuthorResolutionResult:
     """Outcome of resolving or upserting an AuthorProfile."""
@@ -106,6 +264,138 @@ def _find_by_same_as_urls(normalized_same_as: list[str]) -> AuthorProfile | None
     return None
 
 
+def _find_by_author_identity(
+    *,
+    domain: str = "",
+    profile_url: str = "",
+    profile_slug: str = "",
+    normalized_name: str = "",
+) -> AuthorProfile | None:
+    """Lookup an AuthorProfile via AuthorIdentity (domain + profile_url_hash or profile_slug)."""
+    norm_domain = normalize_domain(domain or profile_url)
+    url_hash = hash_identity_url(profile_url)
+    norm_slug = normalize_profile_slug(profile_slug)
+
+    if url_hash:
+        qs = AuthorIdentity.objects.select_related("author").filter(profile_url_hash=url_hash)
+        if norm_domain:
+            qs = qs.filter(domain=norm_domain)
+        identity = qs.order_by("created_at").first()
+        if identity is not None:
+            if normalized_name and identity.author.normalized_name != normalized_name:
+                return None
+            return identity.author
+
+    if norm_domain and norm_slug:
+        identity = (
+            AuthorIdentity.objects.select_related("author")
+            .filter(domain=norm_domain, profile_slug=norm_slug)
+            .order_by("created_at")
+            .first()
+        )
+        if identity is not None:
+            if normalized_name and identity.author.normalized_name != normalized_name:
+                return None
+            return identity.author
+
+    return None
+
+
+def lookup_author_profile(
+    *,
+    author_id: UUID | str | None = None,
+    author_name: str = "",
+    domain: str = "",
+    profile_url: str = "",
+    profile_slug: str = "",
+    same_as_urls: Iterable[str] | None = None,
+) -> AuthorProfile | None:
+    """Read-only Author Registry V2 lookup with strict cross-author isolation.
+
+    Lookup priority:
+      (a) author_id UUID
+      (b) AuthorIdentity (domain + profile_url_hash / profile_slug)
+      (c) same_as_urls overlap
+      (d) (normalized_name, primary_domain) exact match (or AuthorIdentity on domain + normalized_name)
+
+    STRICT ISOLATION INVARIANTS:
+      - NEVER fall back to bare domain lookup for multi-author publications.
+      - NEVER return a profile whose normalized_name mismatches a non-empty `author_name`.
+    """
+    norm_name = normalize_author_name(author_name)
+    norm_domain = normalize_domain(domain or profile_url)
+    norm_same_as = _dedupe_urls(same_as_urls)
+
+    # (a) Direct canonical author_id UUID lookup
+    parsed_id = parse_uuid(author_id)
+    if parsed_id is not None:
+        matched = AuthorProfile.objects.filter(id=parsed_id).first()
+        if matched is not None:
+            if norm_name and matched.normalized_name != norm_name:
+                return None
+            return matched
+
+    # (b) AuthorIdentity (domain + profile_url_hash / profile_slug)
+    identity_match = _find_by_author_identity(
+        domain=norm_domain,
+        profile_url=profile_url,
+        profile_slug=profile_slug,
+        normalized_name=norm_name,
+    )
+    if identity_match is not None:
+        return identity_match
+
+    # (c) same_as_urls overlap
+    same_as_match = _find_by_same_as_urls(norm_same_as)
+    if same_as_match is not None:
+        if not norm_name or same_as_match.normalized_name == norm_name:
+            return same_as_match
+
+    # (d) Exact (normalized_name, primary_domain) or AuthorIdentity(domain, normalized_name)
+    if norm_name and norm_domain:
+        direct = (
+            AuthorProfile.objects.filter(
+                normalized_name=norm_name,
+                primary_domain=norm_domain,
+            )
+            .order_by("created_at")
+            .first()
+        )
+        if direct is not None:
+            return direct
+
+        via_identity = (
+            AuthorIdentity.objects.select_related("author")
+            .filter(domain=norm_domain, author__normalized_name=norm_name)
+            .order_by("created_at")
+            .first()
+        )
+        if via_identity is not None:
+            return via_identity.author
+
+        # Strict isolation: when BOTH author_name and domain are supplied, NEVER guess a
+        # different author on this domain or an unrelated domain's namesake!
+        return None
+
+    # Name-only lookup (no domain supplied): only when unambiguous and non-conflicting
+    if norm_name and not norm_domain:
+        matches = list(AuthorProfile.objects.filter(normalized_name=norm_name)[:2])
+        if len(matches) == 1 and not matches[0].identity_conflict:
+            return matches[0]
+        return None
+
+    # Bare domain lookup (NO author_name supplied): strictly forbidden for multi-author domains!
+    if norm_domain and not norm_name:
+        if is_domain_multi_author(norm_domain):
+            return None
+        matches = list(AuthorProfile.objects.filter(primary_domain=norm_domain)[:2])
+        if len(matches) == 1 and is_author_personal_site(matches[0], norm_domain):
+            return matches[0]
+        return None
+
+    return None
+
+
 def _apply_author_updates(
     author: AuthorProfile,
     *,
@@ -123,6 +413,10 @@ def _apply_author_updates(
     avatar_cache_allowed: bool | None,
     feed_url: str,
     verified_at: datetime | None,
+    enrichment_layer: str = "",
+    enrichment_status: str = "",
+    last_enriched_at: datetime | None = None,
+    article_count: int | None = None,
     mark_conflict: bool | None = None,
 ) -> AuthorProfile:
     changed = False
@@ -157,6 +451,8 @@ def _apply_author_updates(
         ("avatar_license", avatar_license),
         ("avatar_attribution", avatar_attribution),
         ("feed_url", feed_url),
+        ("enrichment_layer", enrichment_layer),
+        ("enrichment_status", enrichment_status),
     ):
         if incoming_value and getattr(author, field_name) != incoming_value:
             setattr(author, field_name, incoming_value)
@@ -170,6 +466,14 @@ def _apply_author_updates(
         author.verified_at = verified_at
         changed = True
 
+    if last_enriched_at is not None and author.last_enriched_at != last_enriched_at:
+        author.last_enriched_at = last_enriched_at
+        changed = True
+
+    if article_count is not None and article_count >= 0 and author.article_count != article_count:
+        author.article_count = article_count
+        changed = True
+
     if mark_conflict is True and not author.identity_conflict:
         author.identity_conflict = True
         changed = True
@@ -180,11 +484,213 @@ def _apply_author_updates(
 
 
 @transaction.atomic
+def upsert_author_identity(
+    *,
+    author: AuthorProfile,
+    domain: str,
+    profile_url: str = "",
+    profile_slug: str = "",
+    platform: str = "web",
+    rsshub_route: str = "",
+    feed_url: str = "",
+    verified_at: datetime | None = None,
+) -> tuple[AuthorIdentity, bool]:
+    """Create or update an AuthorIdentity row with unique (domain, profile_url_hash) safety."""
+    norm_domain = normalize_domain(domain or profile_url)
+    if not norm_domain:
+        raise ValueError("domain or profile_url with valid host is required")
+
+    norm_profile_url = normalize_identity_url(profile_url)
+    url_hash = hash_identity_url(norm_profile_url)
+    norm_slug = normalize_profile_slug(profile_slug)
+    clean_platform = (platform or "web").strip().lower()[:32] or "web"
+    clean_route = (rsshub_route or "").strip()[:512]
+    clean_feed = (feed_url or "").strip()
+
+    existing: AuthorIdentity | None = None
+    if url_hash:
+        existing = AuthorIdentity.objects.filter(
+            domain=norm_domain,
+            profile_url_hash=url_hash,
+        ).first()
+        if existing is not None and existing.author_id != author.id:
+            raise ValueError(
+                f"AuthorIdentity conflict: profile URL on {norm_domain} already belongs to author {existing.author_id}"
+            )
+    if existing is None and norm_slug:
+        existing = AuthorIdentity.objects.filter(
+            author=author,
+            domain=norm_domain,
+            profile_slug=norm_slug,
+        ).first()
+    if existing is None and not url_hash and not norm_slug:
+        existing = AuthorIdentity.objects.filter(
+            author=author,
+            domain=norm_domain,
+            platform=clean_platform,
+        ).first()
+
+    if existing is None:
+        identity = AuthorIdentity.objects.create(
+            author=author,
+            domain=norm_domain,
+            platform=clean_platform,
+            profile_slug=norm_slug,
+            profile_url=norm_profile_url,
+            profile_url_hash=url_hash,
+            rsshub_route=clean_route,
+            feed_url=clean_feed,
+            verified_at=verified_at,
+        )
+        _sync_publisher_multi_author_signal(norm_domain)
+        return identity, True
+
+    changed = False
+    for field_name, incoming_val in (
+        ("platform", clean_platform),
+        ("profile_slug", norm_slug),
+        ("profile_url", norm_profile_url),
+        ("profile_url_hash", url_hash),
+        ("rsshub_route", clean_route),
+        ("feed_url", clean_feed),
+    ):
+        if incoming_val and getattr(existing, field_name) != incoming_val:
+            setattr(existing, field_name, incoming_val)
+            changed = True
+    if verified_at is not None and existing.verified_at != verified_at:
+        existing.verified_at = verified_at
+        changed = True
+    if changed:
+        existing.save()
+    _sync_publisher_multi_author_signal(norm_domain)
+    return existing, False
+
+
+@transaction.atomic
+def upsert_author_articles(
+    author: AuthorProfile,
+    articles: Iterable[dict[str, Any]],
+    *,
+    acquisition_layer: str = "rsshub",
+    max_articles: int = 50,
+) -> list[AuthorArticle]:
+    """Deduplicate, SSRF-validate, and persist AuthorArticle rows for an author.
+
+    Updates `author.article_count` from the canonical DB count and automatically links
+    matching Zone A `CatalogItem` / `CanonicalArticle` records by `url_hash` when present.
+    """
+    normalized_entries: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+
+    for raw in articles or ():
+        if len(normalized_entries) >= max_articles:
+            break
+        raw_url = str(raw.get("canonical_url") or raw.get("url") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        if not raw_url or not title:
+            continue
+        try:
+            safe_url = assert_safe_public_url(raw_url)
+            canonical_url, url_hash = canonicalize_url(safe_url)
+        except UnsafeURLError:
+            continue
+        if url_hash in seen_hashes:
+            continue
+        seen_hashes.add(url_hash)
+
+        source_domain = normalize_domain(raw.get("source_domain") or canonical_url)
+        summary = str(raw.get("summary") or "").strip()[:1000]
+        cover_image_url = str(raw.get("cover_image_url") or "").strip()
+        if cover_image_url and not cover_image_url.startswith(("http://", "https://")):
+            cover_image_url = ""
+        published_at = _parse_optional_datetime(raw.get("published_at"))
+        raw_rt = raw.get("reading_time_minutes")
+        reading_time_minutes = max(1, int(raw_rt)) if isinstance(raw_rt, int) and raw_rt > 0 else 5
+        layer = str(raw.get("acquisition_layer") or acquisition_layer or "rsshub").strip()[:32]
+
+        normalized_entries.append(
+            {
+                "canonical_url": canonical_url,
+                "url_hash": url_hash,
+                "title": title[:500],
+                "summary": summary,
+                "source_domain": source_domain,
+                "cover_image_url": cover_image_url,
+                "published_at": published_at,
+                "reading_time_minutes": reading_time_minutes,
+                "acquisition_layer": layer,
+            }
+        )
+
+    if not normalized_entries:
+        return []
+
+    url_hashes = [e["url_hash"] for e in normalized_entries]
+    catalog_by_hash = {
+        ci.url_hash: ci
+        for ci in CatalogItem.objects.filter(url_hash__in=url_hashes).only("id", "url_hash")
+    }
+    canonical_by_hash = {
+        ca.url_hash: ca
+        for ca in CanonicalArticle.objects.filter(
+            url_hash__in=url_hashes,
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        ).only("id", "url_hash")
+    }
+
+    persisted: list[AuthorArticle] = []
+    for entry in normalized_entries:
+        defaults: dict[str, Any] = {
+            "canonical_url": entry["canonical_url"],
+            "title": entry["title"],
+            "source_domain": entry["source_domain"],
+            "reading_time_minutes": entry["reading_time_minutes"],
+            "acquisition_layer": entry["acquisition_layer"],
+        }
+        if entry["summary"]:
+            defaults["summary"] = entry["summary"]
+        if entry["cover_image_url"]:
+            defaults["cover_image_url"] = entry["cover_image_url"]
+        if entry["published_at"] is not None:
+            defaults["published_at"] = entry["published_at"]
+        if entry["url_hash"] in catalog_by_hash:
+            defaults["catalog_item"] = catalog_by_hash[entry["url_hash"]]
+        if entry["url_hash"] in canonical_by_hash:
+            defaults["canonical_article"] = canonical_by_hash[entry["url_hash"]]
+
+        try:
+            obj, _ = AuthorArticle.objects.update_or_create(
+                author=author,
+                url_hash=entry["url_hash"],
+                defaults=defaults,
+            )
+            persisted.append(obj)
+        except IntegrityError:
+            existing = AuthorArticle.objects.filter(
+                author=author, url_hash=entry["url_hash"]
+            ).first()
+            if existing is not None:
+                persisted.append(existing)
+
+    total_count = AuthorArticle.objects.filter(author=author).count()
+    if author.article_count != total_count:
+        author.article_count = total_count
+        author.save(update_fields=["article_count", "updated_at"])
+
+    return persisted
+
+
+@transaction.atomic
 def resolve_or_upsert_author(
     *,
     display_name: str,
+    author_id: UUID | str | None = None,
     primary_domain: str = "",
     personal_website: str = "",
+    profile_url: str = "",
+    profile_slug: str = "",
+    platform: str = "web",
+    rsshub_route: str = "",
     same_as_urls: Iterable[str] | None = None,
     social_handles: dict[str, str] | None = None,
     bio: str = "",
@@ -195,14 +701,20 @@ def resolve_or_upsert_author(
     avatar_attribution: str = "",
     avatar_cache_allowed: bool | None = None,
     feed_url: str = "",
+    enrichment_layer: str = "",
+    enrichment_status: str = "",
+    last_enriched_at: datetime | None = None,
+    article_count: int | None = None,
     verified_at: datetime | None = None,
 ) -> AuthorResolutionResult:
-    """Resolve or upsert an AuthorProfile with deterministic disambiguation.
+    """Resolve or upsert an AuthorProfile with deterministic Author Registry V2 disambiguation.
 
     Resolution priority:
-      1. ``same_as_urls`` overlap (cross-domain verified identity link)
-      2. ``(normalized_name, primary_domain)`` match
-      3. ``normalized_name`` fallback (only when unambiguous)
+      1. ``author_id`` UUID (exact canonical ID)
+      2. ``AuthorIdentity`` (domain + profile_url_hash / profile_slug)
+      3. ``same_as_urls`` overlap (cross-domain verified identity link)
+      4. ``(normalized_name, primary_domain)`` match (or AuthorIdentity on domain + normalized_name)
+      5. ``normalized_name`` fallback (only when unambiguous and not conflicting)
 
     If two distinct non-empty domains share the same ``normalized_name`` without
     overlapping ``same_as_urls``, a separate ``AuthorProfile`` is created and
@@ -212,12 +724,13 @@ def resolve_or_upsert_author(
     if not clean_display_name:
         raise ValueError("display_name must not be empty")
 
+    parsed_author_id = parse_uuid(author_id)
     norm_name = normalize_author_name(clean_display_name)
-    norm_domain = normalize_domain(primary_domain or personal_website)
+    norm_domain = normalize_domain(primary_domain or personal_website or profile_url)
     norm_same_as = _dedupe_urls(same_as_urls)
     clean_handles = _merge_social_handles(None, social_handles)
 
-    update_kwargs = {
+    update_kwargs: dict[str, Any] = {
         "display_name": clean_display_name,
         "primary_domain": norm_domain,
         "personal_website": (personal_website or "").strip(),
@@ -231,13 +744,63 @@ def resolve_or_upsert_author(
         "avatar_attribution": (avatar_attribution or "").strip(),
         "avatar_cache_allowed": avatar_cache_allowed,
         "feed_url": (feed_url or "").strip(),
+        "enrichment_layer": (enrichment_layer or "").strip(),
+        "enrichment_status": (enrichment_status or "").strip(),
+        "last_enriched_at": last_enriched_at,
+        "article_count": article_count,
         "verified_at": verified_at,
     }
 
-    # 1. Strongest signal: overlapping same_as_urls
+    def _maybe_attach_identity(target: AuthorProfile) -> None:
+        if norm_domain and (profile_url or profile_slug or rsshub_route):
+            upsert_author_identity(
+                author=target,
+                domain=norm_domain,
+                profile_url=profile_url,
+                profile_slug=profile_slug,
+                platform=platform,
+                rsshub_route=rsshub_route,
+                feed_url=update_kwargs["feed_url"],
+                verified_at=verified_at,
+            )
+        elif norm_domain:
+            _sync_publisher_multi_author_signal(norm_domain)
+
+    # 1. Exact canonical author_id UUID match
+    if parsed_author_id is not None:
+        by_id = AuthorProfile.objects.filter(id=parsed_author_id).first()
+        if by_id is not None and by_id.normalized_name == norm_name:
+            updated = _apply_author_updates(by_id, **update_kwargs)
+            _maybe_attach_identity(updated)
+            return AuthorResolutionResult(
+                author=updated,
+                created=False,
+                matched_by="author_id",
+                identity_conflict=updated.identity_conflict,
+            )
+
+    # 2. AuthorIdentity (domain + profile_url_hash / profile_slug)
+    identity_match = _find_by_author_identity(
+        domain=norm_domain,
+        profile_url=profile_url,
+        profile_slug=profile_slug,
+        normalized_name=norm_name,
+    )
+    if identity_match is not None:
+        updated = _apply_author_updates(identity_match, **update_kwargs)
+        _maybe_attach_identity(updated)
+        return AuthorResolutionResult(
+            author=updated,
+            created=False,
+            matched_by="author_identity",
+            identity_conflict=updated.identity_conflict,
+        )
+
+    # 3. Strongest cross-domain signal: overlapping same_as_urls
     same_as_match = _find_by_same_as_urls(norm_same_as)
     if same_as_match is not None:
         updated = _apply_author_updates(same_as_match, **update_kwargs)
+        _maybe_attach_identity(updated)
         other_ids = tuple(
             AuthorProfile.objects.filter(normalized_name=updated.normalized_name)
             .exclude(id=updated.id)
@@ -255,11 +818,12 @@ def resolve_or_upsert_author(
         AuthorProfile.objects.filter(normalized_name=norm_name).order_by("created_at")
     )
 
-    # 2. Match by primary_domain (+ normalized_name)
+    # 4. Match by primary_domain (+ normalized_name) or existing AuthorIdentity on norm_domain
     if norm_domain:
         for candidate in same_name_qs:
             if candidate.primary_domain == norm_domain:
                 updated = _apply_author_updates(candidate, **update_kwargs)
+                _maybe_attach_identity(updated)
                 conflicting_ids = tuple(
                     other.id
                     for other in same_name_qs
@@ -275,6 +839,22 @@ def resolve_or_upsert_author(
                     conflicting_author_ids=conflicting_ids,
                 )
 
+        via_domain_identity = (
+            AuthorIdentity.objects.select_related("author")
+            .filter(domain=norm_domain, author__normalized_name=norm_name)
+            .order_by("created_at")
+            .first()
+        )
+        if via_domain_identity is not None:
+            updated = _apply_author_updates(via_domain_identity.author, **update_kwargs)
+            _maybe_attach_identity(updated)
+            return AuthorResolutionResult(
+                author=updated,
+                created=False,
+                matched_by="author_identity",
+                identity_conflict=updated.identity_conflict,
+            )
+
         # Check for identity conflict: same normalized_name on a different non-empty domain
         conflicting = [
             candidate
@@ -284,26 +864,34 @@ def resolve_or_upsert_author(
         if conflicting:
             conflicting_ids = tuple(c.id for c in conflicting)
             AuthorProfile.objects.filter(id__in=conflicting_ids).update(identity_conflict=True)
-            created_author = AuthorProfile.objects.create(
-                display_name=clean_display_name,
-                normalized_name=norm_name,
-                bio=update_kwargs["bio"],
-                personal_website=update_kwargs["personal_website"],
-                primary_domain=norm_domain,
-                same_as_urls=norm_same_as,
-                social_handles=clean_handles,
-                avatar_source_url=update_kwargs["avatar_source_url"],
-                avatar_r2_key=update_kwargs["avatar_r2_key"],
-                avatar_source=update_kwargs["avatar_source"],
-                avatar_license=update_kwargs["avatar_license"],
-                avatar_attribution=update_kwargs["avatar_attribution"],
-                avatar_cache_allowed=bool(avatar_cache_allowed)
+            create_kwargs: dict[str, Any] = {
+                "display_name": clean_display_name,
+                "normalized_name": norm_name,
+                "bio": update_kwargs["bio"],
+                "personal_website": update_kwargs["personal_website"],
+                "primary_domain": norm_domain,
+                "same_as_urls": norm_same_as,
+                "social_handles": clean_handles,
+                "avatar_source_url": update_kwargs["avatar_source_url"],
+                "avatar_r2_key": update_kwargs["avatar_r2_key"],
+                "avatar_source": update_kwargs["avatar_source"],
+                "avatar_license": update_kwargs["avatar_license"],
+                "avatar_attribution": update_kwargs["avatar_attribution"],
+                "avatar_cache_allowed": bool(avatar_cache_allowed)
                 if avatar_cache_allowed is not None
                 else False,
-                feed_url=update_kwargs["feed_url"],
-                identity_conflict=True,
-                verified_at=verified_at,
-            )
+                "feed_url": update_kwargs["feed_url"],
+                "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
+                "enrichment_status": update_kwargs["enrichment_status"] or "pending",
+                "last_enriched_at": last_enriched_at,
+                "article_count": max(0, article_count) if article_count is not None else 0,
+                "identity_conflict": True,
+                "verified_at": verified_at,
+            }
+            if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
+                create_kwargs["id"] = parsed_author_id
+            created_author = AuthorProfile.objects.create(**create_kwargs)
+            _maybe_attach_identity(created_author)
             return AuthorResolutionResult(
                 author=created_author,
                 created=True,
@@ -312,9 +900,10 @@ def resolve_or_upsert_author(
                 conflicting_author_ids=conflicting_ids,
             )
 
-    # 3. Fallback to normalized_name when unambiguous
+    # 5. Fallback to normalized_name when unambiguous
     if len(same_name_qs) == 1:
         updated = _apply_author_updates(same_name_qs[0], **update_kwargs)
+        _maybe_attach_identity(updated)
         return AuthorResolutionResult(
             author=updated,
             created=False,
@@ -323,8 +912,6 @@ def resolve_or_upsert_author(
         )
 
     if len(same_name_qs) > 1:
-        # Multiple profiles already exist for this normalized_name and we have no
-        # primary_domain or same_as_urls to disambiguate them.
         conflicting_ids = tuple(c.id for c in same_name_qs)
         AuthorProfile.objects.filter(id__in=conflicting_ids).update(identity_conflict=True)
         blank_domain_match = next((c for c in same_name_qs if not c.primary_domain), None)
@@ -332,6 +919,7 @@ def resolve_or_upsert_author(
             updated = _apply_author_updates(
                 blank_domain_match, mark_conflict=True, **update_kwargs
             )
+            _maybe_attach_identity(updated)
             return AuthorResolutionResult(
                 author=updated,
                 created=False,
@@ -339,26 +927,34 @@ def resolve_or_upsert_author(
                 identity_conflict=True,
                 conflicting_author_ids=tuple(c.id for c in same_name_qs if c.id != updated.id),
             )
-        created_author = AuthorProfile.objects.create(
-            display_name=clean_display_name,
-            normalized_name=norm_name,
-            bio=update_kwargs["bio"],
-            personal_website=update_kwargs["personal_website"],
-            primary_domain=norm_domain,
-            same_as_urls=norm_same_as,
-            social_handles=clean_handles,
-            avatar_source_url=update_kwargs["avatar_source_url"],
-            avatar_r2_key=update_kwargs["avatar_r2_key"],
-            avatar_source=update_kwargs["avatar_source"],
-            avatar_license=update_kwargs["avatar_license"],
-            avatar_attribution=update_kwargs["avatar_attribution"],
-            avatar_cache_allowed=bool(avatar_cache_allowed)
+        create_kwargs = {
+            "display_name": clean_display_name,
+            "normalized_name": norm_name,
+            "bio": update_kwargs["bio"],
+            "personal_website": update_kwargs["personal_website"],
+            "primary_domain": norm_domain,
+            "same_as_urls": norm_same_as,
+            "social_handles": clean_handles,
+            "avatar_source_url": update_kwargs["avatar_source_url"],
+            "avatar_r2_key": update_kwargs["avatar_r2_key"],
+            "avatar_source": update_kwargs["avatar_source"],
+            "avatar_license": update_kwargs["avatar_license"],
+            "avatar_attribution": update_kwargs["avatar_attribution"],
+            "avatar_cache_allowed": bool(avatar_cache_allowed)
             if avatar_cache_allowed is not None
             else False,
-            feed_url=update_kwargs["feed_url"],
-            identity_conflict=True,
-            verified_at=verified_at,
-        )
+            "feed_url": update_kwargs["feed_url"],
+            "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
+            "enrichment_status": update_kwargs["enrichment_status"] or "pending",
+            "last_enriched_at": last_enriched_at,
+            "article_count": max(0, article_count) if article_count is not None else 0,
+            "identity_conflict": True,
+            "verified_at": verified_at,
+        }
+        if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
+            create_kwargs["id"] = parsed_author_id
+        created_author = AuthorProfile.objects.create(**create_kwargs)
+        _maybe_attach_identity(created_author)
         return AuthorResolutionResult(
             author=created_author,
             created=True,
@@ -368,26 +964,34 @@ def resolve_or_upsert_author(
         )
 
     # No existing profile found -> create fresh
-    created_author = AuthorProfile.objects.create(
-        display_name=clean_display_name,
-        normalized_name=norm_name,
-        bio=update_kwargs["bio"],
-        personal_website=update_kwargs["personal_website"],
-        primary_domain=norm_domain,
-        same_as_urls=norm_same_as,
-        social_handles=clean_handles,
-        avatar_source_url=update_kwargs["avatar_source_url"],
-        avatar_r2_key=update_kwargs["avatar_r2_key"],
-        avatar_source=update_kwargs["avatar_source"],
-        avatar_license=update_kwargs["avatar_license"],
-        avatar_attribution=update_kwargs["avatar_attribution"],
-        avatar_cache_allowed=bool(avatar_cache_allowed)
+    create_kwargs = {
+        "display_name": clean_display_name,
+        "normalized_name": norm_name,
+        "bio": update_kwargs["bio"],
+        "personal_website": update_kwargs["personal_website"],
+        "primary_domain": norm_domain,
+        "same_as_urls": norm_same_as,
+        "social_handles": clean_handles,
+        "avatar_source_url": update_kwargs["avatar_source_url"],
+        "avatar_r2_key": update_kwargs["avatar_r2_key"],
+        "avatar_source": update_kwargs["avatar_source"],
+        "avatar_license": update_kwargs["avatar_license"],
+        "avatar_attribution": update_kwargs["avatar_attribution"],
+        "avatar_cache_allowed": bool(avatar_cache_allowed)
         if avatar_cache_allowed is not None
         else False,
-        feed_url=update_kwargs["feed_url"],
-        identity_conflict=False,
-        verified_at=verified_at,
-    )
+        "feed_url": update_kwargs["feed_url"],
+        "enrichment_layer": update_kwargs["enrichment_layer"] or "pending",
+        "enrichment_status": update_kwargs["enrichment_status"] or "pending",
+        "last_enriched_at": last_enriched_at,
+        "article_count": max(0, article_count) if article_count is not None else 0,
+        "identity_conflict": False,
+        "verified_at": verified_at,
+    }
+    if parsed_author_id is not None and not AuthorProfile.objects.filter(id=parsed_author_id).exists():
+        create_kwargs["id"] = parsed_author_id
+    created_author = AuthorProfile.objects.create(**create_kwargs)
+    _maybe_attach_identity(created_author)
     return AuthorResolutionResult(
         author=created_author,
         created=True,
@@ -396,11 +1000,186 @@ def resolve_or_upsert_author(
     )
 
 
+def serialize_author_registry_payload(
+    author: AuthorProfile,
+    *,
+    requested_domain: str = "",
+    stale_after_hours: int = DEFAULT_STALE_AFTER_HOURS,
+    max_articles: int = 30,
+) -> dict[str, Any]:
+    """Serialize an AuthorProfile + AuthorArticles into the canonical 19-key wire contract."""
+    norm_requested_domain = normalize_domain(requested_domain)
+    effective_domain = author.primary_domain or norm_requested_domain
+    is_personal = is_author_personal_site(author, effective_domain)
+
+    # Prefer domain-specific AuthorIdentity feed_url when available, else AuthorProfile.feed_url
+    effective_feed_url = (author.feed_url or "").strip()
+    if not effective_feed_url and effective_domain:
+        ident = (
+            AuthorIdentity.objects.filter(author=author, domain=effective_domain)
+            .exclude(feed_url="")
+            .only("feed_url")
+            .first()
+        )
+        if ident is not None:
+            effective_feed_url = ident.feed_url.strip()
+
+    db_article_count = AuthorArticle.objects.filter(author=author).count()
+    article_rows = list(
+        AuthorArticle.objects.filter(author=author)
+        .order_by(F("published_at").desc(nulls_last=True), "-created_at")[:max_articles]
+    )
+    serialized_articles = [
+        {
+            "title": row.title,
+            "url": row.canonical_url,
+            "published_at": row.published_at.isoformat() if row.published_at else None,
+            "summary": row.summary or None,
+            "source_name": row.source_domain or None,
+            "cover_image_url": row.cover_image_url or None,
+            "reading_time_minutes": row.reading_time_minutes,
+            "acquisition_layer": row.acquisition_layer,
+        }
+        for row in article_rows
+    ]
+
+    avatar_url = resolve_author_avatar_url(author)
+    avatar_source = (author.avatar_source or "").strip()
+    if not avatar_source:
+        avatar_source = "none" if avatar_url is None else "registry_cache"
+
+    now = timezone.now()
+    is_stale = author.enrichment_status == "stale_refreshing" or (
+        author.last_enriched_at is not None
+        and (now - author.last_enriched_at) >= timedelta(hours=stale_after_hours)
+    )
+    cached_dt = author.last_enriched_at or author.updated_at
+
+    source_value = (
+        avatar_source
+        if avatar_url
+        else ("multi_author_publication" if not is_personal and effective_domain else "none")
+    )
+
+    return {
+        "author_id": str(author.id),
+        "domain": effective_domain,
+        "display_name": author.display_name,
+        "is_personal_site": is_personal,
+        "avatar_url": avatar_url,
+        "avatar_source": avatar_source,
+        "avatar_license": author.avatar_license or None,
+        "avatar_attribution": author.avatar_attribution or None,
+        "feed_url": effective_feed_url or None,
+        "bio": author.bio or None,
+        "same_as": list(author.same_as_urls or []),
+        "articles": serialized_articles,
+        "article_count": max(author.article_count, db_article_count, len(serialized_articles)),
+        "source": source_value,
+        "enrichment_layer": author.enrichment_layer or "pending",
+        "enrichment_status": author.enrichment_status or "pending",
+        "stale_while_revalidate": is_stale,
+        "cached_at": cached_dt.isoformat() if cached_dt else None,
+        "identity_conflict": bool(author.identity_conflict),
+    }
+
+
+def build_unmatched_author_payload(
+    *,
+    domain: str = "",
+    display_name: str = "",
+) -> dict[str, Any]:
+    """Return a fail-closed, cross-author-isolated empty payload on Registry cold miss."""
+    norm_domain = normalize_domain(domain)
+    multi = is_domain_multi_author(norm_domain) if norm_domain else False
+    clean_name = (display_name or "").strip() or norm_domain
+    return {
+        "author_id": None,
+        "domain": norm_domain,
+        "display_name": clean_name,
+        "is_personal_site": bool(norm_domain) and not multi and not display_name.strip(),
+        "avatar_url": None,
+        "avatar_source": "multi_author_publication" if multi else "none",
+        "avatar_license": None,
+        "avatar_attribution": None,
+        "feed_url": None,
+        "bio": None,
+        "same_as": [],
+        "articles": [],
+        "article_count": 0,
+        "source": "multi_author_publication" if multi else "none",
+        "enrichment_layer": "pending",
+        "enrichment_status": "pending",
+        "stale_while_revalidate": False,
+        "cached_at": None,
+        "identity_conflict": False,
+    }
+
+
+def get_author_registry_payload(
+    target: UUID | str | tuple[str, str] | AuthorProfile | None = None,
+    *,
+    author_id: UUID | str | None = None,
+    author_name: str = "",
+    domain: str = "",
+    profile_url: str = "",
+    profile_slug: str = "",
+    same_as_urls: Iterable[str] | None = None,
+    stale_after_hours: int = DEFAULT_STALE_AFTER_HOURS,
+    max_articles: int = 30,
+) -> dict[str, Any] | None:
+    """Resolve an author from the Author Registry SSOT and return the exact 19-key wire payload.
+
+    Accepts either:
+      - `get_author_registry_payload(author_id)` / `get_author_registry_payload(author_id=...)`
+      - `get_author_registry_payload((author_name, domain))`
+      - `get_author_registry_payload(author_name=..., domain=...)`
+      - `get_author_registry_payload(author_profile_instance)`
+    """
+    author: AuthorProfile | None = None
+    effective_domain = domain
+
+    if isinstance(target, AuthorProfile):
+        author = target
+    elif isinstance(target, tuple) and len(target) == 2:
+        t_name, t_domain = target
+        effective_domain = domain or str(t_domain or "")
+        author = lookup_author_profile(
+            author_id=author_id,
+            author_name=author_name or str(t_name or ""),
+            domain=effective_domain,
+            profile_url=profile_url,
+            profile_slug=profile_slug,
+            same_as_urls=same_as_urls,
+        )
+    else:
+        effective_id = author_id if author_id is not None else target
+        author = lookup_author_profile(
+            author_id=effective_id,
+            author_name=author_name,
+            domain=effective_domain,
+            profile_url=profile_url,
+            profile_slug=profile_slug,
+            same_as_urls=same_as_urls,
+        )
+
+    if author is None:
+        return None
+    return serialize_author_registry_payload(
+        author,
+        requested_domain=effective_domain,
+        stale_after_hours=stale_after_hours,
+        max_articles=max_articles,
+    )
+
+
 @transaction.atomic
 def resolve_or_upsert_publisher(
     *,
     domain: str,
     display_name: str,
+    is_multi_author: bool | None = None,
+    rsshub_namespace: str = "",
     logo_source_url: str = "",
     logo_r2_key: str = "",
     logo_source: str = "",
@@ -419,6 +1198,8 @@ def resolve_or_upsert_publisher(
         publisher = PublisherProfile.objects.create(
             domain=norm_domain,
             display_name=clean_display_name,
+            is_multi_author=bool(is_multi_author) if is_multi_author is not None else False,
+            rsshub_namespace=(rsshub_namespace or "").strip()[:128],
             logo_source_url=(logo_source_url or "").strip(),
             logo_r2_key=(logo_r2_key or "").strip(),
             logo_source=(logo_source or "").strip(),
@@ -434,7 +1215,11 @@ def resolve_or_upsert_publisher(
     if clean_display_name and existing.display_name != clean_display_name:
         existing.display_name = clean_display_name
         changed = True
+    if is_multi_author is not None and existing.is_multi_author != is_multi_author:
+        existing.is_multi_author = is_multi_author
+        changed = True
     for field_name, incoming_value in (
+        ("rsshub_namespace", (rsshub_namespace or "").strip()[:128]),
         ("logo_source_url", (logo_source_url or "").strip()),
         ("logo_r2_key", (logo_r2_key or "").strip()),
         ("logo_source", (logo_source or "").strip()),
