@@ -1,0 +1,208 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  FEED_PARSER_VERSION,
+  MAX_FEED_INPUT_CHARS,
+  parseCanonicalFeed,
+} from "../feed-parser.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+
+describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
+  it("parses RSS 2.0 with content:encoded, dc:creator, media:thumbnail, podcast enclosures & transcripts with zero outbound fetch", () => {
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      throw new Error("Feed parsing MUST NOT make outbound network/Firecrawl/LLM calls");
+    };
+
+    try {
+      const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"
+          xmlns:content="http://purl.org/rss/1.0/modules/content/"
+          xmlns:dc="http://purl.org/dc/elements/1.1/"
+          xmlns:media="http://search.yahoo.com/mrss/"
+          xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd"
+          xmlns:podcast="https://podcastindex.org/namespace/1.0">
+          <channel>
+            <title>Deep Tech Dispatch</title>
+            <link>https://dispatch.example.com</link>
+            <description>Weekly systems &amp; AI essays</description>
+            <itunes:image href="https://cdn.example.com/show-cover.jpg"/>
+            <item>
+              <title><![CDATA[Episode 42: Edge Isolates &amp; Storage]]></title>
+              <link>https://dispatch.example.com/ep-42</link>
+              <guid isPermaLink="false">ep-42-guid</guid>
+              <dc:creator>Elena Vance</dc:creator>
+              <pubDate>Tue, 08 Dec 2026 14:00:00 GMT</pubDate>
+              <description>Short teaser.</description>
+              <content:encoded><![CDATA[<p>In this deep dive we walk through V8 isolate cold starts, durable R2 object layout, streaming audio delivery, and deterministic content hashes that keep annotations anchored across client upgrades without duplicating authoritative storage.</p>]]></content:encoded>
+              <media:thumbnail url="https://cdn.example.com/ep42-thumb.jpg"/>
+              <enclosure url="https://cdn.example.com/ep42.mp3" type="audio/mpeg" length="48123456"/>
+              <itunes:duration>42:15</itunes:duration>
+              <podcast:transcript url="https://cdn.example.com/ep42.vtt" type="text/vtt"/>
+              <category>Systems</category>
+            </item>
+          </channel>
+        </rss>`;
+
+      const doc = parseCanonicalFeed(rssXml, "https://dispatch.example.com/rss.xml");
+      assert.ok(doc);
+      assert.equal(doc.parser_version, FEED_PARSER_VERSION);
+      assert.equal(doc.format, "rss");
+      assert.equal(doc.title, "Deep Tech Dispatch");
+      assert.equal(doc.avatar_url, "https://cdn.example.com/show-cover.jpg");
+      assert.equal(doc.entries.length, 1);
+
+      const entry = doc.entries[0];
+      assert.equal(entry.guid, "ep-42-guid");
+      assert.equal(entry.title, "Episode 42: Edge Isolates & Storage");
+      assert.equal(entry.url, "https://dispatch.example.com/ep-42");
+      assert.equal(entry.primary_author, "Elena Vance");
+      assert.equal(entry.has_full_content, true);
+      assert.equal(entry.body_completeness, "full");
+      assert.equal(entry.cover_image_url, "https://cdn.example.com/ep42-thumb.jpg");
+      assert.equal(entry.podcast?.audio_url, "https://cdn.example.com/ep42.mp3");
+      assert.equal(entry.podcast?.duration, "2535");
+      assert.equal(entry.podcast?.transcript_url, "https://cdn.example.com/ep42.vtt");
+      assert.equal(entry.podcast?.transcript_type, "text/vtt");
+      assert.deepEqual(entry.categories, ["Systems"]);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("parses RDF (RSS 1.0), Atom 1.0 (with xml:base + rel=next), and JSON Feed 1.1", () => {
+    const rdfXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+               xmlns="http://purl.org/rss/1.0/"
+               xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel rdf:about="https://rdf.example.org">
+          <title>RDF Archive</title>
+          <link>https://rdf.example.org</link>
+          <description>Classic RDF 1.0 feed</description>
+        </channel>
+        <item rdf:about="https://rdf.example.org/item-1">
+          <title>RDF Entry One</title>
+          <link>https://rdf.example.org/item-1</link>
+          <dc:creator>Tim B.</dc:creator>
+          <dc:date>2026-12-07T08:00:00Z</dc:date>
+          <description>RDF summary text.</description>
+        </item>
+      </rdf:RDF>`;
+
+    const rdfDoc = parseCanonicalFeed(rdfXml, "https://rdf.example.org/index.rdf");
+    assert.ok(rdfDoc);
+    assert.equal(rdfDoc.format, "rdf");
+    assert.equal(rdfDoc.entries.length, 1);
+    assert.equal(rdfDoc.entries[0].url, "https://rdf.example.org/item-1");
+    assert.equal(rdfDoc.entries[0].primary_author, "Tim B.");
+    assert.equal(rdfDoc.entries[0].body_completeness, "summary_only");
+
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom" xml:base="https://atom.example.org/journal/">
+        <title>Atom Essays</title>
+        <subtitle>Long-form notes</subtitle>
+        <link rel="next" href="page-2.atom"/>
+        <author><name>Linus T.</name></author>
+        <entry>
+          <id>urn:uuid:atom-1</id>
+          <title>Relative Link Resolution</title>
+          <link rel="alternate" href="relative-post"/>
+          <published>2026-12-08T10:00:00Z</published>
+          <summary></summary>
+        </entry>
+      </feed>`;
+
+    const atomDoc = parseCanonicalFeed(atomXml, "https://atom.example.org/feed.atom");
+    assert.ok(atomDoc);
+    assert.equal(atomDoc.format, "atom");
+    assert.equal(atomDoc.next_page_url, "https://atom.example.org/journal/page-2.atom");
+    assert.equal(atomDoc.entries.length, 1);
+    assert.equal(atomDoc.entries[0].url, "https://atom.example.org/journal/relative-post");
+    assert.equal(atomDoc.entries[0].body_completeness, "empty");
+
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "JSON Feed Lab",
+      description: "Structured JSON feed",
+      home_page_url: "https://json.example.org/",
+      next_url: "https://json.example.org/feed.json?page=2",
+      icon: "https://json.example.org/icon.png",
+      authors: [{ name: "Samira K.", avatar: "https://json.example.org/samira.jpg" }],
+      items: [
+        {
+          id: "jf-1",
+          url: "https://json.example.org/posts/one",
+          title: "JSON Feed First Post",
+          summary: "Summary",
+          content_html: "<p>Full HTML content inside JSON Feed that is definitely long enough to be classified as full content by the canonical body completeness classifier without any ambiguity.</p>",
+          image: "https://json.example.org/cover.jpg",
+          date_published: "2026-12-08T12:00:00Z",
+          tags: ["Engineering"],
+        },
+      ],
+    });
+
+    const jsonDoc = parseCanonicalFeed(jsonFeed, "https://json.example.org/feed.json", {
+      contentType: "application/feed+json",
+    });
+    assert.ok(jsonDoc);
+    assert.equal(jsonDoc.format, "json");
+    assert.equal(jsonDoc.next_page_url, "https://json.example.org/feed.json?page=2");
+    assert.equal(jsonDoc.avatar_url, "https://json.example.org/samira.jpg");
+    assert.equal(jsonDoc.entries.length, 1);
+    assert.equal(jsonDoc.entries[0].has_full_content, true);
+    assert.equal(jsonDoc.entries[0].cover_image_url, "https://json.example.org/cover.jpg");
+  });
+
+  it("enforces security: strips XXE DOCTYPE/ENTITY, blocks javascript:/SSRF URLs, rejects HTML pages and oversized payloads", () => {
+    const xxeAndSsrfRss = `<?xml version="1.0"?>
+      <!DOCTYPE rss [<!ENTITY secret SYSTEM "file:///etc/passwd">]>
+      <rss version="2.0"><channel><title>Security Test</title>
+        <item><title>XSS Link</title><link>javascript:alert(1)</link><description>Bad</description></item>
+        <item><title>SSRF Localhost</title><link>http://127.0.0.1:8080/admin</link><description>Bad</description></item>
+        <item><title>SSRF Metadata</title><link>http://169.254.169.254/latest/meta-data/</link><description>Bad</description></item>
+        <item><title>Safe Public Item</title><link>https://public.example.org/ok</link><description>Clean text.</description></item>
+      </channel></rss>`;
+
+    const doc = parseCanonicalFeed(xxeAndSsrfRss, "https://public.example.org/rss.xml");
+    assert.ok(doc);
+    assert.equal(doc.entries.length, 1);
+    assert.equal(doc.entries[0].url, "https://public.example.org/ok");
+
+    // Reject HTML documents
+    assert.equal(parseCanonicalFeed("<!DOCTYPE html><html><body>Not a feed</body></html>", "https://ex.com/feed"), null);
+    // Reject malformed XML
+    assert.equal(parseCanonicalFeed("<<<not valid xml>>>", "https://ex.com/feed"), null);
+    // Reject oversized payloads
+    const oversized = "x".repeat(MAX_FEED_INPUT_CHARS + 10);
+    assert.equal(parseCanonicalFeed(oversized, "https://ex.com/feed"), null);
+  });
+
+  it("passes all cross-language conformance fixtures in evals/feed-newsletter-conformance.json", () => {
+    const fixturePath = path.join(REPO_ROOT, "evals/feed-newsletter-conformance.json");
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
+    for (const tc of fixture.feeds) {
+      const doc = parseCanonicalFeed(tc.raw, tc.feed_url);
+      assert.ok(doc, `Expected fixture ${tc.id} to parse`);
+      assert.equal(doc.format, tc.format, `Format mismatch for ${tc.id}`);
+      assert.equal(doc.title, tc.expected.title, `Title mismatch for ${tc.id}`);
+      assert.equal(doc.entries.length, tc.expected.entry_count, `Entry count mismatch for ${tc.id}`);
+      const first = doc.entries[0];
+      assert.equal(first.title, tc.expected.first_entry.title);
+      assert.equal(first.url, tc.expected.first_entry.url);
+      if (tc.expected.first_entry.author) {
+        assert.equal(first.primary_author, tc.expected.first_entry.author);
+      }
+      assert.equal(first.has_full_content, tc.expected.first_entry.has_full_content);
+    }
+  });
+});

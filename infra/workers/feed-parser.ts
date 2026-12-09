@@ -1,0 +1,801 @@
+/**
+ * ReaderPod Canonical Feed Parser (Content G — Issue #38)
+ *
+ * Single Source of Truth (SSOT) for RSS 2.0, RDF (RSS 1.0), Atom 1.0, and JSON Feed 1.0/1.1
+ * parsing inside Cloudflare Workers, backed by `feedsmith` (MIT, zero Node built-ins).
+ *
+ * Replaces duplicate hand-rolled regex XML parsers across `discover.ts`, `author-rsshub.ts`,
+ * `authors.ts`, and `extract.ts`.
+ *
+ * Security & Cost Contract:
+ * - Zero outbound network calls, zero Firecrawl calls, zero LLM calls.
+ * - Rejects XXE / DTD / ENTITY declarations before XML parsing.
+ * - Rejects private/loopback/link-local SSRF URLs and non-HTTP(S) schemes.
+ * - Enforces hard payload size caps to prevent CPU/memory exhaustion in V8 isolates.
+ */
+
+import { parseFeed } from "feedsmith";
+import { parseHTML } from "linkedom/worker";
+
+export const FEED_PARSER_VERSION = "feedsmith_v1" as const;
+export const MAX_FEED_INPUT_CHARS = 4 * 1024 * 1024; // 4 MiB hard cap
+const DEFAULT_MAX_ENTRIES = 100;
+
+export type CanonicalFeedFormat = "rss" | "atom" | "rdf" | "json";
+export type FeedBodyCompleteness = "full" | "summary_only" | "empty";
+
+export interface CanonicalFeedEnclosure {
+  url: string;
+  type: string | null;
+  length: number | null;
+}
+
+export interface CanonicalPodcastMeta {
+  audio_url: string | null;
+  duration: string | null;
+  transcript_url: string | null;
+  transcript_type: string | null;
+  season: number | null;
+  episode: number | null;
+}
+
+export interface CanonicalFeedEntry {
+  guid: string | null;
+  url: string;
+  title: string;
+  published_at: string | null;
+  updated_at: string | null;
+  authors: string[];
+  primary_author: string | null;
+  summary_html: string | null;
+  summary_text: string | null;
+  content_html: string | null;
+  content_text: string | null;
+  has_full_content: boolean;
+  body_completeness: FeedBodyCompleteness;
+  source_name: string | null;
+  cover_image_url: string | null;
+  enclosures: CanonicalFeedEnclosure[];
+  podcast: CanonicalPodcastMeta | null;
+  categories: string[];
+}
+
+export interface CanonicalFeedDocument {
+  parser_version: typeof FEED_PARSER_VERSION;
+  format: CanonicalFeedFormat;
+  feed_url: string;
+  base_url: string;
+  title: string | null;
+  description: string | null;
+  site_url: string | null;
+  avatar_url: string | null;
+  author_name: string | null;
+  next_page_url: string | null;
+  distinct_authors: string[];
+  entries: CanonicalFeedEntry[];
+}
+
+export interface ParseCanonicalFeedOptions {
+  contentType?: string;
+  maxEntries?: number;
+  allowRelativeToBase?: boolean;
+}
+
+const TRACKING_IMG_RE =
+  /(?:pixel|beacon|spacer|1x1|feedburner\.com\/~|doubleclick\.net|gravatar\.com|facebook\.com\/tr|\/open(?:\?|$)|\/track\/|eotrx\.substackcdn\.com\/open|substack\.com\/api\/v1\/email\/open)/i;
+
+const PRIVATE_OR_LOCAL_HOST_RE =
+  /^(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|169\.254(?:\.\d{1,3}){2}|0\.0\.0\.0|\[?::1\]?|\[?fe80:.*|\[?fc[0-9a-f]{2}:.*|\[?fd[0-9a-f]{2}:.*|.*\.local|.*\.internal)$/i;
+
+/**
+ * Strip DOCTYPE / ENTITY declarations to prevent XXE or billion-laughs entity expansion.
+ */
+export function stripUnsafeXmlDeclarations(raw: string): string {
+  return raw
+    .replace(/<!DOCTYPE\b[\s\S]*?(?:\]\s*>|>)/gi, "")
+    .replace(/<!ENTITY\b[^>]*>/gi, "");
+}
+
+export function isSafePublicHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || PRIVATE_OR_LOCAL_HOST_RE.test(host)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveFeedUrl(raw: unknown, baseUrl: string): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(?:javascript|vbscript|data|file):/i.test(trimmed)) return null;
+  try {
+    const normalized = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+    const resolved = new URL(normalized, baseUrl).toString();
+    return isSafePublicHttpUrl(resolved) ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+};
+
+function decodeHtmlEntitiesBasic(raw: string): string {
+  return raw.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));/gi, (match, hex?: string, dec?: string, named?: string) => {
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    }
+    if (dec) {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    }
+    if (named) {
+      const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+      if (mapped !== undefined) return mapped;
+    }
+    return match;
+  });
+}
+
+export function stripHtmlToPlainText(raw: string | null | undefined): string {
+  if (!raw) return "";
+  if (!raw.includes("<")) {
+    return decodeHtmlEntitiesBasic(raw).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  }
+  const { document } = parseHTML(`<!DOCTYPE html><html><body>${raw}</body></html>`);
+  for (const el of Array.from(document.querySelectorAll("script, style, noscript"))) {
+    el.remove();
+  }
+  return (document.body?.textContent || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeIsoDate(raw: unknown): string | null {
+  if (!raw) return null;
+  if (raw instanceof Date) {
+    return Number.isFinite(raw.getTime()) ? raw.toISOString() : null;
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+function normalizeAuthorLabel(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let cleaned = stripHtmlToPlainText(raw);
+  // Handle "email@domain.com (Display Name)" RSS 2.0 <author> format
+  const parenMatch = /^[^\s@]+@[^\s@]+\s*\(([^)]+)\)$/.exec(cleaned);
+  if (parenMatch?.[1]) {
+    cleaned = parenMatch[1].trim();
+  }
+  cleaned = cleaned.replace(/^by\s+/i, "").trim();
+  if (!cleaned || cleaned.length > 140) return null;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+function dedupeStrings(values: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    const trimmed = (val || "").trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function extractTextValue(node: unknown): string | null {
+  if (typeof node === "string") {
+    const t = node.trim();
+    return t || null;
+  }
+  if (node && typeof node === "object" && "value" in node) {
+    const v = (node as { value?: unknown }).value;
+    if (typeof v === "string") {
+      const t = v.trim();
+      return t || null;
+    }
+  }
+  return null;
+}
+
+function extractFirstEditorialImageFromHtml(html: string | null, baseUrl: string): string | null {
+  if (!html) return null;
+  const imgRegex = /<img\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = imgRegex.exec(html)) !== null) {
+    const tag = match[0];
+    const widthMatch = /\bwidth\s*=\s*["']?(\d+)/i.exec(tag);
+    const heightMatch = /\bheight\s*=\s*["']?(\d+)/i.exec(tag);
+    const w = widthMatch ? Number.parseInt(widthMatch[1], 10) : null;
+    const h = heightMatch ? Number.parseInt(heightMatch[1], 10) : null;
+    if ((w !== null && w <= 2) || (h !== null && h <= 2)) continue;
+    if (w !== null && h !== null && w <= 32 && h <= 32) continue;
+
+    const srcMatch = /\b(?:data-src|data-lazy-src|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
+    const rawSrc = srcMatch?.[1] || srcMatch?.[2] || srcMatch?.[3] || "";
+    if (!rawSrc || TRACKING_IMG_RE.test(rawSrc)) continue;
+    const resolved = resolveFeedUrl(decodeHtmlEntitiesBasic(rawSrc), baseUrl);
+    if (resolved && !TRACKING_IMG_RE.test(resolved)) {
+      return resolved;
+    }
+  }
+  return null;
+}
+
+function isImageUrlOrMime(url: string, mime?: string | null): boolean {
+  if (mime && mime.toLowerCase().startsWith("image/")) return true;
+  return /\.(?:jpe?g|png|webp|gif|avif)(?:[?#]|$)/i.test(url);
+}
+
+function isAudioUrlOrMime(url: string, mime?: string | null): boolean {
+  if (mime && mime.toLowerCase().startsWith("audio/")) return true;
+  return /\.(?:mp3|m4a|aac|ogg|opus|wav)(?:[?#]|$)/i.test(url);
+}
+
+function resolveMediaNamespaceCover(media: Record<string, unknown> | undefined, baseUrl: string): string | null {
+  if (!media) return null;
+
+  const pickBest = (items: unknown): string | null => {
+    if (!Array.isArray(items)) return null;
+    let bestUrl: string | null = null;
+    let bestWidth = -1;
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const rawUrl = typeof rec.url === "string" ? rec.url : null;
+      if (!rawUrl || TRACKING_IMG_RE.test(rawUrl)) continue;
+      const medium = typeof rec.medium === "string" ? rec.medium.toLowerCase() : "";
+      const type = typeof rec.type === "string" ? rec.type.toLowerCase() : "";
+      if (medium && medium !== "image" && !type.startsWith("image/")) continue;
+      if (!medium && type && !type.startsWith("image/")) continue;
+      const resolved = resolveFeedUrl(rawUrl, baseUrl);
+      if (!resolved) continue;
+      const w = typeof rec.width === "number" ? rec.width : 0;
+      const h = typeof rec.height === "number" ? rec.height : 0;
+      if ((w > 0 && w <= 32) || (h > 0 && h <= 32)) continue;
+      if (w > bestWidth) {
+        bestWidth = w;
+        bestUrl = resolved;
+      } else if (!bestUrl) {
+        bestUrl = resolved;
+      }
+    }
+    return bestUrl;
+  };
+
+  const direct = pickBest(media.contents) || pickBest(media.thumbnails);
+  if (direct) return direct;
+
+  if (Array.isArray(media.groups)) {
+    for (const group of media.groups) {
+      if (!group || typeof group !== "object") continue;
+      const g = group as Record<string, unknown>;
+      const fromGroup = pickBest(g.contents) || pickBest(g.thumbnails);
+      if (fromGroup) return fromGroup;
+    }
+  }
+  return null;
+}
+
+function classifyBodyCompleteness(
+  contentHtml: string | null,
+  contentText: string | null,
+  summaryText: string | null
+): { hasFullContent: boolean; completeness: FeedBodyCompleteness } {
+  const cText = (contentText || stripHtmlToPlainText(contentHtml)).trim();
+  const sText = (summaryText || "").trim();
+  if (cText.length >= 120 && cText.length >= sText.length) {
+    return { hasFullContent: true, completeness: "full" };
+  }
+  if (cText.length > 0 && sText.length === 0) {
+    return { hasFullContent: cText.length >= 60, completeness: cText.length >= 60 ? "full" : "summary_only" };
+  }
+  if (sText.length > 0) {
+    return { hasFullContent: false, completeness: "summary_only" };
+  }
+  return { hasFullContent: false, completeness: "empty" };
+}
+
+/**
+ * Parse any RSS 2.0, RDF (RSS 1.0), Atom 1.0, or JSON Feed 1.0/1.1 document into
+ * ReaderPod's canonical feed contract using `feedsmith`.
+ */
+export function parseCanonicalFeed(
+  rawText: string,
+  feedUrl: string,
+  options: ParseCanonicalFeedOptions = {}
+): CanonicalFeedDocument | null {
+  if (!rawText || typeof rawText !== "string") return null;
+  if (rawText.length > MAX_FEED_INPUT_CHARS) return null;
+
+  const trimmed = rawText.trimStart();
+  if (!trimmed) return null;
+
+  // Reject HTML pages accidentally returned by feed endpoints
+  if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+    return null;
+  }
+
+  const maxEntries = Math.max(1, Math.min(500, options.maxEntries ?? DEFAULT_MAX_ENTRIES));
+  const sanitizedInput = trimmed.startsWith("{") ? trimmed : stripUnsafeXmlDeclarations(trimmed);
+
+  // If JSON input, ensure it's actually a JSON Feed (not an arbitrary API JSON response)
+  if (sanitizedInput.startsWith("{")) {
+    try {
+      const probe = JSON.parse(sanitizedInput) as { version?: unknown; items?: unknown };
+      const isJsonFeedVersion =
+        typeof probe.version === "string" &&
+        (() => {
+          try {
+            return new URL(probe.version).hostname.toLowerCase() === "jsonfeed.org";
+          } catch {
+            return false;
+          }
+        })();
+      const hasJsonContentType = (options.contentType || "").toLowerCase().includes("json");
+      if (!isJsonFeedVersion && !(hasJsonContentType && Array.isArray(probe.items))) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  let parsed: ReturnType<typeof parseFeed>;
+  try {
+    parsed = parseFeed(sanitizedInput);
+  } catch {
+    return null;
+  }
+
+  const format = parsed.format as CanonicalFeedFormat;
+  const feed = parsed.feed as Record<string, unknown>;
+  const distinctAuthorSet = new Set<string>();
+  const entries: CanonicalFeedEntry[] = [];
+  const seenUrlKeys = new Set<string>();
+
+  if (format === "json") {
+    const title = stripHtmlToPlainText(extractTextValue(feed.title)) || null;
+    const description = stripHtmlToPlainText(extractTextValue(feed.description)) || null;
+    const siteUrl = resolveFeedUrl(feed.home_page_url, feedUrl);
+    const nextPageUrl = resolveFeedUrl(feed.next_url, feedUrl);
+    const feedAuthorsRaw = Array.isArray(feed.authors)
+      ? feed.authors
+      : feed.author
+        ? [feed.author]
+        : [];
+    const firstFeedAuthor = feedAuthorsRaw[0] as { name?: string; avatar?: string } | undefined;
+    const authorName = normalizeAuthorLabel(firstFeedAuthor?.name);
+    const avatarUrl =
+      resolveFeedUrl(firstFeedAuthor?.avatar, feedUrl) ||
+      resolveFeedUrl(feed.icon, feedUrl) ||
+      null;
+
+    const rawItems = Array.isArray(feed.items) ? feed.items : [];
+    for (const rawItem of rawItems) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const item = rawItem as Record<string, unknown>;
+      const itemAuthorsRaw = Array.isArray(item.authors)
+        ? item.authors
+        : item.author
+          ? [item.author]
+          : [];
+      const authors = dedupeStrings(
+        itemAuthorsRaw.map((a) =>
+          a && typeof a === "object" ? normalizeAuthorLabel((a as { name?: string }).name) : null
+        )
+      );
+      for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
+      if (entries.length >= maxEntries) continue;
+
+      const url = resolveFeedUrl(item.url || item.external_url, feedUrl);
+      const itemTitle = stripHtmlToPlainText(extractTextValue(item.title));
+      if (!url || !itemTitle) continue;
+
+      const urlKey = url.toLowerCase().replace(/\/+$/, "");
+      if (seenUrlKeys.has(urlKey)) continue;
+      seenUrlKeys.add(urlKey);
+
+      const contentHtml = typeof item.content_html === "string" && item.content_html.trim() ? item.content_html.trim() : null;
+      const contentText =
+        typeof item.content_text === "string" && item.content_text.trim()
+          ? item.content_text.trim()
+          : contentHtml
+            ? stripHtmlToPlainText(contentHtml)
+            : null;
+      const summaryText = stripHtmlToPlainText(extractTextValue(item.summary)) || null;
+      const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+
+      const enclosures: CanonicalFeedEnclosure[] = [];
+      if (Array.isArray(item.attachments)) {
+        for (const att of item.attachments) {
+          if (!att || typeof att !== "object") continue;
+          const a = att as Record<string, unknown>;
+          const aUrl = resolveFeedUrl(a.url, feedUrl);
+          if (!aUrl) continue;
+          enclosures.push({
+            url: aUrl,
+            type: typeof a.mime_type === "string" ? a.mime_type : null,
+            length: typeof a.size_in_bytes === "number" ? a.size_in_bytes : null,
+          });
+        }
+      }
+
+      const coverImageUrl =
+        resolveFeedUrl(item.image || item.banner_image, feedUrl) ||
+        enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
+        extractFirstEditorialImageFromHtml(contentHtml, url);
+
+      entries.push({
+        guid: typeof item.id === "string" && item.id.trim() ? item.id.trim() : null,
+        url,
+        title: itemTitle,
+        published_at: normalizeIsoDate(item.date_published || item.date_modified),
+        updated_at: normalizeIsoDate(item.date_modified),
+        authors,
+        primary_author: authors[0] || authorName,
+        summary_html: null,
+        summary_text: summaryText,
+        content_html: contentHtml,
+        content_text: contentText,
+        has_full_content: hasFullContent,
+        body_completeness: completeness,
+        source_name: title,
+        cover_image_url: coverImageUrl,
+        enclosures,
+        podcast: null,
+        categories: Array.isArray(item.tags) ? dedupeStrings(item.tags.map((t) => (typeof t === "string" ? t : null))) : [],
+      });
+    }
+
+    return {
+      parser_version: FEED_PARSER_VERSION,
+      format: "json",
+      feed_url: feedUrl,
+      base_url: feedUrl,
+      title,
+      description,
+      site_url: siteUrl,
+      avatar_url: avatarUrl,
+      author_name: authorName,
+      next_page_url: nextPageUrl,
+      distinct_authors: Array.from(distinctAuthorSet),
+      entries,
+    };
+  }
+
+  if (format === "atom") {
+    const xmlMeta = feed.xml as { base?: string } | undefined;
+    const baseUrl = resolveFeedUrl(xmlMeta?.base, feedUrl) || feedUrl;
+    const title = stripHtmlToPlainText(extractTextValue(feed.title)) || null;
+    const description = stripHtmlToPlainText(extractTextValue(feed.subtitle)) || null;
+    const feedLinks = Array.isArray(feed.links) ? (feed.links as Array<Record<string, unknown>>) : [];
+    const siteLink = feedLinks.find((l) => (String(l.rel || "alternate").toLowerCase()) === "alternate");
+    const nextLink = feedLinks.find((l) => String(l.rel || "").toLowerCase() === "next");
+    const siteUrl = resolveFeedUrl(siteLink?.href, baseUrl);
+    const nextPageUrl = resolveFeedUrl(nextLink?.href, baseUrl);
+    const feedAuthorsRaw = Array.isArray(feed.authors) ? (feed.authors as Array<Record<string, unknown>>) : [];
+    const authorName = normalizeAuthorLabel(feedAuthorsRaw[0]?.name);
+    const avatarUrl = resolveFeedUrl(feed.logo || feed.icon, baseUrl);
+
+    const rawEntries = Array.isArray(feed.entries) ? feed.entries : [];
+    for (const rawEntry of rawEntries) {
+      if (!rawEntry || typeof rawEntry !== "object") continue;
+      const entry = rawEntry as Record<string, unknown>;
+      const entryXmlMeta = entry.xml as { base?: string } | undefined;
+      const entryBase = resolveFeedUrl(entryXmlMeta?.base, baseUrl) || baseUrl;
+
+      const entryAuthorsRaw = Array.isArray(entry.authors) ? (entry.authors as Array<Record<string, unknown>>) : [];
+      const dc = entry.dc as { creators?: string[]; dates?: string[] } | undefined;
+      const authors = dedupeStrings([
+        ...entryAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)),
+        ...(Array.isArray(dc?.creators) ? dc.creators.map((c) => normalizeAuthorLabel(c)) : []),
+      ]);
+      for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
+      if (entries.length >= maxEntries) continue;
+
+      const entryTitle = stripHtmlToPlainText(extractTextValue(entry.title));
+      if (!entryTitle) continue;
+
+      const links = Array.isArray(entry.links) ? (entry.links as Array<Record<string, unknown>>) : [];
+      let entryUrl: string | null = null;
+      let fallbackUrl: string | null = null;
+      const enclosures: CanonicalFeedEnclosure[] = [];
+
+      for (const link of links) {
+        const href = typeof link.href === "string" ? link.href : null;
+        if (!href) continue;
+        const rel = String(link.rel || "alternate").toLowerCase();
+        const resolved = resolveFeedUrl(href, entryBase);
+        if (!resolved) continue;
+        if (rel === "enclosure") {
+          enclosures.push({
+            url: resolved,
+            type: typeof link.type === "string" ? link.type : null,
+            length: typeof link.length === "number" ? link.length : null,
+          });
+        } else if (rel === "alternate" && !entryUrl) {
+          entryUrl = resolved;
+        } else if (!fallbackUrl && rel !== "self" && rel !== "replies" && rel !== "via") {
+          fallbackUrl = resolved;
+        }
+      }
+
+      if (!entryUrl) {
+        entryUrl = fallbackUrl || resolveFeedUrl(entry.id, entryBase);
+      }
+      if (!entryUrl) continue;
+
+      const urlKey = entryUrl.toLowerCase().replace(/\/+$/, "");
+      if (seenUrlKeys.has(urlKey)) continue;
+      seenUrlKeys.add(urlKey);
+
+      const contentHtml = extractTextValue(entry.content);
+      const summaryHtml = extractTextValue(entry.summary);
+      const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
+      const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
+      const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+
+      const media = entry.media as Record<string, unknown> | undefined;
+      const coverImageUrl =
+        resolveMediaNamespaceCover(media, entryBase) ||
+        enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
+        extractFirstEditorialImageFromHtml(contentHtml, entryUrl) ||
+        extractFirstEditorialImageFromHtml(summaryHtml, entryUrl);
+
+      const categories = Array.isArray(entry.categories)
+        ? dedupeStrings(
+            (entry.categories as Array<Record<string, unknown>>).map((c) =>
+              typeof c?.label === "string" ? c.label : typeof c?.term === "string" ? c.term : null
+            )
+          )
+        : [];
+
+      entries.push({
+        guid: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : null,
+        url: entryUrl,
+        title: entryTitle,
+        published_at: normalizeIsoDate(entry.published || entry.updated || dc?.dates?.[0]),
+        updated_at: normalizeIsoDate(entry.updated),
+        authors,
+        primary_author: authors[0] || authorName,
+        summary_html: summaryHtml,
+        summary_text: summaryText,
+        content_html: contentHtml,
+        content_text: contentText,
+        has_full_content: hasFullContent,
+        body_completeness: completeness,
+        source_name: title,
+        cover_image_url: coverImageUrl,
+        enclosures,
+        podcast: null,
+        categories,
+      });
+    }
+
+    return {
+      parser_version: FEED_PARSER_VERSION,
+      format: "atom",
+      feed_url: feedUrl,
+      base_url: baseUrl,
+      title,
+      description,
+      site_url: siteUrl,
+      avatar_url: avatarUrl,
+      author_name: authorName,
+      next_page_url: nextPageUrl,
+      distinct_authors: Array.from(distinctAuthorSet),
+      entries,
+    };
+  }
+
+  // RSS 2.0 or RDF (RSS 1.0)
+  const xmlMeta = feed.xml as { base?: string } | undefined;
+  const baseUrl = resolveFeedUrl(xmlMeta?.base, feedUrl) || feedUrl;
+  const title = stripHtmlToPlainText(extractTextValue(feed.title)) || null;
+  const itunesFeed = feed.itunes as { summary?: string; subtitle?: string; author?: string; image?: string } | undefined;
+  const description =
+    stripHtmlToPlainText(extractTextValue(feed.description) || itunesFeed?.summary || itunesFeed?.subtitle) || null;
+  const siteUrl = resolveFeedUrl(feed.link, baseUrl);
+  const feedImage = feed.image as { url?: string; width?: number; height?: number } | undefined;
+  const feedImageSmall =
+    feedImage &&
+    typeof feedImage.width === "number" &&
+    typeof feedImage.height === "number" &&
+    feedImage.width <= 32 &&
+    feedImage.height <= 32;
+  const avatarUrl =
+    resolveFeedUrl(itunesFeed?.image, baseUrl) ||
+    (!feedImageSmall ? resolveFeedUrl(feedImage?.url, baseUrl) : null) ||
+    null;
+
+  const dcFeed = feed.dc as { creators?: string[] } | undefined;
+  const authorName =
+    normalizeAuthorLabel(itunesFeed?.author) ||
+    normalizeAuthorLabel(feed.managingEditor) ||
+    normalizeAuthorLabel(dcFeed?.creators?.[0]) ||
+    null;
+
+  const atomFeedLinks = (feed.atom as { links?: Array<Record<string, unknown>> } | undefined)?.links || [];
+  const nextAtomLink = atomFeedLinks.find((l) => String(l.rel || "").toLowerCase() === "next");
+  const nextPageUrl = resolveFeedUrl(nextAtomLink?.href, baseUrl);
+
+  const rawItems = Array.isArray(feed.items) ? feed.items : [];
+  for (const rawItem of rawItems) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem as Record<string, unknown>;
+    const dc = item.dc as { creators?: string[]; dates?: string[] } | undefined;
+    const itunes = item.itunes as {
+      author?: string;
+      image?: string;
+      duration?: string | number;
+      season?: number;
+      episode?: number;
+      summary?: string;
+    } | undefined;
+    const podcastNs = item.podcast as {
+      transcripts?: Array<{ url?: string; type?: string }>;
+    } | undefined;
+    const itemAuthorsRaw = Array.isArray(item.authors)
+      ? item.authors
+      : item.author
+        ? [item.author]
+        : [];
+
+    const authors = dedupeStrings([
+      ...(Array.isArray(dc?.creators) ? dc.creators.map((c) => normalizeAuthorLabel(c)) : []),
+      ...itemAuthorsRaw.map((a) =>
+        typeof a === "string"
+          ? normalizeAuthorLabel(a)
+          : a && typeof a === "object"
+            ? normalizeAuthorLabel((a as { name?: string }).name)
+            : null
+      ),
+      normalizeAuthorLabel(itunes?.author),
+    ]);
+    for (const a of authors) distinctAuthorSet.add(a.toLowerCase());
+    if (entries.length >= maxEntries) continue;
+
+    const itemTitle = stripHtmlToPlainText(extractTextValue(item.title));
+    if (!itemTitle) continue;
+
+    const guidObj = item.guid as { value?: string; isPermaLink?: boolean } | string | undefined;
+    const guidValue = typeof guidObj === "string" ? guidObj.trim() : (guidObj?.value || "").trim();
+    const rdfAbout = (item.rdf as { about?: string } | undefined)?.about;
+    const rawLink =
+      (typeof item.link === "string" ? item.link : null) ||
+      (rdfAbout || null) ||
+      (guidValue.startsWith("http://") || guidValue.startsWith("https://") ? guidValue : null);
+    const entryUrl = resolveFeedUrl(rawLink, baseUrl);
+    if (!entryUrl) continue;
+
+    const urlKey = entryUrl.toLowerCase().replace(/\/+$/, "");
+    if (seenUrlKeys.has(urlKey)) continue;
+    seenUrlKeys.add(urlKey);
+
+    const contentNs = item.content as { encoded?: string } | undefined;
+    const contentHtml =
+      typeof contentNs?.encoded === "string" && contentNs.encoded.trim() ? contentNs.encoded.trim() : null;
+    const summaryHtml = extractTextValue(item.description) || (itunes?.summary ? itunes.summary.trim() : null);
+    const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
+    const summaryText = summaryHtml ? stripHtmlToPlainText(summaryHtml) : null;
+    const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
+
+    const enclosures: CanonicalFeedEnclosure[] = [];
+    const rawEnclosures = Array.isArray(item.enclosures)
+      ? item.enclosures
+      : item.enclosure
+        ? [item.enclosure]
+        : [];
+    for (const enc of rawEnclosures) {
+      if (!enc || typeof enc !== "object") continue;
+      const e = enc as Record<string, unknown>;
+      const eUrl = resolveFeedUrl(e.url, baseUrl);
+      if (!eUrl) continue;
+      enclosures.push({
+        url: eUrl,
+        type: typeof e.type === "string" ? e.type : null,
+        length: typeof e.length === "number" ? e.length : null,
+      });
+    }
+
+    const media = item.media as Record<string, unknown> | undefined;
+    const coverImageUrl =
+      resolveMediaNamespaceCover(media, baseUrl) ||
+      enclosures.find((e) => isImageUrlOrMime(e.url, e.type))?.url ||
+      resolveFeedUrl(itunes?.image, baseUrl) ||
+      extractFirstEditorialImageFromHtml(contentHtml, entryUrl) ||
+      extractFirstEditorialImageFromHtml(summaryHtml, entryUrl);
+
+    const audioEnclosure = enclosures.find((e) => isAudioUrlOrMime(e.url, e.type));
+    const firstTranscript = podcastNs?.transcripts?.[0];
+    const transcriptUrl = resolveFeedUrl(firstTranscript?.url, baseUrl);
+    const podcast: CanonicalPodcastMeta | null =
+      audioEnclosure || transcriptUrl || itunes?.duration !== undefined
+        ? {
+            audio_url: audioEnclosure?.url ?? null,
+            duration: itunes?.duration !== undefined ? String(itunes.duration) : null,
+            transcript_url: transcriptUrl,
+            transcript_type: typeof firstTranscript?.type === "string" ? firstTranscript.type : null,
+            season: typeof itunes?.season === "number" ? itunes.season : null,
+            episode: typeof itunes?.episode === "number" ? itunes.episode : null,
+          }
+        : null;
+
+    const sourceObj = item.source as { title?: string; value?: string } | string | undefined;
+    const sourceName =
+      stripHtmlToPlainText(
+        typeof sourceObj === "string" ? sourceObj : sourceObj?.title || sourceObj?.value || ""
+      ) || title;
+
+    const categories = Array.isArray(item.categories)
+      ? dedupeStrings(
+          (item.categories as Array<unknown>).map((c) =>
+            typeof c === "string"
+              ? c
+              : c && typeof c === "object"
+                ? extractTextValue((c as { name?: string; value?: string }).name || (c as { value?: string }).value)
+                : null
+          )
+        )
+      : [];
+
+    entries.push({
+      guid: guidValue || rdfAbout || null,
+      url: entryUrl,
+      title: itemTitle,
+      published_at: normalizeIsoDate(item.pubDate || dc?.dates?.[0]),
+      updated_at: null,
+      authors,
+      primary_author: authors[0] || authorName,
+      summary_html: summaryHtml,
+      summary_text: summaryText,
+      content_html: contentHtml,
+      content_text: contentText,
+      has_full_content: hasFullContent,
+      body_completeness: completeness,
+      source_name: sourceName,
+      cover_image_url: coverImageUrl,
+      enclosures,
+      podcast,
+      categories,
+    });
+  }
+
+  return {
+    parser_version: FEED_PARSER_VERSION,
+    format,
+    feed_url: feedUrl,
+    base_url: baseUrl,
+    title,
+    description,
+    site_url: siteUrl,
+    avatar_url: avatarUrl,
+    author_name: authorName,
+    next_page_url: nextPageUrl,
+    distinct_authors: Array.from(distinctAuthorSet),
+    entries,
+  };
+}

@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "issue": "#38",
+  "description": "Cross-language RSS/Atom/RDF/JSON Feed conformance fixtures shared between Cloudflare Workers (feedsmith) and Django backend (feedparser).",
+  "feeds": [
+    {
+      "id": "rss2-full-content-and-namespaces",
+      "format": "rss",
+      "feed_url": "https://journal.example.org/rss.xml",
+      "raw": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\" xmlns:content=\"http://purl.org/rss/1.0/modules/content/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:media=\"http://search.yahoo.com/mrss/\"><channel><title>Systems Journal</title><link>https://journal.example.org</link><description>Deep technical essays</description><item><title>Designing Durable Queues &amp; Streams</title><link>https://journal.example.org/posts/durable-queues</link><guid>urn:journal:durable-queues</guid><dc:creator>Ada Lovelace</dc:creator><pubDate>Mon, 07 Dec 2026 10:00:00 GMT</pubDate><description>Short summary.</description><content:encoded><![CDATA[<p>Distributed queues require careful attention to idempotency, backpressure, dead-letter isolation, and replayable checkpoints across worker restarts. When consumers fail midway through a batch, deterministic locators and transactional offsets prevent duplicate side effects and preserve strict tenant boundaries in production environments.</p>]]></content:encoded><media:thumbnail url=\"https://cdn.example.org/queues-hero.jpg\"/></item></channel></rss>",
+      "expected": {
+        "title": "Systems Journal",
+        "entry_count": 1,
+        "first_entry": {
+          "title": "Designing Durable Queues & Streams",
+          "url": "https://journal.example.org/posts/durable-queues",
+          "author": "Ada Lovelace",
+          "has_full_content": true,
+          "min_word_count": 35
+        }
+      }
+    },
+    {
+      "id": "atom-xml-base-relative-links",
+      "format": "atom",
+      "feed_url": "https://notes.example.net/feed.atom",
+      "raw": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed xmlns=\"http://www.w3.org/2005/Atom\" xml:base=\"https://notes.example.net/essays/\"><title>Field Notes</title><subtitle>Weekly engineering notes</subtitle><link rel=\"alternate\" href=\"https://notes.example.net/\"/><author><name>Grace Hopper</name></author><entry><id>tag:notes.example.net,2026:compiler-notes</id><title>Compiler Diagnostics in Practice</title><link rel=\"alternate\" href=\"compiler-diagnostics\"/><published>2026-12-08T09:30:00Z</published><summary>A concise overview of diagnostic spans.</summary></entry></feed>",
+      "expected": {
+        "title": "Field Notes",
+        "entry_count": 1,
+        "first_entry": {
+          "title": "Compiler Diagnostics in Practice",
+          "url": "https://notes.example.net/essays/compiler-diagnostics",
+          "author": "Grace Hopper",
+          "has_full_content": false,
+          "min_word_count": 5
+        }
+      }
+    },
+    {
+      "id": "xxe-doctype-hardened",
+      "format": "rss",
+      "feed_url": "https://safe.example.com/feed.xml",
+      "raw": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE rss [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><rss version=\"2.0\"><channel><title>Safe Feed</title><link>https://safe.example.com</link><item><title>Clean Article</title><link>https://safe.example.com/clean</link><description>Safe body text without external entities.</description></item></channel></rss>",
+      "expected": {
+        "title": "Safe Feed",
+        "entry_count": 1,
+        "first_entry": {
+          "title": "Clean Article",
+          "url": "https://safe.example.com/clean",
+          "has_full_content": false,
+          "min_word_count": 5
+        }
+      }
+    }
+  ]
+}

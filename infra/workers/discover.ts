@@ -15,6 +15,7 @@ import {
   normalizePublisherDomain,
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
+import { parseCanonicalFeed } from "./feed-parser";
 import { isBlocklistedDomain } from "./extract";
 import {
   DEFAULT_JEV_ARTICLE_BATCH_SIZE,
@@ -897,50 +898,6 @@ function stripHtmlTags(raw: string): string {
     .trim();
 }
 
-function extractTagContent(block: string, tagNames: string[]): string {
-  for (const tag of tagNames) {
-    const escaped = tag.replace(/:/g, "\\:");
-    const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "i");
-    const match = regex.exec(block);
-    if (match && match[1]) {
-      return match[1].trim();
-    }
-  }
-  return "";
-}
-
-function extractAllTagContents(block: string, tagName: string): string[] {
-  const escaped = tagName.replace(/:/g, "\\:");
-  const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "gi");
-  const out: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(block)) !== null) {
-    const val = stripHtmlTags(match[1] || "");
-    if (val) out.push(val);
-  }
-  return out;
-}
-
-function extractAtomLink(block: string): string {
-  const linkTags = block.match(/<link\b[^>]*>/gi) || [];
-  let fallback = "";
-  for (const tag of linkTags) {
-    const hrefMatch = /\bhref\s*=\s*["']([^"']+)["']/i.exec(tag);
-    if (!hrefMatch) continue;
-    const href = decodeHtmlEntities(hrefMatch[1]).trim();
-    if (!href) continue;
-    const relMatch = /\brel\s*=\s*["']([^"']+)["']/i.exec(tag);
-    const rel = relMatch ? relMatch[1].toLowerCase() : "alternate";
-    if (rel === "alternate") return href;
-    if (!fallback && rel !== "self" && rel !== "enclosure") {
-      fallback = href;
-    }
-  }
-  if (fallback) return fallback;
-  const plainLink = extractTagContent(block, ["link"]);
-  return decodeHtmlEntities(plainLink).trim();
-}
-
 const MIN_DISCOVER_COVER_WIDTH = 320;
 const MIN_DISCOVER_COVER_HEIGHT = 180;
 const TECHMEME_TINY_THUMB_RE = /^https?:\/\/(?:www\.)?techmeme\.com\/\d{6}\/i\d+\.(?:jpg|jpeg|png|gif)(?:[?#].*)?$/i;
@@ -1751,30 +1708,23 @@ export function parseRssOrAtomFeed(
 ): DiscoverCatalogArticle[] {
   if (!xml || xml.length < 40) return [];
 
-  const isAtom = /<feed[\s>]/i.test(xml) && /<entry[\s>]/i.test(xml);
-  const blockRegex = isAtom ? /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi : /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  const canonical = parseCanonicalFeed(xml, source.feedUrl || `https://${source.domain}/feed`, {
+    maxEntries: MAX_ITEMS_PER_SOURCE * 2,
+  });
+  if (!canonical) return [];
+
   const results: DiscoverCatalogArticle[] = [];
   const seenUrls = new Set<string>();
 
-  let match: RegExpExecArray | null;
-  while ((match = blockRegex.exec(xml)) !== null) {
+  for (const entry of canonical.entries) {
     if (results.length >= MAX_ITEMS_PER_SOURCE) break;
-    const block = match[1] || "";
 
-    const rawTitle = extractTagContent(block, ["title"]);
-    let title = stripHtmlTags(rawTitle);
+    let title = entry.title;
     if (!title || title.length < 4) continue;
 
-    const rawContent = extractTagContent(block, ["content:encoded", "content"]);
-    const rawDesc = extractTagContent(block, ["description", "summary"]);
-
-    let rawLink = isAtom ? extractAtomLink(block) : decodeHtmlEntities(extractTagContent(block, ["link"]));
-    if (!rawLink) {
-      const guid = decodeHtmlEntities(extractTagContent(block, ["guid", "id"]));
-      if (guid.startsWith("http://") || guid.startsWith("https://")) {
-        rawLink = guid;
-      }
-    }
+    let rawLink = entry.url;
+    const rawDesc = entry.summary_html || entry.summary_text || "";
+    const rawContent = entry.content_html || entry.content_text || "";
 
     // Aggregator unwrapping: Techmeme RSS `<link>` points to Techmeme's homepage permalink
     // (`techmeme.com/YYMMDD/pN`), NOT the actual article. Unwrap the real destination URL from `<description>`.
@@ -1784,7 +1734,6 @@ export function parseRssOrAtomFeed(
     if (source.slug === "techmeme" || /\/\/(?:www\.)?techmeme\.com\/\d{6}\/p\d+/i.test(rawLink)) {
       const unwrapped = extractTechmemeTargetFromHtml(rawDesc);
       if (!unwrapped.targetUrl) {
-        // Never emit a Techmeme homepage anchor into Discover if target URL cannot be unwrapped
         continue;
       }
       rawLink = unwrapped.targetUrl;
@@ -1799,8 +1748,8 @@ export function parseRssOrAtomFeed(
     if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
     seenUrls.add(canonicalUrl);
 
-    const contentText = stripHtmlTags(rawContent);
-    const descText = stripHtmlTags(rawDesc);
+    const contentText = entry.content_text || stripHtmlTags(rawContent);
+    const descText = entry.summary_text || stripHtmlTags(rawDesc);
     const usableDesc = isPlaceholderRssDescription(descText) ? "" : descText;
     const primaryText = contentText.length >= usableDesc.length ? contentText : usableDesc;
 
@@ -1808,10 +1757,7 @@ export function parseRssOrAtomFeed(
     if (summary.length > 260) {
       summary = `${summary.slice(0, 257).replace(/\s+\S*$/, "").trimEnd()}...`;
     }
-    // Honest metadata rule (Issue #11 §3B): omit summary when publisher provided none — never fabricate filler or call Gemini.
 
-    // Layer 1 deterministic pre-filter: drop comment-dependent open threads, AMAs, classifieds,
-    // housekeeping notices, pure link roundups, and release/audio stubs before they enter R2 or consume Jev budget.
     if (
       isNonEssayDiscoverCandidate({
         title,
@@ -1837,32 +1783,23 @@ export function parseRssOrAtomFeed(
         ? wordsInFeed
         : readingTimeMinutes * 225;
 
-    let rawAuthor = extractTagContent(block, ["dc:creator"]);
-    if (!rawAuthor) {
-      const authorBlock = extractTagContent(block, ["author"]);
-      rawAuthor = extractTagContent(authorBlock, ["name"]) || authorBlock;
-    }
     const authorName =
       techmemeAuthor ||
-      stripHtmlTags(rawAuthor).replace(/^by\s+/i, "").trim() ||
+      entry.primary_author ||
       (resolvedSourceName !== source.name ? resolvedSourceName : "") ||
       source.defaultAuthor ||
       source.name;
 
-    const rawDate = extractTagContent(block, ["pubDate", "published", "updated", "dc:date"]);
-    const publishedAt = parseIsoDate(rawDate);
+    const topics = normalizeTopics(source.topics, entry.categories);
+    const normalizedCover = entry.cover_image_url ? normalizeCoverImageUrl(entry.cover_image_url) : null;
+    const htmlCheckedCover = extractImageUrl("", [rawContent, rawDesc]);
+    const coverImageUrl =
+      normalizedCover &&
+      !isLowResOrRejectedCoverUrl(normalizedCover, null, null) &&
+      (!rawDesc.includes(entry.cover_image_url || "\u0000") || htmlCheckedCover !== null)
+        ? normalizedCover
+        : htmlCheckedCover;
 
-    const categories = extractAllTagContents(block, "category");
-    const catAttrRegex = /<category\b[^>]*\bterm\s*=\s*["']([^"']+)["'][^>]*\/?>/gi;
-    let catMatch: RegExpExecArray | null;
-    while ((catMatch = catAttrRegex.exec(block)) !== null) {
-      if (catMatch[1]) categories.push(decodeHtmlEntities(catMatch[1]));
-    }
-    const topics = normalizeTopics(source.topics, categories);
-    const coverImageUrl = extractImageUrl(block, [rawContent, rawDesc]);
-
-    // For link aggregators (declared via `source.isLinkAggregator`), store the REAL article's
-    // host as `source_domain` so favicons, diversity caps, and publisher provenance match the actual article.
     let resolvedDomain = source.domain;
     if (source.isLinkAggregator) {
       try {
@@ -1888,7 +1825,7 @@ export function parseRssOrAtomFeed(
       topics,
       reading_time_minutes: readingTimeMinutes,
       word_count: wordCount,
-      published_at: publishedAt,
+      published_at: entry.published_at,
       discovered_at: nowIso,
       quality_weight: source.qualityWeight,
       content_kind: "article",

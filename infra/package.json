@@ -17,6 +17,8 @@
     "@mozilla/readability": "^0.6.0",
     "@resvg/resvg-wasm": "^2.6.2",
     "defuddle": "^0.19.13",
-    "linkedom": "^0.18.15"
+    "feedsmith": "^3.1.0",
+    "linkedom": "^0.18.15",
+    "postal-mime": "^4.2.1"
   }
 }
