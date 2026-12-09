@@ -8,7 +8,6 @@ queue_rules:
   - name: urgent
     merge_method: squash
     batch_size: 1
-    speculative_checks: 1
     queue_conditions:
       - base = main
       - -draft
@@ -26,7 +25,6 @@ queue_rules:
     merge_method: squash
     batch_size: 3
     batch_max_wait_time: 2 min
-    speculative_checks: 2
     queue_conditions:
       - base = main
       - -draft
