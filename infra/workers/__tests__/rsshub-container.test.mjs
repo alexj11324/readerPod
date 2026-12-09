@@ -1,0 +1,739 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  RADAR_CACHE_R2_KEY,
+  RSSHUB_CONTAINER_CACHE_SOURCE,
+  discoverAuthorViaLayer1,
+  loadRssHubRadarRules,
+  resolveRssHubTransport,
+} from "../author-rsshub.ts";
+import {
+  RSSHUB_CONTAINER_PORT,
+  RSSHUB_CONTAINER_SLEEP_AFTER,
+  RSSHUB_INTERNAL_STOP_PATH,
+  RSSHUB_KEEP_WARM_HEADER,
+  RssHubContainer,
+  fetchFromRssHubContainer,
+  stopRssHubContainer,
+} from "../rsshub-container.ts";
+import worker, { RssHubContainer as ExportedRssHubContainer } from "../index.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const INFRA_DIR = path.resolve(__dirname, "../..");
+
+function createMemoryR2() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      const bytes =
+        entry.value instanceof Uint8Array
+          ? entry.value
+          : new TextEncoder().encode(String(entry.value));
+      return {
+        key,
+        size: bytes.byteLength,
+        body: null,
+        httpMetadata: entry.options?.httpMetadata,
+        customMetadata: entry.options?.customMetadata,
+        async json() {
+          return JSON.parse(
+            typeof entry.value === "string"
+              ? entry.value
+              : new TextDecoder().decode(bytes)
+          );
+        },
+        async text() {
+          return typeof entry.value === "string"
+            ? entry.value
+            : new TextDecoder().decode(bytes);
+        },
+        async arrayBuffer() {
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+      };
+    },
+    async put(key, value, options) {
+      store.set(key, { value, options });
+    },
+    async delete(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) store.delete(k);
+    },
+  };
+}
+
+function createWaitUntilCtx(idName = "rsshub-test-do") {
+  const pending = [];
+  return {
+    id: { toString: () => idName },
+    pending,
+    waitUntil(promise) {
+      pending.push(Promise.resolve(promise));
+    },
+    async flush() {
+      await Promise.all(pending);
+    },
+  };
+}
+
+function createRssHubTestHarness(handler) {
+  const doCtx = createWaitUntilCtx("rsshub-primary");
+  const container = new RssHubContainer(doCtx, {});
+  const containerFetchCalls = [];
+  const bindingFetchCalls = [];
+  let stopCount = 0;
+
+  container.containerFetch = async (request, port) => {
+    const url = new URL(request.url);
+    containerFetchCalls.push({
+      method: request.method,
+      pathname: url.pathname,
+      port,
+      keepWarmHeaderPresent: request.headers.has(RSSHUB_KEEP_WARM_HEADER),
+      accept: request.headers.get("Accept"),
+    });
+    return handler(request, port);
+  };
+
+  container.stop = async () => {
+    stopCount += 1;
+  };
+
+  const binding = {
+    idFromName(name) {
+      return { toString: () => name };
+    },
+    get() {
+      return {
+        fetch(input, init) {
+          const req = input instanceof Request ? input : new Request(input, init);
+          const url = new URL(req.url);
+          bindingFetchCalls.push({
+            method: req.method,
+            pathname: url.pathname,
+            keepWarm: req.headers.get(RSSHUB_KEEP_WARM_HEADER),
+          });
+          return container.fetch(req);
+        },
+      };
+    },
+  };
+
+  return {
+    doCtx,
+    container,
+    binding,
+    containerFetchCalls,
+    bindingFetchCalls,
+    getStopCount: () => stopCount,
+  };
+}
+
+describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
+  it("configures port 1200, 15s crash-safety sleepAfter, lean envVars, and exports from worker entrypoint", () => {
+    assert.equal(ExportedRssHubContainer, RssHubContainer);
+
+    const doCtx = createWaitUntilCtx();
+    const container = new RssHubContainer(doCtx, {});
+    assert.equal(container.defaultPort, 1200);
+    assert.equal(container.defaultPort, RSSHUB_CONTAINER_PORT);
+    assert.equal(container.sleepAfter, "15s");
+    assert.equal(container.sleepAfter, RSSHUB_CONTAINER_SLEEP_AFTER);
+    assert.equal(container.envVars.NODE_ENV, "production");
+    assert.equal(container.envVars.PORT, "1200");
+    assert.equal(container.envVars.CACHE_TYPE, "memory");
+    assert.equal(container.envVars.CACHE_EXPIRE, "300");
+    assert.equal(container.envVars.REQUEST_TIMEOUT, "12000");
+    assert.equal(container.envVars.DISALLOW_ROBOT, "true");
+  });
+
+  it("buffers full streaming response body BEFORE scheduling immediate stop() on single request", async () => {
+    const events = [];
+    const doCtx = createWaitUntilCtx();
+    const container = new RssHubContainer(doCtx, {});
+
+    container.containerFetch = async (request, port) => {
+      assert.equal(port, 1200);
+      assert.equal(request.headers.has(RSSHUB_KEEP_WARM_HEADER), false);
+      events.push("containerFetch:start");
+      const chunks = ["<?xml version=\"1.0\"?>", "<rss><channel><title>Feed</title></channel></rss>"];
+      let idx = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (idx < chunks.length) {
+            events.push(`stream:chunk:${idx}`);
+            controller.enqueue(new TextEncoder().encode(chunks[idx]));
+            idx += 1;
+          } else {
+            events.push("stream:eof");
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+      });
+    };
+
+    container.stop = async () => {
+      events.push("container:stop");
+    };
+
+    const resp = await container.fetch(
+      new Request("http://rsshub.internal/example/feed", { method: "GET" })
+    );
+    await doCtx.flush();
+
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("content-type"), "application/rss+xml; charset=utf-8");
+    assert.equal(
+      await resp.text(),
+      '<?xml version="1.0"?><rss><channel><title>Feed</title></channel></rss>'
+    );
+    assert.equal(doCtx.pending.length, 1, "Must schedule stop() via ctx.waitUntil");
+    assert.deepEqual(events, [
+      "containerFetch:start",
+      "stream:chunk:0",
+      "stream:chunk:1",
+      "stream:eof",
+      "container:stop",
+    ]);
+  });
+
+  it("defers stop() when keepWarm: true and shuts down immediately when stopRssHubContainer() is called", async () => {
+    const harness = createRssHubTestHarness(async (request) => {
+      const url = new URL(request.url);
+      return new Response(`<rss><channel><title>${url.pathname}</title></channel></rss>`, {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml" },
+      });
+    });
+
+    const env = { RSSHUB_CONTAINER: harness.binding };
+
+    const resp1 = await fetchFromRssHubContainer(env, "/batch/author-1", { keepWarm: true });
+    assert.ok(resp1);
+    assert.equal(resp1.status, 200);
+    assert.match(await resp1.text(), /\/batch\/author-1/);
+
+    const resp2 = await fetchFromRssHubContainer(env, "/batch/author-2", { keepWarm: true });
+    assert.ok(resp2);
+    assert.equal(resp2.status, 200);
+    assert.match(await resp2.text(), /\/batch\/author-2/);
+
+    await harness.doCtx.flush();
+    assert.equal(harness.getStopCount(), 0, "keepWarm=true requests must NOT stop container prematurely");
+    assert.equal(harness.containerFetchCalls.length, 2);
+    assert.equal(
+      harness.containerFetchCalls.every((c) => c.keepWarmHeaderPresent === false),
+      true,
+      "Internal X-RssHub-Keep-Warm header must be stripped before forwarding to RSSHub"
+    );
+
+    const stopped = await stopRssHubContainer(env);
+    assert.equal(stopped, true);
+    assert.equal(harness.getStopCount(), 1, "stopRssHubContainer() must immediately invoke this.stop()");
+    assert.equal(
+      harness.bindingFetchCalls.at(-1)?.pathname,
+      RSSHUB_INTERNAL_STOP_PATH
+    );
+  });
+
+  it("refuses to stop mid-flight while another request is active, then stops once the last request completes", async () => {
+    const doCtx = createWaitUntilCtx();
+    const container = new RssHubContainer(doCtx, {});
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    let stopCount = 0;
+
+    container.containerFetch = async () => {
+      await firstGate;
+      return new Response("<rss/>", { status: 200 });
+    };
+    container.stop = async () => {
+      stopCount += 1;
+    };
+
+    const inflightPromise = container.fetch(
+      new Request("http://rsshub.internal/slow-route", { method: "GET" })
+    );
+
+    const midStopResp = await container.fetch(
+      new Request(`http://rsshub.internal${RSSHUB_INTERNAL_STOP_PATH}`, { method: "POST" })
+    );
+    const midStopJson = await midStopResp.json();
+    assert.equal(midStopResp.status, 200);
+    assert.equal(midStopJson.stopped, false);
+    assert.equal(midStopJson.active_requests, 1);
+    assert.equal(stopCount, 0);
+
+    releaseFirst();
+    const finishedResp = await inflightPromise;
+    await doCtx.flush();
+
+    assert.equal(finishedResp.status, 200);
+    assert.equal(await finishedResp.text(), "<rss/>");
+    assert.equal(stopCount, 1);
+  });
+
+  it("avoids waking RssHubContainer on unmatched domain when Radar rules hit R2 cache", async () => {
+    const bucket = createMemoryR2();
+    const radarRules = {
+      "example-journal.org": {
+        _name: "Example Journal",
+        ".": [
+          {
+            title: "Author Feed",
+            source: ["/profile/:slug", "/profile/:slug/*"],
+            target: "/example-journal/author/:slug",
+          },
+        ],
+      },
+    };
+    await bucket.put(
+      RADAR_CACHE_R2_KEY,
+      JSON.stringify({
+        base_url: RSSHUB_CONTAINER_CACHE_SOURCE,
+        cached_at: Date.now(),
+        rules: radarRules,
+      })
+    );
+
+    const harness = createRssHubTestHarness(async () => {
+      throw new Error("RssHubContainer MUST NOT be woken for unmatched domain on warm R2 Radar cache");
+    });
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const res = await discoverAuthorViaLayer1(
+        {
+          domain: "unmatched-site.example",
+          authorName: "Alex Rivera",
+          isPersonalSite: false,
+          profileUrl: "https://unmatched-site.example/writers/alex-rivera",
+        },
+        {
+          RSSHUB_BASE_URL: "",
+          RSSHUB_CONTAINER: harness.binding,
+          CONTENT_BUCKET: bucket,
+        }
+      );
+
+      assert.equal(res.layer, "none");
+      assert.equal(harness.bindingFetchCalls.length, 0, "Zero calls to RSSHUB_CONTAINER binding");
+      assert.equal(harness.containerFetchCalls.length, 0, "Container must never wake");
+      assert.equal(harness.getStopCount(), 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("routes Layer 1 via RSSHUB_CONTAINER when RSSHUB_BASE_URL is empty, caches Radar rules in R2, and immediately stops container", async () => {
+    const radarRules = {
+      "example-journal.org": {
+        _name: "Example Journal",
+        ".": [
+          {
+            title: "Author Feed",
+            source: ["/profile/:slug", "/profile/:slug/*"],
+            target: "/example-journal/author/:slug",
+          },
+        ],
+      },
+    };
+
+    const harness = createRssHubTestHarness(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/radar/rules") {
+        return Response.json(radarRules);
+      }
+      if (url.pathname === "/example-journal/author/oliver-bullough") {
+        return new Response(
+          `<?xml version="1.0" encoding="UTF-8"?>
+          <rss version="2.0">
+            <channel>
+              <title>Oliver Bullough</title>
+              <description>Investigative author covering finance and kleptocracy.</description>
+              <image><url>https://cdn.example-journal.org/oliver-portrait.jpg</url></image>
+              <item><title>Dispatch 1</title><link>https://example-journal.org/d1</link></item>
+              <item><title>Dispatch 2</title><link>https://example-journal.org/d2</link></item>
+              <item><title>Dispatch 3</title><link>https://example-journal.org/d3</link></item>
+            </channel>
+          </rss>`,
+          { status: 200, headers: { "Content-Type": "application/rss+xml; charset=utf-8" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const bucket = createMemoryR2();
+    const env = {
+      RSSHUB_BASE_URL: "",
+      RSSHUB_CONTAINER: harness.binding,
+      CONTENT_BUCKET: bucket,
+    };
+
+    assert.equal(resolveRssHubTransport(env).kind, "container");
+
+    // 1. Cold R2 Radar cache + matched route:
+    //    loads /api/radar/rules with keepWarm=1, then fetches matched route with keepWarm=false -> 1 clean stop!
+    const firstRes = await discoverAuthorViaLayer1(
+      {
+        domain: "example-journal.org",
+        authorName: "Oliver Bullough",
+        isPersonalSite: false,
+        profileUrl: "https://www.example-journal.org/profile/oliver-bullough",
+      },
+      env
+    );
+    await harness.doCtx.flush();
+
+    assert.equal(firstRes.layer, "rsshub");
+    assert.equal(firstRes.rsshubRoute, "/example-journal/author/oliver-bullough");
+    assert.equal(firstRes.feedUrl, null, "Internal container route must not emit unfetchable pseudo-URL as feedUrl");
+    assert.equal(firstRes.articles.length, 3);
+    assert.equal(firstRes.avatarUrl, "https://cdn.example-journal.org/oliver-portrait.jpg");
+    assert.ok(bucket.store.has(RADAR_CACHE_R2_KEY), "Radar rules must be persisted in R2");
+    assert.deepEqual(
+      harness.containerFetchCalls.map((c) => c.pathname),
+      ["/api/radar/rules", "/example-journal/author/oliver-bullough"]
+    );
+    assert.equal(harness.getStopCount(), 1, "Must stop immediately once matched feed finishes");
+
+    // 2. Warm R2 Radar cache + matched route: skips /api/radar/rules completely, 1 feed call -> 1 immediate stop!
+    const secondRes = await discoverAuthorViaLayer1(
+      {
+        domain: "example-journal.org",
+        authorName: "Oliver Bullough",
+        isPersonalSite: false,
+        profileUrl: "https://www.example-journal.org/profile/oliver-bullough",
+      },
+      env
+    );
+    await harness.doCtx.flush();
+
+    assert.equal(secondRes.layer, "rsshub");
+    assert.equal(secondRes.articles.length, 3);
+    assert.deepEqual(
+      harness.containerFetchCalls.map((c) => c.pathname),
+      [
+        "/api/radar/rules",
+        "/example-journal/author/oliver-bullough",
+        "/example-journal/author/oliver-bullough",
+      ]
+    );
+    assert.equal(harness.getStopCount(), 2);
+
+    // 3. Warm R2 Radar cache via loadRssHubRadarRules directly does not touch container
+    const cachedRules = await loadRssHubRadarRules(env);
+    assert.ok(cachedRules);
+    assert.equal(harness.containerFetchCalls.length, 3);
+  });
+
+  it("stops container immediately when cold Radar cache populates but domain does not match any route", async () => {
+    const harness = createRssHubTestHarness(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/radar/rules") {
+        return Response.json({
+          "other-domain.org": {
+            ".": [{ source: ["/author/:id"], target: "/other/author/:id" }],
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const bucket = createMemoryR2();
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const res = await discoverAuthorViaLayer1(
+        {
+          domain: "no-match-cold.example",
+          authorName: "Sam Lee",
+          isPersonalSite: false,
+          profileUrl: "https://no-match-cold.example/writers/sam-lee",
+        },
+        {
+          RSSHUB_BASE_URL: "",
+          RSSHUB_CONTAINER: harness.binding,
+          CONTENT_BUCKET: bucket,
+        }
+      );
+      await harness.doCtx.flush();
+
+      assert.equal(res.layer, "none");
+      assert.deepEqual(
+        harness.containerFetchCalls.map((c) => c.pathname),
+        ["/api/radar/rules"]
+      );
+      assert.equal(harness.getStopCount(), 1, "Must stop immediately after cold Radar fetch yields no match");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prioritizes HTTP RSSHUB_BASE_URL over RSSHUB_CONTAINER when both are configured", async () => {
+    const harness = createRssHubTestHarness(async () => {
+      throw new Error("RSSHUB_CONTAINER should not be called when RSSHUB_BASE_URL is configured");
+    });
+
+    const env = {
+      RSSHUB_BASE_URL: "https://rsshub.custom.internal",
+      RSSHUB_CONTAINER: harness.binding,
+      CONTENT_BUCKET: createMemoryR2(),
+    };
+    const transport = resolveRssHubTransport(env);
+    assert.equal(transport.kind, "http");
+    assert.equal(transport.baseUrl, "https://rsshub.custom.internal");
+
+    const originalFetch = globalThis.fetch;
+    const httpCalls = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        httpCalls.push(url);
+        if (url === "https://rsshub.custom.internal/api/radar/rules") {
+          return Response.json({});
+        }
+        if (url === "https://rsshub.custom.internal/twitter/user/paulg") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Paul Graham</title>
+              <item><title>Founder Mode</title><link>https://x.com/paulg/status/1</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await discoverAuthorViaLayer1(
+        {
+          domain: "x.com",
+          authorName: "Paul Graham",
+          handle: "paulg",
+          isPersonalSite: false,
+        },
+        env
+      );
+      assert.equal(res.layer, "rsshub");
+      assert.equal(res.feedUrl, "https://rsshub.custom.internal/twitter/user/paulg");
+      assert.equal(harness.bindingFetchCalls.length, 0);
+      assert.ok(httpCalls.includes("https://rsshub.custom.internal/twitter/user/paulg"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("worker.queue() keeps RssHubContainer warm during author_enrich batch and calls clean stop in finally", async () => {
+    const bucket = createMemoryR2();
+    const radarRules = {
+      "batch-journal.example": {
+        ".": [
+          {
+            title: "Author Feed",
+            source: ["/profile/:slug"],
+            target: "/batch-journal/author/:slug",
+          },
+        ],
+      },
+    };
+    await bucket.put(
+      RADAR_CACHE_R2_KEY,
+      JSON.stringify({
+        base_url: RSSHUB_CONTAINER_CACHE_SOURCE,
+        cached_at: Date.now(),
+        rules: radarRules,
+      })
+    );
+
+    const harness = createRssHubTestHarness(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/batch-journal/author/dana-cho") {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel>
+            <title>Dana Cho</title>
+            <description>Essays on industrial design.</description>
+            <item><title>Essay 1</title><link>https://batch-journal.example/e1</link></item>
+            <item><title>Essay 2</title><link>https://batch-journal.example/e2</link></item>
+            <item><title>Essay 3</title><link>https://batch-journal.example/e3</link></item>
+          </channel></rss>`,
+          { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+
+    const originalFetch = globalThis.fetch;
+    const acked = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://batch-journal.example/articles/design-systems") {
+          return new Response(
+            `<!doctype html><html><head>
+              <script type="application/ld+json">${JSON.stringify({
+                "@context": "https://schema.org",
+                "@type": "NewsArticle",
+                author: {
+                  "@type": "Person",
+                  name: "Dana Cho",
+                  url: "https://batch-journal.example/profile/dana-cho",
+                },
+                publisher: { "@type": "NewsMediaOrganization", name: "Batch Journal" },
+              })}</script>
+            </head><body><article>Long article body.</article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const queueCtx = createWaitUntilCtx("queue-ctx");
+      const batch = {
+        queue: "readerpod-import-jobs",
+        messages: [
+          {
+            id: "msg-author-1",
+            timestamp: new Date(),
+            attempts: 1,
+            body: {
+              kind: "author_enrich",
+              domain: "batch-journal.example",
+              authorName: "Dana Cho",
+              articleUrl: "https://batch-journal.example/articles/design-systems",
+              trigger: "manual_enrich",
+              forceRefresh: true,
+              idempotencyKey: "test-batch-dana-cho",
+              enqueuedAt: new Date().toISOString(),
+            },
+            ack() {
+              acked.push("msg-author-1");
+            },
+            retry() {
+              throw new Error("Unexpected retry");
+            },
+          },
+        ],
+        ackAll() {},
+        retryAll() {},
+      };
+
+      await worker.queue(
+        batch,
+        {
+          CONTENT_BUCKET: bucket,
+          RSSHUB_BASE_URL: "",
+          RSSHUB_CONTAINER: harness.binding,
+        },
+        queueCtx
+      );
+      await queueCtx.flush();
+      await harness.doCtx.flush();
+
+      assert.deepEqual(acked, ["msg-author-1"]);
+      const routeCalls = harness.bindingFetchCalls.filter(
+        (c) => c.pathname === "/batch-journal/author/dana-cho"
+      );
+      assert.equal(routeCalls.length, 1);
+      assert.equal(
+        routeCalls[0].keepWarm,
+        "1",
+        "queue() batch should pass X-RssHub-Keep-Warm: 1 during batch processing"
+      );
+      assert.equal(
+        harness.bindingFetchCalls.at(-1)?.pathname,
+        RSSHUB_INTERNAL_STOP_PATH,
+        "queue() must issue POST /__internal/stop cleanly at batch end"
+      );
+      assert.equal(harness.getStopCount(), 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("validates Dockerfile, wrangler.jsonc v2 migration, and zero hardcoded editorial domains (AGENTS.md D9)", () => {
+    const dockerfile = fs.readFileSync(
+      path.join(INFRA_DIR, "containers/rsshub/Dockerfile"),
+      "utf8"
+    );
+    assert.match(dockerfile, /^FROM diygod\/rsshub:latest/m);
+    assert.match(dockerfile, /EXPOSE 1200/);
+    for (const token of [
+      "NODE_ENV=production",
+      "PORT=1200",
+      "CACHE_TYPE=memory",
+      "CACHE_EXPIRE=300",
+      "REQUEST_TIMEOUT=12000",
+      "DISALLOW_ROBOT=true",
+    ]) {
+      assert.ok(dockerfile.includes(token), `Dockerfile must configure ${token}`);
+    }
+
+    const wrangler = JSON.parse(
+      fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8")
+    );
+    const djangoContainer = wrangler.containers.find(
+      (c) => c.class_name === "DjangoBackendContainer"
+    );
+    assert.ok(djangoContainer, "DjangoBackendContainer must remain intact");
+    assert.equal(djangoContainer.max_instances, 3);
+
+    const rsshubContainer = wrangler.containers.find(
+      (c) => c.class_name === "RssHubContainer"
+    );
+    assert.deepEqual(rsshubContainer, {
+      class_name: "RssHubContainer",
+      image: "./containers/rsshub/Dockerfile",
+      image_build_context: "./containers/rsshub",
+      max_instances: 2,
+      rollout_step_percentage: 100,
+      rollout_active_grace_period: 0,
+    });
+
+    const rsshubBinding = wrangler.durable_objects.bindings.find(
+      (b) => b.name === "RSSHUB_CONTAINER"
+    );
+    assert.deepEqual(rsshubBinding, {
+      name: "RSSHUB_CONTAINER",
+      class_name: "RssHubContainer",
+    });
+
+    const v2Migration = wrangler.migrations.find((m) => m.tag === "v2");
+    assert.deepEqual(v2Migration, {
+      tag: "v2",
+      new_sqlite_classes: ["RssHubContainer"],
+    });
+
+    const containerSrc = fs.readFileSync(
+      path.join(INFRA_DIR, "workers/rsshub-container.ts"),
+      "utf8"
+    );
+    const bannedEditorialDomains = [
+      '"theguardian.com"',
+      '"nytimes.com"',
+      '"theatlantic.com"',
+      '"newyorker.com"',
+      '"economist.com"',
+    ];
+    for (const banned of bannedEditorialDomains) {
+      assert.equal(
+        containerSrc.includes(banned),
+        false,
+        `rsshub-container.ts must not hardcode editorial domain ${banned}`
+      );
+    }
+  });
+});

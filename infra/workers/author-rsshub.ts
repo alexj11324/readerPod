@@ -2,12 +2,14 @@
  * Author Registry V2 — Layer 1: Open-Source RSSHub / RSSHub Radar / Native RSS Discovery
  *
  * Acquisition priority (ZERO hardcoded editorial publication domain lists — AGENTS.md D9):
- *   1. Configurable self-hosted / public RSSHub instance (`env.RSSHUB_BASE_URL`):
- *      - Fetches & caches RSSHub Radar rules (`/api/radar/rules`) in R2 (24h TTL) to match any
- *        domain/author profile URL dynamically against community-maintained RSSHub adapters.
+ *   1. Open-source RSSHub (`env.RSSHUB_BASE_URL` HTTP priority, else serverless `env.RSSHUB_CONTAINER`):
+ *      - Fetches & caches RSSHub Radar rules (`/api/radar/rules`) in R2 (24h TTL) so checking
+ *        whether a domain matches a community adapter NEVER wakes the serverless container on
+ *        unmatched domains; only wakes `RssHubContainer` when a route actually needs to be fetched
+ *        (or when the 24h R2 Radar rules cache is cold).
  *      - Supports generic protocol routes (X/Twitter, GitHub, Medium, YouTube, Mastodon) ONLY
- *        when `env.RSSHUB_BASE_URL` is explicitly configured; skips all remote RSSHub HTTP calls
- *        cleanly when unset or unreachable.
+ *        when `env.RSSHUB_BASE_URL` or `env.RSSHUB_CONTAINER` is configured; skips cleanly when
+ *        neither is available.
  *   2. Signal-driven native RSS 2.0 / Atom 1.0 / JSON Feed auto-discovery:
  *      - Parses `<link rel="alternate" type="application/rss+xml|atom+xml|application/feed+json">`
  *        from article HTML, author profile HTML, or personal-site homepage HTML.
@@ -21,8 +23,16 @@
  *        summaries, cover_image_url, and author_name.
  */
 
+import {
+  fetchFromRssHubContainer,
+  stopRssHubContainer,
+  type RssHubContainerNamespace,
+} from "./rsshub-container";
+
 export interface RssHubEnv {
   RSSHUB_BASE_URL?: string;
+  RSSHUB_CONTAINER?: RssHubContainerNamespace;
+  RSSHUB_KEEP_WARM?: boolean;
   CONTENT_BUCKET?: R2Bucket;
 }
 
@@ -90,7 +100,10 @@ const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const FEED_FETCH_TIMEOUT_MS = 4_000;
 const PROFILE_PROBE_TIMEOUT_MS = 2_500;
 const RADAR_FETCH_TIMEOUT_MS = 3_000;
-const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v1.json";
+const CONTAINER_FEED_FETCH_TIMEOUT_MS = 15_000;
+const CONTAINER_RADAR_FETCH_TIMEOUT_MS = 12_000;
+export const RADAR_CACHE_R2_KEY = "authors/rsshub-radar-rules/v1.json";
+export const RSSHUB_CONTAINER_CACHE_SOURCE = "container://rsshub";
 const RADAR_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_FEED_TEXT_CHARS = 550_000;
 export const LAYER1_MAX_ARTICLES = 30;
@@ -918,42 +931,106 @@ export function normalizeRssHubBaseUrl(raw?: string | null): string | null {
   }
 }
 
-export async function loadRssHubRadarRules(
-  env?: RssHubEnv
-): Promise<RssHubRadarRulesMap | null> {
-  const baseUrl = normalizeRssHubBaseUrl(env?.RSSHUB_BASE_URL);
-  if (!baseUrl) return null;
+export type RssHubTransport =
+  | { kind: "http"; baseUrl: string; cacheSource: string }
+  | { kind: "container"; cacheSource: string }
+  | { kind: "none" };
 
-  // 1. Check R2 cache first (24h TTL)
+export function resolveRssHubTransport(env?: RssHubEnv): RssHubTransport {
+  const baseUrl = normalizeRssHubBaseUrl(env?.RSSHUB_BASE_URL);
+  if (baseUrl) {
+    return { kind: "http", baseUrl, cacheSource: baseUrl };
+  }
+  if (env?.RSSHUB_CONTAINER) {
+    return { kind: "container", cacheSource: RSSHUB_CONTAINER_CACHE_SOURCE };
+  }
+  return { kind: "none" };
+}
+
+async function readCachedRssHubRadarRules(
+  env: RssHubEnv | undefined,
+  transport: Exclude<RssHubTransport, { kind: "none" }>
+): Promise<RssHubRadarRulesMap | null> {
   const bucket = env?.CONTENT_BUCKET;
-  if (bucket) {
+  if (!bucket) return null;
+  try {
+    const cached = await bucket.get(RADAR_CACHE_R2_KEY);
+    if (!cached) return null;
+    const parsed = (await cached.json()) as {
+      base_url?: string;
+      cached_at?: number;
+      rules?: RssHubRadarRulesMap;
+    };
+    const sourceMatches =
+      parsed?.base_url === transport.cacheSource ||
+      (transport.kind === "container" && !parsed?.base_url);
+    if (
+      sourceMatches &&
+      parsed.rules &&
+      typeof parsed.cached_at === "number" &&
+      Date.now() - parsed.cached_at < RADAR_CACHE_TTL_MS
+    ) {
+      return parsed.rules;
+    }
+  } catch {
+    // Fall through to remote/container fetch
+  }
+  return null;
+}
+
+export async function loadRssHubRadarRules(
+  env?: RssHubEnv,
+  options: { keepWarm?: boolean } = {}
+): Promise<RssHubRadarRulesMap | null> {
+  const transport = resolveRssHubTransport(env);
+  if (transport.kind === "none") return null;
+
+  // 1. Check R2 cache first (24h TTL) so warm lookups never wake RssHubContainer
+  const cachedRules = await readCachedRssHubRadarRules(env, transport);
+  if (cachedRules) return cachedRules;
+
+  const bucket = env?.CONTENT_BUCKET;
+
+  // 2. Fetch `/api/radar/rules` from HTTP RSSHUB_BASE_URL or serverless RSSHUB_CONTAINER
+  if (transport.kind === "container") {
     try {
-      const cached = await bucket.get(RADAR_CACHE_R2_KEY);
-      if (cached) {
-        const parsed = (await cached.json()) as {
-          base_url?: string;
-          cached_at?: number;
-          rules?: RssHubRadarRulesMap;
-        };
-        if (
-          parsed?.base_url === baseUrl &&
-          parsed.rules &&
-          typeof parsed.cached_at === "number" &&
-          Date.now() - parsed.cached_at < RADAR_CACHE_TTL_MS
-        ) {
-          return parsed.rules;
-        }
+      const resp = await fetchFromRssHubContainer(env, "/api/radar/rules", {
+        keepWarm: options.keepWarm,
+        timeoutMs: CONTAINER_RADAR_FETCH_TIMEOUT_MS,
+        userAgent: USER_AGENT,
+        accept: "application/json",
+      });
+      if (!resp) return null;
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return null;
       }
+      const rules = (await resp.json()) as RssHubRadarRulesMap;
+      if (!rules || typeof rules !== "object") return null;
+
+      if (bucket) {
+        await bucket
+          .put(
+            RADAR_CACHE_R2_KEY,
+            JSON.stringify({
+              base_url: transport.cacheSource,
+              cached_at: Date.now(),
+              rules,
+            }),
+            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          )
+          .catch(() => {});
+      }
+      return rules;
     } catch {
-      // Fall through to remote fetch
+      return null;
     }
   }
 
-  // 2. Fetch `/api/radar/rules` from configured RSSHub instance
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), RADAR_FETCH_TIMEOUT_MS);
   try {
-    const resp = await fetch(`${baseUrl}/api/radar/rules`, {
+    const resp = await fetch(`${transport.baseUrl}/api/radar/rules`, {
       method: "GET",
       redirect: "follow",
       signal: controller.signal,
@@ -974,7 +1051,7 @@ export async function loadRssHubRadarRules(
         .put(
           RADAR_CACHE_R2_KEY,
           JSON.stringify({
-            base_url: baseUrl,
+            base_url: transport.cacheSource,
             cached_at: Date.now(),
             rules,
           }),
@@ -987,6 +1064,33 @@ export async function loadRssHubRadarRules(
     return null;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function fetchAndParseRssHubContainerFeed(
+  env: RssHubEnv | undefined,
+  routePath: string,
+  parseBaseUrl: string,
+  options: { timeoutMs?: number; maxArticles?: number; keepWarm?: boolean } = {}
+): Promise<ParsedFeedDocument | null> {
+  const resp = await fetchFromRssHubContainer(env, routePath, {
+    keepWarm: options.keepWarm,
+    timeoutMs: options.timeoutMs ?? CONTAINER_FEED_FETCH_TIMEOUT_MS,
+    userAgent: USER_AGENT,
+    accept:
+      "application/rss+xml, application/atom+xml, application/feed+json, application/xml, text/xml;q=0.9, */*;q=0.1",
+  });
+  if (!resp) return null;
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => {});
+    return null;
+  }
+  try {
+    const contentType = resp.headers.get("content-type") || "";
+    const text = await resp.text();
+    return parseFeedDocument(text, parseBaseUrl, contentType, options.maxArticles);
+  } catch {
+    return null;
   }
 }
 
@@ -1030,7 +1134,7 @@ function buildAuthorProfileFeedCandidates(profileUrl: string): string[] {
 
 /**
  * Layer 1 orchestrator:
- *   1. RSSHub Radar / standard RSSHub routes (ONLY when `env.RSSHUB_BASE_URL` is configured).
+ *   1. RSSHub Radar / standard RSSHub routes (HTTP `env.RSSHUB_BASE_URL` first, else serverless `env.RSSHUB_CONTAINER`).
  *   2. Native RSS / Atom / JSON Feed discovery from author profile HTML & standard profile feed
  *      suffixes (`<profileUrl>/rss`, `<profileUrl>/feed`, etc.).
  *   3. Personal-site `<link rel="alternate">` and common root feed paths (ONLY when `isPersonalSite` is true).
@@ -1042,7 +1146,7 @@ export async function discoverAuthorViaLayer1(
   env?: RssHubEnv
 ): Promise<Layer1AuthorDiscoveryResult> {
   const maxArticles = input.maxArticles ?? LAYER1_MAX_ARTICLES;
-  const rsshubBaseUrl = normalizeRssHubBaseUrl(env?.RSSHUB_BASE_URL);
+  const transport = resolveRssHubTransport(env);
 
   // Discover author profile URL dynamically from article HTML if not already provided
   let profileUrl = input.profileUrl || null;
@@ -1054,42 +1158,80 @@ export async function discoverAuthorViaLayer1(
     );
   }
 
-  // 1. RSSHub / RSSHub Radar (strictly gated on env.RSSHUB_BASE_URL)
-  if (rsshubBaseUrl) {
+  // 1. RSSHub / RSSHub Radar (HTTP RSSHUB_BASE_URL priority, else serverless RSSHUB_CONTAINER)
+  if (transport.kind !== "none") {
     let matchedRoute: string | null = null;
-    const radarRules = await loadRssHubRadarRules(env);
-    if (radarRules) {
-      const targetCandidates = [profileUrl, input.articleUrl, input.homepageUrl].filter(
-        (u): u is string => Boolean(u)
-      );
-      for (const target of targetCandidates) {
-        matchedRoute = matchRssHubRadarRoute(radarRules, target);
-        if (matchedRoute) break;
+    const callerKeepsWarm = Boolean(env?.RSSHUB_KEEP_WARM);
+    let wokeContainerForColdRadar = false;
+
+    try {
+      let radarRules = await readCachedRssHubRadarRules(env, transport);
+      if (!radarRules) {
+        if (transport.kind === "container") {
+          // Cold 24h Radar cache: keep warm across the immediate match check so a matched
+          // route reuses the same warm container without racing SIGTERM; finally stops it
+          // immediately if no route matches or Radar loading fails.
+          wokeContainerForColdRadar = !callerKeepsWarm;
+          radarRules = await loadRssHubRadarRules(env, { keepWarm: true });
+        } else {
+          radarRules = await loadRssHubRadarRules(env);
+        }
       }
-    }
-    if (!matchedRoute) {
-      matchedRoute = buildStandardRssHubRoute({
-        domain: input.domain,
-        handle: input.handle,
-        profileUrl,
-        sameAs: input.sameAs,
-      });
-    }
-    if (matchedRoute) {
-      const rsshubFeedUrl = `${rsshubBaseUrl}${matchedRoute}`;
-      const parsed = await fetchAndParseFeed(rsshubFeedUrl, { maxArticles });
-      if (parsed && (parsed.articles.length > 0 || parsed.avatarUrl || parsed.bio)) {
-        return {
-          layer: "rsshub",
-          feedUrl: rsshubFeedUrl,
-          rsshubRoute: matchedRoute,
+
+      if (radarRules) {
+        const targetCandidates = [profileUrl, input.articleUrl, input.homepageUrl].filter(
+          (u): u is string => Boolean(u)
+        );
+        for (const target of targetCandidates) {
+          matchedRoute = matchRssHubRadarRoute(radarRules, target);
+          if (matchedRoute) break;
+        }
+      }
+      if (!matchedRoute) {
+        matchedRoute = buildStandardRssHubRoute({
+          domain: input.domain,
+          handle: input.handle,
           profileUrl,
-          avatarUrl: parsed.avatarUrl,
-          bio: parsed.bio,
-          authorName: parsed.authorName,
-          articles: parsed.articles.slice(0, maxArticles),
-          distinctAuthors: parsed.distinctAuthors,
-        };
+          sameAs: input.sameAs,
+        });
+      }
+
+      if (matchedRoute) {
+        let parsed: ParsedFeedDocument | null = null;
+        let reportedFeedUrl: string | null = null;
+
+        if (transport.kind === "http") {
+          reportedFeedUrl = `${transport.baseUrl}${matchedRoute}`;
+          parsed = await fetchAndParseFeed(reportedFeedUrl, { maxArticles });
+        } else {
+          const parseBaseUrl =
+            profileUrl || input.homepageUrl || input.articleUrl || `https://${input.domain}`;
+          // Final RSSHub call for this lookup: pass keepWarm=false outside queue batches so
+          // RssHubContainer immediately stops after buffering the feed response body.
+          wokeContainerForColdRadar = false;
+          parsed = await fetchAndParseRssHubContainerFeed(env, matchedRoute, parseBaseUrl, {
+            maxArticles,
+            keepWarm: callerKeepsWarm,
+          });
+        }
+
+        if (parsed && (parsed.articles.length > 0 || parsed.avatarUrl || parsed.bio)) {
+          return {
+            layer: "rsshub",
+            feedUrl: reportedFeedUrl,
+            rsshubRoute: matchedRoute,
+            profileUrl,
+            avatarUrl: parsed.avatarUrl,
+            bio: parsed.bio,
+            authorName: parsed.authorName,
+            articles: parsed.articles.slice(0, maxArticles),
+            distinctAuthors: parsed.distinctAuthors,
+          };
+        }
+      }
+    } finally {
+      if (wokeContainerForColdRadar && transport.kind === "container") {
+        await stopRssHubContainer(env).catch(() => {});
       }
     }
   }
