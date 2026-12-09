@@ -98,7 +98,7 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
             return "The publisher's server is temporarily unavailable. Try again shortly."
         case .httpOther:
             return "The feed server returned an unexpected error. Try again later."
-        case .parseFailed, .decodeFailed:
+        case .parseFailed, .decodeFailed, .invalidMIME:
             return "The feed returned malformed data and couldn't be parsed."
         case .invalidURL, .unsafeURL:
             return "This feed address isn't valid. Check the URL and try again."
