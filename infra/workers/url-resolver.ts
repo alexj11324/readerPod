@@ -333,13 +333,16 @@ interface RuntimeHTMLRewriter {
 
 type RuntimeHTMLRewriterConstructor = new () => RuntimeHTMLRewriter;
 
+declare global {
+  // Cloudflare Workers runtime global (undefined in Node.js unit tests)
+  var HTMLRewriter: RuntimeHTMLRewriterConstructor | undefined;
+}
+
 async function extractHtmlSignalsWithRewriter(
   html: string,
   baseUrl: string
 ): Promise<ParsedHtmlRedirectSignals | null> {
-  const HTMLRewriterCtor = (
-    globalThis as unknown as { HTMLRewriter?: RuntimeHTMLRewriterConstructor }
-  ).HTMLRewriter;
+  const HTMLRewriterCtor = globalThis.HTMLRewriter;
   if (typeof HTMLRewriterCtor !== "function") {
     return null;
   }
