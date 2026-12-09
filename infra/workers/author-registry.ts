@@ -1,0 +1,1331 @@
+/**
+ * Author Registry V2 — Layer 3: Persistent Author Registry, R2 Avatar Mirror/CDN,
+ * Deterministic UUID v5 author_id, Jev Identity Disambiguation, Django Postgres Sync,
+ * and Async `kind: "author_enrich"` Queue Producer/Consumer.
+ *
+ * Strict Multi-Author Isolation & Read-Through Contract:
+ *   - `authors/by-id/<author_id>.json` -> canonical AuthorRegistryRecord (or alias pointer)
+ *   - `authors/by-key/<domain>::<normalized_name>.json` -> AuthorRegistryRecord (STRICT composite key;
+ *     multi-author writers NEVER read or write a bare-domain key!)
+ *   - `authors/by-same-as/<sha256(canonical_url)>.json` -> `{ author_id }` pointer
+ *   - `authors/avatars/<sha256>.<ext>` -> R2-mirrored author portrait (magic-byte + Content-Type
+ *     validated, <= 2MB, served via `GET /v1/authors/avatar/:key` with 7-day immutable caching)
+ *   - Freshness TTL: 24 hours. Stale records return IMMEDIATELY (<100ms) with
+ *     `stale_while_revalidate: true`, `enrichment_status: "stale_refreshing"`, and enqueue
+ *     async `{ kind: "author_enrich" }` on `IMPORT_QUEUE`.
+ */
+
+import { getContainer } from "@cloudflare/containers";
+import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
+import { scheduleR2Write, sha256Hex } from "./r2-cache";
+
+export const AUTHOR_REGISTRY_FRESH_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const AUTHOR_AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+export const AUTHOR_AVATAR_CACHE_CONTROL = "public, max-age=604800, immutable";
+export const AUTHOR_ENRICH_DEDUP_TTL_MS = 15 * 60 * 1000; // 15 minutes
+export const AUTHOR_ENRICH_MAX_ATTEMPTS = 3;
+
+const AVATAR_FETCH_TIMEOUT_MS = 3_500;
+const DJANGO_SYNC_TIMEOUT_MS = 4_500;
+const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
+const VALID_AVATAR_KEY_RE = /^[a-f0-9]{64}\.(?:jpg|png|webp|gif|avif)$/;
+const UUID_V5_NAMESPACE_PREFIX = "readerpod:author:v2:";
+
+export type AuthorEnrichmentLayer =
+  | "registry_cache"
+  | "rsshub"
+  | "native_rss"
+  | "firecrawl"
+  | "rsshub_and_firecrawl"
+  | "native_signals"
+  | "fxtwitter"
+  | "none";
+
+export type AuthorEnrichmentStatus =
+  | "completed"
+  | "partial"
+  | "stale_refreshing"
+  | "pending"
+  | "failed";
+
+export interface RegistryAuthorArticle {
+  title: string;
+  url: string;
+  published_at?: string | null;
+  summary?: string | null;
+  source_name?: string | null;
+  cover_image_url?: string | null;
+}
+
+export interface AuthorRegistryRecord {
+  schema_version: 2;
+  author_id: string;
+  domain: string;
+  display_name: string;
+  normalized_name: string;
+  is_personal_site: boolean;
+  avatar_source_url: string | null;
+  avatar_r2_key: string | null;
+  avatar_source: string;
+  avatar_license: string | null;
+  avatar_attribution: string | null;
+  feed_url: string | null;
+  profile_url: string | null;
+  rsshub_route: string | null;
+  bio: string | null;
+  same_as: string[];
+  articles: RegistryAuthorArticle[];
+  article_count: number;
+  source: string;
+  enrichment_layer: AuthorEnrichmentLayer;
+  enrichment_status: AuthorEnrichmentStatus;
+  identity_conflict: boolean;
+  cached_at: string;
+  updated_at: string;
+}
+
+interface AuthorIdAliasPointer {
+  alias_of: string;
+  updated_at: string;
+}
+
+interface SameAsIndexPointer {
+  author_id: string;
+  updated_at: string;
+}
+
+export interface AuthorRegistryEnv extends JevEnv {
+  CONTENT_BUCKET?: R2Bucket;
+  IMPORT_QUEUE?: Queue<unknown>;
+  DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  BACKEND_ORIGIN?: string;
+  PUBLIC_API_ORIGIN?: string;
+  WORKER_SHARED_SECRET?: string;
+  INTERNAL_WORKER_SECRET?: string;
+}
+
+export interface AuthorEnrichQueueMessage {
+  kind: "author_enrich";
+  authorId?: string;
+  domain: string;
+  authorName: string;
+  articleUrl?: string | null;
+  handle?: string | null;
+  trigger:
+    | "stale_revalidate"
+    | "discover_refresh"
+    | "discover_feed"
+    | "extract"
+    | "manual_enrich";
+  forceRefresh?: boolean;
+  idempotencyKey: string;
+  enqueuedAt: string;
+}
+
+export interface DeterministicAuthorIdInput {
+  domain: string;
+  authorName?: string | null;
+  isPersonalSite: boolean;
+  sameAs?: string[];
+  handle?: string | null;
+}
+
+export interface AuthorRegistryLookupInput {
+  authorId?: string | null;
+  domain?: string | null;
+  authorName?: string | null;
+  handle?: string | null;
+  sameAs?: string[];
+}
+
+export interface AuthorRegistryLookupResult {
+  hit: boolean;
+  record: AuthorRegistryRecord | null;
+  isFresh: boolean;
+  isStale: boolean;
+  matchedBy: "author_id" | "composite_key" | "same_as" | "personal_site" | "none";
+}
+
+export interface AvatarMirrorResult {
+  mirrored: boolean;
+  r2Key: string | null;
+  avatarKey: string | null;
+  contentType: string | null;
+  byteLength: number;
+  reason?: string;
+}
+
+export interface AuthorIdentityCandidate {
+  displayName: string;
+  domain: string;
+  bio?: string | null;
+  sameAs?: string[];
+  sampleTitles?: string[];
+}
+
+export interface JevAuthorDisambiguationResult {
+  decision: "same_person" | "different_person" | "uncertain_keep_separate";
+  identityConflict: boolean;
+  confidence: number;
+  method:
+    | "same_as_overlap"
+    | "same_domain_name"
+    | "name_mismatch"
+    | "jev_system_one"
+    | "unconfigured_fail_closed"
+    | "jev_uncertain_fail_closed";
+}
+
+// ============================================================================
+// Normalization, Key Builders & Deterministic UUID v5 author_id
+// ============================================================================
+
+export function normalizeRegistryDomain(raw: string | null | undefined): string {
+  const trimmed = (raw || "").trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed.includes("://") || trimmed.includes("/")) {
+    try {
+      const parsed = new URL(
+        trimmed.startsWith("http://") || trimmed.startsWith("https://")
+          ? trimmed
+          : `https://${trimmed}`
+      );
+      return parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+    } catch {
+      return "";
+    }
+  }
+  return trimmed.replace(/^www\./, "").replace(/\.$/, "");
+}
+
+export function normalizeAuthorKeyName(name: string | null | undefined): string {
+  return (name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function normalizeAuthorKeySlug(name: string | null | undefined): string {
+  const norm = normalizeAuthorKeyName(name);
+  if (!norm) return "";
+  return norm.replace(/\s+/g, "-").slice(0, 120);
+}
+
+export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(
+      trimmed.startsWith("http://") || trimmed.startsWith("https://")
+        ? trimmed
+        : `https://${trimmed}`
+    );
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^mobile\./, "");
+    // Normalize twitter.com -> x.com so identical handles unify cleanly
+    const canonicalHost = host === "twitter.com" ? "x.com" : host;
+    const path = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+    return `https://${canonicalHost}${path}`;
+  } catch {
+    return null;
+  }
+}
+
+export function authorRegistryByIdKey(authorId: string): string {
+  return `authors/by-id/${authorId.trim().toLowerCase()}.json`;
+}
+
+export function authorRegistryByCompositeKey(domain: string, authorName: string): string {
+  const cleanDomain = normalizeRegistryDomain(domain);
+  const slug = normalizeAuthorKeySlug(authorName);
+  return `authors/by-key/${cleanDomain}::${slug || "__site__"}.json`;
+}
+
+export function authorRegistryPersonalSiteKey(domain: string): string {
+  const cleanDomain = normalizeRegistryDomain(domain);
+  return `authors/by-key/${cleanDomain}::__site__.json`;
+}
+
+async function authorRegistrySameAsKey(canonicalUrl: string): Promise<string> {
+  const hash = await sha256Hex(canonicalUrl);
+  return `authors/by-same-as/${hash}.json`;
+}
+
+function formatUuidV5FromSha256Hex(hex: string): string {
+  const clean = hex.slice(0, 32).padEnd(32, "0");
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) {
+    bytes[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  // RFC 4122 version 5 & variant 1 bits
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const outHex = Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+  return `${outHex.slice(0, 8)}-${outHex.slice(8, 12)}-${outHex.slice(12, 16)}-${outHex.slice(16, 20)}-${outHex.slice(20, 32)}`;
+}
+
+function filterCanonicalSameAsUrls(
+  sameAs: string[] | undefined,
+  domain: string,
+  isPersonalSite: boolean
+): string[] {
+  if (!Array.isArray(sameAs) || sameAs.length === 0) return [];
+  const cleanDomain = normalizeRegistryDomain(domain);
+  const out = new Set<string>();
+  for (const raw of sameAs) {
+    const canon = canonicalizeIdentityUrl(raw);
+    if (!canon) continue;
+    // Never treat a multi-author publisher's bare homepage as an individual writer's canonical same_as
+    if (!isPersonalSite && canon === `https://${cleanDomain}`) {
+      continue;
+    }
+    out.add(canon);
+  }
+  return Array.from(out).sort();
+}
+
+/**
+ * Computes a deterministic RFC-4122 UUID v5-style `author_id`.
+ *
+ * Isolation guarantee:
+ *   - NEVER uses bare domain when `isPersonalSite === false` or when an explicit writer name/handle exists!
+ *   - Oliver Bullough and Hannah Wohl on the same multi-author domain ALWAYS receive distinct UUIDs.
+ *   - Identical canonical `same_as` URLs across domains produce the same canonical `author_id`.
+ */
+export async function computeDeterministicAuthorId(
+  input: DeterministicAuthorIdInput
+): Promise<string> {
+  const cleanDomain = normalizeRegistryDomain(input.domain) || "unknown.invalid";
+  const slugName = normalizeAuthorKeySlug(input.authorName);
+  const cleanHandle = (input.handle || "").trim().toLowerCase().replace(/^@+/, "");
+  const canonicalSameAs = filterCanonicalSameAsUrls(
+    input.sameAs,
+    cleanDomain,
+    input.isPersonalSite
+  );
+
+  let seed: string;
+  if (canonicalSameAs.length > 0) {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}same_as:${canonicalSameAs[0]}`;
+  } else if (slugName) {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}writer:${cleanDomain}::${slugName}`;
+  } else if (cleanHandle) {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}handle:${cleanDomain}::${cleanHandle}`;
+  } else if (input.isPersonalSite) {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}site:${cleanDomain}`;
+  } else {
+    seed = `${UUID_V5_NAMESPACE_PREFIX}publisher:${cleanDomain}`;
+  }
+
+  const hash = await sha256Hex(seed);
+  return formatUuidV5FromSha256Hex(hash);
+}
+
+/**
+ * Computes the fallback composite `(domain, authorName)` UUID v5 (without `same_as`),
+ * used by Discover/Extract pre-enrichment and stored as an alias pointer when `same_as`
+ * unifies a writer under a cross-domain canonical ID.
+ */
+export async function computeCompositeAuthorId(
+  domain: string,
+  authorName?: string | null,
+  isPersonalSite: boolean = false,
+  handle?: string | null
+): Promise<string> {
+  return computeDeterministicAuthorId({
+    domain,
+    authorName,
+    isPersonalSite,
+    handle,
+    sameAs: [],
+  });
+}
+
+function registryNamesConflict(a: string, b: string): boolean {
+  const normA = normalizeAuthorKeyName(a);
+  const normB = normalizeAuthorKeyName(b);
+  if (!normA || !normB) return false;
+  if (normA === normB || normA.includes(normB) || normB.includes(normA)) return false;
+  const tokensA = new Set(normA.split(/\s+/).filter((t) => t.length >= 2));
+  const tokensB = new Set(normB.split(/\s+/).filter((t) => t.length >= 2));
+  for (const tok of tokensA) {
+    if (tokensB.has(tok)) return false;
+  }
+  return true;
+}
+
+// ============================================================================
+// Freshness, Public Avatar URL Resolution & R2 Read/Write Operations
+// ============================================================================
+
+export function isRegistryRecordFresh(
+  record: Pick<AuthorRegistryRecord, "cached_at">,
+  nowMs: number = Date.now()
+): boolean {
+  const cachedMs = Date.parse(record.cached_at || "");
+  if (!Number.isFinite(cachedMs) || cachedMs <= 0) return false;
+  return nowMs - cachedMs < AUTHOR_REGISTRY_FRESH_TTL_MS;
+}
+
+export function extractAvatarKeyFromR2Key(r2Key: string | null | undefined): string | null {
+  if (!r2Key) return null;
+  const prefix = "authors/avatars/";
+  const basename = r2Key.startsWith(prefix) ? r2Key.slice(prefix.length) : r2Key;
+  return VALID_AVATAR_KEY_RE.test(basename) ? basename : null;
+}
+
+function resolvePublicOrigin(requestUrl?: string | null, env?: AuthorRegistryEnv): string | null {
+  const configured = (env?.PUBLIC_API_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid configured origin
+    }
+  }
+  if (!requestUrl) return null;
+  try {
+    const parsed = new URL(requestUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "localhost" || host.endsWith(".internal") || host.endsWith(".local")) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves the best client-facing `avatar_url` for a Registry record:
+ *   - When `avatar_r2_key` is mirrored AND a public Worker origin is available,
+ *     returns `${origin}/v1/authors/avatar/${avatarKey}` (backed by R2 immutable CDN).
+ *   - Otherwise falls back cleanly to `avatar_source_url`.
+ */
+export function resolvePublicAvatarUrl(
+  record: Pick<AuthorRegistryRecord, "avatar_r2_key" | "avatar_source_url">,
+  requestUrl?: string | null,
+  env?: AuthorRegistryEnv
+): string | null {
+  const avatarKey = extractAvatarKeyFromR2Key(record.avatar_r2_key);
+  const publicOrigin = resolvePublicOrigin(requestUrl, env);
+  if (avatarKey && publicOrigin) {
+    return `${publicOrigin}/v1/authors/avatar/${avatarKey}`;
+  }
+  return record.avatar_source_url || null;
+}
+
+async function readRecordOrAliasById(
+  bucket: R2Bucket,
+  authorId: string,
+  depth = 0
+): Promise<AuthorRegistryRecord | null> {
+  if (depth > 2) return null;
+  try {
+    const obj = await bucket.get(authorRegistryByIdKey(authorId));
+    if (!obj) return null;
+    const parsed = (await obj.json()) as Partial<AuthorRegistryRecord & AuthorIdAliasPointer>;
+    if (typeof parsed.alias_of === "string" && parsed.alias_of && !parsed.display_name) {
+      return readRecordOrAliasById(bucket, parsed.alias_of, depth + 1);
+    }
+    if (typeof parsed.author_id === "string" && typeof parsed.domain === "string") {
+      return parsed as AuthorRegistryRecord;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Fast <100ms R2-only Author Registry lookup.
+ * Priority:
+ *   1. Exact `author_id` (`authors/by-id/<author_id>.json`)
+ *   2. Exact composite key (`authors/by-key/<domain>::<normalized_name>.json`)
+ *   3. Exact `same_as` identity index (`authors/by-same-as/<sha256>.json`)
+ *   4. Bare personal-site key (`authors/by-key/<domain>::__site__.json`) ONLY when
+ *      `authorName` is empty AND stored record has `is_personal_site === true`!
+ *
+ * Strict isolation: NEVER returns a multi-author writer record for a bare domain lookup
+ * or for a mismatched author name!
+ */
+export async function lookupAuthorRegistry(
+  env: AuthorRegistryEnv | undefined,
+  input: AuthorRegistryLookupInput,
+  nowMs: number = Date.now()
+): Promise<AuthorRegistryLookupResult> {
+  const miss: AuthorRegistryLookupResult = {
+    hit: false,
+    record: null,
+    isFresh: false,
+    isStale: false,
+    matchedBy: "none",
+  };
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return miss;
+
+  const cleanAuthorId = (input.authorId || "").trim().toLowerCase();
+  if (cleanAuthorId) {
+    const rec = await readRecordOrAliasById(bucket, cleanAuthorId);
+    if (rec) {
+      const fresh = isRegistryRecordFresh(rec, nowMs);
+      return { hit: true, record: rec, isFresh: fresh, isStale: !fresh, matchedBy: "author_id" };
+    }
+  }
+
+  const cleanDomain = normalizeRegistryDomain(input.domain);
+  const cleanName = (input.authorName || "").trim();
+  const cleanHandle = (input.handle || "").trim().replace(/^@+/, "");
+
+  // 2. Strict composite key lookup: authors/by-key/<domain>::<normalized_name>.json
+  if (cleanDomain && (cleanName || cleanHandle)) {
+    const compositeCandidates: string[] = [];
+    if (cleanName) {
+      compositeCandidates.push(authorRegistryByCompositeKey(cleanDomain, cleanName));
+    }
+    if (cleanHandle) {
+      const handleKey = authorRegistryByCompositeKey(cleanDomain, cleanHandle);
+      if (!compositeCandidates.includes(handleKey)) {
+        compositeCandidates.push(handleKey);
+      }
+    }
+    for (const key of compositeCandidates) {
+      try {
+        const obj = await bucket.get(key);
+        if (!obj) continue;
+        const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
+        if (!parsed || typeof parsed.author_id !== "string") continue;
+        // Defense-in-depth: never return a conflicting human writer
+        if (cleanName && parsed.display_name && registryNamesConflict(cleanName, parsed.display_name)) {
+          continue;
+        }
+        const fresh = isRegistryRecordFresh(parsed as AuthorRegistryRecord, nowMs);
+        return {
+          hit: true,
+          record: parsed as AuthorRegistryRecord,
+          isFresh: fresh,
+          isStale: !fresh,
+          matchedBy: "composite_key",
+        };
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  // 3. Canonical same_as lookup
+  if (Array.isArray(input.sameAs) && input.sameAs.length > 0) {
+    for (const rawUrl of input.sameAs.slice(0, 6)) {
+      const canon = canonicalizeIdentityUrl(rawUrl);
+      if (!canon) continue;
+      try {
+        const idxKey = await authorRegistrySameAsKey(canon);
+        const idxObj = await bucket.get(idxKey);
+        if (!idxObj) continue;
+        const ptr = (await idxObj.json()) as Partial<SameAsIndexPointer>;
+        if (!ptr?.author_id) continue;
+        const rec = await readRecordOrAliasById(bucket, ptr.author_id);
+        if (!rec) continue;
+        if (cleanName && rec.display_name && registryNamesConflict(cleanName, rec.display_name)) {
+          continue;
+        }
+        const fresh = isRegistryRecordFresh(rec, nowMs);
+        return { hit: true, record: rec, isFresh: fresh, isStale: !fresh, matchedBy: "same_as" };
+      } catch {
+        // continue
+      }
+    }
+  }
+
+  // 4. Bare personal-site lookup ONLY when authorName is absent AND stored record is a verified personal site
+  if (cleanDomain && !cleanName && !cleanHandle) {
+    try {
+      const obj = await bucket.get(authorRegistryPersonalSiteKey(cleanDomain));
+      if (obj) {
+        const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
+        if (parsed && typeof parsed.author_id === "string" && parsed.is_personal_site === true) {
+          const fresh = isRegistryRecordFresh(parsed as AuthorRegistryRecord, nowMs);
+          return {
+            hit: true,
+            record: parsed as AuthorRegistryRecord,
+            isFresh: fresh,
+            isStale: !fresh,
+            matchedBy: "personal_site",
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return miss;
+}
+
+/**
+ * Bounded parallel R2-only batch lookup for Discover feed / section hydration (<100ms).
+ * Keyed strictly by `<domain>::<normalized_name>` to prevent cross-author leakage.
+ */
+export async function lookupAuthorRegistryBatch(
+  env: AuthorRegistryEnv | undefined,
+  pairs: Array<{ domain: string; authorName: string }>,
+  nowMs: number = Date.now()
+): Promise<Map<string, AuthorRegistryLookupResult>> {
+  const results = new Map<string, AuthorRegistryLookupResult>();
+  if (!env?.CONTENT_BUCKET || pairs.length === 0) return results;
+
+  const unique = new Map<string, { domain: string; authorName: string }>();
+  for (const p of pairs) {
+    const dom = normalizeRegistryDomain(p.domain);
+    const slug = normalizeAuthorKeySlug(p.authorName);
+    if (!dom || !slug) continue;
+    const mapKey = `${dom}::${slug}`;
+    if (!unique.has(mapKey)) {
+      unique.set(mapKey, { domain: dom, authorName: p.authorName.trim() });
+    }
+  }
+
+  const entries = Array.from(unique.entries());
+  const CONCURRENCY = 12;
+  for (let i = 0; i < entries.length; i += CONCURRENCY) {
+    const wave = entries.slice(i, i + CONCURRENCY);
+    const settled = await Promise.all(
+      wave.map(async ([mapKey, pair]) => {
+        const lookup = await lookupAuthorRegistry(
+          env,
+          { domain: pair.domain, authorName: pair.authorName },
+          nowMs
+        );
+        return [mapKey, lookup] as const;
+      })
+    );
+    for (const [mapKey, lookup] of settled) {
+      results.set(mapKey, lookup);
+    }
+  }
+  return results;
+}
+
+/**
+ * Persists an AuthorRegistryRecord to R2 with strict multi-author key isolation:
+ *   - Writes `authors/by-id/<author_id>.json`
+ *   - Writes `authors/by-key/<domain>::<normalized_name>.json` (and optional extra keys like handle/alias domain)
+ *   - Writes `authors/by-key/<domain>::__site__.json` ONLY when `record.is_personal_site === true`
+ *   - Writes `authors/by-same-as/<sha256>.json` pointers for canonical external identity URLs
+ *   - Optionally writes an alias pointer at `authors/by-id/<fallbackCompositeId>.json` if `same_as`
+ *     unified the writer under a different canonical UUID.
+ */
+export async function saveAuthorRegistryRecord(
+  env: AuthorRegistryEnv | undefined,
+  record: AuthorRegistryRecord,
+  options: {
+    ctx?: ExecutionContext;
+    extraCompositeKeys?: Array<{ domain: string; authorName: string }>;
+    aliasAuthorIds?: string[];
+  } = {}
+): Promise<void> {
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return;
+
+  const serialized = JSON.stringify(record);
+  const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
+  const writes: Array<Promise<unknown>> = [];
+
+  // 1. Canonical by-id record
+  writes.push(bucket.put(authorRegistryByIdKey(record.author_id), serialized, jsonMeta));
+
+  // 2. Primary composite key (`authors/by-key/<domain>::<normalized_name>.json`)
+  const primaryCompositeKey = authorRegistryByCompositeKey(
+    record.domain,
+    record.normalized_name || record.display_name
+  );
+  const writtenCompositeKeys = new Set<string>([primaryCompositeKey]);
+  writes.push(bucket.put(primaryCompositeKey, serialized, jsonMeta));
+
+  // 3. Extra composite keys (e.g. caller requested domain/name alias or X handle)
+  for (const extra of options.extraCompositeKeys || []) {
+    const extraDomain = normalizeRegistryDomain(extra.domain);
+    const extraSlug = normalizeAuthorKeySlug(extra.authorName);
+    if (!extraDomain || !extraSlug) continue;
+    const extraKey = authorRegistryByCompositeKey(extraDomain, extra.authorName);
+    if (writtenCompositeKeys.has(extraKey)) continue;
+    writtenCompositeKeys.add(extraKey);
+    writes.push(bucket.put(extraKey, serialized, jsonMeta));
+  }
+
+  // 4. Bare personal-site key ONLY when explicitly verified as personal site (NEVER for multi-author!)
+  if (record.is_personal_site === true) {
+    const siteKey = authorRegistryPersonalSiteKey(record.domain);
+    if (!writtenCompositeKeys.has(siteKey)) {
+      writes.push(bucket.put(siteKey, serialized, jsonMeta));
+    }
+  }
+
+  // 5. Alias ID pointers (so pre-enrichment composite author_ids seamlessly resolve to canonical ID)
+  for (const aliasId of options.aliasAuthorIds || []) {
+    const cleanAlias = aliasId.trim().toLowerCase();
+    if (!cleanAlias || cleanAlias === record.author_id.toLowerCase()) continue;
+    const aliasPayload: AuthorIdAliasPointer = {
+      alias_of: record.author_id,
+      updated_at: record.updated_at,
+    };
+    writes.push(bucket.put(authorRegistryByIdKey(cleanAlias), JSON.stringify(aliasPayload), jsonMeta));
+  }
+
+  // 6. Canonical same_as reverse pointers
+  const canonicalSameAs = filterCanonicalSameAsUrls(
+    record.same_as,
+    record.domain,
+    record.is_personal_site
+  );
+  for (const canonUrl of canonicalSameAs.slice(0, 8)) {
+    const idxKey = await authorRegistrySameAsKey(canonUrl);
+    const ptr: SameAsIndexPointer = {
+      author_id: record.author_id,
+      updated_at: record.updated_at,
+    };
+    writes.push(bucket.put(idxKey, JSON.stringify(ptr), jsonMeta));
+  }
+
+  await scheduleR2Write(options.ctx, Promise.all(writes));
+}
+
+// ============================================================================
+// R2 Avatar Mirror / CDN (`authors/avatars/<sha256>.<ext>`)
+// ============================================================================
+
+export function detectImageMagicBytes(
+  bytes: Uint8Array
+): { ext: "jpg" | "png" | "gif" | "webp" | "avif"; contentType: string } | null {
+  if (bytes.byteLength < 12) return null;
+
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { ext: "jpg", contentType: "image/jpeg" };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { ext: "png", contentType: "image/png" };
+  }
+  // GIF: GIF87a or GIF89a
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return { ext: "gif", contentType: "image/gif" };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { ext: "webp", contentType: "image/webp" };
+  }
+  // AVIF: ....ftypavif or ....ftypavis
+  if (
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    bytes[8] === 0x61 &&
+    bytes[9] === 0x76 &&
+    bytes[10] === 0x69 &&
+    (bytes[11] === 0x66 || bytes[11] === 0x73)
+  ) {
+    return { ext: "avif", contentType: "image/avif" };
+  }
+
+  return null;
+}
+
+function contentTypeForAvatarExt(ext: string): string {
+  switch (ext.toLowerCase()) {
+    case "png":
+      return "image/png";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "avif":
+      return "image/avif";
+    default:
+      return "image/jpeg";
+  }
+}
+
+/**
+ * Downloads, validates (Content-Type + magic bytes + <= 2MB cap), and mirrors an author portrait
+ * into R2 at `authors/avatars/<sha256>.<ext>`.
+ */
+export async function mirrorAuthorAvatarToR2(
+  env: AuthorRegistryEnv | undefined,
+  avatarUrl: string | null | undefined,
+  options: { timeoutMs?: number } = {}
+): Promise<AvatarMirrorResult> {
+  const bucket = env?.CONTENT_BUCKET;
+  const cleanUrl = (avatarUrl || "").trim();
+  if (!bucket || !cleanUrl || (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://"))) {
+    return {
+      mirrored: false,
+      r2Key: null,
+      avatarKey: null,
+      contentType: null,
+      byteLength: 0,
+      reason: !bucket ? "no_bucket" : "invalid_url",
+    };
+  }
+
+  const hash = await sha256Hex(cleanUrl);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? AVATAR_FETCH_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(cleanUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        mirrored: false,
+        r2Key: null,
+        avatarKey: null,
+        contentType: null,
+        byteLength: 0,
+        reason: `http_${resp.status}`,
+      };
+    }
+
+    const headerType = (resp.headers.get("content-type") || "").toLowerCase().split(";")[0].trim();
+    if (!headerType.startsWith("image/") || headerType === "image/svg+xml") {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        mirrored: false,
+        r2Key: null,
+        avatarKey: null,
+        contentType: headerType || null,
+        byteLength: 0,
+        reason: "invalid_content_type",
+      };
+    }
+
+    const declaredLength = Number.parseInt(resp.headers.get("content-length") || "", 10);
+    if (Number.isFinite(declaredLength) && declaredLength > AUTHOR_AVATAR_MAX_BYTES) {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        mirrored: false,
+        r2Key: null,
+        avatarKey: null,
+        contentType: headerType,
+        byteLength: declaredLength,
+        reason: "exceeds_max_bytes",
+      };
+    }
+
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0 || buf.byteLength > AUTHOR_AVATAR_MAX_BYTES) {
+      return {
+        mirrored: false,
+        r2Key: null,
+        avatarKey: null,
+        contentType: headerType,
+        byteLength: buf.byteLength,
+        reason: buf.byteLength === 0 ? "empty_body" : "exceeds_max_bytes",
+      };
+    }
+
+    const detected = detectImageMagicBytes(new Uint8Array(buf));
+    if (!detected) {
+      return {
+        mirrored: false,
+        r2Key: null,
+        avatarKey: null,
+        contentType: headerType,
+        byteLength: buf.byteLength,
+        reason: "invalid_magic_bytes",
+      };
+    }
+
+    const avatarKey = `${hash}.${detected.ext}`;
+    const r2Key = `authors/avatars/${avatarKey}`;
+
+    await bucket.put(r2Key, buf, {
+      httpMetadata: {
+        contentType: detected.contentType,
+        cacheControl: AUTHOR_AVATAR_CACHE_CONTROL,
+      },
+      customMetadata: {
+        sourceUrl: cleanUrl.slice(0, 500),
+      },
+    });
+
+    return {
+      mirrored: true,
+      r2Key,
+      avatarKey,
+      contentType: detected.contentType,
+      byteLength: buf.byteLength,
+    };
+  } catch (err) {
+    return {
+      mirrored: false,
+      r2Key: null,
+      avatarKey: null,
+      contentType: null,
+      byteLength: 0,
+      reason: err instanceof Error ? err.message.slice(0, 120) : "mirror_error",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * HTTP handler for `GET /v1/authors/avatar/:key` (and `HEAD`).
+ * Serves R2-mirrored author portraits with strict key validation and 7-day immutable caching.
+ */
+export async function handleAuthorAvatarServe(
+  request: Request,
+  rawKey: string,
+  env?: AuthorRegistryEnv
+): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return Response.json(
+      { code: "METHOD_NOT_ALLOWED", message: "Use GET or HEAD /v1/authors/avatar/:key" },
+      { status: 405, headers: { Allow: "GET, HEAD" } }
+    );
+  }
+
+  const cleanKey = decodeURIComponent(rawKey || "").trim().toLowerCase();
+  if (!VALID_AVATAR_KEY_RE.test(cleanKey)) {
+    return Response.json(
+      { code: "INVALID_AVATAR_KEY", message: "Malformed avatar key." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) {
+    return Response.json(
+      { code: "AVATAR_STORAGE_UNAVAILABLE", message: "Avatar storage is unavailable." },
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const r2Key = `authors/avatars/${cleanKey}`;
+  const obj = await bucket.get(r2Key);
+  if (!obj) {
+    return Response.json(
+      { code: "AVATAR_NOT_FOUND", message: "Author avatar not found." },
+      { status: 404, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const ext = cleanKey.split(".").pop() || "jpg";
+  const contentType = obj.httpMetadata?.contentType || contentTypeForAvatarExt(ext);
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Cache-Control": AUTHOR_AVATAR_CACHE_CONTROL,
+    "X-Content-Type-Options": "nosniff",
+    ETag: `"${cleanKey}"`,
+  });
+  if (typeof obj.size === "number" && obj.size > 0) {
+    headers.set("Content-Length", String(obj.size));
+  }
+
+  if (request.method === "HEAD") {
+    return new Response(null, { status: 200, headers });
+  }
+
+  if (obj.body) {
+    return new Response(obj.body, { status: 200, headers });
+  }
+  const buf = await obj.arrayBuffer();
+  return new Response(buf, { status: 200, headers });
+}
+
+// ============================================================================
+// Jev Identity Disambiguation (`is_same_person`)
+// ============================================================================
+
+/**
+ * Disambiguates two author candidate profiles with matching names across different domains
+ * and zero overlapping `same_as` URLs via TypeSafe Jev (`typesafe/jev-1.14.0`).
+ *
+ * Fail-closed contract:
+ *   - Returns `decision: "uncertain_keep_separate"` + `identityConflict: true` whenever Jev is
+ *     unconfigured, fails, exceeds budget, or returns an ambiguous probability (0.25 < p < 0.80).
+ */
+export async function disambiguateAuthorIdentityWithJev(
+  candidateA: AuthorIdentityCandidate,
+  candidateB: AuthorIdentityCandidate,
+  env?: AuthorRegistryEnv
+): Promise<JevAuthorDisambiguationResult> {
+  if (registryNamesConflict(candidateA.displayName, candidateB.displayName)) {
+    return {
+      decision: "different_person",
+      identityConflict: false,
+      confidence: 1.0,
+      method: "name_mismatch",
+    };
+  }
+
+  const domA = normalizeRegistryDomain(candidateA.domain);
+  const domB = normalizeRegistryDomain(candidateB.domain);
+  if (domA && domB && domA === domB) {
+    return {
+      decision: "same_person",
+      identityConflict: false,
+      confidence: 1.0,
+      method: "same_domain_name",
+    };
+  }
+
+  const sameAsA = new Set(
+    (candidateA.sameAs || [])
+      .map((u) => canonicalizeIdentityUrl(u))
+      .filter((u): u is string => Boolean(u))
+  );
+  for (const rawB of candidateB.sameAs || []) {
+    const canonB = canonicalizeIdentityUrl(rawB);
+    if (canonB && sameAsA.has(canonB)) {
+      return {
+        decision: "same_person",
+        identityConflict: false,
+        confidence: 1.0,
+        method: "same_as_overlap",
+      };
+    }
+  }
+
+  // Different domains, matching name, zero overlapping same_as -> consult Jev or fail closed!
+  if (!isJevConfigured(env)) {
+    return {
+      decision: "uncertain_keep_separate",
+      identityConflict: true,
+      confidence: 0,
+      method: "unconfigured_fail_closed",
+    };
+  }
+
+  const state = {
+    profile_a: {
+      display_name: candidateA.displayName,
+      domain: domA,
+      bio: (candidateA.bio || "").slice(0, 300),
+      same_as: (candidateA.sameAs || []).slice(0, 6),
+      sample_titles: (candidateA.sampleTitles || []).slice(0, 5),
+    },
+    profile_b: {
+      display_name: candidateB.displayName,
+      domain: domB,
+      bio: (candidateB.bio || "").slice(0, 300),
+      same_as: (candidateB.sameAs || []).slice(0, 6),
+      sample_titles: (candidateB.sampleTitles || []).slice(0, 5),
+    },
+  };
+
+  const outcome = await callJevSystemOne(env, state, {
+    is_same_person: {
+      type: "noul",
+      instructions:
+        "Do `profile_a` and `profile_b` refer to the exact same real-world human writer or author?",
+      criteria: {
+        true: "Clear biographical, topical, institutional, or cross-referenced evidence shows both profiles belong to the same individual writer.",
+        false:
+          "Different individuals who merely share a name, conflicting professions/beats/affiliations, or insufficient evidence to safely merge.",
+      },
+    },
+  });
+
+  if (!outcome.ok || !outcome.response) {
+    return {
+      decision: "uncertain_keep_separate",
+      identityConflict: true,
+      confidence: 0,
+      method: "jev_uncertain_fail_closed",
+    };
+  }
+
+  const answer = outcome.response.answers?.is_same_person;
+  if (!answer || answer.type !== "noul" || !Number.isFinite(answer.noul)) {
+    return {
+      decision: "uncertain_keep_separate",
+      identityConflict: true,
+      confidence: 0,
+      method: "jev_uncertain_fail_closed",
+    };
+  }
+
+  if (answer.noul >= 0.8) {
+    return {
+      decision: "same_person",
+      identityConflict: false,
+      confidence: answer.noul,
+      method: "jev_system_one",
+    };
+  }
+  if (answer.noul <= 0.25) {
+    return {
+      decision: "different_person",
+      identityConflict: false,
+      confidence: 1 - answer.noul,
+      method: "jev_system_one",
+    };
+  }
+
+  return {
+    decision: "uncertain_keep_separate",
+    identityConflict: true,
+    confidence: answer.noul,
+    method: "jev_uncertain_fail_closed",
+  };
+}
+
+// ============================================================================
+// Best-Effort Django Postgres Sync (`POST /v1/authors/upsert`)
+// ============================================================================
+
+export function scheduleDjangoAuthorSync(
+  env: AuthorRegistryEnv | undefined,
+  record: AuthorRegistryRecord,
+  options: { ctx?: ExecutionContext; publicAvatarUrl?: string | null } = {}
+): void {
+  const hasContainer = Boolean(env?.DJANGO_BACKEND);
+  const backendOrigin = (env?.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (!hasContainer && !backendOrigin) return;
+
+  const workerSecret = (env?.WORKER_SHARED_SECRET || env?.INTERNAL_WORKER_SECRET || "").trim();
+  const payload = {
+    author_id: record.author_id,
+    domain: record.domain,
+    display_name: record.display_name,
+    is_personal_site: record.is_personal_site,
+    avatar_url: options.publicAvatarUrl ?? record.avatar_source_url,
+    avatar_source_url: record.avatar_source_url,
+    avatar_r2_key: record.avatar_r2_key,
+    avatar_source: record.avatar_source,
+    avatar_license: record.avatar_license,
+    avatar_attribution: record.avatar_attribution,
+    feed_url: record.feed_url,
+    profile_url: record.profile_url,
+    rsshub_route: record.rsshub_route,
+    bio: record.bio,
+    same_as: record.same_as,
+    articles: record.articles,
+    article_count: record.article_count,
+    enrichment_layer: record.enrichment_layer,
+    enrichment_status: record.enrichment_status,
+    identity_conflict: record.identity_conflict,
+    cached_at: record.cached_at,
+  };
+
+  const task = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DJANGO_SYNC_TIMEOUT_MS);
+    try {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      };
+      if (workerSecret) {
+        headers["X-Worker-Secret"] = workerSecret;
+      }
+
+      if (backendOrigin) {
+        const resp = await fetch(`${backendOrigin}/v1/authors/upsert`, {
+          method: "POST",
+          signal: controller.signal,
+          headers,
+          body: JSON.stringify(payload),
+        });
+        await resp.body?.cancel().catch(() => {});
+        return;
+      }
+
+      if (env?.DJANGO_BACKEND) {
+        const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+        const req = new Request("https://django.readerpod.internal/v1/authors/upsert", {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+        });
+        const resp = await container.fetch(req);
+        await resp.body?.cancel().catch(() => {});
+      }
+    } catch {
+      // Best-effort sync only; never fail or stall Edge Worker responses
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+
+  if (options.ctx && typeof options.ctx.waitUntil === "function") {
+    options.ctx.waitUntil(task);
+  }
+}
+
+// ============================================================================
+// Async `kind: "author_enrich"` Queue Producer & Consumer
+// ============================================================================
+
+async function enrichDedupKey(domain: string, authorName: string): Promise<string> {
+  const hash = await sha256Hex(`${normalizeRegistryDomain(domain)}::${normalizeAuthorKeySlug(authorName)}`);
+  return `authors/enqueue-dedup/${hash}.json`;
+}
+
+export async function enqueueAuthorEnrichJob(
+  env: AuthorRegistryEnv | undefined,
+  job: {
+    authorId?: string;
+    domain: string;
+    authorName: string;
+    articleUrl?: string | null;
+    handle?: string | null;
+    trigger: AuthorEnrichQueueMessage["trigger"];
+    forceRefresh?: boolean;
+  },
+  ctx?: ExecutionContext
+): Promise<{ enqueued: boolean; reason: string; idempotencyKey?: string }> {
+  const queue = env?.IMPORT_QUEUE;
+  const cleanDomain = normalizeRegistryDomain(job.domain);
+  const cleanName = (job.authorName || "").trim();
+  if (!queue) {
+    return { enqueued: false, reason: "no_queue_binding" };
+  }
+  if (!cleanDomain || (!cleanName && !job.handle)) {
+    return { enqueued: false, reason: "missing_author_identity" };
+  }
+
+  const bucket = env?.CONTENT_BUCKET;
+  const dedupKey = await enrichDedupKey(cleanDomain, cleanName || job.handle || "");
+  if (bucket && !job.forceRefresh) {
+    try {
+      const existing = await bucket.get(dedupKey);
+      if (existing) {
+        const parsed = (await existing.json()) as { enqueued_at?: number };
+        if (
+          typeof parsed.enqueued_at === "number" &&
+          Date.now() - parsed.enqueued_at < AUTHOR_ENRICH_DEDUP_TTL_MS
+        ) {
+          return { enqueued: false, reason: "dedup_cooldown" };
+        }
+      }
+    } catch {
+      // Proceed to enqueue
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const hourBucket = nowIso.slice(0, 13);
+  const idempotencyKey = `author-enrich:${cleanDomain}:${normalizeAuthorKeySlug(cleanName || job.handle || "")}:${hourBucket}`;
+  const message: AuthorEnrichQueueMessage = {
+    kind: "author_enrich",
+    ...(job.authorId ? { authorId: job.authorId } : {}),
+    domain: cleanDomain,
+    authorName: cleanName,
+    ...(job.articleUrl ? { articleUrl: job.articleUrl } : {}),
+    ...(job.handle ? { handle: job.handle } : {}),
+    trigger: job.trigger,
+    ...(job.forceRefresh ? { forceRefresh: true } : {}),
+    idempotencyKey,
+    enqueuedAt: nowIso,
+  };
+
+  try {
+    await queue.send(message);
+    if (bucket) {
+      await scheduleR2Write(
+        ctx,
+        bucket.put(
+          dedupKey,
+          JSON.stringify({ enqueued_at: Date.now(), idempotency_key: idempotencyKey }),
+          { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+        )
+      );
+    }
+    return { enqueued: true, reason: "enqueued", idempotencyKey };
+  } catch (err) {
+    return {
+      enqueued: false,
+      reason: err instanceof Error ? err.message.slice(0, 120) : "queue_send_error",
+    };
+  }
+}
+
+export async function processAuthorEnrichQueueBatch(
+  messages: ReadonlyArray<Message<AuthorEnrichQueueMessage>>,
+  env: AuthorRegistryEnv,
+  ctx: ExecutionContext | undefined,
+  enricher: (
+    msg: AuthorEnrichQueueMessage,
+    env: AuthorRegistryEnv,
+    ctx?: ExecutionContext
+  ) => Promise<void>
+): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
+  let processed = 0;
+  let succeeded = 0;
+  let retried = 0;
+  let dropped = 0;
+
+  for (const message of messages) {
+    processed += 1;
+    const body = message.body;
+    if (!body || body.kind !== "author_enrich" || !body.domain) {
+      message.ack();
+      dropped += 1;
+      continue;
+    }
+
+    try {
+      await enricher(body, env, ctx);
+      message.ack();
+      succeeded += 1;
+    } catch {
+      const attempts = typeof message.attempts === "number" ? message.attempts : 1;
+      if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
+        message.ack();
+        dropped += 1;
+      } else {
+        message.retry({ delaySeconds: Math.min(300, 30 * attempts) });
+        retried += 1;
+      }
+    }
+  }
+
+  return { processed, succeeded, retried, dropped };
+}

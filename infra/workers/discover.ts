@@ -1,4 +1,12 @@
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import {
+  computeCompositeAuthorId,
+  enqueueAuthorEnrichJob,
+  lookupAuthorRegistryBatch,
+  normalizeAuthorKeySlug,
+  normalizeRegistryDomain,
+  resolvePublicAvatarUrl,
+} from "./author-registry";
 import { isBlocklistedDomain } from "./extract";
 import {
   DEFAULT_JEV_ARTICLE_BATCH_SIZE,
@@ -18,6 +26,8 @@ import {
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
   CONTENT_BUCKET?: R2Bucket;
+  IMPORT_QUEUE?: Queue<unknown>;
+  PUBLIC_API_ORIGIN?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
   CF_VERTEX_PROJECT_ID?: string;
@@ -96,6 +106,8 @@ export interface DiscoverCatalogArticle {
   summary: string;
   author_name: string;
   author_slug: string;
+  author_id?: string | null;
+  author_avatar_url?: string | null;
   source_slug: string;
   source_name: string;
   source_domain: string;
@@ -153,8 +165,15 @@ export interface DiscoverCard {
   url: string;
   title: string;
   summary: string;
-  authors: Array<{ name: string; slug: string }>;
+  authors: Array<{
+    name: string;
+    slug: string;
+    author_id?: string | null;
+    avatar_url?: string | null;
+  }>;
   author_name: string;
+  primary_author_id?: string | null;
+  author_avatar_url?: string | null;
   source_name: string;
   source_domain: string;
   cover_image_url: string | null;
@@ -2447,6 +2466,87 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    // Author Registry V2 pre-enrichment during Discover refresh (metadata/avatar/bibliography only;
+    // preserves Discover V2 zero-background-translation/summary/TTS/STT/paid-search invariants).
+    if (items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
+      const uniqueAuthorEntries: Array<{
+        mapKey: string;
+        domain: string;
+        authorName: string;
+        articleUrl: string;
+      }> = [];
+      const seenAuthorKeys = new Set<string>();
+      for (const it of items) {
+        if (!isEnrichableDiscoverAuthor(it.author_name, it.source_domain)) continue;
+        const dom = normalizeRegistryDomain(it.source_domain);
+        const slug = normalizeAuthorKeySlug(it.author_name);
+        if (!dom || !slug) continue;
+        const mapKey = `${dom}::${slug}`;
+        if (seenAuthorKeys.has(mapKey)) continue;
+        seenAuthorKeys.add(mapKey);
+        uniqueAuthorEntries.push({
+          mapKey,
+          domain: dom,
+          authorName: it.author_name.trim(),
+          articleUrl: it.canonical_url,
+        });
+        if (uniqueAuthorEntries.length >= 60) break;
+      }
+
+      const registryBatch = env.CONTENT_BUCKET
+        ? await lookupAuthorRegistryBatch(
+            env,
+            uniqueAuthorEntries.map((e) => ({ domain: e.domain, authorName: e.authorName }))
+          )
+        : new Map();
+
+      for (const it of items) {
+        const dom = normalizeRegistryDomain(it.source_domain);
+        const slug = normalizeAuthorKeySlug(it.author_name);
+        if (!dom || !slug) continue;
+        const hit = registryBatch.get(`${dom}::${slug}`);
+        if (hit?.hit && hit.record) {
+          it.author_id = hit.record.author_id;
+          it.author_avatar_url = resolvePublicAvatarUrl(hit.record, null, env);
+        }
+      }
+
+      if (env.IMPORT_QUEUE) {
+        const toEnqueue = uniqueAuthorEntries
+          .filter((entry) => {
+            const hit = registryBatch.get(entry.mapKey);
+            return (
+              !hit?.hit ||
+              hit.isStale ||
+              !hit.record?.avatar_source_url
+            );
+          })
+          .slice(0, 40);
+
+        if (toEnqueue.length > 0) {
+          const enqueueAll = Promise.all(
+            toEnqueue.map((entry) =>
+              enqueueAuthorEnrichJob(
+                env,
+                {
+                  domain: entry.domain,
+                  authorName: entry.authorName,
+                  articleUrl: entry.articleUrl,
+                  trigger: "discover_refresh",
+                },
+                ctx
+              ).catch(() => {})
+            )
+          );
+          if (ctx && typeof ctx.waitUntil === "function") {
+            ctx.waitUntil(enqueueAll);
+          } else {
+            await enqueueAll;
+          }
+        }
+      }
+    }
+
     const jevTotalAssessedCount = items.filter(
       (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
     ).length;
@@ -2739,6 +2839,125 @@ function scoreArticleHybrid(
   return Number(Math.max(0.01, rawScore).toFixed(4));
 }
 
+function isEnrichableDiscoverAuthor(authorName: string | null | undefined, domain: string): boolean {
+  const clean = (authorName || "").trim();
+  if (!clean || clean.length < 2) return false;
+  const lower = clean.toLowerCase();
+  if (
+    lower === "unknown" ||
+    lower === "editor" ||
+    lower === "editors" ||
+    lower === "staff" ||
+    lower === "editorial" ||
+    lower === "staff writer" ||
+    lower === "newsroom" ||
+    lower.includes(".")
+  ) {
+    return false;
+  }
+  const cleanDom = normalizeRegistryDomain(domain);
+  const domCore = (cleanDom.split(".")[0] || "").replace(/[^a-z0-9]/g, "");
+  const compactName = lower.replace(/^the\s+/i, "").replace(/[^a-z0-9]/g, "");
+  if (domCore.length >= 4 && compactName === domCore) {
+    return false;
+  }
+  return true;
+}
+
+async function hydrateDiscoverCardsWithAuthorRegistry(
+  cards: DiscoverCard[],
+  env: DiscoverEnv,
+  requestUrl: string,
+  ctx?: ExecutionContext,
+  options: { enqueueMissing?: boolean; maxEnqueue?: number } = {}
+): Promise<void> {
+  if (cards.length === 0) return;
+
+  const pairs = cards
+    .filter((c) => Boolean(c.author_name?.trim()) && Boolean(c.source_domain?.trim()))
+    .map((c) => ({ domain: c.source_domain, authorName: c.author_name }));
+
+  const batchMap = env.CONTENT_BUCKET ? await lookupAuthorRegistryBatch(env, pairs) : new Map();
+  const pendingEnrichJobs: Array<{
+    authorId: string;
+    domain: string;
+    authorName: string;
+    articleUrl: string;
+  }> = [];
+  const seenPending = new Set<string>();
+  const maxEnqueue = options.maxEnqueue ?? 8;
+
+  for (const card of cards) {
+    const dom = normalizeRegistryDomain(card.source_domain);
+    const authorName = (card.author_name || "").trim();
+    const slug = normalizeAuthorKeySlug(authorName);
+    const mapKey = dom && slug ? `${dom}::${slug}` : "";
+    const lookup = mapKey ? batchMap.get(mapKey) : undefined;
+
+    let resolvedAuthorId: string | null = card.primary_author_id ?? null;
+    let resolvedAvatarUrl: string | null = card.author_avatar_url ?? null;
+
+    if (lookup?.hit && lookup.record) {
+      resolvedAuthorId = lookup.record.author_id;
+      resolvedAvatarUrl = resolvePublicAvatarUrl(lookup.record, requestUrl, env);
+    } else if (dom && authorName) {
+      resolvedAuthorId =
+        resolvedAuthorId || (await computeCompositeAuthorId(dom, authorName, false));
+    }
+
+    card.primary_author_id = resolvedAuthorId;
+    card.author_avatar_url = resolvedAvatarUrl;
+    if (Array.isArray(card.authors) && card.authors.length > 0) {
+      card.authors[0] = {
+        ...card.authors[0],
+        author_id: resolvedAuthorId,
+        avatar_url: resolvedAvatarUrl,
+      };
+    }
+
+    if (
+      options.enqueueMissing &&
+      env.IMPORT_QUEUE &&
+      mapKey &&
+      pendingEnrichJobs.length < maxEnqueue &&
+      !seenPending.has(mapKey) &&
+      isEnrichableDiscoverAuthor(authorName, dom) &&
+      (!lookup?.hit || lookup.isStale || !lookup.record?.avatar_source_url)
+    ) {
+      seenPending.add(mapKey);
+      pendingEnrichJobs.push({
+        authorId: resolvedAuthorId || "",
+        domain: dom,
+        authorName,
+        articleUrl: card.canonical_url,
+      });
+    }
+  }
+
+  if (pendingEnrichJobs.length > 0 && env.IMPORT_QUEUE) {
+    const enqueueTask = Promise.all(
+      pendingEnrichJobs.map((job) =>
+        enqueueAuthorEnrichJob(
+          env,
+          {
+            authorId: job.authorId || undefined,
+            domain: job.domain,
+            authorName: job.authorName,
+            articleUrl: job.articleUrl,
+            trigger: "discover_feed",
+          },
+          ctx
+        ).catch(() => {})
+      )
+    );
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(enqueueTask);
+    } else {
+      await enqueueTask;
+    }
+  }
+}
+
 function toDiscoverCard(
   item: DiscoverCatalogArticle,
   score: number,
@@ -2766,8 +2985,17 @@ function toDiscoverCard(
     url: item.canonical_url,
     title: item.title,
     summary: item.summary,
-    authors: [{ name: item.author_name, slug: item.author_slug }],
+    authors: [
+      {
+        name: item.author_name,
+        slug: item.author_slug,
+        ...(item.author_id !== undefined ? { author_id: item.author_id } : {}),
+        ...(item.author_avatar_url !== undefined ? { avatar_url: item.author_avatar_url } : {}),
+      },
+    ],
     author_name: item.author_name,
+    primary_author_id: item.author_id ?? null,
+    author_avatar_url: item.author_avatar_url ?? null,
     source_name: item.source_name,
     source_domain: item.source_domain,
     cover_image_url: effectiveCover,
@@ -3204,6 +3432,13 @@ export async function handleDiscoverFeed(
     });
   }
 
+  // Fast R2-only Author Registry hydration across all visible Discover cards (<100ms, non-blocking enqueue)
+  const allVisibleCards = sections.flatMap((sec) => sec.cards);
+  await hydrateDiscoverCardsWithAuthorRegistry(allVisibleCards, env, request.url, ctx, {
+    enqueueMissing: true,
+    maxEnqueue: 8,
+  });
+
   const availableTopics = Array.from(
     new Set(snapshot.items.flatMap((item) => item.topics))
   ).sort();
@@ -3314,6 +3549,14 @@ export async function handleDiscoverSectionPage(
   const hasMore = diversifiedAll.length > offset + limit;
   const meta = SECTION_METADATA[slug];
 
+  const cards = pageItems.map((entry) =>
+    toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
+  );
+  await hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
+    enqueueMissing: true,
+    maxEnqueue: 6,
+  });
+
   return Response.json(
     {
       section_key: slug,
@@ -3323,9 +3566,7 @@ export async function handleDiscoverSectionPage(
       ranking_engine: "sql_rules_hybrid" as RankingEngineName,
       total_count: scored.length,
       next_cursor: hasMore ? String(offset + limit) : null,
-      cards: pageItems.map((entry) =>
-        toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
-      ),
+      cards,
     },
     {
       status: 200,
@@ -3459,6 +3700,9 @@ export async function handleDiscoverRelated(
     title: title || undefined,
     topics,
     limit,
+  });
+  await hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
+    enqueueMissing: false,
   });
 
   return Response.json(

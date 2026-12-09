@@ -17,7 +17,8 @@
     "AI_GATEWAY_MODEL": "google-vertex-ai/gemini-3.8-flash",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "true",
     "JEV_MONTHLY_BUDGET_USD": "5.0",
-    "PLOY_SITE_ORIGIN": "https://my-site-267c9698.ploy.build"
+    "PLOY_SITE_ORIGIN": "https://my-site-267c9698.ploy.build",
+    "RSSHUB_BASE_URL": ""
   },
   "containers": [
     {

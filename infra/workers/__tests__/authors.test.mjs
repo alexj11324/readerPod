@@ -64,11 +64,18 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
     );
   });
 
-  it("handleAuthorResolve resolves X author via fxtwitter + personal site + strictly scoped Exa search", async () => {
+  it("handleAuthorResolve resolves X author via fxtwitter + personal site + Layer 2 Firecrawl Cloud (ZERO Exa calls)", async () => {
     const originalFetch = globalThis.fetch;
+    let exaCalled = false;
+    let firecrawlSearchCalled = false;
     try {
-      globalThis.fetch = async (input) => {
+      globalThis.fetch = async (input, init) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (url.includes("api.exa.ai")) {
+          exaCalled = true;
+          throw new Error("Exa must NEVER be called by Author Registry V2");
+        }
 
         if (url === "https://api.fxtwitter.com/dkundel") {
           return Response.json({
@@ -96,9 +103,12 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           );
         }
 
-        if (url === "https://api.exa.ai/search") {
+        if (url === "https://api.firecrawl.dev/v1/search") {
+          firecrawlSearchCalled = true;
+          assert.equal(init?.headers?.Authorization || new Headers(init?.headers).get("Authorization"), "Bearer fc-test-key");
           return Response.json({
-            results: [
+            success: true,
+            data: [
               {
                 title: "Making Playgrounds using Claude Code",
                 url: "https://x.com/trq212/status/1900000000000000001",
@@ -119,21 +129,48 @@ describe("X Author Resolution & Shared-Hosting Isolation", () => {
           });
         }
 
+        if (url === "https://api.firecrawl.dev/v1/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              json: {
+                display_name: "Dominik Kundel",
+                articles: [
+                  {
+                    title: "Designing Agent SDKs",
+                    url: "https://dkundel.com/blog/agent-sdks",
+                  },
+                ],
+              },
+            },
+          });
+        }
+
+        if (url === "https://api.firecrawl.dev/v1/map") {
+          return Response.json({ success: true, links: [] });
+        }
+
         return new Response("Not Found", { status: 404 });
       };
 
       const req = new Request(
         "https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=dominik%20kundel&handle=dkundel&refresh=1"
       );
-      const resp = await handleAuthorResolve(req, undefined, { EXA_API_KEY: "test-key" });
+      const resp = await handleAuthorResolve(req, undefined, { FIRECRAWL_API_KEY: "fc-test-key" });
       assert.equal(resp.status, 200);
       const data = await resp.json();
 
+      assert.equal(exaCalled, false, "Exa must never be invoked");
+      assert.equal(firecrawlSearchCalled, true, "Firecrawl Cloud fallback should supplement bibliography when <3 articles");
       assert.equal(data.display_name, "Dominik Kundel");
       assert.equal(data.domain, "dkundel.com");
       assert.equal(data.bio, "Developer Experience & SDKs at OpenAI");
       assert.equal(data.avatar_url, "https://pbs.twimg.com/profile_images/12345/dkundel_400x400.jpg");
       assert.equal(data.feed_url, "https://dkundel.com/rss.xml");
+      assert.match(data.author_id, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      assert.equal(data.article_count, data.articles.length);
+      assert.equal(data.stale_while_revalidate, false);
+      assert.equal(data.identity_conflict, false);
 
       const urls = data.articles.map((a) => a.url);
       assert.ok(urls.includes("https://x.com/dkundel/status/1900000000000000009"));
