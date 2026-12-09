@@ -23,6 +23,7 @@
  *        summaries, cover_image_url, and author_name.
  */
 
+import { parseCanonicalFeed } from "./feed-parser";
 import {
   fetchFromRssHubContainer,
   stopRssHubContainer,
@@ -223,15 +224,6 @@ function parseAttributes(tag: string): Record<string, string> {
   return attrs;
 }
 
-function normalizeIsoDate(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const cleaned = stripTagsAndClean(raw);
-  if (!cleaned) return null;
-  const parsed = Date.parse(cleaned);
-  if (!Number.isFinite(parsed)) return null;
-  return new Date(parsed).toISOString();
-}
-
 function extractFirstTagBody(xml: string, tagNames: string[]): string | null {
   for (const tag of tagNames) {
     const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -398,57 +390,6 @@ export function extractFeedItemCoverImage(block: string, baseUrl: string): strin
   return null;
 }
 
-function extractFeedChannelAvatar(channelHeaderXml: string, baseUrl: string): string | null {
-  // Prefer <itunes:image href="...">, then <image><url>, then <logo>, then <icon>
-  // Reject tiny <=48px site favicons (e.g., WordPress default 32x32 cropped site icons).
-  const itunesMatch = /<itunes:image\b[^>]*>/i.exec(channelHeaderXml);
-  if (itunesMatch) {
-    const attrs = parseAttributes(itunesMatch[0]);
-    const url = resolveHttpUrl(attrs.href || attrs.url, baseUrl);
-    if (url && !TRACKING_IMAGE_RE.test(url) && !FEED_ICON_OR_FAVICON_RE.test(url)) return url;
-  }
-
-  const imageBlock = /<image\b[^>]*>([\s\S]*?)<\/image>/i.exec(channelHeaderXml);
-  if (imageBlock?.[1]) {
-    const w = Number.parseInt(extractFirstTagBody(imageBlock[1], ["width"]) || "", 10);
-    const h = Number.parseInt(extractFirstTagBody(imageBlock[1], ["height"]) || "", 10);
-    const isTinySiteIcon =
-      (Number.isFinite(w) && w > 0 && w <= 48) || (Number.isFinite(h) && h > 0 && h <= 48);
-    if (!isTinySiteIcon) {
-      const urlBody = extractFirstTagBody(imageBlock[1], ["url"]);
-      const resolved = resolveHttpUrl(urlBody, baseUrl);
-      if (resolved && !TRACKING_IMAGE_RE.test(resolved) && !FEED_ICON_OR_FAVICON_RE.test(resolved)) {
-        return resolved;
-      }
-    }
-  }
-
-  const logoOrIcon = extractFirstTagBody(channelHeaderXml, ["logo", "icon"]);
-  if (logoOrIcon) {
-    const resolved = resolveHttpUrl(logoOrIcon, baseUrl);
-    if (resolved && !TRACKING_IMAGE_RE.test(resolved) && !FEED_ICON_OR_FAVICON_RE.test(resolved)) {
-      return resolved;
-    }
-  }
-
-  return null;
-}
-
-function normalizeAuthorLabel(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  let cleaned = stripTagsAndClean(raw);
-  if (!cleaned) return null;
-  // Handle RSS managingEditor/author format: "email@example.com (Jane Doe)"
-  const parenMatch = /\(([^()]{2,80})\)/.exec(cleaned);
-  if (cleaned.includes("@") && parenMatch?.[1]) {
-    cleaned = parenMatch[1].trim();
-  }
-  if (!cleaned || cleaned.includes("@") || cleaned.startsWith("http") || cleaned.length > 80) {
-    return null;
-  }
-  return cleaned;
-}
-
 export function buildAuthorSlug(authorName?: string | null): string | null {
   if (!authorName) return null;
   const slug = authorName
@@ -606,293 +547,39 @@ export function parseFeedDocument(
   contentType: string = "",
   maxArticles: number = LAYER1_MAX_ARTICLES
 ): ParsedFeedDocument | null {
-  const trimmed = rawText.slice(0, MAX_FEED_TEXT_CHARS).trimStart();
-  if (!trimmed) return null;
-
   const limit = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, maxArticles));
+  const canonical = parseCanonicalFeed(rawText.slice(0, MAX_FEED_TEXT_CHARS), feedUrl, {
+    contentType,
+    maxEntries: limit,
+  });
+  if (!canonical) return null;
 
-  // 1. JSON Feed 1.0 / 1.1
-  if (trimmed.startsWith("{")) {
-    try {
-      const data = JSON.parse(trimmed) as {
-        version?: string;
-        title?: string;
-        description?: string;
-        icon?: string;
-        favicon?: string;
-        next_url?: string;
-        author?: { name?: string; avatar?: string };
-        authors?: Array<{ name?: string; avatar?: string }>;
-        items?: Array<{
-          id?: string;
-          url?: string;
-          external_url?: string;
-          title?: string;
-          summary?: string;
-          content_text?: string;
-          content_html?: string;
-          image?: string;
-          banner_image?: string;
-          date_published?: string;
-          date_modified?: string;
-          author?: { name?: string; avatar?: string };
-          authors?: Array<{ name?: string; avatar?: string }>;
-        }>;
-      };
-      const isJsonFeedVersion = (() => {
-        if (typeof data.version !== "string") return false;
-        try {
-          const parsedVer = new URL(data.version);
-          return parsedVer.hostname.toLowerCase() === "jsonfeed.org";
-        } catch {
-          return false;
-        }
-      })();
-      if (!contentType.toLowerCase().includes("json") && !isJsonFeedVersion) {
-        return null;
-      }
-      if (!Array.isArray(data.items)) return null;
-      const feedTitle = data.title ? stripTagsAndClean(data.title) : null;
-      const bio = cleanExcerpt(data.description, 450);
-      const feedAuthorObj = data.authors?.[0] || data.author;
-      const feedAuthorName = normalizeAuthorLabel(feedAuthorObj?.name);
-      const avatarUrl =
-        resolveHttpUrl(feedAuthorObj?.avatar, feedUrl) ||
-        resolveHttpUrl(data.icon, feedUrl) ||
-        null;
-      const nextPageUrl = resolveHttpUrl(data.next_url, feedUrl);
+  const filterAvatar = (url: string | null): string | null => {
+    if (!url) return null;
+    if (TRACKING_IMAGE_RE.test(url) || FEED_ICON_OR_FAVICON_RE.test(url)) return null;
+    return url;
+  };
 
-      const articles: Layer1Article[] = [];
-      const seenUrls = new Set<string>();
-      const distinctAuthorSet = new Set<string>();
-
-      for (const item of data.items) {
-        const itemAuthor = normalizeAuthorLabel(item.authors?.[0]?.name || item.author?.name);
-        if (itemAuthor) distinctAuthorSet.add(itemAuthor.toLowerCase());
-        if (articles.length >= limit) continue;
-
-        const url = resolveHttpUrl(item.url || item.external_url, feedUrl);
-        const title = item.title ? stripTagsAndClean(item.title) : "";
-        if (!url || !title) continue;
-        const urlKey = url.toLowerCase().replace(/\/+$/, "");
-        if (seenUrls.has(urlKey)) continue;
-        seenUrls.add(urlKey);
-
-        const cover =
-          resolveHttpUrl(item.image || item.banner_image, feedUrl) ||
-          (item.content_html ? extractFirstImageFromHtmlSnippet(item.content_html, url) : null);
-
-        articles.push({
-          title,
-          url,
-          published_at: normalizeIsoDate(item.date_published || item.date_modified),
-          summary: cleanExcerpt(item.summary || item.content_text || item.content_html),
-          source_name: feedTitle,
-          cover_image_url: cover,
-          author_name: itemAuthor || feedAuthorName,
-        });
-      }
-
-      return {
-        format: "json_feed",
-        feedUrl,
-        title: feedTitle,
-        bio,
-        avatarUrl,
-        authorName: feedAuthorName,
-        articles,
-        distinctAuthors: Array.from(distinctAuthorSet),
-        nextPageUrl,
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  // Reject HTML documents accidentally returned by feed URLs
-  if (/^<!doctype\s+html|^<html\b/i.test(trimmed)) {
-    return null;
-  }
-
-  const isAtom = /<feed\b[^>]*>/i.test(trimmed) && !/<rss\b/i.test(trimmed);
-  const isRss = /<rss\b/i.test(trimmed) || /<rdf:RDF\b/i.test(trimmed) || /<channel\b/i.test(trimmed);
-  if (!isAtom && !isRss) {
-    return null;
-  }
-
-  // 2. Atom 1.0
-  if (isAtom) {
-    const firstEntryIdx = trimmed.search(/<entry\b/i);
-    const headerXml = firstEntryIdx >= 0 ? trimmed.slice(0, firstEntryIdx) : trimmed;
-    const feedTitle = extractFirstTagBody(headerXml, ["title"]);
-    const cleanTitle = feedTitle ? stripTagsAndClean(feedTitle) : null;
-    const bio = cleanExcerpt(extractFirstTagBody(headerXml, ["subtitle", "tagline"]), 450);
-    const avatarUrl = extractFeedChannelAvatar(headerXml, feedUrl);
-    const feedAuthorBlock = /<author\b[^>]*>([\s\S]*?)<\/author>/i.exec(headerXml)?.[1] || "";
-    const feedAuthorName = normalizeAuthorLabel(
-      extractFirstTagBody(feedAuthorBlock, ["name"]) || feedAuthorBlock
-    );
-
-    let atomNextPageUrl: string | null = null;
-    const headerLinkRegex = /<link\b[^>]*>/gi;
-    let headerLinkMatch: RegExpExecArray | null;
-    while ((headerLinkMatch = headerLinkRegex.exec(headerXml)) !== null) {
-      const attrs = parseAttributes(headerLinkMatch[0]);
-      if ((attrs.rel || "").toLowerCase() === "next" && attrs.href) {
-        const resolvedNext = resolveHttpUrl(attrs.href, feedUrl);
-        if (resolvedNext) {
-          atomNextPageUrl = resolvedNext;
-          break;
-        }
-      }
-    }
-
-    const articles: Layer1Article[] = [];
-    const seenUrls = new Set<string>();
-    const distinctAuthorSet = new Set<string>();
-
-    const entryRegex = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
-    let match: RegExpExecArray | null;
-    while ((match = entryRegex.exec(trimmed)) !== null) {
-      const block = match[1];
-      const authorBlock = /<author\b[^>]*>([\s\S]*?)<\/author>/i.exec(block)?.[1] || "";
-      const itemAuthor = normalizeAuthorLabel(
-        extractFirstTagBody(authorBlock, ["name"]) ||
-          extractFirstTagBody(block, ["dc:creator"]) ||
-          authorBlock
-      );
-      if (itemAuthor) distinctAuthorSet.add(itemAuthor.toLowerCase());
-      if (articles.length >= limit) continue;
-
-      const rawTitle = extractFirstTagBody(block, ["title"]);
-      const title = rawTitle ? stripTagsAndClean(rawTitle) : "";
-      if (!title) continue;
-
-      let articleUrl: string | null = null;
-      const linkRegex = /<link\b[^>]*>/gi;
-      let linkMatch: RegExpExecArray | null;
-      let fallbackLink: string | null = null;
-      while ((linkMatch = linkRegex.exec(block)) !== null) {
-        const attrs = parseAttributes(linkMatch[0]);
-        if (!attrs.href) continue;
-        const rel = (attrs.rel || "alternate").toLowerCase();
-        if (rel === "alternate") {
-          articleUrl = resolveHttpUrl(attrs.href, feedUrl);
-          if (articleUrl) break;
-        } else if (!fallbackLink && rel !== "self" && rel !== "replies" && rel !== "enclosure") {
-          fallbackLink = resolveHttpUrl(attrs.href, feedUrl);
-        }
-      }
-      articleUrl = articleUrl || fallbackLink;
-      if (!articleUrl) continue;
-
-      const urlKey = articleUrl.toLowerCase().replace(/\/+$/, "");
-      if (seenUrls.has(urlKey)) continue;
-      seenUrls.add(urlKey);
-
-      const publishedAt = normalizeIsoDate(
-        extractFirstTagBody(block, ["published", "updated", "dc:date"])
-      );
-      const summary = cleanExcerpt(extractFirstTagBody(block, ["summary", "content"]));
-      const cover = extractFeedItemCoverImage(block, articleUrl);
-
-      articles.push({
-        title,
-        url: articleUrl,
-        published_at: publishedAt,
-        summary,
-        source_name: cleanTitle,
-        cover_image_url: cover,
-        author_name: itemAuthor || feedAuthorName,
-      });
-    }
-
-    return {
-      format: "atom",
-      feedUrl,
-      title: cleanTitle,
-      bio,
-      avatarUrl,
-      authorName: feedAuthorName,
-      articles,
-      distinctAuthors: Array.from(distinctAuthorSet),
-      nextPageUrl: atomNextPageUrl,
-    };
-  }
-
-  // 3. RSS 2.0 / RDF
-  const firstItemIdx = trimmed.search(/<item\b/i);
-  const headerXml = firstItemIdx >= 0 ? trimmed.slice(0, firstItemIdx) : trimmed;
-  const rawChannelTitle = extractFirstTagBody(headerXml, ["title"]);
-  const channelTitle = rawChannelTitle ? stripTagsAndClean(rawChannelTitle) : null;
-  const bio = cleanExcerpt(
-    extractFirstTagBody(headerXml, ["description", "itunes:summary", "itunes:subtitle"]),
-    450
-  );
-  const avatarUrl = extractFeedChannelAvatar(headerXml, feedUrl);
-  const channelAuthorName = normalizeAuthorLabel(
-    extractFirstTagBody(headerXml, ["itunes:author", "managingEditor", "dc:creator", "author"])
-  );
-
-  const articles: Layer1Article[] = [];
-  const seenUrls = new Set<string>();
-  const distinctAuthorSet = new Set<string>();
-
-  const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = itemRegex.exec(trimmed)) !== null) {
-    const block = match[1];
-    const authorBlock = /<author\b[^>]*>([\s\S]*?)<\/author>/i.exec(block)?.[1] || "";
-    const itemAuthor = normalizeAuthorLabel(
-      extractFirstTagBody(block, ["dc:creator"]) ||
-        extractFirstTagBody(authorBlock, ["name"]) ||
-        authorBlock
-    );
-    if (itemAuthor) distinctAuthorSet.add(itemAuthor.toLowerCase());
-    if (articles.length >= limit) continue;
-
-    const rawTitle = extractFirstTagBody(block, ["title"]);
-    const title = rawTitle ? stripTagsAndClean(rawTitle) : "";
-    if (!title) continue;
-
-    const rawLink =
-      extractFirstTagBody(block, ["link"]) ||
-      extractFirstTagBody(block, ["guid"]);
-    const articleUrl = resolveHttpUrl(rawLink, feedUrl);
-    if (!articleUrl) continue;
-
-    const urlKey = articleUrl.toLowerCase().replace(/\/+$/, "");
-    if (seenUrls.has(urlKey)) continue;
-    seenUrls.add(urlKey);
-
-    const publishedAt = normalizeIsoDate(
-      extractFirstTagBody(block, ["pubDate", "dc:date", "published", "updated"])
-    );
-    const summary = cleanExcerpt(
-      extractFirstTagBody(block, ["description", "content:encoded", "summary"])
-    );
-    const cover = extractFeedItemCoverImage(block, articleUrl);
-
-    articles.push({
-      title,
-      url: articleUrl,
-      published_at: publishedAt,
-      summary,
-      source_name: channelTitle,
-      cover_image_url: cover,
-      author_name: itemAuthor || channelAuthorName,
-    });
-  }
+  const articles: Layer1Article[] = canonical.entries.slice(0, limit).map((entry) => ({
+    title: entry.title,
+    url: entry.url,
+    published_at: entry.published_at,
+    summary: cleanExcerpt(entry.summary_text || entry.content_text || entry.summary_html || entry.content_html),
+    source_name: entry.source_name || canonical.title,
+    cover_image_url: filterAvatar(entry.cover_image_url),
+    author_name: entry.primary_author || canonical.author_name,
+  }));
 
   return {
-    format: "rss",
+    format: canonical.format === "json" ? "json_feed" : canonical.format === "atom" ? "atom" : "rss",
     feedUrl,
-    title: channelTitle,
-    bio,
-    avatarUrl,
-    authorName: channelAuthorName,
+    title: canonical.title,
+    bio: cleanExcerpt(canonical.description, 450),
+    avatarUrl: filterAvatar(canonical.avatar_url),
+    authorName: canonical.author_name,
     articles,
-    distinctAuthors: Array.from(distinctAuthorSet),
+    distinctAuthors: canonical.distinct_authors,
+    nextPageUrl: canonical.next_page_url,
   };
 }
 

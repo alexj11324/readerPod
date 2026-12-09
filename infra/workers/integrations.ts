@@ -16,7 +16,17 @@
  * - DELETE /v1/integrations/tokens/:id           (Revoke personal API token in R2)
  */
 
-import { parseHTML } from "linkedom/worker";
+import { decodeWords } from "postal-mime";
+import {
+  extractGmailStructuredBodies,
+  MAX_INBOUND_EMAIL_BYTES as NEWSLETTER_MAX_INBOUND_BYTES,
+  normalizeNewsletterDocument,
+  parseRawEmailWithPostalMime,
+  type NewsletterContentBlock,
+  type NormalizedNewsletterDocument,
+} from "./newsletter-parser";
+
+export type { NewsletterContentBlock };
 
 export interface IntegrationsEnv {
   CONTENT_BUCKET?: R2Bucket;
@@ -62,15 +72,6 @@ export interface InboundEmailMessage {
   forward?(rcptTo: string, headers?: Headers): Promise<void>;
 }
 
-export interface NewsletterContentBlock {
-  locator_id: string;
-  position: number;
-  block_type: "heading" | "paragraph" | "blockquote" | "list_item" | "image" | "code" | "divider";
-  level: number | null;
-  plain_text: string;
-  media_ref: string | null;
-}
-
 export interface GmailSenderSummary {
   sender_email: string;
   sender_name: string;
@@ -81,23 +82,7 @@ export interface GmailSenderSummary {
   has_list_header: boolean;
 }
 
-export interface GmailNewsletterItem {
-  id: string;
-  thread_id: string | null;
-  title: string;
-  sender_name: string;
-  sender_email: string;
-  list_id: string | null;
-  received_at: string;
-  snippet: string;
-  html_content: string;
-  plain_text: string;
-  blocks: NewsletterContentBlock[];
-  hero_image_url: string | null;
-  word_count: number;
-  estimated_read_minutes: number;
-  source: "gmail" | "forwarding";
-}
+export type GmailNewsletterItem = NormalizedNewsletterDocument;
 
 const DEFAULT_GMAIL_API_BASE = "https://gmail.googleapis.com/gmail/v1";
 const DEFAULT_GMAIL_REDIRECT_URI = "https://getreaderpod.app/v1/integrations/gmail/callback";
@@ -121,7 +106,6 @@ const DEFAULT_READWISE_API_BASE = "https://readwise.io";
 const KINDLE_EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@(?:free\.)?kindle\.com$/i;
 const MAX_ACTIVE_TOKENS_PER_USER = 25;
 const MAX_REVOKED_HISTORY_PER_USER = 50;
-const CJK_GLOBAL_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/g;
 
 function jsonResponse(payload: unknown, status: number = 200, extraHeaders?: Record<string, string>): Response {
   return Response.json(payload, {
@@ -1119,68 +1103,13 @@ async function initGmailAuthSession(
   return { ok: true, session };
 }
 
-function decodeCharsetBytes(bytes: Uint8Array, rawCharset: string = "utf-8"): string {
-  const normalized = rawCharset.trim().toLowerCase().replace(/^["']|["']$/g, "") || "utf-8";
-  try {
-    return new TextDecoder(normalized, { fatal: false }).decode(bytes);
-  } catch {
-    return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  }
-}
-
-function decodeBase64ToBytes(input: string): Uint8Array {
-  const cleaned = input.replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
-  if (!cleaned) return new Uint8Array(0);
-  const pad = cleaned.length % 4 === 0 ? "" : "=".repeat(4 - (cleaned.length % 4));
-  try {
-    const binary = atob(cleaned + pad);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return new Uint8Array(0);
-  }
-}
-
-function decodeQuotedPrintableToBytes(input: string, underscoreAsSpace: boolean = false): Uint8Array {
-  const unfolded = underscoreAsSpace ? input : input.replace(/=\r?\n/g, "");
-  const out: number[] = [];
-  for (let i = 0; i < unfolded.length; i += 1) {
-    const ch = unfolded[i];
-    if (ch === "=" && i + 2 < unfolded.length) {
-      const hex = unfolded.slice(i + 1, i + 3);
-      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
-        out.push(Number.parseInt(hex, 16));
-        i += 2;
-        continue;
-      }
-    }
-    if (underscoreAsSpace && ch === "_") {
-      out.push(0x20);
-      continue;
-    }
-    const code = unfolded.charCodeAt(i);
-    if (code <= 0xff) {
-      out.push(code);
-    } else {
-      const encoded = new TextEncoder().encode(ch);
-      for (const b of encoded) out.push(b);
-    }
-  }
-  return new Uint8Array(out);
-}
-
 function decodeMimeEncodedWords(raw: string): string {
   if (!raw || !raw.includes("=?")) return raw;
-  // Per RFC 2047 §6.2, whitespace between consecutive encoded-words is ignored.
-  const collapsed = raw.replace(/\?=\s+=\?/g, "?==?");
-  return collapsed.replace(/=\?([^?]+)\?([bBqQ])\?([^?]*)\?=/g, (_match, charset: string, encoding: string, text: string) => {
-    const enc = encoding.toUpperCase();
-    const bytes = enc === "B" ? decodeBase64ToBytes(text) : decodeQuotedPrintableToBytes(text, true);
-    return bytes.length > 0 ? decodeCharsetBytes(bytes, charset) : text;
-  });
+  try {
+    return decodeWords(raw);
+  } catch {
+    return raw;
+  }
 }
 
 const GENERIC_SENDER_LOCAL_PARTS = new Set([
@@ -1301,598 +1230,27 @@ function resolveMessageTimestamp(internalDate?: string, dateHeader?: string): { 
 }
 
 function extractGmailBodies(part: GmailMessagePart | undefined): { html: string; plain: string } {
-  if (!part) return { html: "", plain: "" };
-  let html = "";
-  let plain = "";
-
-  const walk = (node: GmailMessagePart): void => {
-    const mime = (node.mimeType || "").toLowerCase();
-    if (mime === "text/html" && node.body?.data && !html) {
-      html = base64UrlToUtf8(node.body.data);
-    } else if (mime === "text/plain" && node.body?.data && !plain) {
-      plain = base64UrlToUtf8(node.body.data);
-    }
-    if (Array.isArray(node.parts)) {
-      for (const child of node.parts) {
-        walk(child);
-      }
-    }
-  };
-
-  walk(part);
-  return { html, plain };
-}
-
-// ============================================================================
-// Structured Newsletter HTML -> Content Blocks Parser
-// ============================================================================
-
-const NEWSLETTER_HIDDEN_CLASS_ID_RE =
-  /(?:^|[\s_-])(preheader|preview[-_]?text|mcnpreviewtext|email[-_]?preheader|email[-_]?footer|newsletter[-_]?footer|post[-_]?footer|subscription[-_]?footer|substack[-_]?footer|beehiiv[-_]?footer|unsubscribe|view[-_]?in[-_]?browser|social[-_]?(?:bar|links|buttons|icons)|share[-_]?(?:bar|buttons|links)|app[-_]?banner)(?:$|[\s_-])/i;
-
-const NEWSLETTER_TRACKING_IMAGE_URL_RE =
-  /(?:(?:^|\/)(?:pixel|spacer|blank|1x1|beacon)\.(?:gif|png|jpe?g|webp)(?:[?#]|$)|\/1x1\/|\/(?:tracking|pixel)\/|open[-_]?pixel|\/open(?:[?#]|$)|\/track\/(?:open|click|pixel)|\/wf\/open(?:[/?#]|$)|\/tr(?:\?|$)|eotrx\.substackcdn\.com\/open|substack\.com\/api\/v1\/email\/open|list-manage\.com\/track|mailchimp\.com\/track|sendgrid\.net\/wf\/open|beehiiv\.com\/o\/|customeriomail\.com\/e\/o\/|doubleclick\.net|google-analytics\.com|facebook\.com\/tr|\.svg(?:[?#]|$)|\.ico(?:[?#]|$)|\/avatar\/|\/avatars\/|gravatar\.com\/avatar|social[-_]?icon|twitter[-_]?icon|facebook[-_]?icon|instagram[-_]?icon|linkedin[-_]?icon|youtube[-_]?icon|unsubscribe[-_]?icon)/i;
-
-const NEWSLETTER_NOISE_IMAGE_ATTR_RE =
-  /(?:tracking|open\s*pixel|spacer|1x1|social[-_]?icon|avatar|profile[-_]?pic|brand[-_]?badge|heart[-_]?icon|comment[-_]?icon|restack[-_]?icon|share[-_]?icon)/i;
-
-const NEWSLETTER_CHROME_PARAGRAPH_PATTERNS: RegExp[] = [
-  /^(?:view|read|open)\s+(?:this\s+email\s+)?(?:in\s+(?:your\s+)?browser|online|in\s+(?:the\s+)?app)\.?$/i,
-  /^(?:forward(?:ed)?\s+this\s+email\??\s*(?:subscribe\s+here)?|forward\s+to\s+a\s+friend|share\s+this\s+post|like|comment|restack|share|subscribe|upgrade\s+to\s+paid|start\s+writing|get\s+the\s+app)\.?$/i,
-  /^(?:unsubscribe|manage\s+(?:your\s+)?(?:subscription|preferences)|update\s+(?:your\s+)?preferences|email\s+preferences|opt\s+out)(?:\s*[|·•-].*)?$/i,
-  /(?:you(?:'re|\s+are)?\s+(?:receiving|getting)\s+this\s+email\s+because|you\s+received\s+this\s+email\s+because|you're\s+on\s+the\s+free\s+list\s+for|to\s+stop\s+receiving\s+these\s+emails|click\s+here\s+to\s+unsubscribe|unsubscribe\s+from\s+this\s+list|unsubscribe\s+at\s+any\s+time)/i,
-  /(?:sent\s+via\s+substack|powered\s+by\s+(?:beehiiv|ghost|convertkit|kit|mailchimp|buttondown)|©\s*20\d{2}\b.*(?:unsubscribe|all\s+rights\s+reserved|street|ave\b|blvd\b|san\s+francisco|new\s+york))/i,
-];
-
-function cleanNewsletterText(raw: string): string {
-  let text = raw
-    .replace(/\u00a0/g, " ")
-    .replace(/[\u200b-\u200f\u034f\u00ad\ufeff]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  text = text.replace(
-    /([\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]) ([\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef])/g,
-    "$1$2"
-  );
-  text = text.replace(
-    /([\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]) ([\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef])/g,
-    "$1$2"
-  );
-  return text.trim();
-}
-
-function isNoiseNewsletterParagraph(text: string): boolean {
-  const cleaned = text.trim();
-  if (!cleaned) return true;
-  if (/^[\s\-_=•·|~*]+$/.test(cleaned)) return true;
-  if (cleaned.length <= 280) {
-    for (const pattern of NEWSLETTER_CHROME_PARAGRAPH_PATTERNS) {
-      if (pattern.test(cleaned)) return true;
-    }
-    if (/\bunsubscribe\b/i.test(cleaned) && cleaned.length <= 160) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isHiddenNewsletterElement(el: Element): boolean {
-  if (el.hasAttribute("hidden")) return true;
-  if ((el.getAttribute("aria-hidden") || "").trim().toLowerCase() === "true") return true;
-
-  const classAndId = `${el.getAttribute("class") || ""} ${el.getAttribute("id") || ""}`.trim();
-  if (classAndId && NEWSLETTER_HIDDEN_CLASS_ID_RE.test(classAndId)) {
-    return true;
-  }
-
-  const style = (el.getAttribute("style") || "").toLowerCase();
-  if (style) {
-    if (/display\s*:\s*none/.test(style)) return true;
-    if (/visibility\s*:\s*hidden/.test(style)) return true;
-    if (/mso-hide\s*:\s*all/.test(style)) return true;
-    if (/opacity\s*:\s*0(?:\.0+)?(?:\s*;|$)/.test(style)) return true;
-    if (/font-size\s*:\s*(?:0(?:px|em|rem|pt|%)?|1px)(?:\s*;|$)/.test(style)) return true;
-    if (/(?:^|;)\s*(?:max-)?height\s*:\s*0(?:px)?(?:\s*;|$)/.test(style) && /overflow\s*:\s*hidden/.test(style)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function parsePixelDimension(raw: string | null | undefined): number | null {
-  if (!raw) return null;
-  const match = /^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$/i.exec(raw);
-  if (!match) return null;
-  const num = Number.parseFloat(match[1]);
-  return Number.isFinite(num) ? num : null;
-}
-
-function extractInlineStyleDim(style: string, prop: "width" | "height"): number | null {
-  const re = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*(\\d+(?:\\.\\d+)?)\\s*px`, "i");
-  const m = re.exec(style);
-  if (!m) return null;
-  const val = Number.parseFloat(m[1]);
-  return Number.isFinite(val) ? val : null;
-}
-
-function resolveEditorialNewsletterImage(img: Element): { url: string; caption: string } | null {
-  const rawSrc = (img.getAttribute("src") || img.getAttribute("data-src") || "").trim();
-  if (!rawSrc || rawSrc.startsWith("data:") || rawSrc.startsWith("cid:") || rawSrc.startsWith("blob:")) {
-    return null;
-  }
-
-  let normalizedUrl: string;
-  try {
-    const parsed = new URL(rawSrc.startsWith("//") ? `https:${rawSrc}` : rawSrc);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    normalizedUrl = parsed.toString();
-  } catch {
-    return null;
-  }
-
-  if (NEWSLETTER_TRACKING_IMAGE_URL_RE.test(normalizedUrl)) {
-    return null;
-  }
-
-  const style = img.getAttribute("style") || "";
-  const width = parsePixelDimension(img.getAttribute("width")) ?? extractInlineStyleDim(style, "width");
-  const height = parsePixelDimension(img.getAttribute("height")) ?? extractInlineStyleDim(style, "height");
-  if ((width !== null && width <= 2) || (height !== null && height <= 2)) {
-    return null;
-  }
-  if (width !== null && height !== null && width <= 40 && height <= 40) {
-    return null;
-  }
-
-  const attrSummary = `${img.getAttribute("alt") || ""} ${img.getAttribute("class") || ""} ${img.getAttribute("id") || ""}`.trim();
-  if (attrSummary && NEWSLETTER_NOISE_IMAGE_ATTR_RE.test(attrSummary)) {
-    return null;
-  }
-
-  const rawAlt = cleanNewsletterText(img.getAttribute("alt") || "");
-  const caption = rawAlt.length <= 240 ? rawAlt : "";
-  return { url: normalizedUrl, caption };
-}
-
-function normalizedImageDedupKey(urlStr: string): string {
-  try {
-    const u = new URL(urlStr);
-    return `${u.hostname.toLowerCase().replace(/^www\./, "")}${u.pathname.replace(/\/+$/, "")}`;
-  } catch {
-    return urlStr.trim().toLowerCase();
-  }
-}
-
-async function computeNewsletterBlockLocator(position: number, plainText: string): Promise<string> {
-  const normalized = plainText.trim().split(/\s+/).filter(Boolean).join(" ");
-  const digest = await sha256Hex(normalized);
-  return `blk_v1_${String(position).padStart(4, "0")}_${digest.slice(0, 8)}`;
-}
-
-function countEffectiveNewsletterWords(blocks: Array<{ block_type: string; plain_text: string }>, fallbackPlain: string): number {
-  let effectiveWords = 0;
-  for (const b of blocks) {
-    if (b.block_type === "image" || b.block_type === "divider") continue;
-    const text = b.plain_text;
-    const cjkCount = (text.match(CJK_GLOBAL_RE) || []).length;
-    const nonCjk = text.replace(CJK_GLOBAL_RE, " ");
-    const latinWords = nonCjk.trim().split(/\s+/).filter(Boolean).length;
-    effectiveWords += latinWords + Math.ceil(cjkCount / 2);
-  }
-  if (effectiveWords === 0 && fallbackPlain.trim()) {
-    const cjkCount = (fallbackPlain.match(CJK_GLOBAL_RE) || []).length;
-    const nonCjk = fallbackPlain.replace(CJK_GLOBAL_RE, " ");
-    const latinWords = nonCjk.trim().split(/\s+/).filter(Boolean).length;
-    effectiveWords = latinWords + Math.ceil(cjkCount / 2);
-  }
-  return effectiveWords;
-}
-
-interface RawNewsletterBlock {
-  block_type: NewsletterContentBlock["block_type"];
-  level: number | null;
-  plain_text: string;
-  media_ref: string | null;
-}
-
-function parsePlainTextFallbackToRawBlocks(plainText: string): RawNewsletterBlock[] {
-  const normalized = plainText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-  if (!normalized) return [];
-
-  let chunks = normalized
-    .split(/\n{2,}/)
-    .map((c) => c.trim())
-    .filter(Boolean);
-  if (chunks.length <= 1) {
-    const singleLines = normalized
-      .split(/\n/)
-      .map((c) => c.trim())
-      .filter(Boolean);
-    if (singleLines.length > 1) {
-      chunks = singleLines;
-    }
-  }
-
-  const rawBlocks: RawNewsletterBlock[] = [];
-  for (const chunk of chunks) {
-    if (chunk.startsWith(">")) {
-      const cleaned = cleanNewsletterText(chunk.replace(/^>\s*/gm, ""));
-      if (cleaned && !isNoiseNewsletterParagraph(cleaned)) {
-        rawBlocks.push({ block_type: "blockquote", level: null, plain_text: cleaned, media_ref: null });
-      }
-      continue;
-    }
-    if (/^(?:[-*•])\s+/.test(chunk)) {
-      const lines = chunk.split(/\n/).map((l) => l.trim()).filter(Boolean);
-      for (const line of lines) {
-        const cleaned = cleanNewsletterText(line.replace(/^(?:[-*•])\s+/, ""));
-        if (cleaned && !isNoiseNewsletterParagraph(cleaned)) {
-          rawBlocks.push({ block_type: "list_item", level: null, plain_text: cleaned, media_ref: null });
-        }
-      }
-      continue;
-    }
-    const cleaned = cleanNewsletterText(chunk.replace(/\n+/g, " "));
-    if (cleaned && !isNoiseNewsletterParagraph(cleaned)) {
-      rawBlocks.push({ block_type: "paragraph", level: null, plain_text: cleaned, media_ref: null });
-    }
-  }
-  return rawBlocks;
+  const extracted = extractGmailStructuredBodies(part);
+  return { html: extracted.html, plain: extracted.plain };
 }
 
 export async function parseNewsletterHtmlToBlocks(
   html: string,
   plainFallback: string = ""
 ): Promise<NewsletterContentBlock[]> {
-  const rawBlocks: RawNewsletterBlock[] = [];
-  const seenImageKeys = new Set<string>();
-
-  const trimmedHtml = html.trim();
-  if (trimmedHtml) {
-    try {
-      const wrappedHtml = /<body\b/i.test(trimmedHtml)
-        ? trimmedHtml
-        : `<!DOCTYPE html><html><body>${trimmedHtml}</body></html>`;
-      const { document } = parseHTML(wrappedHtml);
-      const root = document.body || document.documentElement;
-
-      if (root) {
-        const SKIP_TAGS = new Set([
-          "script",
-          "style",
-          "noscript",
-          "template",
-          "svg",
-          "canvas",
-          "iframe",
-          "form",
-          "input",
-          "select",
-          "textarea",
-          "button",
-          "head",
-          "meta",
-          "link",
-          "title",
-          "footer",
-          "nav",
-        ]);
-
-        const BLOCK_TAGS = new Set([
-          "p",
-          "div",
-          "section",
-          "article",
-          "main",
-          "header",
-          "center",
-          "blockquote",
-          "pre",
-          "ul",
-          "ol",
-          "li",
-          "figure",
-          "table",
-          "thead",
-          "tbody",
-          "tfoot",
-          "tr",
-          "td",
-          "th",
-          "h1",
-          "h2",
-          "h3",
-          "h4",
-          "h5",
-          "h6",
-          "hr",
-          "dl",
-          "dt",
-          "dd",
-        ]);
-
-        const emitTextParagraphs = (rawText: string, blockType: "paragraph" | "blockquote" | "list_item"): void => {
-          const chunks = rawText.split(/\n{2,}/);
-          for (const chunk of chunks) {
-            const cleaned = cleanNewsletterText(chunk.replace(/\n+/g, " "));
-            if (!cleaned || isNoiseNewsletterParagraph(cleaned)) continue;
-            const prev = rawBlocks[rawBlocks.length - 1];
-            if (prev && prev.block_type === blockType && prev.plain_text === cleaned) continue;
-            rawBlocks.push({
-              block_type: blockType,
-              level: null,
-              plain_text: cleaned,
-              media_ref: null,
-            });
-          }
-        };
-
-        const emitImage = (img: Element, explicitCaption: string = ""): void => {
-          const resolved = resolveEditorialNewsletterImage(img);
-          if (!resolved) return;
-          const dedupKey = normalizedImageDedupKey(resolved.url);
-          if (seenImageKeys.has(dedupKey)) return;
-          seenImageKeys.add(dedupKey);
-          rawBlocks.push({
-            block_type: "image",
-            level: null,
-            plain_text: explicitCaption ? cleanNewsletterText(explicitCaption).slice(0, 240) : resolved.caption,
-            media_ref: resolved.url,
-          });
-        };
-
-        const collectInlineText = (node: Node): string => {
-          if (node.nodeType === 3) return node.nodeValue || "";
-          if (node.nodeType !== 1) return "";
-          const el = node as Element;
-          const tag = el.tagName.toLowerCase();
-          if (SKIP_TAGS.has(tag) || isHiddenNewsletterElement(el)) return "";
-          if (tag === "br") return "\n";
-          let acc = "";
-          for (const child of Array.from(el.childNodes)) {
-            const piece = collectInlineText(child);
-            if (!piece) continue;
-            if (acc && !/\s$/.test(acc) && !/^\s/.test(piece) && !/^[,.;:!?)]/.test(piece)) {
-              const lastChar = acc[acc.length - 1];
-              const firstChar = piece[0];
-              if (/[A-Za-z0-9]/.test(lastChar) && /[A-Za-z0-9]/.test(firstChar)) {
-                acc += " ";
-              }
-            }
-            acc += piece;
-          }
-          return acc;
-        };
-
-        const hasBlockDescendants = (el: Element): boolean => {
-          for (const child of Array.from(el.children)) {
-            const t = child.tagName.toLowerCase();
-            if (BLOCK_TAGS.has(t)) return true;
-            if (hasBlockDescendants(child)) return true;
-          }
-          return false;
-        };
-
-        const walkMixedInlineContainer = (el: Element, textType: "paragraph" | "blockquote" | "list_item"): void => {
-          let textBuf = "";
-          const flush = (): void => {
-            if (textBuf.trim()) {
-              emitTextParagraphs(textBuf, textType);
-            }
-            textBuf = "";
-          };
-
-          const visitInline = (node: Node): void => {
-            if (node.nodeType === 3) {
-              const v = node.nodeValue || "";
-              if (v) textBuf += v;
-              return;
-            }
-            if (node.nodeType !== 1) return;
-            const childEl = node as Element;
-            const tag = childEl.tagName.toLowerCase();
-            if (SKIP_TAGS.has(tag) || isHiddenNewsletterElement(childEl)) return;
-            if (tag === "br") {
-              textBuf += "\n";
-              return;
-            }
-            if (tag === "img") {
-              flush();
-              emitImage(childEl);
-              return;
-            }
-            if (tag === "hr") {
-              flush();
-              if (rawBlocks.length > 0 && rawBlocks[rawBlocks.length - 1].block_type !== "divider") {
-                rawBlocks.push({ block_type: "divider", level: null, plain_text: "", media_ref: null });
-              }
-              return;
-            }
-            for (const grandChild of Array.from(childEl.childNodes)) {
-              visitInline(grandChild);
-            }
-          };
-
-          for (const child of Array.from(el.childNodes)) {
-            visitInline(child);
-          }
-          flush();
-        };
-
-        const walkNode = (node: Node): void => {
-          if (node.nodeType === 3) {
-            const txt = cleanNewsletterText(node.nodeValue || "");
-            if (txt && txt.length >= 2 && !isNoiseNewsletterParagraph(txt)) {
-              rawBlocks.push({ block_type: "paragraph", level: null, plain_text: txt, media_ref: null });
-            }
-            return;
-          }
-          if (node.nodeType !== 1) return;
-          const el = node as Element;
-          const tag = el.tagName.toLowerCase();
-          if (SKIP_TAGS.has(tag) || isHiddenNewsletterElement(el)) return;
-
-          if (/^h[1-6]$/.test(tag)) {
-            const level = Math.min(Math.max(Number.parseInt(tag[1], 10) || 2, 1), 6);
-            const text = cleanNewsletterText(collectInlineText(el).replace(/\n+/g, " "));
-            if (text && !isNoiseNewsletterParagraph(text)) {
-              rawBlocks.push({ block_type: "heading", level, plain_text: text, media_ref: null });
-            }
-            return;
-          }
-
-          if (tag === "hr") {
-            if (rawBlocks.length > 0 && rawBlocks[rawBlocks.length - 1].block_type !== "divider") {
-              rawBlocks.push({ block_type: "divider", level: null, plain_text: "", media_ref: null });
-            }
-            return;
-          }
-
-          if (tag === "pre") {
-            const codeEl = el.querySelector("code") || el;
-            const codeText = (codeEl.textContent || "").replace(/\r\n/g, "\n").trim();
-            if (codeText) {
-              rawBlocks.push({ block_type: "code", level: null, plain_text: codeText, media_ref: null });
-            }
-            return;
-          }
-
-          if (tag === "img") {
-            emitImage(el);
-            return;
-          }
-
-          if (tag === "figure") {
-            const imgs = Array.from(el.querySelectorAll("img"));
-            const figcaption = el.querySelector("figcaption");
-            const caption = figcaption ? cleanNewsletterText(collectInlineText(figcaption)) : "";
-            if (imgs.length > 0) {
-              imgs.forEach((img, idx) => emitImage(img, idx === imgs.length - 1 ? caption : ""));
-              return;
-            }
-            for (const child of Array.from(el.childNodes)) {
-              walkNode(child);
-            }
-            return;
-          }
-
-          if (tag === "blockquote") {
-            if (!hasBlockDescendants(el)) {
-              walkMixedInlineContainer(el, "blockquote");
-              return;
-            }
-            const beforeCount = rawBlocks.length;
-            for (const child of Array.from(el.childNodes)) {
-              walkNode(child);
-            }
-            for (let i = beforeCount; i < rawBlocks.length; i += 1) {
-              if (rawBlocks[i].block_type === "paragraph") {
-                rawBlocks[i].block_type = "blockquote";
-              }
-            }
-            return;
-          }
-
-          if (tag === "ul" || tag === "ol") {
-            for (const child of Array.from(el.children)) {
-              if (child.tagName.toLowerCase() === "li") {
-                if (!hasBlockDescendants(child)) {
-                  walkMixedInlineContainer(child, "list_item");
-                } else {
-                  const beforeCount = rawBlocks.length;
-                  for (const grandChild of Array.from(child.childNodes)) {
-                    walkNode(grandChild);
-                  }
-                  for (let i = beforeCount; i < rawBlocks.length; i += 1) {
-                    if (rawBlocks[i].block_type === "paragraph") {
-                      rawBlocks[i].block_type = "list_item";
-                    }
-                  }
-                }
-              }
-            }
-            return;
-          }
-
-          if (tag === "p" || !hasBlockDescendants(el)) {
-            walkMixedInlineContainer(el, "paragraph");
-            return;
-          }
-
-          let inlineBuf = "";
-          const flushInlineBuf = (): void => {
-            if (inlineBuf.trim()) {
-              emitTextParagraphs(inlineBuf, "paragraph");
-            }
-            inlineBuf = "";
-          };
-
-          for (const child of Array.from(el.childNodes)) {
-            if (child.nodeType === 3) {
-              const val = child.nodeValue || "";
-              if (val.trim()) inlineBuf += val;
-            } else if (child.nodeType === 1) {
-              const childEl = child as Element;
-              const childTag = childEl.tagName.toLowerCase();
-              if (SKIP_TAGS.has(childTag) || isHiddenNewsletterElement(childEl)) continue;
-              if (childTag === "br") {
-                inlineBuf += "\n";
-              } else if (BLOCK_TAGS.has(childTag) || childTag === "img") {
-                flushInlineBuf();
-                walkNode(childEl);
-              } else if (childEl.querySelector("img")) {
-                flushInlineBuf();
-                walkMixedInlineContainer(childEl, "paragraph");
-              } else {
-                const txt = collectInlineText(childEl);
-                if (txt.trim()) inlineBuf += txt;
-              }
-            }
-          }
-          flushInlineBuf();
-        };
-
-        for (const child of Array.from(root.childNodes)) {
-          walkNode(child);
-        }
-      }
-    } catch {
-      // Fall back to plain text below if HTML parsing fails
-    }
-  }
-
-  let effectiveBlocks = rawBlocks;
-  const hasNonImageContent = effectiveBlocks.some((b) => b.block_type !== "image" && b.block_type !== "divider");
-  if (!hasNonImageContent && plainFallback.trim()) {
-    const fallbackBlocks = parsePlainTextFallbackToRawBlocks(plainFallback);
-    if (fallbackBlocks.length > 0) {
-      effectiveBlocks = [...effectiveBlocks, ...fallbackBlocks];
-    }
-  }
-
-  while (effectiveBlocks.length > 0 && effectiveBlocks[0].block_type === "divider") {
-    effectiveBlocks.shift();
-  }
-  while (effectiveBlocks.length > 0 && effectiveBlocks[effectiveBlocks.length - 1].block_type === "divider") {
-    effectiveBlocks.pop();
-  }
-
-  const finalBlocks: NewsletterContentBlock[] = [];
-  for (let i = 0; i < effectiveBlocks.length; i += 1) {
-    const raw = effectiveBlocks[i];
-    const hashInput = raw.plain_text || raw.media_ref || raw.block_type;
-    const locatorId = await computeNewsletterBlockLocator(i, hashInput);
-    finalBlocks.push({
-      locator_id: locatorId,
-      position: i,
-      block_type: raw.block_type,
-      level: raw.level,
-      plain_text: raw.plain_text,
-      media_ref: raw.media_ref,
-    });
-  }
-
-  return finalBlocks;
+  const doc = await normalizeNewsletterDocument({
+    id: "preview",
+    threadId: null,
+    title: "",
+    senderName: "",
+    senderEmail: "",
+    listId: null,
+    receivedAt: new Date(0).toISOString(),
+    html,
+    plain: plainFallback,
+    source: "gmail",
+  });
+  return doc.blocks;
 }
 
 async function buildNormalizedNewsletterItem(params: {
@@ -1907,49 +1265,10 @@ async function buildNormalizedNewsletterItem(params: {
   html: string;
   plain: string;
   source: "gmail" | "forwarding";
+  malformedMime?: boolean;
+  mimeFallbackReason?: string | null;
 }): Promise<GmailNewsletterItem> {
-  const blocks = await parseNewsletterHtmlToBlocks(params.html, params.plain);
-  const blockPlainText = blocks
-    .filter((b) => b.block_type !== "image" && b.block_type !== "divider" && b.plain_text)
-    .map((b) => b.plain_text)
-    .join("\n\n");
-
-  const resolvedPlain =
-    params.plain.trim() ||
-    blockPlainText ||
-    (params.html ? stripHtmlTags(params.html) : (params.snippetHint || "").trim());
-  const resolvedHtml =
-    params.html.trim() ||
-    (resolvedPlain
-      ? `<article><p>${escapeHtml(resolvedPlain).replace(/\n{2,}/g, "</p><p>")}</p></article>`
-      : "");
-
-  const heroImageUrl = blocks.find((b) => b.block_type === "image" && b.media_ref)?.media_ref ?? null;
-  const wordCount = countEffectiveNewsletterWords(blocks, resolvedPlain);
-  const estimatedReadMinutes = Math.max(1, Math.ceil(wordCount / 225));
-  const snippetSource =
-    (params.snippetHint || "").trim() ||
-    blocks.find((b) => b.block_type === "paragraph" && b.plain_text)?.plain_text ||
-    resolvedPlain;
-  const snippet = snippetSource.replace(/\s+/g, " ").trim().slice(0, 240);
-
-  return {
-    id: params.id,
-    thread_id: params.threadId,
-    title: params.title,
-    sender_name: params.senderName,
-    sender_email: params.senderEmail,
-    list_id: params.listId,
-    received_at: params.receivedAt,
-    snippet,
-    html_content: resolvedHtml,
-    plain_text: resolvedPlain,
-    blocks,
-    hero_image_url: heroImageUrl,
-    word_count: wordCount,
-    estimated_read_minutes: estimatedReadMinutes,
-    source: params.source,
-  };
+  return normalizeNewsletterDocument(params);
 }
 
 // ============================================================================
@@ -2362,121 +1681,6 @@ async function readInboundRawBytes(
   return new Uint8Array(0);
 }
 
-function parseMimeHeadersAndBody(rawAscii: string): { headers: Map<string, string>; body: string } {
-  let sepIndex = rawAscii.indexOf("\r\n\r\n");
-  let sepLen = 4;
-  const lfSepIndex = rawAscii.indexOf("\n\n");
-  if (lfSepIndex !== -1 && (sepIndex === -1 || lfSepIndex < sepIndex)) {
-    sepIndex = lfSepIndex;
-    sepLen = 2;
-  }
-
-  const headerSection = sepIndex >= 0 ? rawAscii.slice(0, sepIndex) : rawAscii;
-  const body = sepIndex >= 0 ? rawAscii.slice(sepIndex + sepLen) : "";
-  const unfolded = headerSection.replace(/\r?\n[ \t]+/g, " ");
-  const headers = new Map<string, string>();
-  for (const line of unfolded.split(/\r?\n/)) {
-    const colon = line.indexOf(":");
-    if (colon <= 0) continue;
-    const name = line.slice(0, colon).trim().toLowerCase();
-    const value = line.slice(colon + 1).trim();
-    if (name && !headers.has(name)) {
-      headers.set(name, value);
-    }
-  }
-  return { headers, body };
-}
-
-function parseContentTypeParams(contentTypeHeader: string): {
-  mimeType: string;
-  boundary: string | null;
-  charset: string;
-} {
-  const parts = contentTypeHeader.split(";").map((p) => p.trim());
-  const mimeType = (parts[0] || "text/plain").toLowerCase();
-  let boundary: string | null = null;
-  let charset = "utf-8";
-
-  for (const param of parts.slice(1)) {
-    const eq = param.indexOf("=");
-    if (eq <= 0) continue;
-    const key = param.slice(0, eq).trim().toLowerCase();
-    const val = param.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
-    if (key === "boundary" && val) {
-      boundary = val;
-    } else if (key === "charset" && val) {
-      charset = val;
-    }
-  }
-  return { mimeType, boundary, charset };
-}
-
-function decodeMimePartPayload(bodyAscii: string, transferEncoding: string, charset: string): string {
-  const enc = transferEncoding.trim().toLowerCase();
-  if (enc === "base64") {
-    return decodeCharsetBytes(decodeBase64ToBytes(bodyAscii), charset);
-  }
-  if (enc === "quoted-printable") {
-    return decodeCharsetBytes(decodeQuotedPrintableToBytes(bodyAscii, false), charset);
-  }
-  // Convert raw binary-string chars back to bytes before UTF-8 decoding
-  const bytes = new Uint8Array(bodyAscii.length);
-  for (let i = 0; i < bodyAscii.length; i += 1) {
-    bytes[i] = bodyAscii.charCodeAt(i) & 0xff;
-  }
-  return decodeCharsetBytes(bytes, charset);
-}
-
-function parseRawMimeEmail(rawBytes: Uint8Array): {
-  headers: Map<string, string>;
-  html: string;
-  plain: string;
-} {
-  // Decode raw bytes as ISO-8859-1 (1:1 byte-to-char mapping) to split MIME boundaries without corrupting bytes
-  let rawBinaryStr = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < rawBytes.length; i += chunkSize) {
-    const slice = rawBytes.subarray(i, i + chunkSize);
-    rawBinaryStr += String.fromCharCode(...slice);
-  }
-
-  const root = parseMimeHeadersAndBody(rawBinaryStr);
-  let html = "";
-  let plain = "";
-
-  const walkPart = (partHeaders: Map<string, string>, partBody: string, depth: number): void => {
-    if (depth > 8) return;
-    const disposition = (partHeaders.get("content-disposition") || "").toLowerCase();
-    if (disposition.startsWith("attachment")) return;
-
-    const ct = parseContentTypeParams(partHeaders.get("content-type") || "text/plain; charset=utf-8");
-    const transferEncoding = partHeaders.get("content-transfer-encoding") || "7bit";
-
-    if (ct.mimeType.startsWith("multipart/") && ct.boundary) {
-      const marker = `--${ct.boundary}`;
-      const segments = partBody.split(marker);
-      for (let i = 1; i < segments.length; i += 1) {
-        const segment = segments[i];
-        if (!segment || segment.startsWith("--")) break;
-        const trimmedSegment = segment.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-        if (!trimmedSegment) continue;
-        const child = parseMimeHeadersAndBody(trimmedSegment);
-        walkPart(child.headers, child.body, depth + 1);
-      }
-      return;
-    }
-
-    if (ct.mimeType === "text/html" && !html) {
-      html = decodeMimePartPayload(partBody, transferEncoding, ct.charset);
-    } else if (ct.mimeType === "text/plain" && !plain) {
-      plain = decodeMimePartPayload(partBody, transferEncoding, ct.charset);
-    }
-  };
-
-  walkPart(root.headers, root.body, 0);
-  return { headers: root.headers, html, plain };
-}
-
 function cleanForwardedSubject(rawSubject: string): string {
   const decoded = decodeMimeEncodedWords(rawSubject).trim();
   if (!decoded) return "(Untitled Forwarded Newsletter)";
@@ -2506,8 +1710,8 @@ export async function handleInboundForwardedEmail(
     return { stored: false, rejectedReason: "STORAGE_UNCONFIGURED" };
   }
 
-  const rawBytes = await readInboundRawBytes(message.raw);
-  const parsedMime = parseRawMimeEmail(rawBytes);
+  const rawBytes = await readInboundRawBytes(message.raw, NEWSLETTER_MAX_INBOUND_BYTES);
+  const parsedMime = await parseRawEmailWithPostalMime(rawBytes, NEWSLETTER_MAX_INBOUND_BYTES);
 
   const getHeader = (name: string): string => {
     const fromCf = message.headers?.get(name);
@@ -2516,11 +1720,16 @@ export async function handleInboundForwardedEmail(
   };
 
   const fromHeader = getHeader("from") || message.from || "";
-  const { senderName, senderEmail } = parseFromHeader(fromHeader);
-  const title = cleanForwardedSubject(getHeader("subject"));
-  const listId = getHeader("list-id") || null;
-  const messageId = getHeader("message-id") || null;
-  const ts = resolveMessageTimestamp(undefined, getHeader("date"));
+  const fallbackParsedFrom = parseFromHeader(fromHeader);
+  const senderEmail =
+    parsedMime.fromAddress ||
+    fallbackParsedFrom.senderEmail ||
+    (message.from || "").trim().toLowerCase();
+  const senderName = parsedMime.fromName || fallbackParsedFrom.senderName;
+  const title = cleanForwardedSubject(parsedMime.subject || getHeader("subject"));
+  const listId = parsedMime.listId || getHeader("list-id") || null;
+  const messageId = parsedMime.messageId || getHeader("message-id") || null;
+  const ts = resolveMessageTimestamp(undefined, parsedMime.date || getHeader("date"));
   const id = `fwd_${randomHex(8)}`;
 
   const item = await buildNormalizedNewsletterItem({
@@ -2528,12 +1737,14 @@ export async function handleInboundForwardedEmail(
     threadId: messageId,
     title,
     senderName,
-    senderEmail: senderEmail || (message.from || "").trim().toLowerCase(),
+    senderEmail,
     listId,
     receivedAt: ts.iso,
     html: parsedMime.html,
     plain: parsedMime.plain,
     source: "forwarding",
+    malformedMime: parsedMime.malformedMime,
+    mimeFallbackReason: parsedMime.fallbackReason,
   });
 
   const key = `${FORWARDING_R2_PREFIX}/${token}/${String(ts.ms).padStart(13, "0")}-${id}.json`;
