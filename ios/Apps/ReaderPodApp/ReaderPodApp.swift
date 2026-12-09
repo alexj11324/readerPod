@@ -929,7 +929,7 @@ private struct AdaptiveRootView: View {
             .onChange(of: screen) { _, newScreen in
                 applyDebugTabScreen(newScreen)
             }
-        case "reader_original":
+        case "reader", "reader_original":
             if let firstItem {
                 NavigationStack {
                     ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original)
