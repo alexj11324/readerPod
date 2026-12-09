@@ -371,17 +371,20 @@ public struct EPUBChapterInput: Equatable, Hashable, Sendable {
     public let normalizedPath: String
     public let tocTitle: String?
     public let xhtmlData: Data
+    public let markdownOverride: String?
 
     public init(
         spineIndex: Int,
         normalizedPath: String,
         tocTitle: String? = nil,
-        xhtmlData: Data
+        xhtmlData: Data = Data(),
+        markdownOverride: String? = nil
     ) {
         self.spineIndex = spineIndex
         self.normalizedPath = normalizedPath
         self.tocTitle = tocTitle
         self.xhtmlData = xhtmlData
+        self.markdownOverride = markdownOverride
     }
 }
 
@@ -972,8 +975,8 @@ public enum EPUBImportSecurityPolicy: Sendable {
     // MARK: - 6. Canonical Markdown-First (`markdown_v1`) + `EPUBLocatorBridge` Projection
 
     /// Projects validated EPUB chapters into a single canonical Markdown (`markdown_v1`) body,
-    /// deterministic `ContentBlock`s (`blk_v1_*`), and a bidirectional `EPUBLocatorBridge`
-    /// (`epub_v1_s###_####_*` ↔ `epubcfi(...)`).
+    /// deterministic `ContentBlock`s (`blk_v1_*` via `MarkdownBlockProjector` / `swift-markdown`),
+    /// and a bidirectional `EPUBLocatorBridge` (`epub_v1_s###_####_*` ↔ `epubcfi(...)`).
     public static func projectChaptersToCanonicalMarkdown(
         packageTitle: String?,
         authors: [String],
@@ -992,32 +995,51 @@ public enum EPUBImportSecurityPolicy: Sendable {
         var blocks: [ContentBlock] = []
         var locatorEntries: [EPUBLocatorEntry] = []
         var blockToEPUB: [String: String] = [:]
-        var globalPosition = 0
 
         for chapter in chapters.prefix(limits.maxChapters) {
             guard blocks.count < limits.maxBlocks else { break }
             let tocTitle = chapter.tocTitle ?? tocByLowerPath[chapter.normalizedPath.lowercased()]
-            guard let conversion = try? LocalHTMLMarkdownConverter.convertXHTMLToMarkdown(
+            let chapterMarkdown: String
+            if let override = chapter.markdownOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !override.isEmpty {
+                chapterMarkdown = override
+            } else if let conversion = try? LocalHTMLMarkdownConverter.convertXHTMLToMarkdown(
                 chapter.xhtmlData,
                 fallbackHeadingTitle: tocTitle
-            ), !conversion.markdown.isEmpty else {
+            ), !conversion.markdown.isEmpty {
+                chapterMarkdown = conversion.markdown
+            } else {
                 continue
             }
 
-            chapterMarkdownSections.append(conversion.markdown)
+            let projected = MarkdownBlockProjector.project(markdown: chapterMarkdown)
+            let remaining = limits.maxBlocks - blocks.count
+            let sectionBlocks = Array(projected.blocks.prefix(remaining))
+            guard !sectionBlocks.isEmpty else { continue }
 
-            let sectionChunks = splitCanonicalMarkdownToBaselineBlocks(
-                conversion.markdown,
-                startingAt: globalPosition,
-                maxBlocks: limits.maxBlocks - blocks.count
-            )
+            chapterMarkdownSections.append(chapterMarkdown)
 
-            for (localIndex, block) in sectionChunks.enumerated() {
-                blocks.append(block)
+            for (localIndex, rawBlock) in sectionBlocks.enumerated() {
+                let globalPosition = blocks.count
+                let seed = !rawBlock.plainText.isEmpty
+                    ? rawBlock.plainText
+                    : (rawBlock.mediaRef ?? rawBlock.blockType)
+                let globalLocator = LocatorBuilder.blockLocator(position: globalPosition, plainText: seed)
+                let reindexedBlock = ContentBlock(
+                    locatorID: globalLocator,
+                    position: globalPosition,
+                    blockType: rawBlock.blockType,
+                    level: rawBlock.level,
+                    plainText: rawBlock.plainText,
+                    mediaRef: rawBlock.mediaRef,
+                    richSpans: rawBlock.richSpans
+                )
+                blocks.append(reindexedBlock)
+
                 let epubLocatorID = EPUBLocatorBridge.makeEPUBLocatorID(
                     spineIndex: chapter.spineIndex,
                     blockPosition: localIndex,
-                    plainText: block.plainText
+                    plainText: seed
                 )
                 let spineStep = (chapter.spineIndex + 1) * 2
                 let domStep = (localIndex + 1) * 2
@@ -1030,9 +1052,8 @@ public enum EPUBImportSecurityPolicy: Sendable {
                         cfi: cfi
                     )
                 )
-                blockToEPUB[block.locatorID] = epubLocatorID
+                blockToEPUB[globalLocator] = epubLocatorID
             }
-            globalPosition += sectionChunks.count
         }
 
         guard !blocks.isEmpty else {
@@ -1049,7 +1070,7 @@ public enum EPUBImportSecurityPolicy: Sendable {
             author: resolvedAuthor,
             language: language,
             contentFormat: LocalHTMLMarkdownConverter.canonicalContentFormat,
-            markdownBody: chapterMarkdownSections.joined(separator: "\n\n---\n\n"),
+            markdownBody: chapterMarkdownSections.joined(separator: "\n\n"),
             blocks: blocks,
             tocEntries: tocEntries,
             locatorBridge: EPUBLocatorBridge(entries: locatorEntries),
@@ -1099,90 +1120,6 @@ public enum EPUBImportSecurityPolicy: Sendable {
         let fixed = normalizedPath.replacingOccurrences(of: "\\", with: "/")
         guard let lastSlash = fixed.lastIndex(of: "/") else { return "" }
         return String(fixed[..<lastSlash])
-    }
-
-    /// Lightweight baseline block splitter used when `MarkdownBlockProjector` (`swift-markdown`, PR #40)
-    /// is not yet invoked by caller; preserves `blk_v1_*` determinism and canonical block types.
-    private static func splitCanonicalMarkdownToBaselineBlocks(
-        _ markdown: String,
-        startingAt startPos: Int,
-        maxBlocks: Int
-    ) -> [ContentBlock] {
-        guard maxBlocks > 0 else { return [] }
-        let sections = markdown.components(separatedBy: "\n\n")
-        var blocks: [ContentBlock] = []
-        var position = startPos
-
-        for rawSection in sections {
-            guard blocks.count < maxBlocks else { break }
-            let trimmed = rawSection.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-
-            let blockType: String
-            let level: Int?
-            let plainText: String
-
-            if trimmed == "---" {
-                blockType = "divider"
-                level = nil
-                plainText = "---"
-            } else if trimmed.hasPrefix("```") {
-                blockType = "code"
-                level = nil
-                var lines = trimmed.components(separatedBy: "\n")
-                if !lines.isEmpty { lines.removeFirst() }
-                if let last = lines.last, last.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    lines.removeLast()
-                }
-                plainText = lines.joined(separator: "\n")
-            } else if trimmed.hasPrefix("#") {
-                let hashes = trimmed.prefix { $0 == "#" }
-                let after = trimmed.dropFirst(hashes.count)
-                if after.first == " " {
-                    blockType = "heading"
-                    level = min(6, max(1, hashes.count))
-                    plainText = String(after).trimmingCharacters(in: .whitespacesAndNewlines)
-                } else {
-                    blockType = "paragraph"
-                    level = nil
-                    plainText = trimmed
-                }
-            } else if trimmed.hasPrefix("> ") || trimmed == ">" {
-                blockType = "blockquote"
-                level = nil
-                plainText = trimmed
-                    .components(separatedBy: "\n")
-                    .map { line -> String in
-                        if line.hasPrefix("> ") { return String(line.dropFirst(2)) }
-                        if line.hasPrefix(">") { return String(line.dropFirst()) }
-                        return line
-                    }
-                    .joined(separator: " ")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if trimmed.hasPrefix("- ") {
-                blockType = "list_item"
-                level = nil
-                plainText = trimmed
-            } else {
-                blockType = "paragraph"
-                level = nil
-                plainText = trimmed
-            }
-
-            guard !plainText.isEmpty else { continue }
-            blocks.append(
-                ContentBlock(
-                    locatorID: LocatorBuilder.blockLocator(position: position, plainText: plainText),
-                    position: position,
-                    blockType: blockType,
-                    level: level,
-                    plainText: plainText
-                )
-            )
-            position += 1
-        }
-
-        return blocks
     }
 
     // MARK: - Private Confined `XMLParserDelegate`s

@@ -440,28 +440,32 @@ struct ImportLibraryView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                do {
-                    let entries = try FileImportService.importFile(at: url)
-                    let summary = store.importParsedEntries(entries)
-                    if summary.totalAdded == 0 {
-                        importAlertTitle = "Nothing Imported"
-                        importAlertMessage = "No new articles, highlights, or feeds were found in this file."
+                Task {
+                    do {
+                        let entries = try await FileImportService.importFileAsync(at: url)
+                        let summary = store.importParsedEntries(entries)
+                        if summary.totalAdded == 0 {
+                            importAlertTitle = "Nothing Imported"
+                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
+                            importAlertAllowRetry = true
+                        } else {
+                            importAlertTitle = "Import Complete"
+                            importAlertMessage = Self.formattedImportSummary(
+                                articlesAdded: summary.itemsAdded,
+                                highlightsAdded: summary.highlightsAdded,
+                                feedsAdded: summary.feedsAdded
+                            )
+                            importAlertAllowRetry = false
+                        }
+                        isPresentingImportAlert = true
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        importAlertTitle = "Couldn’t Import File"
+                        importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                         importAlertAllowRetry = true
-                    } else {
-                        importAlertTitle = "Import Complete"
-                        importAlertMessage = Self.formattedImportSummary(
-                            articlesAdded: summary.itemsAdded,
-                            highlightsAdded: summary.highlightsAdded,
-                            feedsAdded: summary.feedsAdded
-                        )
-                        importAlertAllowRetry = false
+                        isPresentingImportAlert = true
                     }
-                    isPresentingImportAlert = true
-                } catch {
-                    importAlertTitle = "Couldn’t Import File"
-                    importAlertMessage = Self.friendlyImportErrorMessage(for: error)
-                    importAlertAllowRetry = true
-                    isPresentingImportAlert = true
                 }
             case .failure:
                 importAlertTitle = "Couldn’t Import File"

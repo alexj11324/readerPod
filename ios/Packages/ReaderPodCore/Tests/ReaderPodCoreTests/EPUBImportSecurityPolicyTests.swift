@@ -409,7 +409,15 @@ struct EPUBImportSecurityPolicyTests {
         #expect(projection.markdownBody.contains("## 第二章：中文排版与定位"))
         #expect(projection.markdownBody.contains("中文阅读需要**清晰的段落结构**与稳定的锚点定位。"))
 
-        // Verify deterministic blk_v1_* and EPUBLocatorBridge parity
+        // Verify deterministic blk_v1_*, MarkdownBlockProjector (`swift-markdown`), and EPUBLocatorBridge parity
+        let reprojected = MarkdownBlockProjector.project(markdown: projection.markdownBody)
+        #expect(projection.blocks == reprojected.blocks)
+        #expect(projection.blocks.contains { block in
+            block.richSpans.contains { $0.kind == "link" && $0.href == "https://example.com/spec" }
+        })
+        #expect(projection.blocks.contains { block in
+            block.richSpans.contains { $0.kind == "bold" }
+        })
         #expect(projection.blocks.count >= 5)
         for block in projection.blocks {
             #expect(block.locatorID.hasPrefix("blk_v1_"))

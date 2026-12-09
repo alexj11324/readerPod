@@ -1086,25 +1086,29 @@ struct OnboardingPostCarouselFlow: View {
     private func handleOnboardingFileImport(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            do {
-                let entries = try FileImportService.importFile(at: url)
-                if entries.isEmpty {
+            Task {
+                do {
+                    let entries = try await FileImportService.importFileAsync(at: url)
+                    if entries.isEmpty {
+                        alertAction = .retryImport
+                        alertTitle = "Nothing Imported"
+                        alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
+                    } else {
+                        onImportEntries?(entries)
+                        importedFileCount += entries.count
+                        alertAction = .none
+                        alertTitle = "Import Complete"
+                        alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                    }
+                    isShowingAlert = true
+                } catch is CancellationError {
+                    return
+                } catch {
                     alertAction = .retryImport
-                    alertTitle = "Nothing Imported"
-                    alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
-                } else {
-                    onImportEntries?(entries)
-                    importedFileCount += entries.count
-                    alertAction = .none
-                    alertTitle = "Import Complete"
-                    alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                    alertTitle = "Couldn’t Import File"
+                    alertMessage = OnboardingErrorMapper.friendlyImportMessage(for: error)
+                    isShowingAlert = true
                 }
-                isShowingAlert = true
-            } catch {
-                alertAction = .retryImport
-                alertTitle = "Couldn’t Import File"
-                alertMessage = OnboardingErrorMapper.friendlyImportMessage(for: error)
-                isShowingAlert = true
             }
         case .failure(let error):
             alertAction = .retryImport

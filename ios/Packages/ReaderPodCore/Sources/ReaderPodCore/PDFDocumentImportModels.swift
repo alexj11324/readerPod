@@ -420,8 +420,9 @@ public enum PDFTextLayerPolicy: Sendable {
         )
     }
 
-    /// Assembles extracted PDF pages into canonical `markdown_v1` + deterministic `ContentBlock`s
-    /// (zero silent OCR corruption: emits explicit status notice block when quality degraded).
+    /// Assembles extracted PDF pages into canonical `markdown_v1` and projects deterministic
+    /// `ContentBlock`s via `MarkdownBlockProjector` (`swift-markdown`) — zero parallel Markdown parsing,
+    /// and zero silent OCR corruption (emits explicit status notice block when quality degraded).
     public static func buildCanonicalMarkdownAndBlocks(
         filename: String,
         pages: [PDFPageExtractionResult],
@@ -429,25 +430,16 @@ public enum PDFTextLayerPolicy: Sendable {
     ) -> (markdown: String, blocks: [ContentBlock]) {
         let sortedPages = pages.sorted(by: { $0.pageIndex < $1.pageIndex })
         var markdownSections: [String] = []
-        var blocks: [ContentBlock] = []
-        var position = 0
+        var hasExtractedText = false
 
         if let notice = report.userFacingStatusNotice, report.hasHonestQualityWarning {
             markdownSections.append("> \(notice)")
-            blocks.append(
-                ContentBlock(
-                    locatorID: LocatorBuilder.blockLocator(position: position, plainText: notice),
-                    position: position,
-                    blockType: "blockquote",
-                    plainText: notice
-                )
-            )
-            position += 1
         }
 
         for page in sortedPages {
             let trimmed = page.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
+            hasExtractedText = true
 
             if report.totalPages > 1 {
                 let pageHeading: String
@@ -460,48 +452,23 @@ public enum PDFTextLayerPolicy: Sendable {
                     pageHeading = "Page \(page.pageIndex + 1)"
                 }
                 markdownSections.append("## \(pageHeading)")
-                blocks.append(
-                    ContentBlock(
-                        locatorID: LocatorBuilder.blockLocator(position: position, plainText: pageHeading),
-                        position: position,
-                        blockType: "heading",
-                        level: 2,
-                        plainText: pageHeading
-                    )
-                )
-                position += 1
             }
 
             let paragraphs = splitCleanParagraphs(trimmed)
             for paragraph in paragraphs {
                 markdownSections.append(paragraph)
-                blocks.append(
-                    ContentBlock(
-                        locatorID: LocatorBuilder.blockLocator(position: position, plainText: paragraph),
-                        position: position,
-                        blockType: "paragraph",
-                        plainText: paragraph
-                    )
-                )
-                position += 1
             }
         }
 
-        if blocks.isEmpty {
+        if !hasExtractedText && markdownSections.isEmpty {
             let plural = report.totalPages == 1 ? "" : "s"
             let notice = "Imported PDF \"\(filename)\" (\(report.totalPages) page\(plural)). No selectable or recognizable text was detected."
             markdownSections.append(notice)
-            blocks.append(
-                ContentBlock(
-                    locatorID: LocatorBuilder.blockLocator(position: 0, plainText: notice),
-                    position: 0,
-                    blockType: "paragraph",
-                    plainText: notice
-                )
-            )
         }
 
-        return (markdownSections.joined(separator: "\n\n"), blocks)
+        let canonicalMarkdown = markdownSections.joined(separator: "\n\n")
+        let projectedBlocks = MarkdownBlockProjector.project(markdown: canonicalMarkdown).blocks
+        return (canonicalMarkdown, projectedBlocks)
     }
 
     private static func splitCleanParagraphs(_ raw: String) -> [String] {
