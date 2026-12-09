@@ -958,6 +958,11 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_native_highlights":
+            NavigationStack {
+                ArticleReaderView(item: ReaderNativeAcceptanceSeed.prepareItem(in: store), store: store, initialLanguageMode: .original)
+            }
+            .id(screen)
         case "reader_audio":
             if let firstItem {
                 NavigationStack {

@@ -83,6 +83,32 @@ public final class ReaderDocumentFindController {
         }
     }
 
+    /// Builds and applies a cached `ReaderDocumentFindSnapshot` for an article's displayed blocks.
+    public func updateArticleSnapshot(
+        signature: String,
+        blocks: [ContentBlock],
+        languageMode: ReaderLanguageMode,
+        targetLanguage: SupportedLanguage
+    ) {
+        guard signature != snapshot.documentSignature else { return }
+        let displayMode: ReadingDisplayMode
+        switch languageMode {
+        case .original: displayMode = .original
+        case .fullTranslation: displayMode = .fullTranslation
+        case .bilingual: displayMode = .bilingual
+        }
+        let nextSnapshot = ReaderDocumentFindEngine.makeSnapshot(
+            documentSignature: signature,
+            blocks: blocks,
+            displayMode: displayMode,
+            translatedTextForBlock: { block in
+                LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
+                    ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+            }
+        )
+        updateSnapshot(nextSnapshot)
+    }
+
     public func requestPresentFindNavigator() {
         presentRequestToken &+= 1
     }
@@ -394,3 +420,101 @@ struct ReaderNativeFindHost: UIViewRepresentable {
     }
 }
 #endif
+
+extension View {
+    @ViewBuilder
+    func readerNativeFindHost(controller: ReaderDocumentFindController) -> some View {
+        #if canImport(UIKit)
+        self.background {
+            ReaderNativeFindHost(
+                controller: controller,
+                presentRequestToken: controller.presentRequestToken,
+                dismissRequestToken: controller.dismissRequestToken,
+                documentSignature: controller.currentDocumentSignature
+            )
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+        }
+        #else
+        self
+        #endif
+    }
+}
+
+#if DEBUG
+@MainActor
+enum ReaderNativeAcceptanceSeed {
+    static let itemID = "item-acceptance-native-reader-47"
+    static let articleID = "art-acceptance-native-reader-47"
+
+    static func prepareItem(in store: ReaderPodAppStore) -> LibraryItemViewModel {
+        let p1 = "A river flows steadily past every reader; every river carries ideas worth keeping; watch the river move without trying to store the ocean."
+        let p2 = "Return to the river tomorrow and drink from the river with fresh curiosity."
+        let p3 = "把待读清单当作一条河流，你只需掬起打动你的那一瓢水，不必喝光整条河流。"
+
+        let blk1 = ContentBlock(locatorID: "blk_v1_0001_47000001", position: 0, blockType: "paragraph", plainText: p1)
+        let blk2 = ContentBlock(locatorID: "blk_v1_0002_47000002", position: 1, blockType: "paragraph", plainText: p2)
+        let blk3 = ContentBlock(locatorID: "blk_v1_0003_47000003", position: 2, blockType: "paragraph", plainText: p3)
+
+        let item = LibraryItemViewModel(
+            id: itemID,
+            articleID: articleID,
+            sourceType: .web,
+            canonicalURL: "https://readerpod.app/articles/native-reader-acceptance",
+            sourceDomain: "readerpod.app",
+            title: "Treat Your Reading List Like a River",
+            authors: ["ReaderPod Editorial"],
+            summary: "Deterministic fixture for native TextKit 2 highlights and UIFindInteraction occurrence stepping.",
+            state: .queue,
+            queueOrder: 1,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["reading"],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: Date(timeIntervalSince1970: 1_760_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_760_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [blk1, blk2, blk3],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+
+        if !store.items.contains(where: { $0.id == itemID }) {
+            store.items.insert(item, at: 0)
+        }
+
+        // Seed 4-color highlights + explicit underline + note on distinct exact UTF-16 offsets.
+        let seeds: [(ContentBlock, Int, Int, HighlightColor, HighlightPresentationStyle, String)] = [
+            (blk1, 2, 5, .yellow, .highlight, ""),
+            (blk1, 48, 5, .blue, .highlight, ""),
+            (blk1, 62, 19, .green, .highlight, "Core metaphor worth revisiting"),
+            (blk2, 14, 5, .pink, .underline, "")
+        ]
+        for (blk, start, length, color, style, note) in seeds {
+            if let anchor = HighlightAnchorResolver.makeAnchor(
+                locatorID: blk.locatorID,
+                in: blk.plainText,
+                selectedUTF16Range: UTF16TextRange(location: start, length: length),
+                track: .original,
+                viewLanguage: "en",
+                contentVersion: 1
+            ) {
+                _ = store.upsertAnchoredAnnotation(
+                    item: item,
+                    anchor: anchor,
+                    noteBody: note,
+                    color: color,
+                    presentationStyle: style
+                )
+            }
+        }
+        return item
+    }
+}
+#endif
+

@@ -82,7 +82,7 @@ Building directly on PR `#40`'s `#34` contract (`MarkdownSidecar.offsetEncoding 
      - **NEVER** blindly pick the first match when a quote repeats without disambiguating offset or context.
      - Unresolved annotations remain preserved, editable, copyable, and deletable in `NotebookView` / `ArticleNotebookSheetView` with an explicit `"Unresolved location"` indicator.
 - **Persistence & Backward Compatibility**:
-  - Add GRDB forward migration `v7_highlight_anchor_context` on `local_highlights` adding `prefixContext TEXT`, `suffixContext TEXT`, `track TEXT NOT NULL DEFAULT 'original'`, `presentationStyle TEXT NOT NULL DEFAULT 'highlight'`.
+  - Add GRDB forward migration `v6_highlight_anchor_context` on `local_highlights` adding `prefixContext TEXT`, `suffixContext TEXT`, `track TEXT NOT NULL DEFAULT 'original'`, `presentationStyle TEXT NOT NULL DEFAULT 'highlight'`.
   - Extend `ReaderAnnotation` and `PersistedAnnotationDTO` with backward-compatible `decodeIfPresent` defaults (`utf16Start`, `utf16Length`, `prefixContext`, `suffixContext`, `track`, `contentVersion`, `presentationStyle`).
   - Key `ReaderPodAppStore.upsertAnnotation` by `(item/article, locatorID, track, utf16Start, utf16Length, normalizedQuote)` so two highlights of the same repeated phrase at different offsets coexist independently.
 
@@ -122,7 +122,7 @@ Because `ArticleReaderView` uses SwiftUI `ScrollView` + `LazyVStack` (off-screen
 
 ## Verification & Permanent Guards
 
-- **ReaderPodCore TSan Tests**: `HighlightAnchorResolverTests.swift`, `ReaderDocumentFindEngineTests.swift`, `DatabaseMigrationAndStressTests.swift` (`v1 → v7_highlight_anchor_context`).
+- **ReaderPodCore TSan Tests**: `HighlightAnchorResolverTests.swift`, `ReaderDocumentFindEngineTests.swift`, `DatabaseMigrationAndStressTests.swift` (`v1 → v6_highlight_anchor_context`).
 - **ReaderPodApp Unit & Rendering Tests**: `TextKit2NativeReaderTests.swift` (4-color native/tight-yellow attributes, zero underline on plain highlights, explicit underline & note separation, `.link` preservation, `.lookup` menu preservation, `ReaderFindSession` 3+2=5 stepping, CJK Songti + Latin fonts, Light/Dark/Sepia & Dynamic Type).
 - **ReaderPodUITests**: Native Reader highlights + bilingual + `UIFindInteraction` 5-match acceptance test + `performAccessibilityAudit()`.
 - **Physical Device & Instruments Trace (`#30`)**: Tracked as macOS/physical-device verification (never faked on Linux).

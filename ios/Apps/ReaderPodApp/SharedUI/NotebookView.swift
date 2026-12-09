@@ -301,7 +301,8 @@ private struct ArticleNotebookContentView: View {
                                 highlightEntryRow(
                                     ann,
                                     percent: readingPercent(for: ann, in: liveItem, index: index),
-                                    canJump: liveItem != nil
+                                    canJump: liveItem != nil,
+                                    isUnresolved: isAnnotationUnresolved(ann, in: liveItem)
                                 )
                             }
                         }
@@ -415,7 +416,8 @@ private struct ArticleNotebookContentView: View {
                                     highlightEntryRow(
                                         ann,
                                         percent: readingPercent(for: ann, in: group.item, index: index),
-                                        canJump: group.item != nil
+                                        canJump: group.item != nil,
+                                        isUnresolved: isAnnotationUnresolved(ann, in: group.item)
                                     )
                                 }
                             }
@@ -575,14 +577,74 @@ private struct ArticleNotebookContentView: View {
         .accessibilityLabel(isPresentedAsSheet ? "Notebook options" : "Highlights options")
     }
 
-    private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int?, canJump: Bool) -> some View {
+    private func isAnnotationUnresolved(_ ann: ReaderAnnotation, in item: LibraryItemViewModel?) -> Bool {
+        guard let item, !item.blocks.isEmpty else { return false }
+        let aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: item.articleID)
+        let canonicalLocatorID = LocatorBuilder.resolveLocator(ann.locatorID, aliases: aliases)
+        guard let block = item.blocks.first(where: { $0.locatorID == canonicalLocatorID }) else {
+            return true
+        }
+        let detectedLanguage = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
+        let anchor = ann.highlightAnchor(articleDetectedLanguage: detectedLanguage)
+        if anchor.track == .original {
+            let res = HighlightAnchorResolver.resolve(
+                anchor: anchor,
+                in: block.plainText,
+                targetLocatorID: block.locatorID,
+                targetTrack: .original,
+                locatorAliases: aliases
+            )
+            return !res.isResolved
+        }
+        // Translation track may not be cached yet on cold launch; only flag unresolved if cached text disagrees.
+        let targetLang = SupportedLanguage(rawValue: anchor.viewLanguage) ?? store.languagePreferences.preferredReadLanguage
+        guard let cachedTranslation = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLang),
+              !cachedTranslation.isEmpty else {
+            return false
+        }
+        let res = HighlightAnchorResolver.resolve(
+            anchor: anchor,
+            in: cachedTranslation,
+            targetLocatorID: block.locatorID,
+            targetTrack: .translation,
+            targetLanguage: anchor.viewLanguage,
+            locatorAliases: aliases
+        )
+        return !res.isResolved
+    }
+
+    private func highlightEntryRow(
+        _ ann: ReaderAnnotation,
+        percent: Int?,
+        canJump: Bool,
+        isUnresolved: Bool = false
+    ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Percentage + 6-item Context Menu (`...`)
-            HStack {
+            // Percentage + Style/Status + 6-item Context Menu (`...`)
+            HStack(spacing: 8) {
                 if let percent {
                     Text("\(percent)%")
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
+                }
+
+                if ann.presentationStyle == .underline {
+                    Text("Underline")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.06), in: Capsule())
+                }
+
+                if isUnresolved {
+                    Label("Unresolved location", systemImage: "exclamationmark.circle")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.12), in: Capsule())
+                        .accessibilityIdentifier("notebook_highlight_unresolved_\(ann.id)")
                 }
 
                 Spacer()

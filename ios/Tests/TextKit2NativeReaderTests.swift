@@ -291,6 +291,113 @@ final class TextKit2NativeReaderTests: XCTestCase {
         }
     }
 
+    // MARK: - 5. Store UTF-16 Duplicate-Quote Disambiguation, Track Isolation & Style Toggle
+
+    func testStoreDistinguishesDuplicateQuotesByUTF16OffsetAndTrack() throws {
+        let store = ReaderPodAppStore.previewStore()
+        let paragraph = "A river flows past; every river carries ideas; watch the river."
+        let item = ReaderNativeAcceptanceSeed.prepareItem(in: store)
+        store.annotations.removeAll()
+
+        let firstAnchor = try XCTUnwrap(
+            HighlightAnchorResolver.makeAnchor(
+                locatorID: "blk_v1_0001_47000001",
+                in: paragraph,
+                selectedUTF16Range: UTF16TextRange(location: 2, length: 5),
+                track: .original,
+                viewLanguage: "en",
+                contentVersion: 1
+            )
+        )
+        let secondAnchor = try XCTUnwrap(
+            HighlightAnchorResolver.makeAnchor(
+                locatorID: "blk_v1_0001_47000001",
+                in: paragraph,
+                selectedUTF16Range: UTF16TextRange(location: 26, length: 5),
+                track: .original,
+                viewLanguage: "en",
+                contentVersion: 1
+            )
+        )
+
+        let ann1 = store.upsertAnchoredAnnotation(item: item, anchor: firstAnchor, color: .yellow, presentationStyle: .highlight)
+        let ann2 = store.upsertAnchoredAnnotation(item: item, anchor: secondAnchor, color: .blue, presentationStyle: .underline)
+
+        XCTAssertNotEqual(ann1.id, ann2.id, "Repeated quotes at different UTF-16 offsets MUST create distinct annotations")
+        XCTAssertEqual(store.annotations(for: item.id).count, 2)
+        XCTAssertEqual(ann1.presentationStyle, .highlight)
+        XCTAssertEqual(ann2.presentationStyle, .underline)
+
+        // Toggle style on ann1 -> .underline without altering ann2
+        store.updateAnnotationStyle(id: ann1.id, style: .underline)
+        XCTAssertEqual(store.annotations.first(where: { $0.id == ann1.id })?.presentationStyle, .underline)
+        XCTAssertEqual(store.annotations.first(where: { $0.id == ann2.id })?.color, .blue)
+
+        // ReaderAnnotationMatcher distinguishes exact UTF-16 offsets
+        let matched = ReaderAnnotationMatcher.matchingAnnotation(
+            in: store.annotations(for: item.id),
+            anchor: secondAnchor,
+            selectedQuote: "river"
+        )
+        XCTAssertEqual(matched?.id, ann2.id)
+    }
+
+    // MARK: - 6. Multi-Theme (Light/Sepia/Dark) + Dynamic Type (Default/AX3) + CJK Rendering Matrix
+
+    func testMultiThemeAndDynamicTypeReaderContentBlockRendering() {
+        let store = ReaderPodAppStore.previewStore()
+        let item = ReaderNativeAcceptanceSeed.prepareItem(in: store)
+        let block = item.blocks[0]
+        let anns = store.annotations(for: item.id).filter { $0.locatorID == block.locatorID }
+
+        let configs: [(ReaderPod.ReaderTheme, ColorScheme, DynamicTypeSize)] = [
+            (.light, .light, .large),
+            (.sepia, .light, .accessibility3),
+            (.dark, .dark, .large),
+            (.pureBlack, .dark, .accessibility3)
+        ]
+
+        for (theme, colorScheme, dynamicType) in configs {
+            var appearance = ReaderAppearanceSettings()
+            appearance.theme = theme
+            let view = ReaderContentBlockView(
+                block: block,
+                languageMode: .bilingual,
+                targetLanguage: .zhHans,
+                articleDetectedLanguage: "en",
+                contentVersion: 1,
+                locatorAliases: nil,
+                appearance: appearance,
+                annotation: anns.first,
+                paragraphAnnotations: anns,
+                isAudioPlayingBlock: false,
+                isPlayingAudio: false,
+                audioTickState: nil,
+                isCenteredAudioPreview: false,
+                originalSearchMatchRanges: [NSRange(location: 2, length: 5)],
+                activeOriginalSearchMatchRange: NSRange(location: 2, length: 5),
+                translationSearchMatchRanges: [],
+                activeTranslationSearchMatchRange: nil,
+                isCitationFlash: false,
+                onQuickHighlight: { _, _, _ in },
+                onEditNote: { _, _ in },
+                onCopyText: {},
+                onAskFolio: { _ in },
+                onRemoveHighlight: {},
+                onListenFromHere: {}
+            )
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.dynamicTypeSize, dynamicType)
+
+            let host = UIHostingController(rootView: view)
+            host.view.frame = CGRect(x: 0, y: 0, width: 353, height: 600)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let fitted = host.sizeThatFits(in: CGSize(width: 353, height: UIView.layoutFittingExpandedSize.height))
+            XCTAssertGreaterThan(fitted.height, 44, "Rendered block must never collapse under \(theme.rawValue)/\(dynamicType)")
+        }
+    }
+
     private func collectActionTitles(in menu: UIMenu) -> [String] {
         var titles: [String] = []
         for child in menu.children {

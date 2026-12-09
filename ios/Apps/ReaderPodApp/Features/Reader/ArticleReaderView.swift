@@ -33,10 +33,7 @@ public struct ArticleReaderView: View {
     @State private var activeLocatorID: String?
     @State private var citationFlashLocatorID: String?
 
-    @State private var isShowingSearchBar: Bool = false
-    @State private var inArticleSearchQuery: String = ""
-    @State private var currentSearchMatchIndex: Int = 0
-    @FocusState private var isSearchFieldFocused: Bool
+    @State private var findController = ReaderDocumentFindController()
 
     @State private var toastState: ReaderToastState? = nil
     @State private var scrollMetrics = ReaderScrollMetrics()
@@ -188,7 +185,10 @@ public struct ArticleReaderView: View {
     }
 
     private func annotationsForBlock(itemID: String, locatorID: String) -> [ReaderAnnotation] {
-        Dictionary(grouping: store.annotations(for: itemID), by: \.locatorID)[locatorID] ?? []
+        let aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: liveItem.articleID)
+        return store.annotations(for: itemID).filter {
+            LocatorBuilder.resolveLocator($0.locatorID, aliases: aliases) == locatorID
+        }
     }
 
     private var appearanceLayoutKey: String {
@@ -234,15 +234,16 @@ public struct ArticleReaderView: View {
             return "\(block.plainText)\n\(translated)"
         }
     }
-    private var searchMatchingBlocks: [ContentBlock] {
-        let needle = inArticleSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return [] }
-        return displayBlocks.filter { activeDisplayText(for: $0).lowercased().contains(needle) }
+    private var findSnapshotKey: String {
+        let aid = liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID
+        let ver = ArticleDocumentProjectionCache.shared.contentVersion(for: aid)
+        let tCount = languageMode == .original ? 0 : LiveTranslationCache.shared.translations.count
+        return "\(aid)|v\(ver)|b\(displayBlocks.count)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|t\(tCount)"
     }
-    private var currentSearchMatchLocatorID: String? {
-        guard isShowingSearchBar, !searchMatchingBlocks.isEmpty else { return nil }
-        return searchMatchingBlocks[min(max(0, currentSearchMatchIndex), searchMatchingBlocks.count - 1)].locatorID
+    private func refreshFindSnapshot() {
+        findController.updateArticleSnapshot(signature: findSnapshotKey, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
     }
+
     private var similarCandidates: [DiscoverCardItem] {
         store.localSimilarDiscoverCards(excluding: liveItem)
     }
@@ -267,7 +268,11 @@ public struct ArticleReaderView: View {
                 let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff || heroVideo != nil) ? nil : ArticleEditorialMetadata.heroBannerURL(for: currentItem)
                 let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
                 let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
-                let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id), by: \.locatorID)
+                let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
+                let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
+                let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
+                    LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
+                }
                 ScrollView {
                     VStack(spacing: 0) {
                         if showBrandMasthead {
@@ -376,6 +381,9 @@ public struct ArticleReaderView: View {
                                     block: block,
                                     languageMode: languageMode,
                                     targetLanguage: targetLanguage,
+                                    articleDetectedLanguage: detectedArticleLanguage,
+                                    contentVersion: articleContentVersion,
+                                    locatorAliases: locatorAliases,
                                     appearance: store.appearance,
                                     annotation: annotation,
                                     paragraphAnnotations: blockAnnotations,
@@ -383,22 +391,18 @@ public struct ArticleReaderView: View {
                                     isPlayingAudio: isAudioActiveOnThisArticle && store.audioPlayer.isPlaying,
                                     audioTickState: isAudioActive ? store.audioPlayer.tickState : nil,
                                     isCenteredAudioPreview: isCenteredAudioPreview,
-                                    searchQuery: isShowingSearchBar ? inArticleSearchQuery : "",
-                                    isCurrentSearchMatch: currentSearchMatchLocatorID == block.locatorID,
+                                    originalSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .original),
+                                    activeOriginalSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .original),
+                                    translationSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .translation),
+                                    activeTranslationSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .translation),
                                     isCitationFlash: isCitationFlash,
-                                    onQuickHighlight: { color, selectedQuote in
+                                    onQuickHighlight: { anchor, color, style in
                                         let targetItem = ensurePersistedLibraryItem()
-                                        let quote = (selectedQuote?.isEmpty == false) ? selectedQuote! : activeDisplayText(for: block)
-                                        let targetAnns = annotationsForBlock(itemID: targetItem.id, locatorID: block.locatorID)
-                                        let matched = ReaderAnnotationMatcher.matchingAnnotation(in: targetAnns, selectedQuote: quote)
-                                        _ = store.upsertAnnotation(
-                                            item: targetItem, locatorID: block.locatorID, quotedText: quote,
-                                            noteBody: matched?.noteBody ?? "", color: color,
-                                            viewLanguage: languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue
-                                        )
+                                        let matched = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: targetItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: anchor.quotedText)
+                                        _ = store.upsertAnchoredAnnotation(item: targetItem, anchor: anchor, noteBody: matched?.noteBody ?? "", color: color, presentationStyle: style)
                                     },
-                                    onEditNote: { selectedQuote in
-                                        activeSheet = .annotationEditor(block: block, selectedQuote: selectedQuote)
+                                    onEditNote: { anchor, selectedQuote in
+                                        activeSheet = .annotationEditor(block: block, anchor: anchor, selectedQuote: selectedQuote)
                                     },
                                     onCopyText: {
                                         #if canImport(UIKit)
@@ -415,6 +419,9 @@ public struct ArticleReaderView: View {
                                     },
                                     onChangeHighlightColor: { target, newColor in
                                         store.updateAnnotationColor(id: target.id, color: newColor)
+                                    },
+                                    onChangeHighlightStyle: { target, newStyle in
+                                        store.updateAnnotationStyle(id: target.id, style: newStyle)
                                     },
                                     onRemoveSpecificHighlight: { target in
                                         removeHighlightWithUndo(target)
@@ -530,7 +537,7 @@ public struct ArticleReaderView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    if !isShowingSearchBar {
+                    if !findController.isNavigatorVisible {
                         if store.audioPlayer.hasActiveSession {
                             if isScrolledAwayFromAudio, let activeID = activeAudioLocatorID {
                                 ReaderJumpToPlayingButton(isAboveViewportCenter: isActiveAudioAboveViewportCenter) {
@@ -550,9 +557,8 @@ public struct ArticleReaderView: View {
                 }
                 .padding(.bottom, 10)
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if isShowingSearchBar { inArticleBottomSearchBar(proxy: proxy) }
-            }
+            .readerNativeFindHost(controller: findController)
+            .task(id: findSnapshotKey) { refreshFindSnapshot() }
             .task(id: readerArticleTaskKey) {
                 let taskKey = readerArticleTaskKey
                 guard completedExtractionTaskKey != taskKey else { return }
@@ -563,6 +569,10 @@ public struct ArticleReaderView: View {
             .onAppear {
                 depthLease.acquire(store: store)
                 refreshAuthorIdentityState()
+                findController.preferredStartLocatorProvider = { centeredBlockLocatorID ?? firstVisibleBlockLocatorID ?? activeLocatorID }
+                findController.onNavigateToMatch = { match in
+                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(match.locatorID, anchor: .center) }
+                }
                 if !didApplyDefaultReaderMode {
                     didApplyDefaultReaderMode = true
                     if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
@@ -593,6 +603,7 @@ public struct ArticleReaderView: View {
                     openTracker.cancelIfPending(isOffline: store.isOfflineMode)
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedSimilarArticle != nil)
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
+                    findController.requestDismissFindNavigator()
                     if activeFullScreenMedia == nil { activeSheet = nil }
                 }
             }
@@ -604,6 +615,8 @@ public struct ArticleReaderView: View {
                 previewItem = nil
                 completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false
+                findController.requestDismissFindNavigator()
+                findController.clearResults()
                 scrollMetrics.blockFrames.removeAll()
                 scrollMetrics.scrollOffsetY = 0
                 centeredBlockLocatorID = nil
@@ -635,7 +648,6 @@ public struct ArticleReaderView: View {
                 }
             }
             .onChange(of: languageMode) { _, newMode in
-                if isShowingSearchBar { currentSearchMatchIndex = 0 }
                 if newMode == .original {
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
                 } else {
@@ -648,7 +660,6 @@ public struct ArticleReaderView: View {
             }
             .onChange(of: targetLanguage) { oldLang, newLang in
                 LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: oldLang)
-                if isShowingSearchBar { currentSearchMatchIndex = 0 }
                 if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: newLang) {
                     languageMode = .original
                 } else if languageMode == .bilingual || languageMode == .fullTranslation {
@@ -737,30 +748,27 @@ public struct ArticleReaderView: View {
                     AddTagsSheetView(itemTitle: liveItem.title, existingTags: liveItem.tags, suggestedTags: store.allTags, onSave: { store.setTags($0, for: liveItem.id) })
                 case .appearance:
                     AppearanceSheetView(
-                        settings: $store.appearance, searchQuery: $inArticleSearchQuery,
+                        settings: $store.appearance,
                         includesChineseScript: detectedArticleLanguage.hasPrefix("zh") || (languageMode != .original && targetLanguage == .zhHans),
-                        onActivateSearch: { isShowingSearchBar = true; isSearchFieldFocused = true }
+                        onActivateSearch: {
+                            activeSheet = nil
+                            Task { @MainActor in await Task.yield(); refreshFindSnapshot(); findController.requestPresentFindNavigator() }
+                        }
                     )
-                case .annotationEditor(let block, let selectedQuote):
-                    let blockAnnotations = annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID)
-                    let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: blockAnnotations, selectedQuote: selectedQuote)
-                    let activeText = (selectedQuote?.isEmpty == false)
-                        ? selectedQuote!
-                        : ((existingAnnotation?.quotedText.isEmpty == false) ? existingAnnotation!.quotedText : activeDisplayText(for: block))
+                case .annotationEditor(let block, let anchor, let selectedQuote):
+                    let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: selectedQuote)
+                    let activeText = (selectedQuote?.isEmpty == false) ? selectedQuote! : ((existingAnnotation?.quotedText.isEmpty == false) ? existingAnnotation!.quotedText : activeDisplayText(for: block))
+                    let effectiveLanguage = anchor?.viewLanguage ?? (languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue)
+                    let effectiveTrack = anchor?.track ?? (languageMode == .fullTranslation ? .translation : .original)
+                    let effectiveVersion = anchor?.contentVersion ?? ArticleDocumentProjectionCache.shared.contentVersion(for: liveItem.articleID)
                     BlockAnnotationEditorSheet(
-                        item: liveItem, block: block, quotedText: activeText, existing: existingAnnotation,
-                        viewLanguage: languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue,
+                        item: liveItem, block: block, quotedText: activeText, existing: existingAnnotation, viewLanguage: effectiveLanguage,
                         onSave: { color, note in
                             let targetItem = ensurePersistedLibraryItem()
                             if let existing = existingAnnotation, existing.itemID == targetItem.id {
-                                store.updateAnnotationNote(id: existing.id, noteBody: note)
-                                store.updateAnnotationColor(id: existing.id, color: color)
+                                store.updateAnnotationNote(id: existing.id, noteBody: note); store.updateAnnotationColor(id: existing.id, color: color)
                             } else {
-                                _ = store.upsertAnnotation(
-                                    item: targetItem, locatorID: block.locatorID, quotedText: activeText,
-                                    noteBody: note, color: color,
-                                    viewLanguage: languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue
-                                )
+                                _ = store.upsertAnnotation(item: targetItem, locatorID: block.locatorID, quotedText: activeText, noteBody: note, color: color, viewLanguage: effectiveLanguage, utf16Start: anchor?.utf16Start, utf16Length: anchor?.utf16Length, prefixContext: anchor?.prefixContext, suffixContext: anchor?.suffixContext, track: effectiveTrack, contentVersion: effectiveVersion)
                             }
                         },
                         onDelete: { if let existing = existingAnnotation { removeHighlightWithUndo(existing) } }
@@ -899,7 +907,7 @@ public struct ArticleReaderView: View {
             isPersistedInLibrary: store.items.contains(where: { $0.id == liveItem.id }),
             isArchived: liveItem.state == .archive,
             onAppearance: { activeSheet = .appearance },
-            onFindInArticle: { isShowingSearchBar = true; isSearchFieldFocused = true },
+            onFindInArticle: { refreshFindSnapshot(); findController.requestPresentFindNavigator() },
             onNotebook: { activeSheet = .notebook },
             onViewOriginal: { presentWebView() },
             onToggleFavorite: {
@@ -970,33 +978,6 @@ public struct ArticleReaderView: View {
             onTapAuthor: { isShowingAuthorDetail = true },
             onTapSummary: { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },
             onToggleTranslate: { toggleOrStopTranslation() }
-        )
-    }
-
-    // MARK: - Keyboard-Docked Bottom In-Article Find Bar (Figma `03C_in_article_search`)
-
-    private func inArticleBottomSearchBar(proxy: ScrollViewProxy) -> some View {
-        ReaderFindBarView(
-            query: $inArticleSearchQuery, currentMatchIndex: $currentSearchMatchIndex,
-            matchCount: searchMatchingBlocks.count, isFocused: $isSearchFieldFocused,
-            backgroundColor: theme.backgroundColor(for: systemColorScheme),
-            onQueryChanged: {
-                currentSearchMatchIndex = 0
-                if let first = searchMatchingBlocks.first {
-                    withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(first.locatorID, anchor: .center) }
-                }
-            },
-            onPreviousMatch: {
-                guard !searchMatchingBlocks.isEmpty else { return }
-                currentSearchMatchIndex = (currentSearchMatchIndex - 1 + searchMatchingBlocks.count) % searchMatchingBlocks.count
-                withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center) }
-            },
-            onNextMatch: {
-                guard !searchMatchingBlocks.isEmpty else { return }
-                currentSearchMatchIndex = (currentSearchMatchIndex + 1) % searchMatchingBlocks.count
-                withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(searchMatchingBlocks[currentSearchMatchIndex].locatorID, anchor: .center) }
-            },
-            onDone: { isSearchFieldFocused = false; isShowingSearchBar = false; inArticleSearchQuery = "" }
         )
     }
 
@@ -1158,19 +1139,25 @@ public struct ArticleReaderView: View {
         guard store.audioPlayer.activeItem?.id == liveItem.id,
               let locatorID = (notification.userInfo?["locatorID"] as? String) ?? store.audioPlayer.activeLocatorID else { return }
         if notification.userInfo?["alreadySaved"] as? Bool == true {
-            showToast(icon: "highlighter", message: "Highlighted spoken passage")
-            return
+            showToast(icon: "highlighter", message: "Highlighted spoken passage"); return
         }
         guard let block = displayBlocks.first(where: { $0.locatorID == locatorID }) else { return }
-        let quote = activeDisplayText(for: block).trimmingCharacters(in: .whitespacesAndNewlines)
+        let track: HighlightTrack = languageMode == .fullTranslation ? .translation : .original
+        let trackText = track == .translation
+            ? (LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage))
+            : block.plainText
+        let quote = trackText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !quote.isEmpty else { return }
         let targetItem = ensurePersistedLibraryItem()
         let existing = store.annotation(for: targetItem.id, locatorID: block.locatorID)
-        _ = store.upsertAnnotation(
-            item: targetItem, locatorID: block.locatorID, quotedText: quote,
-            noteBody: existing?.noteBody ?? "", color: existing?.color ?? .yellow,
-            viewLanguage: languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue
+        let anchor = HighlightAnchorResolver.makeAnchor(
+            locatorID: block.locatorID, in: trackText, selectedUTF16Range: UTF16TextRange(location: 0, length: trackText.utf16.count),
+            track: track, viewLanguage: track == .translation ? targetLanguage.rawValue : detectedArticleLanguage,
+            contentVersion: ArticleDocumentProjectionCache.shared.contentVersion(for: targetItem.articleID)
         )
+        if let anchor {
+            _ = store.upsertAnchoredAnnotation(item: targetItem, anchor: anchor, noteBody: existing?.noteBody ?? "", color: existing?.color ?? .yellow, presentationStyle: existing?.presentationStyle ?? .highlight)
+        }
         showToast(icon: "highlighter", message: "Highlighted spoken passage")
     }
 
