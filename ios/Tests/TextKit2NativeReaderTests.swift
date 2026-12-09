@@ -284,7 +284,7 @@ final class TextKit2NativeReaderTests: XCTestCase {
         )
 
         textView.attributedText = attributed
-        textView.textContainer.size = CGSize(width: 353, height: .greatestFiniteMagnitude)
+        textView.textContainer.size = CGSize(width: 353, height: CGFloat.greatestFiniteMagnitude)
 
         XCTAssertNotNil(textView.textLayoutManager, "UITextView must remain on pure TextKit 2")
         if let layoutManager = textView.textLayoutManager {
