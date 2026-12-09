@@ -1,4 +1,3 @@
-import AVFoundation
 import Foundation
 import MediaPlayer
 import Observation
@@ -113,6 +112,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let reasonLabel: String
     public let publishedAt: Date
     public let blocks: [ContentBlock]
+    public let contentKind: String?
+    public let audioURL: String?
     public let publisherSiteName: String?
     public let publisherBrandColor: String?
     public let publisherLogoURL: String?
@@ -144,6 +145,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         reasonLabel: String,
         publishedAt: Date,
         blocks: [ContentBlock],
+        contentKind: String? = nil,
+        audioURL: String? = nil,
         publisherSiteName: String? = nil,
         publisherBrandColor: String? = nil,
         publisherLogoURL: String? = nil,
@@ -174,6 +177,8 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.reasonLabel = reasonLabel
         self.publishedAt = publishedAt
         self.blocks = blocks
+        self.contentKind = contentKind
+        self.audioURL = audioURL
         self.publisherSiteName = publisherSiteName
         self.publisherBrandColor = publisherBrandColor
         self.publisherLogoURL = publisherLogoURL
@@ -183,6 +188,25 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
 
     public var primaryAuthor: String {
         authors.first ?? sourceName
+    }
+
+    /// Normalized content kind (`"article"`, `"podcast"`, `"newsletter"`, `"x_article"`, `"video"`).
+    public var normalizedContentKind: String {
+        if let raw = contentKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty {
+            return raw
+        }
+        if let audio = audioURL?.trimmingCharacters(in: .whitespacesAndNewlines), !audio.isEmpty {
+            return "podcast"
+        }
+        let host = AuthorIdentityMatcher.normalizedDomain(from: sourceDomain.isEmpty ? canonicalURL : sourceDomain)
+        if host == "podcasts.apple.com" || host == "podcasts.beehiiv.com" {
+            return "podcast"
+        }
+        return "article"
+    }
+
+    public var isPodcast: Bool {
+        normalizedContentKind == "podcast"
     }
 
     public var hasValidCoverImageURL: Bool {
@@ -224,10 +248,16 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     }
 
     public func toLibraryItemViewModel() -> LibraryItemViewModel {
-        LibraryItemViewModel(
+        let resolvedSourceType: ReaderPodCore.SourceType = switch normalizedContentKind {
+        case "podcast": .podcast
+        case "x_article": .xArticle
+        case "video": .youtube
+        default: .web
+        }
+        return LibraryItemViewModel(
             id: "discover-\(id)",
             articleID: articleID,
-            sourceType: .web,
+            sourceType: resolvedSourceType,
             canonicalURL: canonicalURL,
             sourceDomain: sourceDomain,
             title: title,
@@ -289,6 +319,34 @@ public struct DiscoverSectionModel: Identifiable, Equatable, Sendable {
     public var id: DiscoverSectionKey { key }
     public let key: DiscoverSectionKey
     public let items: [DiscoverCardItem]
+}
+
+public enum AuthorWorkFilter: String, CaseIterable, Identifiable, Sendable {
+    case all
+    case article
+    case podcast
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .all: return "All"
+        case .article: return "Articles"
+        case .podcast: return "Podcasts"
+        }
+    }
+
+    public var systemImage: String? {
+        switch self {
+        case .all: return nil
+        case .article: return "doc.text"
+        case .podcast: return "headphones"
+        }
+    }
+
+    public var accessibilityIdentifier: String {
+        "author.filter.\(rawValue)"
+    }
 }
 
 // MARK: - 003 Cross-Language Models

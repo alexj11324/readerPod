@@ -16,8 +16,13 @@ from apps.accounts.auth import ClerkBearerAuth, _extract_header, _get_worker_sha
 from apps.accounts.models import UserProfile
 from apps.discovery.api import optional_clerk_auth
 from apps.discovery.author_enrichment import enrich_author
+from apps.discovery.models import AuthorProfile
 from apps.discovery.registry import (
+    DEFAULT_AUTHOR_PAGE_SIZE,
+    MAX_AUTHOR_PAGE_SIZE,
+    VALID_AUTHOR_CONTENT_KINDS,
     build_unmatched_author_payload,
+    get_author_articles_page,
     get_author_registry_payload,
     normalize_domain,
     parse_uuid,
@@ -65,14 +70,17 @@ class AuthorArticleSchema(Schema):
     url: str
     published_at: str | None = None
     summary: str | None = None
-    source_name: str | None = None
     cover_image_url: str | None = None
     reading_time_minutes: int = 5
+    source_domain: str | None = None
+    source_name: str | None = None
+    content_kind: str = "article"
+    audio_url: str | None = None
     acquisition_layer: str = "rsshub"
 
 
 class AuthorRegistryResponseSchema(Schema):
-    """Canonical 19-key Author Registry V2 wire contract shared by Django, Edge Worker, and iOS."""
+    """Canonical Author Registry V2 wire contract shared by Django, Edge Worker, and iOS."""
 
     author_id: str | None = None
     domain: str
@@ -87,6 +95,10 @@ class AuthorRegistryResponseSchema(Schema):
     same_as: list[str] = Field(default_factory=list)
     articles: list[AuthorArticleSchema] = Field(default_factory=list)
     article_count: int = 0
+    has_more: bool = False
+    next_cursor: str | None = None
+    content_kinds: list[str] = Field(default_factory=list)
+    source_domains: list[str] = Field(default_factory=list)
     source: str
     enrichment_layer: str
     enrichment_status: str
@@ -95,14 +107,33 @@ class AuthorRegistryResponseSchema(Schema):
     identity_conflict: bool = False
 
 
+class AuthorArticlesPageResponseSchema(Schema):
+    """Paginated response contract for GET /v1/authors/{author_id}/articles."""
+
+    author_id: str
+    articles: list[AuthorArticleSchema] = Field(default_factory=list)
+    article_count: int = 0
+    returned_count: int = 0
+    cursor: str = "0"
+    next_cursor: str | None = None
+    has_more: bool = False
+    fetched_new_count: int = 0
+    served_from_cache: bool = True
+    content_kinds: list[str] = Field(default_factory=list)
+    source_domains: list[str] = Field(default_factory=list)
+
+
 class AuthorArticleUpsertSchema(Schema):
     title: str = Field(min_length=1, max_length=500)
     url: str = Field(min_length=1, max_length=2000)
-    summary: str = ""
-    source_domain: str = ""
-    cover_image_url: str = ""
+    summary: str | None = None
+    source_domain: str | None = None
+    source_name: str | None = None
+    content_kind: str | None = "article"
+    audio_url: str | None = None
+    cover_image_url: str | None = None
     published_at: datetime | str | None = None
-    reading_time_minutes: int = Field(default=5, ge=1, le=240)
+    reading_time_minutes: int | None = Field(default=5, ge=1, le=240)
     acquisition_layer: str | None = None
 
 
@@ -110,25 +141,27 @@ class AuthorUpsertRequestSchema(Schema):
     author_id: UUID | None = None
     display_name: str = Field(min_length=1, max_length=255)
     domain: str = ""
-    personal_website: str = ""
+    personal_website: str | None = None
     is_personal_site: bool | None = None
     is_multi_author: bool | None = None
-    profile_url: str = ""
-    profile_slug: str = ""
-    platform: str = "web"
-    rsshub_route: str = ""
-    bio: str = ""
-    avatar_url: str = ""
-    avatar_source_url: str = ""
-    avatar_r2_key: str = ""
-    avatar_source: str = ""
-    avatar_license: str = ""
-    avatar_attribution: str = ""
+    profile_url: str | None = None
+    profile_slug: str | None = None
+    platform: str | None = "web"
+    rsshub_route: str | None = None
+    bio: str | None = None
+    avatar_url: str | None = None
+    avatar_source_url: str | None = None
+    avatar_r2_key: str | None = None
+    avatar_source: str | None = None
+    avatar_license: str | None = None
+    avatar_attribution: str | None = None
     avatar_cache_allowed: bool | None = None
-    feed_url: str = ""
+    feed_url: str | None = None
     same_as: list[str] = Field(default_factory=list)
     social_handles: dict[str, str] = Field(default_factory=dict)
     articles: list[AuthorArticleUpsertSchema] = Field(default_factory=list)
+    fetched_page_urls: list[str] = Field(default_factory=list)
+    next_archive_urls: list[str] = Field(default_factory=list)
     enrichment_layer: str = "edge_sync"
     enrichment_status: str = "ready"
     verified_at: datetime | None = None
@@ -246,7 +279,15 @@ def resolve_author(
 )
 def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     """Sync/write endpoint for Edge Worker -> PostgreSQL Author Registry SSOT."""
-    norm_domain = normalize_domain(payload.domain or payload.personal_website or payload.profile_url)
+    clean_personal_website = (payload.personal_website or "").strip()
+    clean_profile_url = (payload.profile_url or "").strip()
+    clean_profile_slug = (payload.profile_slug or "").strip()
+    clean_platform = (payload.platform or "web").strip() or "web"
+    clean_rsshub_route = (payload.rsshub_route or "").strip()
+    clean_bio = (payload.bio or "").strip()
+    clean_feed_url = (payload.feed_url or "").strip()
+
+    norm_domain = normalize_domain(payload.domain or clean_personal_website or clean_profile_url)
     clean_display_name = payload.display_name.strip()
     if not clean_display_name:
         return Status(
@@ -262,11 +303,11 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
             is_multi_author=True,
         )
 
-    raw_avatar_url = payload.avatar_url.strip()
-    effective_avatar_source_url = payload.avatar_source_url.strip() or (
+    raw_avatar_url = (payload.avatar_url or "").strip()
+    effective_avatar_source_url = (payload.avatar_source_url or "").strip() or (
         raw_avatar_url if raw_avatar_url.startswith(("http://", "https://")) else ""
     )
-    effective_avatar_r2_key = payload.avatar_r2_key.strip() or (
+    effective_avatar_r2_key = (payload.avatar_r2_key or "").strip() or (
         raw_avatar_url if raw_avatar_url.startswith("/v1/authors/avatar/") else ""
     )
 
@@ -275,38 +316,42 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
         display_name=clean_display_name,
         author_id=payload.author_id,
         primary_domain=norm_domain,
-        personal_website=payload.personal_website.strip(),
-        profile_url=payload.profile_url.strip(),
-        profile_slug=payload.profile_slug.strip(),
-        platform=payload.platform.strip() or "web",
-        rsshub_route=payload.rsshub_route.strip(),
+        personal_website=clean_personal_website,
+        profile_url=clean_profile_url,
+        profile_slug=clean_profile_slug,
+        platform=clean_platform,
+        rsshub_route=clean_rsshub_route,
         same_as_urls=payload.same_as,
         social_handles=payload.social_handles,
-        bio=payload.bio.strip(),
+        bio=clean_bio,
         avatar_source_url=effective_avatar_source_url,
         avatar_r2_key=effective_avatar_r2_key,
-        avatar_source=payload.avatar_source.strip(),
-        avatar_license=payload.avatar_license.strip(),
-        avatar_attribution=payload.avatar_attribution.strip(),
+        avatar_source=(payload.avatar_source or "").strip(),
+        avatar_license=(payload.avatar_license or "").strip(),
+        avatar_attribution=(payload.avatar_attribution or "").strip(),
         avatar_cache_allowed=payload.avatar_cache_allowed,
-        feed_url=payload.feed_url.strip(),
+        feed_url=clean_feed_url,
         enrichment_layer=payload.enrichment_layer.strip() or "edge_sync",
         enrichment_status=payload.enrichment_status.strip() or "ready",
         last_enriched_at=payload.last_enriched_at or now,
+        fetched_page_urls=payload.fetched_page_urls or None,
+        next_archive_urls=payload.next_archive_urls or None,
         verified_at=payload.verified_at,
     )
     author = resolution.author
 
-    if norm_domain and (payload.profile_url or payload.profile_slug or payload.rsshub_route or payload.feed_url):
+    if norm_domain and (
+        clean_profile_url or clean_profile_slug or clean_rsshub_route or clean_feed_url
+    ):
         try:
             upsert_author_identity(
                 author=author,
                 domain=norm_domain,
-                profile_url=payload.profile_url.strip(),
-                profile_slug=payload.profile_slug.strip(),
-                platform=payload.platform.strip() or "web",
-                rsshub_route=payload.rsshub_route.strip(),
-                feed_url=payload.feed_url.strip(),
+                profile_url=clean_profile_url,
+                profile_slug=clean_profile_slug,
+                platform=clean_platform,
+                rsshub_route=clean_rsshub_route,
+                feed_url=clean_feed_url,
                 verified_at=payload.verified_at,
             )
         except ValueError as exc:
@@ -371,6 +416,65 @@ def trigger_author_enrichment(request: Any, payload: AuthorEnrichRequestSchema):
             author=AuthorRegistryResponseSchema(**author_payload) if author_payload else None,
         ),
     )
+
+
+@router.get(
+    "/{author_id}/articles",
+    auth=optional_clerk_auth,
+    response={
+        200: AuthorArticlesPageResponseSchema,
+        400: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="getAuthorArticlesPage",
+)
+def get_author_articles(
+    request: Any,
+    author_id: UUID,
+    cursor: str = Query(default="0"),
+    limit: int = Query(default=DEFAULT_AUTHOR_PAGE_SIZE),
+    kind: str = Query(default="all"),
+):
+    """Cursor-based paginated bibliography read for an author with optional content_kind filter."""
+    raw_cursor = (cursor or "0").strip() or "0"
+    if not raw_cursor.isdigit():
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_cursor",
+                message="cursor must be a non-negative integer offset.",
+            ),
+        )
+    offset = int(raw_cursor)
+    page_limit = max(1, min(MAX_AUTHOR_PAGE_SIZE, int(limit)))
+
+    normalized_kind = (kind or "all").strip().lower() or "all"
+    if normalized_kind != "all" and normalized_kind not in VALID_AUTHOR_CONTENT_KINDS:
+        return Status(
+            400,
+            ErrorResponseSchema(
+                code="invalid_content_kind",
+                message="kind must be one of all, article, podcast, newsletter, x_article, video.",
+            ),
+        )
+
+    author = AuthorProfile.objects.filter(id=author_id).first()
+    if author is None:
+        return Status(
+            404,
+            ErrorResponseSchema(
+                code="author_not_found",
+                message=f"Author {author_id} not found in Author Registry.",
+            ),
+        )
+
+    page = get_author_articles_page(
+        author,
+        cursor=offset,
+        limit=page_limit,
+        kind=normalized_kind,
+    )
+    return Status(200, AuthorArticlesPageResponseSchema(**page))
 
 
 @router.get(

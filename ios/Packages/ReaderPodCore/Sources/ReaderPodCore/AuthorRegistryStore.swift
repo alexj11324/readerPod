@@ -9,18 +9,24 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
     public let url: String
     public let publishedAt: String?
     public let summary: String?
+    public let sourceDomain: String?
     public let sourceName: String?
     public let coverImageURL: String?
     public let readingTimeMinutes: Int?
+    public let contentKind: String?
+    public let audioURL: String?
 
     enum CodingKeys: String, CodingKey {
         case title
         case url
         case publishedAt = "published_at"
         case summary
+        case sourceDomain = "source_domain"
         case sourceName = "source_name"
         case coverImageURL = "cover_image_url"
         case readingTimeMinutes = "reading_time_minutes"
+        case contentKind = "content_kind"
+        case audioURL = "audio_url"
     }
 
     public init(
@@ -30,15 +36,21 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
         summary: String? = nil,
         sourceName: String? = nil,
         coverImageURL: String? = nil,
-        readingTimeMinutes: Int? = nil
+        readingTimeMinutes: Int? = nil,
+        sourceDomain: String? = nil,
+        contentKind: String? = nil,
+        audioURL: String? = nil
     ) {
         self.title = title
         self.url = url
         self.publishedAt = publishedAt
         self.summary = summary
+        self.sourceDomain = sourceDomain
         self.sourceName = sourceName
         self.coverImageURL = coverImageURL
         self.readingTimeMinutes = readingTimeMinutes
+        self.contentKind = contentKind
+        self.audioURL = audioURL
     }
 
     public init(from decoder: any Decoder) throws {
@@ -47,9 +59,37 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
         url = try container.decode(String.self, forKey: .url)
         publishedAt = try container.decodeIfPresent(String.self, forKey: .publishedAt)
         summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        sourceDomain = try container.decodeIfPresent(String.self, forKey: .sourceDomain)
         sourceName = try container.decodeIfPresent(String.self, forKey: .sourceName)
         coverImageURL = try container.decodeIfPresent(String.self, forKey: .coverImageURL)
         readingTimeMinutes = try container.decodeIfPresent(Int.self, forKey: .readingTimeMinutes)
+        contentKind = try container.decodeIfPresent(String.self, forKey: .contentKind)
+        audioURL = try container.decodeIfPresent(String.self, forKey: .audioURL)
+    }
+
+    /// True per-item domain normalized from `sourceDomain` or the article's own URL host.
+    public var resolvedSourceDomain: String {
+        if let rawDomain = sourceDomain {
+            let normalized = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+            if !normalized.isEmpty { return normalized }
+        }
+        return AuthorIdentityMatcher.normalizedDomain(from: url)
+    }
+
+    /// Canonical lowercased content kind (`"article"`, `"podcast"`, `"newsletter"`, `"x_article"`, `"video"`).
+    public var normalizedContentKind: String {
+        if let raw = contentKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !raw.isEmpty {
+            return raw
+        }
+        if let audio = audioURL?.trimmingCharacters(in: .whitespacesAndNewlines), !audio.isEmpty {
+            return "podcast"
+        }
+        return "article"
+    }
+
+    public var isPodcast: Bool {
+        normalizedContentKind == "podcast"
     }
 }
 
@@ -69,9 +109,53 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
     public let staleWhileRevalidate: Bool
     public let cachedAt: String?
     public let identityConflict: Bool
+    public let hasMore: Bool?
+    public let nextCursor: String?
+    public let contentKinds: [String]?
+    public let sourceDomains: [String]?
 
     public var resolvedArticleCount: Int {
         max(articleCount ?? 0, articles.count)
+    }
+
+    public var resolvedContentKinds: [String] {
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        for raw in contentKinds ?? [] {
+            let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                ordered.append(norm)
+            }
+        }
+        for article in articles {
+            let norm = article.normalizedContentKind
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                ordered.append(norm)
+            }
+        }
+        return ordered
+    }
+
+    public var resolvedSourceDomains: [String] {
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        for raw in sourceDomains ?? [] {
+            let norm = AuthorIdentityMatcher.normalizedDomain(from: raw)
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                ordered.append(norm)
+            }
+        }
+        for article in articles {
+            let norm = article.resolvedSourceDomain
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                ordered.append(norm)
+            }
+        }
+        let primary = AuthorIdentityMatcher.normalizedDomain(from: domain)
+        if !primary.isEmpty && seen.insert(primary).inserted {
+            ordered.insert(primary, at: 0)
+        }
+        return ordered
     }
 
     public init(
@@ -89,7 +173,11 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         enrichmentLayer: String? = nil,
         staleWhileRevalidate: Bool = false,
         cachedAt: String? = nil,
-        identityConflict: Bool = false
+        identityConflict: Bool = false,
+        hasMore: Bool? = nil,
+        nextCursor: String? = nil,
+        contentKinds: [String]? = nil,
+        sourceDomains: [String]? = nil
     ) {
         self.authorID = authorID
         self.domain = domain
@@ -106,6 +194,10 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         self.staleWhileRevalidate = staleWhileRevalidate
         self.cachedAt = cachedAt
         self.identityConflict = identityConflict
+        self.hasMore = hasMore
+        self.nextCursor = nextCursor
+        self.contentKinds = contentKinds
+        self.sourceDomains = sourceDomains
     }
 
     enum CodingKeys: String, CodingKey {
@@ -124,6 +216,10 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         case staleWhileRevalidate
         case cachedAt
         case identityConflict
+        case hasMore
+        case nextCursor
+        case contentKinds
+        case sourceDomains
     }
 
     public init(from decoder: any Decoder) throws {
@@ -143,6 +239,10 @@ public struct AuthorEntityProfile: Sendable, Equatable, Codable {
         staleWhileRevalidate = try container.decodeIfPresent(Bool.self, forKey: .staleWhileRevalidate) ?? false
         cachedAt = try container.decodeIfPresent(String.self, forKey: .cachedAt)
         identityConflict = try container.decodeIfPresent(Bool.self, forKey: .identityConflict) ?? false
+        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore)
+        nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
+        contentKinds = try container.decodeIfPresent([String].self, forKey: .contentKinds)
+        sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
     }
 }
 
@@ -168,6 +268,10 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
     public let staleWhileRevalidate: Bool?
     public let cachedAt: String?
     public let identityConflict: Bool?
+    public let hasMore: Bool?
+    public let nextCursor: String?
+    public let contentKinds: [String]?
+    public let sourceDomains: [String]?
 
     enum CodingKeys: String, CodingKey {
         case authorID = "author_id"
@@ -189,6 +293,10 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
         case staleWhileRevalidate = "stale_while_revalidate"
         case cachedAt = "cached_at"
         case identityConflict = "identity_conflict"
+        case hasMore = "has_more"
+        case nextCursor = "next_cursor"
+        case contentKinds = "content_kinds"
+        case sourceDomains = "source_domains"
     }
 
     public var hasVerifiedPersonalPortrait: Bool {
@@ -228,6 +336,32 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
             }
             return decodedArticles.isEmpty ? nil : decodedArticles.count
         }()
+        let cleanedNextCursor: String? = {
+            guard let raw = nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return nil
+            }
+            return raw
+        }()
+        let cleanedKinds: [String]? = {
+            guard let rawKinds = contentKinds else { return nil }
+            var seen: Set<String> = []
+            let normalized = rawKinds.compactMap { raw -> String? in
+                let val = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !val.isEmpty, seen.insert(val).inserted else { return nil }
+                return val
+            }
+            return normalized.isEmpty ? nil : normalized
+        }()
+        let cleanedDomains: [String]? = {
+            guard let rawDomains = sourceDomains else { return nil }
+            var seen: Set<String> = []
+            let normalized = rawDomains.compactMap { raw -> String? in
+                let val = AuthorIdentityMatcher.normalizedDomain(from: raw)
+                guard !val.isEmpty, seen.insert(val).inserted else { return nil }
+                return val
+            }
+            return normalized.isEmpty ? nil : normalized
+        }()
 
         return AuthorEntityProfile(
             authorID: resolvedAuthorID,
@@ -244,8 +378,84 @@ public struct AuthorResolveResponseDTO: Sendable, Equatable, Decodable {
             enrichmentLayer: enrichmentLayer?.trimmingCharacters(in: .whitespacesAndNewlines),
             staleWhileRevalidate: staleWhileRevalidate ?? false,
             cachedAt: cachedAt?.trimmingCharacters(in: .whitespacesAndNewlines),
-            identityConflict: identityConflict ?? false
+            identityConflict: identityConflict ?? false,
+            hasMore: hasMore,
+            nextCursor: cleanedNextCursor,
+            contentKinds: cleanedKinds,
+            sourceDomains: cleanedDomains
         )
+    }
+}
+
+// MARK: - Paginated Author Works Wire DTO (`GET /v1/authors/{author_id}/articles`)
+
+public struct AuthorArticlesPageResponseDTO: Sendable, Equatable, Decodable {
+    public let authorID: String
+    public let articles: [AuthorResolvedArticle]
+    public let articleCount: Int
+    public let returnedCount: Int
+    public let cursor: String?
+    public let nextCursor: String?
+    public let hasMore: Bool
+    public let fetchedNewCount: Int?
+    public let servedFromCache: Bool?
+    public let contentKinds: [String]?
+    public let sourceDomains: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case authorID = "author_id"
+        case articles
+        case articleCount = "article_count"
+        case returnedCount = "returned_count"
+        case cursor
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+        case fetchedNewCount = "fetched_new_count"
+        case servedFromCache = "served_from_cache"
+        case contentKinds = "content_kinds"
+        case sourceDomains = "source_domains"
+    }
+
+    public init(
+        authorID: String,
+        articles: [AuthorResolvedArticle],
+        articleCount: Int,
+        returnedCount: Int? = nil,
+        cursor: String? = nil,
+        nextCursor: String? = nil,
+        hasMore: Bool,
+        fetchedNewCount: Int? = nil,
+        servedFromCache: Bool? = nil,
+        contentKinds: [String]? = nil,
+        sourceDomains: [String]? = nil
+    ) {
+        self.authorID = authorID
+        self.articles = articles
+        self.articleCount = articleCount
+        self.returnedCount = returnedCount ?? articles.count
+        self.cursor = cursor
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.fetchedNewCount = fetchedNewCount
+        self.servedFromCache = servedFromCache
+        self.contentKinds = contentKinds
+        self.sourceDomains = sourceDomains
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        authorID = try container.decode(String.self, forKey: .authorID)
+        let decodedArticles = try container.decodeIfPresent([AuthorResolvedArticle].self, forKey: .articles) ?? []
+        articles = decodedArticles
+        articleCount = try container.decodeIfPresent(Int.self, forKey: .articleCount) ?? decodedArticles.count
+        returnedCount = try container.decodeIfPresent(Int.self, forKey: .returnedCount) ?? decodedArticles.count
+        cursor = try container.decodeIfPresent(String.self, forKey: .cursor)
+        nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
+        hasMore = try container.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        fetchedNewCount = try container.decodeIfPresent(Int.self, forKey: .fetchedNewCount)
+        servedFromCache = try container.decodeIfPresent(Bool.self, forKey: .servedFromCache)
+        contentKinds = try container.decodeIfPresent([String].self, forKey: .contentKinds)
+        sourceDomains = try container.decodeIfPresent([String].self, forKey: .sourceDomains)
     }
 }
 
@@ -484,6 +694,10 @@ public final class AuthorRegistryCacheStore: Sendable {
         staleWhileRevalidate: Bool = false,
         cachedAt: String? = nil,
         identityConflict: Bool = false,
+        hasMore: Bool? = nil,
+        nextCursor: String? = nil,
+        contentKinds: [String]? = nil,
+        sourceDomains: [String]? = nil,
         now: Date = Date()
     ) {
         guard isPersonalSite else { return }
@@ -540,6 +754,20 @@ public final class AuthorRegistryCacheStore: Sendable {
             let resolvedStatus = Self.trimmedNonEmpty(enrichmentStatus) ?? existing?.enrichmentStatus
             let resolvedLayer = Self.trimmedNonEmpty(enrichmentLayer) ?? existing?.enrichmentLayer
             let resolvedCachedAt = Self.trimmedNonEmpty(cachedAt) ?? existing?.cachedAt
+            let resolvedHasMore = hasMore ?? existing?.hasMore
+            let resolvedNextCursor = hasMore != nil
+                ? Self.trimmedNonEmpty(nextCursor)
+                : (Self.trimmedNonEmpty(nextCursor) ?? existing?.nextCursor)
+            let resolvedContentKinds = Self.mergeDistinctNormalizedKinds(
+                existing: existing?.contentKinds,
+                incoming: contentKinds,
+                articles: resolvedArticles
+            )
+            let resolvedSourceDomains = Self.mergeDistinctNormalizedDomains(
+                existing: existing?.sourceDomains,
+                incoming: sourceDomains,
+                articles: resolvedArticles
+            )
 
             guard resolvedAuthorID != nil
                 || resolvedDisplayName != nil
@@ -564,7 +792,11 @@ public final class AuthorRegistryCacheStore: Sendable {
                 enrichmentLayer: resolvedLayer,
                 staleWhileRevalidate: staleWhileRevalidate,
                 cachedAt: resolvedCachedAt,
-                identityConflict: identityConflict
+                identityConflict: identityConflict,
+                hasMore: resolvedHasMore,
+                nextCursor: resolvedNextCursor,
+                contentKinds: resolvedContentKinds,
+                sourceDomains: resolvedSourceDomains
             )
 
             var didChange = false
@@ -695,6 +927,190 @@ public final class AuthorRegistryCacheStore: Sendable {
             profile: profile,
             now: now
         )
+    }
+
+    /// Appends a paginated page from `GET /v1/authors/{author_id}/articles` into the local v3 cache,
+    /// deduplicating by canonical URL, advancing cursor metadata when `updatePaginationCursor == true`
+    /// (for unfiltered `"all"` pagination), and strictly preserving multi-author isolation invariants.
+    @discardableResult
+    public func appendPaginatedArticles(
+        authorID: String,
+        domain: String? = nil,
+        authorName: String? = nil,
+        page: AuthorArticlesPageResponseDTO,
+        updatePaginationCursor: Bool = true,
+        now: Date = Date()
+    ) -> AuthorEntityProfile? {
+        let effectiveID = Self.trimmedNonEmpty(page.authorID) ?? Self.trimmedNonEmpty(authorID)
+        guard let effectiveID, let idKey = Self.authorIDCacheKey(effectiveID) else {
+            return nil
+        }
+
+        let cleanDomain = domain.map(AuthorIdentityMatcher.normalizedDomain(from:)) ?? ""
+        let cleanAuthorName = Self.trimmedNonEmpty(authorName)
+        let requestedWriterKey: String? = {
+            guard !cleanDomain.isEmpty, let cleanAuthorName else { return nil }
+            return Self.writerCacheKey(domain: cleanDomain, authorName: cleanAuthorName)
+        }()
+
+        let validIncoming = page.articles.filter {
+            !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        let result: (profile: AuthorEntityProfile, entriesToPersist: [String: CachedAuthorEntry]?)? = stateLock.withLock { state in
+            var entries = loadEntriesLocked(&state, now: now)
+
+            let existingByID = entries[idKey]?.profile
+            let existingByWriter = requestedWriterKey.flatMap { entries[$0]?.profile }
+            let existingPersonalByDomain: AuthorEntityProfile? = {
+                guard !cleanDomain.isEmpty,
+                      !AuthorIdentityMatcher.isSharedHostingDomain(cleanDomain),
+                      let candidate = entries[cleanDomain]?.profile,
+                      candidate.isPersonalSite else {
+                    return nil
+                }
+                if let candidateID = Self.trimmedNonEmpty(candidate.authorID),
+                   candidateID.caseInsensitiveCompare(effectiveID) == .orderedSame {
+                    return candidate
+                }
+                if let cleanAuthorName,
+                   Self.isAuthorNameCompatible(requested: cleanAuthorName, candidate: candidate.displayName) {
+                    return candidate
+                }
+                return nil
+            }()
+
+            let existing = existingByID ?? existingByWriter ?? existingPersonalByDomain
+            guard existing != nil || cleanAuthorName != nil || !cleanDomain.isEmpty else {
+                return nil
+            }
+
+            let baseArticles = existing?.articles ?? []
+            let mergedArticles = Self.mergeDeduplicatedArticles(existing: baseArticles, incoming: validIncoming)
+
+            let baseDomain: String = {
+                if let existingDomain = existing?.domain, !existingDomain.isEmpty {
+                    return existingDomain
+                }
+                if !cleanDomain.isEmpty {
+                    return cleanDomain
+                }
+                return mergedArticles.first?.resolvedSourceDomain ?? ""
+            }()
+            let baseDisplayName = existing?.displayName ?? cleanAuthorName ?? baseDomain
+            let isPersonal = existing?.isPersonalSite ?? false
+
+            let resolvedArticleCount = max(
+                existing?.articleCount ?? 0,
+                page.articleCount,
+                mergedArticles.count
+            )
+            let resolvedHasMore = updatePaginationCursor ? page.hasMore : existing?.hasMore
+            let resolvedNextCursor = updatePaginationCursor
+                ? Self.trimmedNonEmpty(page.nextCursor)
+                : existing?.nextCursor
+            let resolvedContentKinds = Self.mergeDistinctNormalizedKinds(
+                existing: existing?.contentKinds,
+                incoming: page.contentKinds,
+                articles: mergedArticles
+            )
+            let resolvedSourceDomains = Self.mergeDistinctNormalizedDomains(
+                existing: existing?.sourceDomains,
+                incoming: page.sourceDomains,
+                articles: mergedArticles
+            )
+
+            let updated = AuthorEntityProfile(
+                authorID: effectiveID,
+                domain: baseDomain,
+                displayName: baseDisplayName,
+                isPersonalSite: isPersonal,
+                avatarURL: existing?.avatarURL,
+                feedURL: existing?.feedURL,
+                bio: existing?.bio,
+                sameAs: existing?.sameAs ?? [],
+                articles: mergedArticles,
+                articleCount: resolvedArticleCount,
+                enrichmentStatus: existing?.enrichmentStatus,
+                enrichmentLayer: existing?.enrichmentLayer,
+                staleWhileRevalidate: existing?.staleWhileRevalidate ?? false,
+                cachedAt: existing?.cachedAt,
+                identityConflict: existing?.identityConflict ?? false,
+                hasMore: resolvedHasMore,
+                nextCursor: resolvedNextCursor,
+                contentKinds: resolvedContentKinds,
+                sourceDomains: resolvedSourceDomains
+            )
+
+            var didChange = false
+            let newEntry = CachedAuthorEntry(profile: updated, cachedAt: now, lastAccessedAt: now)
+
+            if entries[idKey]?.profile != updated {
+                entries[idKey] = newEntry
+                didChange = true
+            }
+
+            var targetWriterKeys: Set<String> = []
+            if let requestedWriterKey {
+                targetWriterKeys.insert(requestedWriterKey)
+            }
+            if let canonicalWriterKey = Self.writerCacheKey(domain: baseDomain, authorName: baseDisplayName),
+               !isPersonal || entries[canonicalWriterKey] != nil {
+                targetWriterKeys.insert(canonicalWriterKey)
+            }
+            for wKey in targetWriterKeys where entries[wKey]?.profile != updated {
+                entries[wKey] = newEntry
+                didChange = true
+            }
+
+            // Strictly update bare-domain key ONLY for verified personal sites (never multi-author sites)
+            if isPersonal,
+               !baseDomain.isEmpty,
+               !AuthorIdentityMatcher.isSharedHostingDomain(baseDomain),
+               (curatedSeeds[baseDomain]?.isPersonalSite ?? true),
+               entries[baseDomain]?.profile != updated {
+                entries[baseDomain] = newEntry
+                didChange = true
+            }
+
+            guard didChange else {
+                return (updated, nil)
+            }
+            let bounded = pruneEntries(entries, now: now)
+            state = bounded
+            return (updated, bounded)
+        }
+
+        if let entriesToPersist = result?.entriesToPersist {
+            saveCache(entriesToPersist)
+        }
+        return result?.profile
+    }
+
+    public static func canonicalArticleURLKey(_ rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard var components = URLComponents(string: trimmed) else {
+            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        components.scheme = components.scheme?.lowercased()
+        if let host = components.host?.lowercased() {
+            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        }
+        if let queryItems = components.queryItems {
+            let filtered = queryItems.filter { item in
+                let name = item.name.lowercased()
+                return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
+            }
+            components.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        components.fragment = nil
+        var result = (components.string ?? trimmed).lowercased()
+        while result.count > 1 && result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result
     }
 
     public func clearCache() {
@@ -902,7 +1318,11 @@ public final class AuthorRegistryCacheStore: Sendable {
             enrichmentLayer: cached.enrichmentLayer ?? seed.enrichmentLayer,
             staleWhileRevalidate: cached.staleWhileRevalidate,
             cachedAt: cached.cachedAt ?? seed.cachedAt,
-            identityConflict: cached.identityConflict
+            identityConflict: cached.identityConflict,
+            hasMore: cached.hasMore ?? seed.hasMore,
+            nextCursor: cached.nextCursor ?? seed.nextCursor,
+            contentKinds: cached.contentKinds ?? seed.contentKinds,
+            sourceDomains: cached.sourceDomains ?? seed.sourceDomains
         )
     }
 
@@ -932,6 +1352,20 @@ public final class AuthorRegistryCacheStore: Sendable {
         let resolvedLayer = trimmedNonEmpty(incoming.enrichmentLayer) ?? existing?.enrichmentLayer
         let resolvedCachedAt = trimmedNonEmpty(incoming.cachedAt) ?? existing?.cachedAt
         let resolvedStale = incoming.enrichmentStatus != nil ? incoming.staleWhileRevalidate : (existing?.staleWhileRevalidate ?? incoming.staleWhileRevalidate)
+        let resolvedHasMore = incoming.hasMore ?? existing?.hasMore
+        let resolvedNextCursor = incoming.hasMore != nil
+            ? trimmedNonEmpty(incoming.nextCursor)
+            : (trimmedNonEmpty(incoming.nextCursor) ?? existing?.nextCursor)
+        let resolvedContentKinds = mergeDistinctNormalizedKinds(
+            existing: existing?.contentKinds,
+            incoming: incoming.contentKinds,
+            articles: resolvedArticles
+        )
+        let resolvedSourceDomains = mergeDistinctNormalizedDomains(
+            existing: existing?.sourceDomains,
+            incoming: incoming.sourceDomains,
+            articles: resolvedArticles
+        )
 
         return AuthorEntityProfile(
             authorID: effectiveAuthorID ?? existing?.authorID,
@@ -948,8 +1382,95 @@ public final class AuthorRegistryCacheStore: Sendable {
             enrichmentLayer: resolvedLayer,
             staleWhileRevalidate: resolvedStale,
             cachedAt: resolvedCachedAt,
-            identityConflict: incoming.identityConflict
+            identityConflict: incoming.identityConflict,
+            hasMore: resolvedHasMore,
+            nextCursor: resolvedNextCursor,
+            contentKinds: resolvedContentKinds,
+            sourceDomains: resolvedSourceDomains
         )
+    }
+
+    private static func mergeDeduplicatedArticles(
+        existing: [AuthorResolvedArticle],
+        incoming: [AuthorResolvedArticle]
+    ) -> [AuthorResolvedArticle] {
+        var merged = existing
+        var indexByURLKey: [String: Int] = [:]
+        indexByURLKey.reserveCapacity(existing.count + incoming.count)
+        for (idx, article) in existing.enumerated() {
+            let key = canonicalArticleURLKey(article.url)
+            if !key.isEmpty, indexByURLKey[key] == nil {
+                indexByURLKey[key] = idx
+            }
+        }
+        for article in incoming {
+            let key = canonicalArticleURLKey(article.url)
+            if !key.isEmpty, let existingIdx = indexByURLKey[key] {
+                let current = merged[existingIdx]
+                merged[existingIdx] = AuthorResolvedArticle(
+                    title: current.title,
+                    url: current.url,
+                    publishedAt: trimmedNonEmpty(current.publishedAt) ?? trimmedNonEmpty(article.publishedAt),
+                    summary: trimmedNonEmpty(current.summary) ?? trimmedNonEmpty(article.summary),
+                    sourceName: trimmedNonEmpty(current.sourceName) ?? trimmedNonEmpty(article.sourceName),
+                    coverImageURL: trimmedNonEmpty(current.coverImageURL) ?? trimmedNonEmpty(article.coverImageURL),
+                    readingTimeMinutes: current.readingTimeMinutes ?? article.readingTimeMinutes,
+                    sourceDomain: trimmedNonEmpty(current.sourceDomain) ?? trimmedNonEmpty(article.sourceDomain),
+                    contentKind: trimmedNonEmpty(current.contentKind) ?? trimmedNonEmpty(article.contentKind),
+                    audioURL: trimmedNonEmpty(current.audioURL) ?? trimmedNonEmpty(article.audioURL)
+                )
+                continue
+            }
+            if !key.isEmpty {
+                indexByURLKey[key] = merged.count
+            }
+            merged.append(article)
+        }
+        return merged
+    }
+
+    private static func mergeDistinctNormalizedKinds(
+        existing: [String]?,
+        incoming: [String]?,
+        articles: [AuthorResolvedArticle]
+    ) -> [String]? {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in (existing ?? []) + (incoming ?? []) {
+            let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                result.append(norm)
+            }
+        }
+        for article in articles {
+            let norm = article.normalizedContentKind
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                result.append(norm)
+            }
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static func mergeDistinctNormalizedDomains(
+        existing: [String]?,
+        incoming: [String]?,
+        articles: [AuthorResolvedArticle]
+    ) -> [String]? {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in (existing ?? []) + (incoming ?? []) {
+            let norm = AuthorIdentityMatcher.normalizedDomain(from: raw)
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                result.append(norm)
+            }
+        }
+        for article in articles {
+            let norm = article.resolvedSourceDomain
+            if !norm.isEmpty && seen.insert(norm).inserted {
+                result.append(norm)
+            }
+        }
+        return result.isEmpty ? nil : result
     }
 
     /// Returns `true` when `candidate` is compatible with `requested` (empty/domain request, exact

@@ -30,6 +30,14 @@
       "max_instances": 3,
       "rollout_step_percentage": 100,
       "rollout_active_grace_period": 0
+    },
+    {
+      "class_name": "RssHubContainer",
+      "image": "./containers/rsshub/Dockerfile",
+      "image_build_context": "./containers/rsshub",
+      "max_instances": 2,
+      "rollout_step_percentage": 100,
+      "rollout_active_grace_period": 0
     }
   ],
   "durable_objects": {
@@ -37,6 +45,10 @@
       {
         "name": "DJANGO_BACKEND",
         "class_name": "DjangoBackendContainer"
+      },
+      {
+        "name": "RSSHUB_CONTAINER",
+        "class_name": "RssHubContainer"
       }
     ]
   },
@@ -44,6 +56,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["DjangoBackendContainer"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["RssHubContainer"]
     }
   ],
   "r2_buckets": [
