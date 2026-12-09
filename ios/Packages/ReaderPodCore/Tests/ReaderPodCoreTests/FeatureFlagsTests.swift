@@ -18,6 +18,7 @@ struct FeatureFlagsTests {
         #expect(evaluator.isEnabled(.bilingualTranslationEnabled) == true)
         #expect(evaluator.isEnabled(.extractionApifyFallback) == false)
         #expect(evaluator.isEnabled(.liquidGlassChrome) == true)
+        #expect(evaluator.isEnabled(.markdownFirstReader) == true)
     }
 
     @Test func remoteKillSwitchDisablesEveryFlagWhenOff() {
@@ -25,7 +26,8 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.aiFolioEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.bilingualTranslationEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.extractionApifyFallback.rawValue: .bool(false),
-            ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .bool(false)
+            ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .bool(false),
+            ReaderPodFeatureFlag.markdownFirstReader.rawValue: .bool(false)
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 
@@ -39,7 +41,8 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.aiFolioEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.bilingualTranslationEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.extractionApifyFallback.rawValue: .bool(true),
-            ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .bool(true)
+            ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .bool(true),
+            ReaderPodFeatureFlag.markdownFirstReader.rawValue: .bool(true)
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 

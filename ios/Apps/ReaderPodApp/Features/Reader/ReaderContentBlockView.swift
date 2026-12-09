@@ -36,6 +36,8 @@ struct ReaderContentBlockView: View {
     var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)? = nil
     let onListenFromHere: () -> Void
     var onOpenFullScreen: ((URL) -> Void)? = nil
+    var tableData: MarkdownTableData? = nil
+    var codeLanguage: String? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -55,7 +57,10 @@ struct ReaderContentBlockView: View {
     }
 
     private var isInlineTextKitBlock: Bool {
-        block.blockType == "paragraph" || block.blockType == "blockquote" || block.blockType == "list_item"
+        block.blockType == "paragraph"
+            || block.blockType == "blockquote"
+            || block.blockType == "quote"
+            || block.blockType == "list_item"
     }
 
     private var blockBackgroundColor: Color {
@@ -91,12 +96,18 @@ struct ReaderContentBlockView: View {
 
             if languageMode == .bilingual
                 && block.blockType != "code"
+                && block.blockType != "formula"
                 && block.blockType != "divider"
+                && block.blockType != "cover"
                 && block.blockType != "image"
                 && block.blockType != "video"
                 && block.blockType != "tweet"
                 && translatedText != block.plainText {
                 let isListBlock = block.blockType == "list_item"
+                let listIndentLevel = isListBlock ? min(max(0, (block.level ?? 1) - 1), 4) : 0
+                let bilingualLeadingPadding: CGFloat = isListBlock
+                    ? DesignTokens.Spacing.lg * CGFloat(listIndentLevel + 1)
+                    : 0
                 Text(bilingualTranslationAttributedString(translatedText))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineSpacing(appearance.opticalChineseLineSpacing)
@@ -107,7 +118,7 @@ struct ReaderContentBlockView: View {
                             .fill(Color.accentColor.opacity(0.45))
                             .frame(width: 2)
                     }
-                    .padding(.leading, isListBlock ? 16 : 0)
+                    .padding(.leading, bilingualLeadingPadding)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -207,6 +218,7 @@ struct ReaderContentBlockView: View {
         let displayText = languageMode == .fullTranslation
             ? translatedText
             : block.plainText
+        let effectiveSpans: [RichSpan] = languageMode != .fullTranslation ? (block.richSpans ?? []) : []
 
         switch block.blockType {
         case "heading":
@@ -215,7 +227,7 @@ struct ReaderContentBlockView: View {
                 .padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
 
-        case "blockquote":
+        case "blockquote", "quote":
             HStack(alignment: .top, spacing: 12) {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(Color.accentColor.opacity(0.65))
@@ -224,7 +236,8 @@ struct ReaderContentBlockView: View {
                 makeTextKit2Paragraph(
                     text: displayText,
                     font: appearance.pairedBodyUIFont(size: fontSize, italic: true),
-                    textColor: theme.secondaryTextColor(for: systemColorScheme)
+                    textColor: theme.secondaryTextColor(for: systemColorScheme),
+                    richSpans: effectiveSpans
                 )
                 #else
                 Text(highlightedAttributedString(displayText))
@@ -237,15 +250,43 @@ struct ReaderContentBlockView: View {
             .padding(.vertical, 4)
 
         case "code":
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(highlightedAttributedString(block.plainText))
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                    .padding(12)
+            VStack(alignment: .leading, spacing: 0) {
+                if let codeLanguage, !codeLanguage.isEmpty {
+                    Text(codeLanguage)
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.top, DesignTokens.Spacing.sm)
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(highlightedAttributedString(block.plainText))
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .padding(DesignTokens.Spacing.md)
+                }
             }
-            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(
+                theme.secondarySurfaceColor(for: systemColorScheme),
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+            )
+
+        case "table":
+            ReaderTableBlockView(
+                tableData: tableData ?? MarkdownBlockProjector.parseTableData(from: block.plainText),
+                fallbackPlainText: block.plainText,
+                theme: theme,
+                systemColorScheme: systemColorScheme
+            )
+
+        case "formula":
+            ReaderFormulaBlockView(
+                formulaText: block.plainText,
+                theme: theme,
+                systemColorScheme: systemColorScheme
+            )
 
         case "list_item":
+            let indentLevel = max(0, (block.level ?? 1) - 1)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text("•")
                     .font(.body.weight(.semibold))
@@ -255,7 +296,8 @@ struct ReaderContentBlockView: View {
                 makeTextKit2Paragraph(
                     text: displayText,
                     font: appearance.pairedBodyUIFont(size: fontSize),
-                    textColor: theme.primaryTextColor(for: systemColorScheme)
+                    textColor: theme.primaryTextColor(for: systemColorScheme),
+                    richSpans: effectiveSpans
                 )
                 #else
                 Text(highlightedAttributedString(displayText))
@@ -265,6 +307,7 @@ struct ReaderContentBlockView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 #endif
             }
+            .padding(.leading, CGFloat(min(indentLevel, 4)) * DesignTokens.Spacing.lg)
 
         case "cover":
             EmptyView()
@@ -288,9 +331,13 @@ struct ReaderContentBlockView: View {
 
         case "video":
             if let mediaRef = block.mediaRef, let videoURL = URL(string: mediaRef) {
+                let resolvedPosterURL: URL? = HeroVideoBlockMetadata.decode(from: block.plainText)?
+                    .posterURL
+                    .flatMap(URL.init(string:))
+                    ?? URL(string: block.plainText.trimmingCharacters(in: .whitespacesAndNewlines))
                 InlineVideoBlockView(
                     videoURL: videoURL,
-                    posterURL: URL(string: block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                    posterURL: resolvedPosterURL,
                     surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
                 )
             }
@@ -318,7 +365,8 @@ struct ReaderContentBlockView: View {
             makeTextKit2Paragraph(
                 text: displayText,
                 font: appearance.pairedBodyUIFont(size: fontSize),
-                textColor: theme.primaryTextColor(for: systemColorScheme)
+                textColor: theme.primaryTextColor(for: systemColorScheme),
+                richSpans: effectiveSpans
             )
             #else
             Text(highlightedAttributedString(displayText))
@@ -331,7 +379,12 @@ struct ReaderContentBlockView: View {
     }
 
     #if canImport(UIKit)
-    private func makeTextKit2Paragraph(text: String, font: UIFont, textColor: Color) -> TextKit2ParagraphView {
+    private func makeTextKit2Paragraph(
+        text: String,
+        font: UIFont,
+        textColor: Color,
+        richSpans: [RichSpan] = []
+    ) -> TextKit2ParagraphView {
         let resolvedNoteColor: UIColor? = {
             guard let primaryAnnotation, !primaryAnnotation.noteBody.isEmpty else { return nil }
             return UIColor(primaryAnnotation.color.tintColor)
@@ -364,11 +417,145 @@ struct ReaderContentBlockView: View {
             onRemoveHighlight: onRemoveHighlight,
             onListenFromHere: onListenFromHere,
             paragraphAnnotations: paragraphAnnotations,
+            richSpans: richSpans,
             onChangeHighlightColor: onChangeHighlightColor,
             onRemoveSpecificHighlight: onRemoveSpecificHighlight
         )
     }
     #endif
+}
+
+private struct ReaderTableBlockView: View {
+    let tableData: MarkdownTableData?
+    let fallbackPlainText: String
+    let theme: ReaderTheme
+    let systemColorScheme: ColorScheme
+
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private func columnAlignment(at index: Int, alignments: [String]) -> HorizontalAlignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case "center": return .center
+        case "right": return .trailing
+        default: return .leading
+        }
+    }
+
+    private func textAlignment(at index: Int, alignments: [String]) -> TextAlignment {
+        guard index < alignments.count else { return .leading }
+        switch alignments[index] {
+        case "center": return .center
+        case "right": return .trailing
+        default: return .leading
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+        let borderWidth = contrast == .increased ? DesignTokens.Border.highContrast : DesignTokens.Border.hairline
+        let borderColor = DesignTokens.Colors.hairlineBorder(for: systemColorScheme, contrast: contrast)
+
+        ScrollView(.horizontal, showsIndicators: true) {
+            if let tableData, !tableData.headers.isEmpty {
+                let colCount = max(
+                    tableData.headers.count,
+                    tableData.rows.map(\.count).max() ?? 0
+                )
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    GridRow {
+                        ForEach(0..<colCount, id: \.self) { colIdx in
+                            let headerText = colIdx < tableData.headers.count ? tableData.headers[colIdx] : ""
+                            Text(headerText)
+                                .font(DesignTokens.Typography.footnote.weight(.semibold))
+                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                .multilineTextAlignment(textAlignment(at: colIdx, alignments: tableData.alignments))
+                                .frame(
+                                    minWidth: 88,
+                                    maxWidth: 260,
+                                    alignment: Alignment(
+                                        horizontal: columnAlignment(at: colIdx, alignments: tableData.alignments),
+                                        vertical: .top
+                                    )
+                                )
+                                .padding(.horizontal, DesignTokens.Spacing.md)
+                                .padding(.vertical, DesignTokens.Spacing.sm)
+                        }
+                    }
+                    .background(Color.primary.opacity(0.05))
+
+                    Divider()
+                        .gridCellUnsizedAxes(.horizontal)
+
+                    ForEach(Array(tableData.rows.enumerated()), id: \.offset) { rowIndex, row in
+                        GridRow {
+                            ForEach(0..<colCount, id: \.self) { colIdx in
+                                let cellText = colIdx < row.count ? row[colIdx] : ""
+                                Text(cellText)
+                                    .font(DesignTokens.Typography.footnote)
+                                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                    .multilineTextAlignment(textAlignment(at: colIdx, alignments: tableData.alignments))
+                                    .frame(
+                                        minWidth: 88,
+                                        maxWidth: 260,
+                                        alignment: Alignment(
+                                            horizontal: columnAlignment(at: colIdx, alignments: tableData.alignments),
+                                            vertical: .top
+                                        )
+                                    )
+                                    .padding(.horizontal, DesignTokens.Spacing.md)
+                                    .padding(.vertical, DesignTokens.Spacing.sm)
+                            }
+                        }
+                        .background(rowIndex.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.025))
+
+                        if rowIndex + 1 < tableData.rows.count {
+                            Divider()
+                                .gridCellUnsizedAxes(.horizontal)
+                        }
+                    }
+                }
+            } else {
+                Text(fallbackPlainText)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .padding(DesignTokens.Spacing.md)
+            }
+        }
+        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: shape)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Data table")
+    }
+}
+
+private struct ReaderFormulaBlockView: View {
+    let formulaText: String
+    let theme: ReaderTheme
+    let systemColorScheme: ColorScheme
+
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+        let borderWidth = contrast == .increased ? DesignTokens.Border.highContrast : DesignTokens.Border.hairline
+        let borderColor = DesignTokens.Colors.hairlineBorder(for: systemColorScheme, contrast: contrast)
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            Text(formulaText)
+                .font(.callout.monospaced())
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.md)
+        }
+        .frame(maxWidth: .infinity)
+        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: shape)
+        .overlay(shape.strokeBorder(borderColor, lineWidth: borderWidth))
+        .accessibilityLabel("Mathematical formula: \(formulaText)")
+    }
 }
 
 enum ReaderAnnotationMatcher {

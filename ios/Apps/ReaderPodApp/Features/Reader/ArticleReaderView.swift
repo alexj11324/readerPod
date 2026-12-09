@@ -198,13 +198,9 @@ public struct ArticleReaderView: View {
     private var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
     private var isBookmarked: Bool { store.isItemSavedInQueue(liveItem) }
     private var theme: ReaderTheme { store.appearance.theme }
-    private var hasQueuedPlaceholderBlock: Bool {
-        liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") }
-    }
-    private var hasPlaceholderOnlyBlocks: Bool {
-        hasQueuedPlaceholderBlock
-            || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary")
-    }
+    private var hasQueuedPlaceholderBlock: Bool { liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") } }
+    private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
+    private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
     private var displayBlocks: [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
@@ -423,10 +419,10 @@ public struct ArticleReaderView: View {
                                     onRemoveSpecificHighlight: { target in
                                         removeHighlightWithUndo(target)
                                     },
-                                    onListenFromHere: {
-                                        startAudio(startingAt: block.locatorID, expandPlayer: false)
-                                    },
-                                    onOpenFullScreen: { activeFullScreenMedia = .image($0) }
+                                    onListenFromHere: { startAudio(startingAt: block.locatorID, expandPlayer: false) },
+                                    onOpenFullScreen: { activeFullScreenMedia = .image($0) },
+                                    tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
+                                    codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID)
                                 )
                                 .id(block.locatorID)
                             }
@@ -1062,11 +1058,11 @@ public struct ArticleReaderView: View {
         dismiss()
     }
 
+    private var canRunProseFeature: Bool {
+        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
     private func requestLiveTranslationsIfNeeded() async {
-        guard !displayBlocks.isEmpty,
-              !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck),
-              languageMode == .bilingual || languageMode == .fullTranslation,
-              LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) else { return }
+        guard canRunProseFeature, !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck), languageMode == .bilingual || languageMode == .fullTranslation, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) else { return }
         let anchorIdx = scrollMetrics.translationAnchorIndex(
             blocks: displayBlocks,
             fallbackLocatorID: firstVisibleBlockLocatorID ?? activeLocatorID
@@ -1100,6 +1096,7 @@ public struct ArticleReaderView: View {
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
+        guard canRunProseFeature else { return }
         let effectiveLocator = (locatorID == nil && liveItem.progressRatio >= 0.95) ? displayBlocks.first?.locatorID : locatorID
         let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage
             ? (languageMode == .original ? .original : .translated) : store.audioPlayer.audioMode
@@ -1187,7 +1184,7 @@ public struct ArticleReaderView: View {
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
         guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube,
-              !displayBlocks.isEmpty, !hasQueuedPlaceholderBlock,
+              !displayBlocks.isEmpty, !hasPlaceholderOnlyBlocks,
               let idx = displayBlocks.firstIndex(where: { $0.id == block.id }) else { return }
         let ratio = (isNearArticleEnd && displayBlocks.count <= 4) ? 1.0 : min(1.0, Double(idx + 1) / Double(displayBlocks.count))
         if abs(ratio - lastPersistedProgressRatio) >= 0.08 || idx == displayBlocks.count - 1 || ratio >= 0.99 {

@@ -1013,78 +1013,22 @@ def clean_wechat_html(raw_html: str) -> str:
 
 
 def parse_markdown_to_blocks(markdown_text: str) -> list[ContentBlock]:
-    """Convert provider Markdown into deterministic ContentBlocks when HTML is unavailable."""
-    raw_blocks: list[dict[str, Any]] = []
-    lines = (markdown_text or "").splitlines()
-    in_code = False
-    code_lines: list[str] = []
-    para_lines: list[str] = []
+    """Convert provider Markdown into canonical deterministic ContentBlocks via `markdown-it-py`."""
+    from apps.extraction.markdown_content import parse_markdown_to_canonical_document
 
-    def flush_para() -> None:
-        if para_lines:
-            text = " ".join(para_lines).strip()
-            if text:
-                raw_blocks.append({"block_type": "paragraph", "plain_text": text})
-            para_lines.clear()
-
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            flush_para()
-            if in_code:
-                raw_blocks.append({"block_type": "code", "plain_text": "\n".join(code_lines).strip()})
-                code_lines.clear()
-                in_code = False
-            else:
-                in_code = True
-            continue
-        if in_code:
-            code_lines.append(line)
-            continue
-        if not stripped:
-            flush_para()
-            continue
-        if stripped in {"---", "***", "___"}:
-            flush_para()
-            raw_blocks.append({"block_type": "divider", "plain_text": "---"})
-            continue
-        heading_match = re.match(r"^(#{1,6})\s+(.+)$", stripped)
-        if heading_match:
-            flush_para()
-            raw_blocks.append(
-                {
-                    "block_type": "heading",
-                    "level": len(heading_match.group(1)),
-                    "plain_text": heading_match.group(2).strip(),
-                }
-            )
-            continue
-        if stripped.startswith("> "):
-            flush_para()
-            raw_blocks.append({"block_type": "blockquote", "plain_text": stripped[2:].strip()})
-            continue
-        list_match = re.match(r"^(?:[-*+]|\d+\.)\s+(.+)$", stripped)
-        if list_match:
-            flush_para()
-            raw_blocks.append({"block_type": "list_item", "plain_text": list_match.group(1).strip()})
-            continue
-        img_match = re.match(r"^!\[([^\]]*)\]\((https?://[^)\s]+)\)$", stripped)
-        if img_match:
-            flush_para()
-            raw_blocks.append(
-                {
-                    "block_type": "image",
-                    "plain_text": img_match.group(1).strip() or "Image",
-                    "media_ref": img_match.group(2).strip(),
-                }
-            )
-            continue
-        para_lines.append(stripped)
-
-    flush_para()
-    if code_lines:
-        raw_blocks.append({"block_type": "code", "plain_text": "\n".join(code_lines).strip()})
-    return build_content_blocks(raw_blocks)
+    doc = parse_markdown_to_canonical_document(markdown_text or "")
+    return [
+        ContentBlock(
+            locator_id=str(blk["locator_id"]),
+            position=int(blk["position"]),
+            block_type=str(blk["block_type"]),
+            plain_text=str(blk.get("plain_text") or ""),
+            level=blk.get("level"),
+            rich_spans=list(blk.get("rich_spans") or []),
+            media_ref=blk.get("media_ref"),
+        )
+        for blk in doc["blocks"]
+    ]
 
 
 class SemanticHTMLParser:
@@ -1531,6 +1475,19 @@ def classify_access_state(
         return ("authorized_full", None) if fetched.authorized else ("public_full", None)
 
     combined_text = parsed.raw_text_lower
+
+    # Reject Apple News / redirect interstitial shells (never classify as public_full)
+    if (
+        ("opening story" in combined_text and (
+            "learn more about apple news" in combined_text
+            or "if the story doesn" in combined_text
+            or "click here" in combined_text
+            or "tap here" in combined_text
+            or parsed.word_count < 80
+        ))
+        or (fetched.source_domain in {"apple.news", "www.apple.news"} and parsed.word_count < 120)
+    ):
+        return "fetch_failed", "apple_news_interstitial"
 
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)

@@ -42,7 +42,11 @@ User (clerk_user_id) (1) ────< (N) LibraryItem (N) >──── (1) Can
 | `content_version` | `INTEGER` | Default `1` | Incremented on re-extraction |
 | `access_state` | `VARCHAR(24)` | NOT NULL | `public_full` \| `authorized_full` \| `paywall_preview` \| `partial_extraction` \| `fetch_failed` \| `unsupported_format` |
 | `fallback_reason` | `VARCHAR(64)` | NULL | `paywall_401_403` \| `http200_incomplete` \| `unsupported_mime` \| `parse_failed` \| `timeout` |
-| `r2_content_key` | `TEXT` | NULL | `public-catalog/<id>/v<n>.json` or `private/<user_id>/<id>/v<n>.json` |
+| `r2_content_key` | `TEXT` | NULL | Legacy rollback key (`public-catalog/<id>/v<n>.json` or `private/<user_id>/<id>/v<n>.json`) |
+| `content_format` | `VARCHAR(24)` | Default `'json_v1'`, INDEX | `'markdown_v1'` (authoritative target per `ADR-0033`) \| `'json_v1'` (legacy/rollback) |
+| `r2_markdown_key` | `TEXT` | Default `''` | Authoritative UTF-8 Markdown body (`public-catalog/<id>/v<n>.md` or `private/<user_id>/<id>/v<n>.md`) |
+| `r2_sidecar_key` | `TEXT` | Default `''` | Minimal structured sidecar (`public-catalog/<id>/v<n>.sidecar.json` or `private/<user_id>/<id>/v<n>.sidecar.json`) |
+| `content_sha256` | `CHAR(64)` | Default `''` | SHA-256 hex digest of authoritative UTF-8 `markdown_body` |
 | `word_count` | `INTEGER` | Default `0` | Supports reading time estimation |
 | `duration_seconds` | `INTEGER` | NULL | For YouTube / Podcast sources |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | Audit timestamps |
@@ -51,14 +55,37 @@ User (clerk_user_id) (1) ────< (N) LibraryItem (N) >──── (1) Can
 - Partial unique index on `(url_hash)` WHERE `visibility_zone = 'public'`
 - Partial unique index on `(owner_user_id, url_hash)` WHERE `visibility_zone = 'private'`
 
-### `ContentBlock` (R2 Canonical JSON Payload, Schema `v1`)
-Stored as immutable versioned JSON in Cloudflare R2 (`r2_content_key`) and mirrored into the local iOS/iPadOS `GRDB.swift` offline cache:
+### Authoritative Body (`markdown_v1`) & Derived `ContentBlock` Projection (`ADR-0033`)
+Authoritative article body text is stored **once** as immutable versioned UTF-8 CommonMark+GFM Markdown in Cloudflare R2 (`r2_markdown_key`, dialect `gfm+math+footnotes+controlled-html`), accompanied by a minimal structured sidecar (`r2_sidecar_key`, zero duplicated prose) holding stable `locator_id` indices, UTF-16 `md_start`/`md_end` ranges, UTF-16 `rich_spans`, structured media/embed metadata (`cover`, `video`, `tweet`, captions), and cross-version `legacy_v1_locator_id` / `locator_aliases`.
+
+Legacy `r2_content_key` (`v<n>.json`) is retained strictly as an untouched rollback asset during phased rollout (`CONTENT_READ_PREFER_MARKDOWN`). `GET /v1/library/items/{id}/content` continues returning backward-compatible `schema_version: 1` `blocks[]` projected deterministically from `(markdown_body, sidecar)` via mature AST parsers (`markdown-it` on Edge, `markdown-it-py` on Django, `swift-markdown` on iOS), alongside additive `content_format`, `markdown_body`, `content_sha256`, and `sidecar`:
 ```json
 {
   "schema_version": 1,
   "article_id": "uuid",
   "content_version": 1,
   "detected_language": "en",
+  "content_format": "markdown_v1",
+  "content_sha256": "64-char-sha256-hex",
+  "markdown_body": "# Example Essay Title\n\nBody paragraph with **bold** and [link](https://example.org).",
+  "sidecar": {
+    "schema_version": 1,
+    "content_format": "markdown_v1",
+    "dialect": "gfm+math+footnotes+controlled-html",
+    "offset_encoding": "utf16",
+    "content_sha256": "64-char-sha256-hex",
+    "blocks": [
+      {
+        "locator_id": "blk_v1_0000_a1b2c3d4",
+        "position": 0,
+        "block_type": "heading",
+        "level": 1,
+        "md_start": 0,
+        "md_end": 21
+      }
+    ],
+    "locator_aliases": {}
+  },
   "blocks": [
     {
       "locator_id": "blk_v1_0000_a1b2c3d4",
@@ -72,8 +99,9 @@ Stored as immutable versioned JSON in Cloudflare R2 (`r2_content_key`) and mirro
   ]
 }
 ```
-- **Allowed `block_type` values**: `heading`, `paragraph`, `blockquote`, `list_item`, `code`, `table`, `formula`, `image`, `divider`.
-- **Locator Contract**: `locator_id` is deterministic (`blk_v1_<4-digit-pos>_<sha256(normalized_plain_text)[:8]>`) and referenced by `LibraryItem.progress_locator_id`, highlights, notes, translations (`003`), audio timestamps (`004`), and AI citations (`005`).
+- **Allowed `block_type` values**: `heading`, `paragraph`, `blockquote`, `list_item`, `code`, `table`, `formula`, `image`, `cover`, `video`, `tweet`, `divider`.
+- **Locator Contract**: `locator_id` is deterministic (`blk_v1_<4+-digit-pos>_<sha256(normalized_plain_text_or_media_ref)[:8]>`) with explicit `utf16` span offsets, locked across Edge/Django/iOS by `evals/markdown-v1-conformance.json`, and referenced by `LibraryItem.progress_locator_id`, highlights, notes, translations (`003`), audio timestamps (`004`), and Folio citations (`005`).
+- **Historical Migration Ledger (`library_content_migration_ledger`)**: Records `run_id`, `entity_kind`, `entity_id`, `visibility_zone`, `source_sha256`, `target_md_key`, `target_sidecar_key`, `locator_parity_ok`, `loss_report_json`, and `rollback_pointer_json` for auditable, idempotent, zero-network historical conversion.
 
 ### `TranscriptDocument` (PostgreSQL metadata + R2 Canonical JSON, Schema `v1`)
 - **PostgreSQL (`extraction_transcript_document`)**: `id`, `article_id` (FK), `audio_language`, `transcript_language`, `source_kind` (`manual_caption` \| `auto_caption` \| `rss_transcript` \| `authorized_provider` \| `stt`), `is_translated_track` (BOOLEAN, prevents mislabeling translated captions as original), `audio_version_hash`, `r2_transcript_key`, `visibility_zone`, `owner_user_id`, `created_at`.
@@ -111,7 +139,8 @@ Stored as immutable versioned JSON in Cloudflare R2 (`r2_content_key`) and mirro
 ## 3. Local iOS/iPadOS Schema (`GRDB.swift` SQLite WAL + FTS5)
 Stored in the shared App Group container so both `ReaderPodApp` and `ShareExtension` access it safely:
 - `local_library_items` (mirrors `LibraryItem` + `CanonicalArticle` metadata + `queue_order`, `is_pinned`, `tags_json`, `access_state`)
-- `local_content_blocks` (`article_id`, `locator_id`, `position`, `block_type`, `plain_text`, `rich_spans_json`, `local_media_path`)
+- `local_article_documents` (GRDB `v5`: `article_id`, `content_version`, `content_format`, `markdown_body`, `content_sha256`, `sidecar_json`, `updated_at` — caches authoritative Markdown + minimal sidecar for off-hot-path `swift-markdown` AST projection)
+- `local_content_blocks` (`article_id`, `locator_id`, `position`, `block_type`, `plain_text`, `rich_spans_json`, `local_media_path` — derived/cached render blocks with populated UTF-16 `rich_spans_json`)
 - `local_transcript_segments` (`article_id`, `locator_id`, `start_ms`, `end_ms`, `speaker`, `text`)
 - `local_search_fts` (SQLite **FTS5** virtual table indexing `title`, `authors`, `tags`, `plain_text`, `transcript_text` for instant offline search)
 - `pending_import_queue` (`idempotency_key`, `submitted_url`, `tags_json`, `note`, `x_save_mode`, `created_at`, `retry_count`) — written synchronously by `ShareExtension` in < 1s and flushed automatically on reconnect.

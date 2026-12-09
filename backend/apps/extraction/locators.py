@@ -19,8 +19,30 @@ ALLOWED_BLOCK_TYPES = frozenset(
         "divider",
     }
 )
-LOCATOR_BLOCK_RE = re.compile(r"^blk_v1_[0-9]{4}_[a-f0-9]{8}$")
-LOCATOR_TRANSCRIPT_RE = re.compile(r"^trn_v1_[0-9]{4}_[a-f0-9]{8}$")
+LOCATOR_BLOCK_RE = re.compile(r"^blk_v1_[0-9]{4,}_[a-f0-9]{8}$")
+LOCATOR_TRANSCRIPT_RE = re.compile(r"^trn_v1_[0-9]{4,}_[a-f0-9]{8}$")
+LOCATOR_EXTENDED_RE = re.compile(
+    r"^(epub_v1_s[0-9]{3,}_[0-9]{4,}|pdf_v1_p[0-9]{4,}_[0-9]{4,})_[a-f0-9]{8}$"
+)
+LOCATOR_ANY_RE = re.compile(
+    r"^(?:(?:blk|trn)_v1_[0-9]{4,}|(?:epub_v1_s[0-9]{3,}|pdf_v1_p[0-9]{4,})_[0-9]{4,})_[a-f0-9]{8}$"
+)
+LOCATOR_ANY_PATTERN = LOCATOR_ANY_RE.pattern
+
+
+def resolve_locator_alias(locator_id: str, aliases: dict[str, str] | None = None) -> str:
+    """Resolve a historical locator alias to its canonical locator_id (cycle-safe)."""
+    if not aliases or locator_id not in aliases:
+        return locator_id
+    seen: set[str] = {locator_id}
+    current = locator_id
+    while current in aliases:
+        nxt = str(aliases[current]).strip()
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        current = nxt
+    return current
 
 
 def _normalize_text(text: str) -> str:

@@ -72,14 +72,19 @@ struct ReaderPodApp: App {
         EditorialBrandMetadataCache.preloadFromDiskAsync()
         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
-        let launchArgs = ProcessInfo.processInfo.arguments
-        if launchArgs.contains("reader_bilingual") {
+        let launchArguments = ProcessInfo.processInfo.arguments
+        if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
         }
-        if launchArgs.contains("--acceptance-screen"),
-           (launchArgs.contains("subscriptions") || launchArgs.contains("discover_writers")),
-           initialStore.subscriptions.isEmpty {
-            initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
+        if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
+           screenIdx + 1 < launchArguments.count {
+            let screen = launchArguments[screenIdx + 1]
+            if screen == "queue" {
+                initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
+            } else if (screen == "subscriptions" || screen == "discover_writers"),
+                      initialStore.subscriptions.isEmpty {
+                initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
+            }
         }
         #endif
         _store = State(initialValue: initialStore)
@@ -906,6 +911,9 @@ private struct AdaptiveRootView: View {
         default:
             store.selectedPrimaryTab = .queue
             store.selectedSidebarDestination = .primary(.queue)
+            if screen == "queue" {
+                store.ensureDeterministicAcceptanceQueueItemIfNeeded()
+            }
         }
     }
 

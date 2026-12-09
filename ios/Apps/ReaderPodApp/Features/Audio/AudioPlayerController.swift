@@ -331,10 +331,17 @@ public final class AudioPlayerController: NSObject {
         return nil
     }
 
+    private static let nonSpokenBlockTypes: Set<String> = ["cover", "video", "image", "divider"]
+    private static let nonSpeakableTrimCharacters = CharacterSet.whitespacesAndNewlines
+        .union(CharacterSet(charactersIn: "\u{200B}"))
+
     public var spokenBlocks: [ContentBlock] {
         guard let item = activeItem else { return [] }
         return ArticleEditorialMetadata.enrichedBlocks(for: item)
-            .filter { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .filter { block in
+                !Self.nonSpokenBlockTypes.contains(block.blockType)
+                    && !block.plainText.trimmingCharacters(in: Self.nonSpeakableTrimCharacters).isEmpty
+            }
     }
 
     public func startListening(

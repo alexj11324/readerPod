@@ -21,7 +21,14 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let publishedAt: Date?
     public let accessState: AccessState
     public let paywallPolicy: String?
+    public let fallbackReason: String?
+    public let canonicalURL: URL?
     public let suggestedTags: [String]
+    public let markdownBody: String?
+    public let contentSha256: String?
+    public let sidecar: MarkdownSidecar?
+    public let projectedTables: [String: MarkdownTableData]
+    public let projectedCodeLanguages: [String: String]
 
     public init(
         title: String,
@@ -39,7 +46,14 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         publishedAt: Date? = nil,
         accessState: AccessState = .publicFull,
         paywallPolicy: String? = nil,
-        suggestedTags: [String] = []
+        fallbackReason: String? = nil,
+        canonicalURL: URL? = nil,
+        suggestedTags: [String] = [],
+        markdownBody: String? = nil,
+        contentSha256: String? = nil,
+        sidecar: MarkdownSidecar? = nil,
+        projectedTables: [String: MarkdownTableData] = [:],
+        projectedCodeLanguages: [String: String] = [:]
     ) {
         self.title = title
         self.authors = authors
@@ -56,7 +70,14 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.publishedAt = publishedAt
         self.accessState = accessState
         self.paywallPolicy = paywallPolicy
+        self.fallbackReason = fallbackReason
+        self.canonicalURL = canonicalURL
         self.suggestedTags = suggestedTags
+        self.markdownBody = markdownBody
+        self.contentSha256 = contentSha256
+        self.sidecar = sidecar
+        self.projectedTables = projectedTables
+        self.projectedCodeLanguages = projectedCodeLanguages
     }
 }
 
@@ -346,6 +367,7 @@ public enum LiveWebArticleExtractor {
             let level: Int?
             let plain_text: String?
             let media_ref: String?
+            let rich_spans: [RichSpan]?
             let video_url: String?
             let embed_url: String?
             let poster_url: String?
@@ -373,8 +395,14 @@ public enum LiveWebArticleExtractor {
             let published_at: String?
             let estimated_reading_minutes: Int?
             let blocks: [EdgeExtractBlock]?
+            let content_format: String?
+            let markdown_body: String?
+            let content_sha256: String?
+            let sidecar: MarkdownSidecar?
             let access_state: String?
+            let fallback_reason: String?
             let paywall_policy: String?
+            let canonical_url: String?
             let suggested_tags: [String]?
         }
 
@@ -396,12 +424,17 @@ public enum LiveWebArticleExtractor {
             }
 
             let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
+            let resolvedCanonicalURL = trimmedNonEmpty(decoded.canonical_url).flatMap { URL(string: $0) }
+            let effectiveTargetURL = resolvedCanonicalURL ?? url
             let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let fallbackReason = trimmedNonEmpty(decoded.fallback_reason)
             let isPaywallHandoff = rawAccessState == "paywall_preview"
                 || rawAccessState == "paywall_direct"
                 || paywallPolicy == "allowlist_handoff"
-                || isNonAllowlistedPaywallURL(url)
+                || isNonAllowlistedPaywallURL(effectiveTargetURL)
+            let isFetchFailed = rawAccessState == "fetch_failed"
+            let isPartialExtraction = rawAccessState == "partial_extraction"
 
             let heroImageString = trimmedNonEmpty(decoded.hero_image_url)
             let heroVideoPosterString = trimmedNonEmpty(decoded.hero_video_poster_url) ?? heroImageString
@@ -410,6 +443,22 @@ public enum LiveWebArticleExtractor {
             let heroVideoPrimaryURL = heroVideoDirectURL ?? heroVideoEmbedURL
             let heroVideoDuration = decoded.hero_video_duration_seconds.map { max(0, Int($0.rounded())) }
             let heroVideoProvider = trimmedNonEmpty(decoded.hero_video_provider)
+
+            let markdownBody = trimmedNonEmpty(decoded.markdown_body)
+            let projectedFromMarkdown: ProjectedArticleDocument? = {
+                guard decoded.content_format == MarkdownBlockProjector.canonicalContentFormat,
+                      let markdownBody else {
+                    return nil
+                }
+                return MarkdownBlockProjector.project(markdown: markdownBody, sidecar: decoded.sidecar)
+            }()
+            let projectedSpansByLocator: [String: [RichSpan]] = Dictionary(
+                (projectedFromMarkdown?.blocks ?? []).compactMap { block -> (String, [RichSpan])? in
+                    guard let spans = block.richSpans, !spans.isEmpty else { return nil }
+                    return (block.locatorID, spans)
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
 
             var rawBlocks: [ContentBlock] = (decoded.blocks ?? []).enumerated().map { idx, block in
                 let resolvedType = trimmedNonEmpty(block.block_type) ?? trimmedNonEmpty(block.type) ?? "paragraph"
@@ -448,17 +497,25 @@ public enum LiveWebArticleExtractor {
                 let plainText = block.plain_text ?? ""
                 let locator = trimmedNonEmpty(block.locator_id)
                     ?? LocatorBuilder.blockLocator(position: pos, plainText: plainText)
+                let resolvedSpans = (block.rich_spans?.isEmpty == false)
+                    ? block.rich_spans
+                    : projectedSpansByLocator[locator]
                 return ContentBlock(
                     locatorID: locator,
                     position: pos,
                     blockType: resolvedType,
                     level: block.level,
                     plainText: plainText,
-                    mediaRef: block.media_ref
+                    mediaRef: block.media_ref,
+                    richSpans: resolvedSpans
                 )
             }
 
-            if !isPaywallHandoff {
+            if rawBlocks.isEmpty, !isFetchFailed, let projectedBlocks = projectedFromMarkdown?.blocks, !projectedBlocks.isEmpty {
+                rawBlocks = projectedBlocks
+            }
+
+            if !isPaywallHandoff && !isFetchFailed {
                 if let heroVideoPrimaryURL {
                     rawBlocks.removeAll { $0.blockType == "video" && $0.mediaRef == heroVideoPrimaryURL }
                     let heroPlainText = encodeVideoBlockPlainText(
@@ -476,7 +533,7 @@ public enum LiveWebArticleExtractor {
                         mediaRef: heroVideoPrimaryURL
                     )
                     rawBlocks.insert(heroVideoBlock, at: 0)
-                } else if ArticleHeroVideoDescriptor.isKnownVideoArticleURL(url.absoluteString),
+                } else if ArticleHeroVideoDescriptor.isKnownVideoArticleURL(effectiveTargetURL.absoluteString),
                           let firstVideoIndex = rawBlocks.firstIndex(where: { $0.blockType == "video" && trimmedNonEmpty($0.mediaRef) != nil }) {
                     let existing = rawBlocks.remove(at: firstVideoIndex)
                     let promoted = ContentBlock(
@@ -498,6 +555,10 @@ public enum LiveWebArticleExtractor {
                 } else {
                     blocks = Array(rawBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.prefix(2))
                 }
+            } else if isFetchFailed {
+                blocks = []
+            } else if isPartialExtraction {
+                blocks = rawBlocks
             } else {
                 guard !rawBlocks.isEmpty else {
                     return nil
@@ -507,11 +568,11 @@ public enum LiveWebArticleExtractor {
 
             let resolvedTitle = decoded.title?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: url)
+            let finalTitle = (resolvedTitle?.isEmpty == false ? resolvedTitle : nil) ?? cleanFallbackTitle(for: effectiveTargetURL)
             var authors = (decoded.authors ?? [])
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            if authors.isEmpty && isPaywallHandoff, let host = url.host {
+            if authors.isEmpty && isPaywallHandoff, let host = effectiveTargetURL.host {
                 authors = [publisherDisplayName(for: host)]
             }
             let summary = decoded.summary?
@@ -522,7 +583,7 @@ public enum LiveWebArticleExtractor {
 
             let heroImageURL = (heroImageString ?? heroVideoPosterString)
                 .flatMap { URL(string: $0) }
-            if let host = url.host {
+            if let host = effectiveTargetURL.host {
                 EditorialBrandMetadataCache.record(
                     domain: host,
                     siteName: trimmedNonEmpty(decoded.site_name),
@@ -544,6 +605,17 @@ public enum LiveWebArticleExtractor {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty && seenSuggestedTags.insert($0).inserted }
 
+            let finalAccessState: AccessState
+            if isPaywallHandoff {
+                finalAccessState = .paywallPreview
+            } else if isFetchFailed {
+                finalAccessState = .fetchFailed
+            } else if isPartialExtraction {
+                finalAccessState = .partialExtraction
+            } else {
+                finalAccessState = .publicFull
+            }
+
             return ExtractedWebArticle(
                 title: finalTitle,
                 authors: authors,
@@ -558,9 +630,16 @@ public enum LiveWebArticleExtractor {
                 authorAvatarURL: authorAvatarURL,
                 authorProfileURL: authorProfileURL,
                 publishedAt: publishedAt,
-                accessState: isPaywallHandoff ? .paywallPreview : .publicFull,
+                accessState: finalAccessState,
                 paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
-                suggestedTags: suggestedTags
+                fallbackReason: fallbackReason,
+                canonicalURL: resolvedCanonicalURL,
+                suggestedTags: suggestedTags,
+                markdownBody: markdownBody,
+                contentSha256: trimmedNonEmpty(decoded.content_sha256),
+                sidecar: decoded.sidecar,
+                projectedTables: projectedFromMarkdown?.tablesByLocator ?? [:],
+                projectedCodeLanguages: projectedFromMarkdown?.codeLanguageByLocator ?? [:]
             )
         } catch {
             logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
@@ -840,7 +919,13 @@ public enum LiveWebArticleExtractor {
             }
 
             var blocks: [ContentBlock] = []
-            func appendBlock(type: String, level: Int? = nil, text: String, mediaRef: String? = nil) {
+            func appendBlock(
+                type: String,
+                level: Int? = nil,
+                text: String,
+                mediaRef: String? = nil,
+                richSpans: [RichSpan]? = nil
+            ) {
                 let pos = blocks.count
                 let locatorSeed = !text.isEmpty ? text : (mediaRef ?? "\(type)-\(pos)")
                 blocks.append(
@@ -850,7 +935,8 @@ public enum LiveWebArticleExtractor {
                         blockType: type,
                         level: level,
                         plainText: text,
-                        mediaRef: mediaRef
+                        mediaRef: mediaRef,
+                        richSpans: richSpans
                     )
                 )
             }
@@ -905,7 +991,16 @@ public enum LiveWebArticleExtractor {
                         } else if entityType == "MARKDOWN",
                                   let md = entity.data?.markdown?.trimmingCharacters(in: .whitespacesAndNewlines),
                                   !md.isEmpty {
-                            appendBlock(type: "code", text: md)
+                            let projected = MarkdownBlockProjector.project(markdown: md)
+                            for projectedBlock in projected.blocks {
+                                appendBlock(
+                                    type: projectedBlock.blockType,
+                                    level: projectedBlock.level,
+                                    text: projectedBlock.plainText,
+                                    mediaRef: projectedBlock.mediaRef,
+                                    richSpans: projectedBlock.richSpans
+                                )
+                            }
                         }
                     }
                     continue

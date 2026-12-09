@@ -20,8 +20,13 @@ from django.utils import timezone
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
-from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.library.models import CanonicalArticle, ContentMigrationLedger, LibraryItem
+from apps.library.storage import (
+    TenantIsolationError,
+    article_content_repo,
+    assert_can_read_article,
+    content_store,
+)
 from apps.sync.models import (
     EntitlementEvent,
     ErasureAuditReceipt,
@@ -914,8 +919,10 @@ def search_user_library(
                         "score": 10.0,
                     }
                 )
-            elif article.r2_content_key:
-                raw = content_store.get_json(article.r2_content_key)
+            else:
+                raw = article_content_repo.read_article_content(
+                    article, requesting_user_id=user.id
+                )
                 if raw:
                     for blk in raw.get("blocks", []):
                         text = str(blk.get("plain_text", ""))
@@ -1209,6 +1216,14 @@ def _build_item_markdown(
             anchor = f" ({note.locator_id})" if note.locator_id else ""
             lines.append(f"-{anchor} {note.body}")
         lines.append("")
+    try:
+        stored_content = article_content_repo.read_article_content(
+            article, requesting_user_id=item.user_id
+        )
+    except TenantIsolationError:
+        stored_content = None
+    if stored_content and stored_content.get("markdown_body"):
+        lines.extend(["## Article Content", "", str(stored_content["markdown_body"]), ""])
     return "\n".join(lines)
 
 
@@ -1366,19 +1381,9 @@ def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
     total_deleted = 0
 
     for prefix in prefixes:
-        # Purge JSON content_store (in-memory or R2).
-        if content_store._r2_enabled():
-            client = content_store._client()
-            paginator = client.get_paginator("list_objects_v2")
-            for page in paginator.paginate(Bucket=settings.CLOUDFLARE_R2_BUCKET, Prefix=prefix):
-                for obj in page.get("Contents", []):
-                    client.delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=obj["Key"])
-                    total_deleted += 1
-        else:
-            matching_keys = [k for k in list(content_store._memory.keys()) if k.startswith(prefix)]
-            for key in matching_keys:
-                content_store.delete_object(key)
-                total_deleted += 1
+        # Purge all content_store objects (.json, .md, .sidecar.json, transcripts, translations)
+        # across live R2, LOCAL_R2_DIR, and in-memory fallback.
+        total_deleted += content_store.delete_prefix(prefix)
 
         # Purge binary export_archive_store.
         total_deleted += export_archive_store.delete_prefix(prefix)
@@ -1388,9 +1393,7 @@ def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
     for prefix in prefixes:
         if export_archive_store.list_prefix(prefix):
             verified_empty = False
-        if not content_store._r2_enabled() and any(
-            k.startswith(prefix) for k in content_store._memory
-        ):
+        if content_store.list_prefix(prefix):
             verified_empty = False
 
     return prefixes, total_deleted, verified_empty
@@ -1483,6 +1486,10 @@ def initiate_and_execute_erasure(
                     visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
                     owner_user_id=user_id,
                 ),
+            ),
+            (
+                "content_migration_ledger",
+                ContentMigrationLedger.objects.filter(owner_user_id=user_id),
             ),
         ):
             count, _ = qs.delete()
