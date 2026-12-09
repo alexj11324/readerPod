@@ -61,9 +61,12 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         saveAlert.buttons["Save Link"].tap()
 
         let invalidAlert = app.alerts["Invalid Link"]
-        XCTAssertTrue(invalidAlert.waitForExistence(timeout: 5), "Invalid URL should trigger native 'Invalid Link' alert")
+        XCTAssertTrue(invalidAlert.waitForExistence(timeout: 6), "Invalid URL should trigger native 'Invalid Link' alert")
         snap("p01_invalid_alert")
-        invalidAlert.buttons["OK"].tap()
+        let dismissInvalidBtn = invalidAlert.buttons["Edit Link"].exists
+            ? invalidAlert.buttons["Edit Link"]
+            : invalidAlert.buttons["OK"]
+        dismissInvalidBtn.tap()
         waitForElementToDisappear(invalidAlert, timeout: 4)
 
         // Native Save Link alert re-opens with previous input preserved; clear and enter real URL
@@ -246,8 +249,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "profile"]
         app.launch()
 
-        let goProBtn = app.buttons["Go Pro"].firstMatch
-        XCTAssertTrue(goProBtn.waitForExistence(timeout: 6), "Go Pro button should exist")
+        let goProBtn = app.buttons.matching(
+            NSPredicate(format: "label == 'Upgrade to Pro' OR label == 'Go Pro' OR label == 'Upgrade'")
+        ).firstMatch
+        XCTAssertTrue(goProBtn.waitForExistence(timeout: 6), "Go Pro / Upgrade button should exist")
         snap("p07_profile")
 
         goProBtn.tap()

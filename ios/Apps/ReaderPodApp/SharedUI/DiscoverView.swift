@@ -380,6 +380,7 @@ public struct DiscoverView: View {
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 2)
+                .accessibilityHidden(true)
 
             Text("Everything in moderation!")
                 .font(.subheadline.weight(.semibold))

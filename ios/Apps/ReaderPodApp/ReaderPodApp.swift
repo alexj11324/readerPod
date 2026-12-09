@@ -69,12 +69,13 @@ struct ReaderPodApp: App {
     init() {
         LiveServicesManager.configureIfNeeded()
         MetricKitDiagnosticsMonitor.shared.start()
-        _store = State(
-            initialValue: ReaderPodAppStore(
-                apiBaseURL: LiveServicesManager.apiBaseURL,
-                authTokenProvider: ClerkAuthTokenProvider()
-            )
-        )
+        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("reader_bilingual") {
+            initialStore.languagePreferences.preferredReadLanguage = .zhHans
+        }
+        #endif
+        _store = State(initialValue: initialStore)
     }
 
     private var preferredAppColorScheme: ColorScheme? {
@@ -246,32 +247,28 @@ struct ReaderPodApp: App {
                     Button("Save Link") {
                         attemptSaveLink(saveLinkInput)
                     }
-                    .disabled(saveLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .background(
-                    Color.clear
-                        .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
-                            Button("Edit Link") {
-                                isPendingInvalidLinkAlert = true
-                                invalidLinkErrorMessage = nil
-                                invalidLinkAlertTask?.cancel()
-                                invalidLinkAlertTask = Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(350))
-                                    guard !Task.isCancelled else { return }
-                                    isPendingInvalidLinkAlert = false
-                                    store.isPresentingSaveLinkSheet = true
-                                }
-                            }
-                            Button("Cancel", role: .cancel) {
-                                invalidLinkAlertTask?.cancel()
-                                isPendingInvalidLinkAlert = false
-                                invalidLinkErrorMessage = nil
-                                saveLinkInput = ""
-                            }
-                        } message: {
-                            Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
+                .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
+                    Button("Edit Link") {
+                        isPendingInvalidLinkAlert = true
+                        invalidLinkErrorMessage = nil
+                        invalidLinkAlertTask?.cancel()
+                        invalidLinkAlertTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(500))
+                            guard !Task.isCancelled else { return }
+                            isPendingInvalidLinkAlert = false
+                            store.isPresentingSaveLinkSheet = true
                         }
-                )
+                    }
+                    Button("Cancel", role: .cancel) {
+                        invalidLinkAlertTask?.cancel()
+                        isPendingInvalidLinkAlert = false
+                        invalidLinkErrorMessage = nil
+                        saveLinkInput = ""
+                    }
+                } message: {
+                    Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
+                }
                 .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresented in
                     if !isPresented && invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
                         saveLinkInput = ""
@@ -723,7 +720,7 @@ struct ReaderPodApp: App {
             isPendingInvalidLinkAlert = true
             invalidLinkAlertTask?.cancel()
             invalidLinkAlertTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(350))
+                try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled else { return }
                 invalidLinkErrorMessage = "Please enter a valid web address."
                 isPendingInvalidLinkAlert = false
@@ -907,7 +904,7 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private func debugAcceptanceView(for screen: String) -> some View {
-        let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first
+        let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first ?? ReaderPodAppStore.sampleItems.first
         switch screen {
         case "onboarding":
             OnboardingView(

@@ -283,6 +283,7 @@ public struct DiscoverEditorialCardView: View {
                 .contentShape(RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Open \(displayedTitle)")
             .contextMenu { cardMenuItems }
 
             // 2. Clean typography directly below artwork (zero muddy gradient overlays)
@@ -379,6 +380,7 @@ public struct DiscoverEditorialCardView: View {
                     HStack(spacing: 4) {
                         Image(systemName: badge.icon)
                             .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
                         Text(badge.text)
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
