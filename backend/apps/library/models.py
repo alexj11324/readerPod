@@ -50,6 +50,10 @@ class CanonicalArticle(models.Model):
     fallback_reason = models.CharField(max_length=64, null=True, blank=True)
     r2_content_key = models.TextField(null=True, blank=True)
     content_json = models.JSONField(null=True, blank=True)
+    content_format = models.CharField(max_length=24, default="json_v1", db_index=True)
+    r2_markdown_key = models.CharField(max_length=512, blank=True, default="")
+    r2_sidecar_key = models.CharField(max_length=512, blank=True, default="")
+    content_sha256 = models.CharField(max_length=64, blank=True, default="")
     word_count = models.PositiveIntegerField(default=0)
     duration_seconds = models.PositiveIntegerField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -120,3 +124,56 @@ class LibraryItem(models.Model):
 
     def __str__(self) -> str:
         return f"{self.user_id} | {self.state} | {self.article.title[:40]}"
+
+
+class ContentMigrationLedger(models.Model):
+    """Audit & resumability ledger for zero-network historical json_v1 -> markdown_v1 migration."""
+
+    class EntityKind(models.TextChoices):
+        ARTICLE = "article", "Canonical Article"
+        TRANSLATION = "translation", "Translation Artifact"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        MIGRATED = "migrated", "Migrated"
+        VERIFIED = "verified", "Verified"
+        SKIPPED_METADATA_ONLY = "skipped_metadata_only", "Skipped (Metadata Only)"
+        FAILED = "failed", "Failed"
+        ROLLED_BACK = "rolled_back", "Rolled Back"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    run_id = models.CharField(max_length=64, db_index=True)
+    entity_kind = models.CharField(max_length=24, choices=EntityKind.choices, db_index=True)
+    entity_id = models.UUIDField(db_index=True)
+    visibility_zone = models.CharField(max_length=16, default=CanonicalArticle.VisibilityZone.PUBLIC)
+    owner_user_id = models.UUIDField(null=True, blank=True, db_index=True)
+    content_version = models.PositiveIntegerField(default=1)
+    source_r2_key = models.CharField(max_length=512, blank=True, default="")
+    source_sha256 = models.CharField(max_length=64, blank=True, default="")
+    target_md_key = models.CharField(max_length=512, blank=True, default="")
+    target_sidecar_key = models.CharField(max_length=512, blank=True, default="")
+    target_md_sha256 = models.CharField(max_length=64, blank=True, default="")
+    target_sidecar_sha256 = models.CharField(max_length=64, blank=True, default="")
+    status = models.CharField(
+        max_length=32, choices=Status.choices, default=Status.PENDING, db_index=True
+    )
+    locator_count_before = models.PositiveIntegerField(default=0)
+    locator_count_after = models.PositiveIntegerField(default=0)
+    locator_parity_ok = models.BooleanField(default=False)
+    loss_report_json = models.JSONField(default=dict, blank=True)
+    rollback_pointer_json = models.JSONField(default=dict, blank=True)
+    error_code = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "library_content_migration_ledger"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["run_id", "entity_kind", "entity_id"],
+                name="uniq_migration_ledger_run_entity",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.run_id} | {self.entity_kind}:{self.entity_id} | {self.status}"

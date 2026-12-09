@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,9 +9,26 @@ import boto3
 from botocore.exceptions import ClientError
 from django.conf import settings
 
+from apps.extraction.markdown_content import (
+    CONTENT_FORMAT_JSON_V1,
+    CONTENT_FORMAT_MARKDOWN_V1,
+    convert_v1_blocks_to_markdown,
+    convert_v1_translation_to_markdown,
+    parse_markdown_to_canonical_document,
+    parse_translated_markdown_document,
+)
+
 
 class TenantIsolationError(PermissionError):
     """Raised when a Zone C private asset is accessed without matching owner."""
+
+
+def compute_sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_sha256_text(text: str) -> str:
+    return compute_sha256_bytes(text.encode("utf-8"))
 
 
 def build_r2_content_key(
@@ -20,13 +38,89 @@ def build_r2_content_key(
     visibility_zone: str,
     owner_user_id: UUID | str | None = None,
 ) -> str:
-    """Generate strict Zone A vs. Zone C Cloudflare R2 object keys."""
+    """Generate strict Zone A vs. Zone C Cloudflare R2 v1 JSON object keys."""
     if visibility_zone == "public":
         return f"public-catalog/{article_id}/v{content_version}.json"
     if visibility_zone == "private":
         if not owner_user_id:
             raise TenantIsolationError("Zone C private article requires owner_user_id")
         return f"private/{owner_user_id}/{article_id}/v{content_version}.json"
+    raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+def build_r2_markdown_key(
+    *,
+    article_id: UUID | str,
+    content_version: int,
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+) -> str:
+    """Generate strict Zone A vs. Zone C canonical Markdown (`.md`) R2 object keys."""
+    if visibility_zone == "public":
+        return f"public-catalog/{article_id}/v{content_version}.md"
+    if visibility_zone == "private":
+        if not owner_user_id:
+            raise TenantIsolationError("Zone C private article requires owner_user_id")
+        return f"private/{owner_user_id}/{article_id}/v{content_version}.md"
+    raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+def build_r2_sidecar_key(
+    *,
+    article_id: UUID | str,
+    content_version: int,
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+) -> str:
+    """Generate strict Zone A vs. Zone C minimal Markdown sidecar (`.sidecar.json`) R2 object keys."""
+    if visibility_zone == "public":
+        return f"public-catalog/{article_id}/v{content_version}.sidecar.json"
+    if visibility_zone == "private":
+        if not owner_user_id:
+            raise TenantIsolationError("Zone C private article requires owner_user_id")
+        return f"private/{owner_user_id}/{article_id}/v{content_version}.sidecar.json"
+    raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+def build_r2_translation_markdown_key(
+    *,
+    article_id: UUID | str,
+    content_version: int,
+    target_lang: str,
+    prompt_version: str = "v1",
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+) -> str:
+    """Generate strict Zone A vs. Zone C translated Markdown (`.md`) R2 object keys."""
+    if visibility_zone == "public":
+        return f"public-translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.md"
+    if visibility_zone == "private":
+        if not owner_user_id:
+            raise TenantIsolationError("Zone C private translation requires owner_user_id")
+        return f"private/{owner_user_id}/translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.md"
+    raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
+
+
+def build_r2_translation_sidecar_key(
+    *,
+    article_id: UUID | str,
+    content_version: int,
+    target_lang: str,
+    prompt_version: str = "v1",
+    visibility_zone: str,
+    owner_user_id: UUID | str | None = None,
+) -> str:
+    """Generate strict Zone A vs. Zone C translated sidecar (`.sidecar.json`) R2 object keys."""
+    if visibility_zone == "public":
+        return (
+            f"public-translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.sidecar.json"
+        )
+    if visibility_zone == "private":
+        if not owner_user_id:
+            raise TenantIsolationError("Zone C private translation requires owner_user_id")
+        return (
+            f"private/{owner_user_id}/translations/{article_id}/v{content_version}/{target_lang}/{prompt_version}.sidecar.json"
+        )
     raise ValueError(f"Unknown visibility_zone: {visibility_zone}")
 
 
@@ -44,10 +138,11 @@ def assert_can_read_article(
 
 
 class ContentStore:
-    """Cloudflare R2 JSON content store with an in-memory fallback for local/offline tests."""
+    """Cloudflare R2 text/Markdown/JSON content store with LOCAL_R2_DIR and in-memory fallbacks."""
 
     def __init__(self) -> None:
         self._memory: dict[str, str] = {}
+        self._memory_content_types: dict[str, str] = {}
 
     def _r2_enabled(self) -> bool:
         return bool(
@@ -76,30 +171,37 @@ class ContentStore:
             raise ValueError(f"Invalid R2 key path: {key}")
         return target
 
-    def put_json(self, key: str, payload: dict[str, Any]) -> None:
-        body = json.dumps(payload, ensure_ascii=False)
+    def put_text(
+        self,
+        key: str,
+        text: str,
+        content_type: str = "text/markdown; charset=utf-8",
+    ) -> str:
+        encoded = text.encode("utf-8")
+        digest = compute_sha256_bytes(encoded)
         if self._r2_enabled():
             self._client().put_object(
                 Bucket=settings.CLOUDFLARE_R2_BUCKET,
                 Key=key,
-                Body=body.encode("utf-8"),
-                ContentType="application/json",
+                Body=encoded,
+                ContentType=content_type,
             )
-            return
+            return digest
         local_dir = self._local_dir()
         if local_dir is not None:
             p = self._local_path(local_dir, key)
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(body, encoding="utf-8")
-            return
-        self._memory[key] = body
+            p.write_text(text, encoding="utf-8")
+            return digest
+        self._memory[key] = text
+        self._memory_content_types[key] = content_type
+        return digest
 
-    def get_json(self, key: str) -> dict[str, Any] | None:
+    def get_text(self, key: str) -> str | None:
         if self._r2_enabled():
             try:
                 resp = self._client().get_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
-                raw = resp["Body"].read().decode("utf-8")
-                return json.loads(raw)
+                return resp["Body"].read().decode("utf-8")
             except ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code", "")
                 if code in {"NoSuchKey", "404"}:
@@ -110,8 +212,86 @@ class ContentStore:
             p = self._local_path(local_dir, key)
             if not p.exists():
                 return None
-            return json.loads(p.read_text(encoding="utf-8"))
-        raw = self._memory.get(key)
+            return p.read_text(encoding="utf-8")
+        return self._memory.get(key)
+
+    def head_object(self, key: str) -> dict[str, Any] | None:
+        if self._r2_enabled():
+            try:
+                resp = self._client().head_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
+                return {
+                    "key": key,
+                    "size": int(resp.get("ContentLength", 0)),
+                    "content_type": resp.get("ContentType", ""),
+                    "etag": str(resp.get("ETag", "")).strip('"'),
+                }
+            except ClientError as exc:
+                code = exc.response.get("Error", {}).get("Code", "")
+                if code in {"NoSuchKey", "404", "NotFound"}:
+                    return None
+                raise
+        local_dir = self._local_dir()
+        if local_dir is not None:
+            p = self._local_path(local_dir, key)
+            if not p.exists():
+                return None
+            raw = p.read_bytes()
+            return {
+                "key": key,
+                "size": len(raw),
+                "content_type": "text/markdown; charset=utf-8"
+                if key.endswith(".md")
+                else "application/json",
+                "sha256": compute_sha256_bytes(raw),
+            }
+        raw_text = self._memory.get(key)
+        if raw_text is None:
+            return None
+        raw_bytes = raw_text.encode("utf-8")
+        return {
+            "key": key,
+            "size": len(raw_bytes),
+            "content_type": self._memory_content_types.get(key, "application/octet-stream"),
+            "sha256": compute_sha256_bytes(raw_bytes),
+        }
+
+    def list_prefix(self, prefix: str) -> list[str]:
+        if self._r2_enabled():
+            keys: list[str] = []
+            client = self._client()
+            paginator = client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=settings.CLOUDFLARE_R2_BUCKET, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    key = obj.get("Key")
+                    if key:
+                        keys.append(str(key))
+            return sorted(keys)
+        local_dir = self._local_dir()
+        if local_dir is not None:
+            safe = local_dir.resolve()
+            if not safe.exists():
+                return []
+            found: list[str] = []
+            for p in safe.rglob("*"):
+                if p.is_file():
+                    rel = p.relative_to(safe).as_posix()
+                    if rel.startswith(prefix):
+                        found.append(rel)
+            return sorted(found)
+        return sorted(k for k in self._memory if k.startswith(prefix))
+
+    def delete_prefix(self, prefix: str) -> int:
+        keys = self.list_prefix(prefix)
+        for key in keys:
+            self.delete_object(key)
+        return len(keys)
+
+    def put_json(self, key: str, payload: dict[str, Any]) -> str:
+        body = json.dumps(payload, ensure_ascii=False)
+        return self.put_text(key, body, content_type="application/json")
+
+    def get_json(self, key: str) -> dict[str, Any] | None:
+        raw = self.get_text(key)
         if raw is None:
             return None
         return json.loads(raw)
@@ -127,9 +307,405 @@ class ContentStore:
                 p.unlink()
             return
         self._memory.pop(key, None)
+        self._memory_content_types.pop(key, None)
 
     def clear_memory(self) -> None:
         self._memory.clear()
+        self._memory_content_types.clear()
 
 
 content_store = ContentStore()
+
+
+def _normalize_v1_blocks(raw_blocks: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for idx, blk in enumerate(raw_blocks):
+        if not isinstance(blk, dict):
+            continue
+        item = dict(blk)
+        if item.get("position") is None:
+            item["position"] = idx
+        if item.get("rich_spans") is None:
+            item["rich_spans"] = []
+        normalized.append(item)
+    return normalized
+
+
+class ArticleContentRepository:
+    """Unified Markdown-first + v1-fallback read/write facade shared by all Django apps."""
+
+    def __init__(self, store: ContentStore | None = None) -> None:
+        self.store = store or content_store
+
+    @staticmethod
+    def _prefer_markdown(override: bool | None) -> bool:
+        if override is not None:
+            return override
+        return bool(getattr(settings, "CONTENT_READ_PREFER_MARKDOWN", True))
+
+    @staticmethod
+    def _write_markdown_enabled() -> bool:
+        return bool(getattr(settings, "CONTENT_WRITE_MARKDOWN", True))
+
+    def read_article_content(
+        self,
+        article: Any,
+        *,
+        requesting_user_id: UUID | str | None = None,
+        prefer_markdown: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Read canonical article content, preferring `markdown_v1` with instant `json_v1` rollback."""
+        if requesting_user_id is not None:
+            assert_can_read_article(
+                visibility_zone=article.visibility_zone,
+                owner_user_id=article.owner_user_id,
+                requesting_user_id=requesting_user_id,
+            )
+
+        use_md = self._prefer_markdown(prefer_markdown)
+        md_key = getattr(article, "r2_markdown_key", "") or ""
+        sidecar_key = getattr(article, "r2_sidecar_key", "") or ""
+        article_format = getattr(article, "content_format", CONTENT_FORMAT_JSON_V1) or CONTENT_FORMAT_JSON_V1
+
+        if use_md and article_format == CONTENT_FORMAT_MARKDOWN_V1 and md_key:
+            md_text = self.store.get_text(md_key)
+            if md_text is not None:
+                sidecar = self.store.get_json(sidecar_key) if sidecar_key else None
+                doc = parse_markdown_to_canonical_document(md_text, sidecar=sidecar)
+                return {
+                    "schema_version": 1,
+                    "article_id": str(article.id),
+                    "content_version": int(article.content_version),
+                    "detected_language": str(article.detected_language or "en"),
+                    "content_format": CONTENT_FORMAT_MARKDOWN_V1,
+                    "markdown_body": doc["markdown_body"],
+                    "content_sha256": doc["content_sha256"],
+                    "sidecar": doc["sidecar"],
+                    "blocks": doc["blocks"],
+                    "locator_aliases": dict((doc["sidecar"] or {}).get("locator_aliases") or {}),
+                    "source": "r2_markdown",
+                }
+
+        # Fallback: v1 R2 JSON -> PG `content_json`
+        raw_payload: dict[str, Any] | None = None
+        source = "r2_json"
+        if article.r2_content_key:
+            raw_payload = self.store.get_json(article.r2_content_key)
+        if raw_payload is None and article.content_json:
+            raw_payload = article.content_json
+            source = "pg_json"
+        if raw_payload is None:
+            return None
+
+        return {
+            "schema_version": 1,
+            "article_id": str(article.id),
+            "content_version": int(raw_payload.get("content_version", article.content_version)),
+            "detected_language": str(
+                raw_payload.get("detected_language", article.detected_language or "en")
+            ),
+            "content_format": CONTENT_FORMAT_JSON_V1,
+            "markdown_body": None,
+            "content_sha256": getattr(article, "content_sha256", "") or None,
+            "sidecar": None,
+            "blocks": _normalize_v1_blocks(list(raw_payload.get("blocks") or [])),
+            "locator_aliases": {},
+            "source": source,
+        }
+
+    def write_article_content(
+        self,
+        article: Any,
+        *,
+        blocks: list[dict[str, Any]] | None = None,
+        markdown_body: str | None = None,
+        sidecar: dict[str, Any] | None = None,
+        detected_language: str | None = None,
+        write_v1_fallback: bool = True,
+        verify_readback: bool = True,
+        save_article: bool = True,
+    ) -> dict[str, Any]:
+        """Persist article content atomically as Markdown + sidecar (plus optional v1 JSON fallback)."""
+        lang = detected_language or article.detected_language or "en"
+        if markdown_body is not None:
+            doc = parse_markdown_to_canonical_document(markdown_body, sidecar=sidecar)
+        elif blocks is not None:
+            doc = convert_v1_blocks_to_markdown(blocks)
+        else:
+            doc = parse_markdown_to_canonical_document("")
+
+        v1_key = build_r2_content_key(
+            article_id=article.id,
+            content_version=article.content_version,
+            visibility_zone=article.visibility_zone,
+            owner_user_id=article.owner_user_id,
+        )
+        v1_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "article_id": str(article.id),
+            "content_version": int(article.content_version),
+            "detected_language": lang,
+            "blocks": doc["blocks"],
+            "transcript": None,
+        }
+        if write_v1_fallback:
+            self.store.put_json(v1_key, v1_payload)
+            article.r2_content_key = v1_key
+            article.content_json = v1_payload
+
+        md_key = ""
+        sidecar_key = ""
+        if self._write_markdown_enabled():
+            md_key = build_r2_markdown_key(
+                article_id=article.id,
+                content_version=article.content_version,
+                visibility_zone=article.visibility_zone,
+                owner_user_id=article.owner_user_id,
+            )
+            sidecar_key = build_r2_sidecar_key(
+                article_id=article.id,
+                content_version=article.content_version,
+                visibility_zone=article.visibility_zone,
+                owner_user_id=article.owner_user_id,
+            )
+            written_md_sha = self.store.put_text(
+                md_key,
+                doc["markdown_body"],
+                content_type="text/markdown; charset=utf-8",
+            )
+            written_sidecar_sha = self.store.put_json(sidecar_key, doc["sidecar"])
+            if verify_readback:
+                readback_md = self.store.get_text(md_key)
+                if readback_md is None or compute_sha256_text(readback_md) != written_md_sha:
+                    raise OSError(f"SHA-256 read-back mismatch for Markdown object {md_key}")
+                readback_sidecar_text = self.store.get_text(sidecar_key)
+                if (
+                    readback_sidecar_text is None
+                    or compute_sha256_text(readback_sidecar_text) != written_sidecar_sha
+                ):
+                    raise OSError(f"SHA-256 read-back mismatch for sidecar object {sidecar_key}")
+
+            article.content_format = CONTENT_FORMAT_MARKDOWN_V1
+            article.r2_markdown_key = md_key
+            article.r2_sidecar_key = sidecar_key
+            article.content_sha256 = doc["content_sha256"]
+        else:
+            article.content_format = CONTENT_FORMAT_JSON_V1
+
+        if save_article:
+            update_fields = [
+                "r2_content_key",
+                "content_json",
+                "content_format",
+                "r2_markdown_key",
+                "r2_sidecar_key",
+                "content_sha256",
+                "updated_at",
+            ]
+            article.save(update_fields=update_fields)
+
+        return {
+            **doc,
+            "r2_content_key": v1_key if write_v1_fallback else article.r2_content_key,
+            "r2_markdown_key": md_key,
+            "r2_sidecar_key": sidecar_key,
+            "v1_payload": v1_payload,
+        }
+
+    def read_translation_content(
+        self,
+        artifact: Any,
+        *,
+        requesting_user_id: UUID | str | None = None,
+        prefer_markdown: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Read translated artifact content, preferring `markdown_v1` with instant `json_v1` rollback."""
+        if requesting_user_id is not None:
+            assert_can_read_article(
+                visibility_zone=artifact.visibility_zone,
+                owner_user_id=artifact.owner_user_id,
+                requesting_user_id=requesting_user_id,
+            )
+
+        use_md = self._prefer_markdown(prefer_markdown)
+        md_key = getattr(artifact, "r2_markdown_key", "") or ""
+        sidecar_key = getattr(artifact, "r2_sidecar_key", "") or ""
+        artifact_format = (
+            getattr(artifact, "content_format", CONTENT_FORMAT_JSON_V1) or CONTENT_FORMAT_JSON_V1
+        )
+
+        if use_md and artifact_format == CONTENT_FORMAT_MARKDOWN_V1 and md_key:
+            md_text = self.store.get_text(md_key)
+            if md_text is not None:
+                sidecar = self.store.get_json(sidecar_key) if sidecar_key else None
+                parsed = parse_translated_markdown_document(md_text, sidecar=sidecar)
+                return {
+                    **parsed,
+                    "article_id": str(artifact.article_id),
+                    "content_version": int(artifact.content_version),
+                    "source_lang": artifact.source_lang,
+                    "target_lang": artifact.target_lang,
+                    "prompt_version": artifact.prompt_version,
+                    "glossary": dict(artifact.glossary_json or {}),
+                    "source": "r2_markdown",
+                }
+
+        if artifact.r2_translation_key:
+            raw = self.store.get_json(artifact.r2_translation_key)
+            if raw is not None:
+                return {
+                    "schema_version": 1,
+                    "article_id": str(artifact.article_id),
+                    "content_version": int(artifact.content_version),
+                    "source_lang": raw.get("source_lang", artifact.source_lang),
+                    "target_lang": raw.get("target_lang", artifact.target_lang),
+                    "prompt_version": raw.get("prompt_version", artifact.prompt_version),
+                    "glossary": dict(raw.get("glossary") or artifact.glossary_json or {}),
+                    "content_format": CONTENT_FORMAT_JSON_V1,
+                    "translated_markdown": None,
+                    "content_sha256": getattr(artifact, "translation_sha256", "") or None,
+                    "sidecar": None,
+                    "blocks": list(raw.get("blocks") or []),
+                    "source": "r2_json",
+                }
+
+        # DB segment fallback
+        if hasattr(artifact, "segments"):
+            seg_blocks: list[dict[str, Any]] = []
+            for seg in artifact.segments.all().order_by("segment_index"):
+                seg_blocks.extend(seg.translated_blocks or [])
+            if seg_blocks:
+                return {
+                    "schema_version": 1,
+                    "article_id": str(artifact.article_id),
+                    "content_version": int(artifact.content_version),
+                    "source_lang": artifact.source_lang,
+                    "target_lang": artifact.target_lang,
+                    "prompt_version": artifact.prompt_version,
+                    "glossary": dict(artifact.glossary_json or {}),
+                    "content_format": CONTENT_FORMAT_JSON_V1,
+                    "translated_markdown": None,
+                    "content_sha256": getattr(artifact, "translation_sha256", "") or None,
+                    "sidecar": None,
+                    "blocks": seg_blocks,
+                    "source": "pg_segments",
+                }
+        return None
+
+    def write_translation_content(
+        self,
+        artifact: Any,
+        *,
+        translated_blocks: list[dict[str, Any]],
+        source_blocks: list[dict[str, Any]] | None = None,
+        write_v1_fallback: bool = True,
+        verify_readback: bool = True,
+        save_artifact: bool = True,
+    ) -> dict[str, Any]:
+        """Persist translated content as Markdown + sidecar (plus optional v1 JSON fallback)."""
+        doc = convert_v1_translation_to_markdown(translated_blocks, source_blocks=source_blocks)
+        if write_v1_fallback and artifact.r2_translation_key:
+            v1_payload = {
+                "schema_version": 1,
+                "article_id": str(artifact.article_id),
+                "content_version": int(artifact.content_version),
+                "source_lang": artifact.source_lang,
+                "target_lang": artifact.target_lang,
+                "prompt_version": artifact.prompt_version,
+                "glossary": dict(artifact.glossary_json or {}),
+                "blocks": translated_blocks,
+            }
+            self.store.put_json(artifact.r2_translation_key, v1_payload)
+
+        md_key = ""
+        sidecar_key = ""
+        if self._write_markdown_enabled():
+            md_key = build_r2_translation_markdown_key(
+                article_id=artifact.article_id,
+                content_version=artifact.content_version,
+                target_lang=artifact.target_lang,
+                prompt_version=artifact.prompt_version,
+                visibility_zone=artifact.visibility_zone,
+                owner_user_id=artifact.owner_user_id,
+            )
+            sidecar_key = build_r2_translation_sidecar_key(
+                article_id=artifact.article_id,
+                content_version=artifact.content_version,
+                target_lang=artifact.target_lang,
+                prompt_version=artifact.prompt_version,
+                visibility_zone=artifact.visibility_zone,
+                owner_user_id=artifact.owner_user_id,
+            )
+            written_md_sha = self.store.put_text(
+                md_key,
+                doc["markdown_body"],
+                content_type="text/markdown; charset=utf-8",
+            )
+            written_sidecar_sha = self.store.put_json(sidecar_key, doc["sidecar"])
+            if verify_readback:
+                readback_md = self.store.get_text(md_key)
+                if readback_md is None or compute_sha256_text(readback_md) != written_md_sha:
+                    raise OSError(f"SHA-256 read-back mismatch for translation Markdown {md_key}")
+                readback_sc = self.store.get_text(sidecar_key)
+                if readback_sc is None or compute_sha256_text(readback_sc) != written_sidecar_sha:
+                    raise OSError(
+                        f"SHA-256 read-back mismatch for translation sidecar {sidecar_key}"
+                    )
+
+            artifact.content_format = CONTENT_FORMAT_MARKDOWN_V1
+            artifact.r2_markdown_key = md_key
+            artifact.r2_sidecar_key = sidecar_key
+            artifact.translation_sha256 = doc["content_sha256"]
+        else:
+            artifact.content_format = CONTENT_FORMAT_JSON_V1
+
+        if save_artifact:
+            artifact.save(
+                update_fields=[
+                    "content_format",
+                    "r2_markdown_key",
+                    "r2_sidecar_key",
+                    "translation_sha256",
+                    "updated_at",
+                ]
+            )
+
+        return {
+            **doc,
+            "r2_markdown_key": md_key,
+            "r2_sidecar_key": sidecar_key,
+        }
+
+    def delete_article_objects(self, article: Any) -> int:
+        """Delete all R2 content, Markdown, sidecar, transcript, and private translation objects for an article."""
+        keys_to_delete: list[str] = []
+        for attr in ("r2_content_key", "r2_markdown_key", "r2_sidecar_key"):
+            val = getattr(article, attr, None)
+            if val:
+                keys_to_delete.append(str(val))
+
+        if hasattr(article, "transcripts"):
+            for transcript in article.transcripts.all():
+                if transcript.r2_transcript_key:
+                    keys_to_delete.append(str(transcript.r2_transcript_key))
+
+        if hasattr(article, "translation_artifacts"):
+            for tr in article.translation_artifacts.all():
+                if tr.visibility_zone == "private":
+                    for attr in ("r2_translation_key", "r2_markdown_key", "r2_sidecar_key"):
+                        val = getattr(tr, attr, None)
+                        if val:
+                            keys_to_delete.append(str(val))
+
+        deleted = 0
+        seen: set[str] = set()
+        for key in keys_to_delete:
+            if key in seen:
+                continue
+            seen.add(key)
+            self.store.delete_object(key)
+            deleted += 1
+        return deleted
+
+
+article_content_repo = ArticleContentRepository(content_store)

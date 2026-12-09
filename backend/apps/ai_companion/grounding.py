@@ -2,7 +2,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-LOCATOR_ID_RE = re.compile(r"^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$")
+from apps.extraction.locators import LOCATOR_ANY_RE as LOCATOR_ID_RE
+from apps.extraction.locators import resolve_locator_alias
+
 INLINE_CITATION_RE = re.compile(r"\[(\d+)\]")
 
 ALLOWED_EVIDENCE_KINDS = frozenset({"in_article", "external_retrieval", "general_context"})
@@ -92,12 +94,13 @@ def run_citation_grounding_gate(
     raw_external_sources: list[dict[str, Any]],
     allow_external_context: bool = True,
     response_language: str = "en",
+    locator_aliases: dict[str, str] | None = None,
 ) -> GroundedAnswer:
     """Authoritative server-side Citation Grounding Gate (FR-003, FR-005).
 
     Guarantees:
     1. 100% of returned CitationClaim items resolve to a real locator_id in valid_blocks
-       and pass quote/passage alignment checks (`verified: True`).
+       (including sidecar `locator_aliases`) and pass quote/passage alignment checks (`verified: True`).
     2. Hallucinated, malformed, cross-article, or misquoted citations are stripped from
        both `citations[]` and inline `[k]` markers, counted in `stripped_citation_count`,
        and flagged via `unverified_flag` and `verification_status = "stripped_invalid"`.
@@ -120,7 +123,8 @@ def run_citation_grounding_gate(
             continue
         seen_old_indices.add(raw_idx)
 
-        locator_id = str(raw_cit.get("locator_id") or "").strip()
+        raw_locator_id = str(raw_cit.get("locator_id") or "").strip()
+        locator_id = resolve_locator_alias(raw_locator_id, locator_aliases)
         if not LOCATOR_ID_RE.match(locator_id) or locator_id not in valid_blocks:
             stripped_citations_count += 1
             continue

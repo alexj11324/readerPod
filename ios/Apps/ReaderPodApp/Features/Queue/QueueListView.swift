@@ -638,6 +638,7 @@ public struct QueueListView: View {
                         .id("\(item.id)-\(artworkRev)")
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("queue.article.row")
             }
         } else {
             if isBulkSelecting {
@@ -652,6 +653,7 @@ public struct QueueListView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("queue.article.row")
             }
         }
     }

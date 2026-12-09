@@ -18,7 +18,12 @@ from apps.core.provider_governance import (
 from apps.discovery.models import CatalogItem
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle
-from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
+from apps.library.storage import (
+    TenantIsolationError,
+    article_content_repo,
+    assert_can_read_article,
+    content_store,
+)
 from apps.translation.models import (
     DiscoverCardTranslation,
     TranslationArtifact,
@@ -539,11 +544,10 @@ def translate_discover_cards(
 
 
 def _load_source_blocks(article: CanonicalArticle) -> list[dict[str, Any]]:
-    """Load canonical ContentBlocks (blk_v1_*) or TranscriptSegments (trn_v1_*) from R2."""
-    if article.r2_content_key:
-        payload = content_store.get_json(article.r2_content_key)
-        if payload and payload.get("blocks"):
-            return list(payload["blocks"])
+    """Load canonical ContentBlocks (Markdown-first or v1 fallback) or TranscriptSegments."""
+    payload = article_content_repo.read_article_content(article)
+    if payload and payload.get("blocks"):
+        return list(payload["blocks"])
 
     transcript = TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
     if transcript and transcript.r2_transcript_key:
@@ -581,19 +585,19 @@ def _collect_all_translated_blocks(
     return blocks
 
 
-def _write_artifact_to_r2(artifact: TranslationArtifact) -> None:
+def _write_artifact_to_r2(
+    artifact: TranslationArtifact,
+    *,
+    source_blocks: list[dict[str, Any]] | None = None,
+) -> None:
     blocks = _collect_all_translated_blocks(artifact)
-    payload = {
-        "schema_version": 1,
-        "article_id": str(artifact.article_id),
-        "content_version": artifact.content_version,
-        "source_lang": artifact.source_lang,
-        "target_lang": artifact.target_lang,
-        "prompt_version": artifact.prompt_version,
-        "glossary": dict(artifact.glossary_json or {}),
-        "blocks": blocks,
-    }
-    content_store.put_json(artifact.r2_translation_key, payload)
+    article_content_repo.write_translation_content(
+        artifact,
+        translated_blocks=blocks,
+        source_blocks=source_blocks,
+        write_v1_fallback=True,
+        save_artifact=True,
+    )
 
 
 def _serialize_job(job: TranslationJob, artifact: TranslationArtifact) -> dict[str, Any]:
@@ -619,6 +623,13 @@ def _serialize_artifact_response(
     after_segment_index: int | None = None,
 ) -> dict[str, Any]:
     blocks = _collect_all_translated_blocks(artifact, after_segment_index=after_segment_index)
+    stored = (
+        article_content_repo.read_translation_content(artifact)
+        if after_segment_index is None
+        else None
+    )
+    if not blocks and stored and stored.get("blocks"):
+        blocks = list(stored["blocks"])
     return {
         "article_id": artifact.article_id,
         "content_version": artifact.content_version,
@@ -633,6 +644,19 @@ def _serialize_artifact_response(
         "disclosure_label": build_disclosure_label(artifact.source_lang),
         "job": _serialize_job(job, artifact) if job is not None else None,
         "blocks": blocks,
+        "content_format": (
+            stored.get("content_format")
+            if stored is not None
+            else (artifact.content_format or "json_v1")
+        ),
+        "translated_markdown": (
+            stored.get("translated_markdown") if stored is not None else None
+        ),
+        "content_sha256": (
+            stored.get("content_sha256")
+            if stored is not None
+            else (artifact.translation_sha256 or None)
+        ),
     }
 
 
@@ -686,7 +710,7 @@ def request_article_translation(
     if (
         existing_artifact is not None
         and existing_artifact.status == TranslationArtifact.Status.COMPLETED
-        and content_store.get_json(existing_artifact.r2_translation_key) is not None
+        and article_content_repo.read_translation_content(existing_artifact) is not None
     ):
         return _serialize_artifact_response(existing_artifact, cache_hit=True, job=None), True
 
@@ -956,7 +980,7 @@ def request_article_translation(
         ]
     )
 
-    _write_artifact_to_r2(artifact)
+    _write_artifact_to_r2(artifact, source_blocks=source_blocks)
 
     job.status = final_status
     job.first_segment_latency_ms = first_seg_latency

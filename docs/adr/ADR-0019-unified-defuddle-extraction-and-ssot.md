@@ -1,10 +1,11 @@
 # ADR-0019: Unified Defuddle HTML Extraction & Single Source of Truth (SSOT) Import Pipeline
 
-- **Status**: Accepted
+- **Status**: Accepted (Body Format Evolved by `ADR-0033`)
 - **Date**: 2026-12-09
 - **Related Issue**: `#19`
-- **Related Spec**: `#1`, `#9`, `#11`, `specs/001-article-import-and-library/spec.md`, `specs/002-discover-and-cold-start/spec.md`
+- **Related Spec**: `#1`, `#9`, `#11`, `#28`, `#33`, `#34`, `specs/001-article-import-and-library/spec.md`, `specs/002-discover-and-cold-start/spec.md`
 - **Extends**: `docs/adr/0005-multi-source-content-acquisition-and-transcript-routing.md`, `docs/adr/ADR-0011-content-supply-extraction-waterfall-and-blocklist.md`
+- **Superseded in Part By**: `docs/adr/ADR-0033-markdown-first-content-architecture.md` (replaces canonical JSON body payload storage with authoritative R2 Markdown + minimal structured sidecar while retaining this ADR's Defuddle + Readability extraction & Edge SSOT)
 - **Owners**: Backend / Edge Extraction & Library Engineering
 
 ## Context
@@ -88,3 +89,12 @@ Eliminate the duplicate BeautifulSoup scrape on public imports:
 
 - **Positive**: Dramatically higher editorial image/diagram retention (+80% to +400% on illustrated long-form articles), single canonical extraction output shared by Discover, Reader, and Queue imports, zero custom site whitelists, zero extra runtime cost (`$0`, MIT license), and automatic safety fallback to Readability on edge cases.
 - **Trade-offs**: Adds ~342 KB minified JS (~90 KB gzipped) to the Edge Worker bundle (well inside Cloudflare Workers' 10 MB paid / 1 MB free compressed limit); Django container image updates require a container rollout to activate server-side `preextracted_content` ingestion in production, while Edge pre-extraction degrades backward-compatibly (Django Ninja ignores unknown fields if an older container hasn't rolled out yet — verified safe).
+
+## 2026-12-09 Addendum: Markdown-First Authoritative Body Format (`#19`, `#28`, `#33`, `#34`, `ADR-0033`)
+
+Alex formally approved **Markdown-first** as ReaderPod's P0 authoritative article & translation body representation (replacing canonical JSON body payloads as long-term storage). Under this addendum:
+
+1. **Preserved from ADR-0019 (Unchanged)**: Single-fetch Cloudflare Workers HTML extraction, `defuddle` primary extractor + `@mozilla/readability` Tier-2 safety fallback, dedicated WeChat `#js_content` & FxTwitter adapters, untouched-DOM media/hero/JSON-LD extraction, paywall allowlist/blocklist gates, quality signals, and the unified Edge SSOT `POST /v1/library/imports` pipeline. **Zero duplicate web fetches and zero parallel scraping pipelines.**
+2. **Evolved by `ADR-0033`**: Instead of walking cleaned DOM directly into hand-rolled JSON `blocks` via `walkDomToBlocks`, Edge converts cleaned HTML through Defuddle's official Markdown converter (`defuddle/full` `createMarkdownContent` with a `linkedom/worker` `DOMParser` shim) and parses via `markdown-it` (MIT) into authoritative UTF-8 Markdown (`content_format: "markdown_v1"`) + a minimal structured sidecar (stable `locator_id`, UTF-16 `md_start`/`md_end` & `rich_spans`, structured `cover`/`video`/`tweet`/caption metadata, and `locator_aliases` — **zero duplicated prose**).
+3. **Compatibility & Cutover**: Existing `/v1/extract` and `/v1/library/items/{id}/content` JSON APIs remain 100% backward-compatible for old iOS clients by deterministically projecting `blocks[]` from `(markdown_body, sidecar)`. Production rollout, historical conversion (zero re-scraping, zero re-translation), and instant rollback are governed by `ADR-0033` and Issue `#34`.
+

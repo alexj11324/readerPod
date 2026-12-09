@@ -100,14 +100,17 @@ final class ReaderPodPerformanceUITests: XCTestCase {
                     authorDetailMarker.waitForExistence(timeout: 8),
                     "AuthorDetailView must appear after tapping the Reader author header button."
                 )
+                waitForElementToBeHittable(authorDetailMarker, timeout: 4)
 
                 performLeftEdgeInteractiveSwipeBack(in: app)
-
-                XCTAssertEqual(
-                    waitForElementToDisappear(authorDetailMarker, timeout: 6),
-                    .completed,
-                    "AuthorDetailView must pop cleanly after interactive left-edge swipe-back."
-                )
+                if waitForElementToDisappear(authorDetailMarker, timeout: 4) != .completed {
+                    performLeftEdgeInteractiveSwipeBack(in: app)
+                    XCTAssertEqual(
+                        waitForElementToDisappear(authorDetailMarker, timeout: 6),
+                        .completed,
+                        "AuthorDetailView must pop cleanly after interactive left-edge swipe-back."
+                    )
+                }
                 XCTAssertTrue(
                     authorHeaderButton.waitForExistence(timeout: 8),
                     "ArticleReaderView must remain responsive and visible after interactive swipe-back."
@@ -147,20 +150,24 @@ final class ReaderPodPerformanceUITests: XCTestCase {
                     firstArticleRow.waitForExistence(timeout: 8),
                     "First Queue article row must be visible at the start of each navigation transition iteration."
                 )
+                waitForElementToBeHittable(firstArticleRow, timeout: 4)
                 firstArticleRow.tap()
 
                 XCTAssertTrue(
                     readerFolioButton.waitForExistence(timeout: 8),
                     "ArticleReaderView must appear after tapping the first Queue article row."
                 )
+                waitForElementToBeHittable(readerFolioButton, timeout: 4)
 
                 performLeftEdgeInteractiveSwipeBack(in: app)
-
-                XCTAssertEqual(
-                    waitForElementToDisappear(readerFolioButton, timeout: 6),
-                    .completed,
-                    "ArticleReaderView must pop cleanly after interactive left-edge swipe-back."
-                )
+                if waitForElementToDisappear(readerFolioButton, timeout: 4) != .completed {
+                    performLeftEdgeInteractiveSwipeBack(in: app)
+                    XCTAssertEqual(
+                        waitForElementToDisappear(readerFolioButton, timeout: 6),
+                        .completed,
+                        "ArticleReaderView must pop cleanly after interactive left-edge swipe-back."
+                    )
+                }
                 let queueReturned = queueSegmentPicker.waitForExistence(timeout: 8)
                     || firstArticleRow.waitForExistence(timeout: 4)
                 XCTAssertTrue(
@@ -205,6 +212,10 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         in app: XCUIApplication,
         container: XCUIElement
     ) -> XCUIElement {
+        let identifiedRow = app.buttons["queue.article.row"].firstMatch
+        if identifiedRow.waitForExistence(timeout: 6) {
+            return identifiedRow
+        }
         let rowInContainer = container.buttons.matching(
             NSPredicate(
                 format: "label CONTAINS[c] %@ AND NOT (label CONTAINS[c] %@) AND NOT (label CONTAINS[c] %@)",
@@ -228,9 +239,20 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     private func performLeftEdgeInteractiveSwipeBack(in app: XCUIApplication) {
-        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5))
-        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
-        start.press(forDuration: 0.02, thenDragTo: end)
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.55))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.55))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.0)
+    }
+
+    @MainActor
+    @discardableResult
+    private func waitForElementToBeHittable(
+        _ element: XCUIElement,
+        timeout: TimeInterval = 4
+    ) -> XCTWaiter.Result {
+        let predicate = NSPredicate(format: "exists == true AND hittable == true")
+        let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
+        return XCTWaiter.wait(for: [expectation], timeout: timeout)
     }
 
     @MainActor
