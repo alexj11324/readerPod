@@ -23,7 +23,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         var waiterCount: Int
     }
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var inFlight: [String: InFlightEntry] = [:]
 
     /// Dedicated non-retrying client for Edge `/v1/feeds/fetch` so deterministic upstream 403/404/429/422

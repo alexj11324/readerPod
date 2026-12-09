@@ -1,3 +1,4 @@
+import os
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -6,27 +7,39 @@ import UIKit
 
 /// RAII lease tracking `ReaderPodAppStore.activeReaderDepth` cleanly across interactive push/pop transitions.
 final class ReaderDepthLease: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private var store: ReaderPodAppStore?
 
     @MainActor func acquire(store: ReaderPodAppStore) {
-        let acquired = lock.withLock { () -> Bool in
-            guard self.store == nil else { return false }
+        lock.lock()
+        let acquired: Bool
+        if self.store == nil {
             self.store = store
-            return true
+            acquired = true
+        } else {
+            acquired = false
         }
+        lock.unlock()
         if acquired { store.activeReaderDepth += 1 }
     }
 
     @MainActor func release(isShowingAuthorDetail: Bool, hasPushedSimilar: Bool) {
         guard !isShowingAuthorDetail && !hasPushedSimilar else { return }
-        if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
+        lock.lock()
+        let target = self.store
+        self.store = nil
+        lock.unlock()
+        if let target {
             target.activeReaderDepth = max(0, target.activeReaderDepth - 1)
         }
     }
 
     deinit {
-        if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
+        lock.lock()
+        let target = self.store
+        self.store = nil
+        lock.unlock()
+        if let target {
             Task { @MainActor in target.activeReaderDepth = max(0, target.activeReaderDepth - 1) }
         }
     }

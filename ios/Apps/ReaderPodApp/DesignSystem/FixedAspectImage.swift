@@ -73,7 +73,7 @@ public final class RemoteImageCache: @unchecked Sendable {
     private let diskPruneTargetBytes: Int64 = 200 * 1024 * 1024 // 200 MB
     public static let defaultMaxPixelSize = 1600
 
-    private let lock = NSLock()
+    private let lock = OSAllocatedUnfairLock()
     private let memoryCache = NSCache<CacheKeyBox, UIImage>()
     private var inFlightTasks: [String: InFlightEntry] = [:]
     private var diskWriteCount: Int = 0
