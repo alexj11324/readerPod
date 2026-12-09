@@ -2241,26 +2241,30 @@ async function openAudioStreamWithFirstByteTimeout(
       reader: ReadableStreamDefaultReader<Uint8Array>;
       contentType: string;
     } | null> => {
-      const resp = await fetch(url, { ...init, signal: controller.signal });
-      if (!resp.ok || !resp.body) {
-        return null;
-      }
-      const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
-      // Reject unexpected JSON error/wrapper payloads on a raw audio stream endpoint
-      if (rawContentType.includes("application/json")) {
-        return null;
-      }
-      const localReader = resp.body.getReader();
-      reader = localReader;
-      while (true) {
-        const { done, value } = await localReader.read();
-        if (done) return null;
-        if (value && value.byteLength > 0) {
-          const contentType = rawContentType.startsWith("audio/")
-            ? rawContentType.split(";")[0].trim()
-            : "audio/mpeg";
-          return { firstChunk: value, reader: localReader, contentType };
+      try {
+        const resp = await fetch(url, { ...init, signal: controller.signal });
+        if (!resp.ok || !resp.body) {
+          return null;
         }
+        const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+        // Reject unexpected JSON error/wrapper payloads on a raw audio stream endpoint
+        if (rawContentType.includes("application/json")) {
+          return null;
+        }
+        const localReader = resp.body.getReader();
+        reader = localReader;
+        while (true) {
+          const { done, value } = await localReader.read();
+          if (done) return null;
+          if (value && value.byteLength > 0) {
+            const contentType = rawContentType.startsWith("audio/")
+              ? rawContentType.split(";")[0].trim()
+              : "audio/mpeg";
+            return { firstChunk: value, reader: localReader, contentType };
+          }
+        }
+      } catch {
+        return null;
       }
     })();
 

@@ -865,6 +865,8 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
 
   it("handleCachedTtsSynthesize caches audio bytes in R2 and serves 2nd call with X-ReaderPod-Cache: HIT", async () => {
     const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
     let upstreamCalls = 0;
     const fakeAudio = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x01, 0x02, 0x03]);
 
@@ -887,35 +889,66 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         }),
       });
 
-    const resp1 = await handleCachedTtsSynthesize(makeTtsReq(), { CONTENT_BUCKET: bucket }, undefined, fakeUpstream);
+    const resp1 = await handleCachedTtsSynthesize(makeTtsReq(), { CONTENT_BUCKET: bucket }, ctx, fakeUpstream);
     assert.equal(resp1.status, 200);
     assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "MISS");
+    assert.equal(resp1.headers.get("X-ReaderPod-TTS-Provider"), "edge_tts");
     assert.equal(upstreamCalls, 1);
     assert.deepEqual(new Uint8Array(await resp1.arrayBuffer()), fakeAudio);
+    await Promise.all(bg);
 
-    const resp2 = await handleCachedTtsSynthesize(makeTtsReq(), { CONTENT_BUCKET: bucket }, undefined, fakeUpstream);
+    const resp2 = await handleCachedTtsSynthesize(makeTtsReq(), { CONTENT_BUCKET: bucket }, ctx, fakeUpstream);
     assert.equal(resp2.status, 200);
     assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "HIT");
     assert.equal(resp2.headers.get("Content-Type"), "audio/mpeg");
+    assert.equal(resp2.headers.get("X-ReaderPod-TTS-Provider"), "edge_tts");
     assert.equal(upstreamCalls, 1);
     assert.deepEqual(new Uint8Array(await resp2.arrayBuffer()), fakeAudio);
   });
 
-  it("handleCachedTtsSynthesize prioritizes Tier 1 Vercel AI Gateway fish-audio/s3-pro and caches in R2", async () => {
+  it("handleCachedTtsSynthesize streams fish_audio via primary Fish Audio HTTP chunked endpoint with full unsplit paragraph and caches in R2", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
-    const fakeAudio = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x10, 0x20, 0x30, 0x40]);
-    const fakeBase64 = Buffer.from(fakeAudio).toString("base64");
-    let vercelCalls = 0;
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    const voiceId = "933563129e564b19a115bedd57b7406a";
+    const fullParagraph =
+      "玩复古科技曾经是一种小众追求，甚至可能让你被贴上卢德分子的标签，但在过去一年里，它却随处可见。" +
+      "DVD和蓝光光盘的销量正在激增。人们突然觉得好像所有人都在用有线耳机，而即时成像相机和功能机也已成为闪亮的新身份象征，受众涵盖了从社会精英到厌倦屏幕的青少年的各类群体。" +
+      "拓麻歌子自推出以来在全球累计销量已达一亿台，近期的销量激增则是受到了大顽童的推动，他们希望与自己的子女分享童年的热情。";
+    const chunk1 = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x10, 0x20]);
+    const chunk2 = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x30, 0x40]);
+    const expectedAudio = new Uint8Array([...chunk1, ...chunk2]);
+
+    let fetchCalls = 0;
     let upstreamCalls = 0;
     let capturedUrl = "";
+    let capturedMethod = "";
     let capturedHeaders = {};
+    let capturedPayload = null;
 
     globalThis.fetch = async (url, init) => {
-      vercelCalls += 1;
+      fetchCalls += 1;
       capturedUrl = String(url);
+      capturedMethod = init?.method || "";
       capturedHeaders = init?.headers || {};
-      return Response.json({ audio: fakeBase64, format: "mp3" });
+      capturedPayload = JSON.parse(String(init?.body || "{}"));
+      const chunks = [chunk1, chunk2];
+      let index = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (index < chunks.length) {
+            controller.enqueue(chunks[index]);
+            index += 1;
+          } else {
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
     };
 
     const fakeUpstream = async () => {
@@ -929,35 +962,133 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            text: "Hello Alex, this is Fish S3 Pro.",
+            text: fullParagraph,
             provider: "fish_audio",
-            voice_id: "933563129e564b19a115bedd57b7406a",
+            voice_id: voiceId,
           }),
         });
 
       const resp1 = await handleCachedTtsSynthesize(
         makeFishReq(),
         { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
-        undefined,
+        ctx,
+        fakeUpstream
+      );
+      assert.equal(resp1.status, 200);
+      assert.equal(resp1.headers.get("Content-Type"), "audio/mpeg");
+      assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "MISS");
+      assert.equal(resp1.headers.get("X-ReaderPod-TTS-Provider"), "fish_audio_stream");
+      assert.equal(fetchCalls, 1);
+      assert.equal(upstreamCalls, 0);
+      assert.equal(capturedMethod, "POST");
+      assert.match(capturedUrl, /\/custom-fish-audio\/v1\/tts$/);
+      assert.equal(capturedHeaders["model"], "s3-pro-free");
+      assert.equal(capturedPayload.text, fullParagraph);
+      assert.equal(capturedPayload.reference_id, voiceId);
+      assert.equal(capturedPayload.condition_on_previous_chunks, true);
+      assert.equal(capturedPayload.latency, "balanced");
+      assert.equal(capturedPayload.normalize, true);
+      assert.deepEqual(new Uint8Array(await resp1.arrayBuffer()), expectedAudio);
+      await Promise.all(bg);
+
+      const resp2 = await handleCachedTtsSynthesize(
+        makeFishReq(),
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        ctx,
+        fakeUpstream
+      );
+      assert.equal(resp2.status, 200);
+      assert.equal(resp2.headers.get("Content-Type"), "audio/mpeg");
+      assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "HIT");
+      assert.equal(resp2.headers.get("X-ReaderPod-TTS-Provider"), "fish_audio_stream");
+      assert.equal(fetchCalls, 1);
+      assert.equal(upstreamCalls, 0);
+      assert.deepEqual(new Uint8Array(await resp2.arrayBuffer()), expectedAudio);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize falls back ONLY to same-voice Vercel Fish s3-pro (unsplit) when Fish native stream fails and caches in R2", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    const voiceId = "cf71d823861b4e0eadff1672d646da36";
+    const longChineseParagraph =
+      "玩复古科技曾经是一种小众追求，甚至可能让你被贴上卢德分子的标签，但在过去一年里，它却随处可见。" +
+      "DVD和蓝光光盘的销量正在激增。人们突然觉得好像所有人都在用有线耳机，而即时成像相机和功能机也已成为闪亮的新身份象征，受众涵盖了从社会精英到厌倦屏幕的青少年的各类群体。" +
+      "拓麻歌子自推出以来在全球累计销量已达一亿台，近期的销量激增则是受到了大顽童的推动，他们希望与自己的子女分享童年的热情。" +
+      "挤满了复古街机框体游戏的街机厅纷纷开业，让电子游戏重新具备了社交属性。荷兰和纽约还举办了远离智能手机的反大型科技公司节庆活动。";
+    const fakeAudio = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x21, 0x22, 0x23, 0x24]);
+    const requestedUrls = [];
+    let vercelCalls = 0;
+    let upstreamCalls = 0;
+    let capturedVercelHeaders = {};
+    let capturedVercelPayload = null;
+
+    globalThis.fetch = async (url, init) => {
+      const targetUrl = String(url);
+      requestedUrls.push(targetUrl);
+      if (targetUrl.endsWith("/custom-fish-audio/v1/tts")) {
+        return new Response("native stream congested", { status: 503 });
+      }
+      if (targetUrl.endsWith("/custom-vercel-ai-gateway/v4/ai/speech-model")) {
+        vercelCalls += 1;
+        capturedVercelHeaders = init?.headers || {};
+        capturedVercelPayload = JSON.parse(String(init?.body || "{}"));
+        return Response.json({ audio: Buffer.from(fakeAudio).toString("base64"), format: "mp3" });
+      }
+      throw new Error(`Unexpected fetch URL: ${targetUrl}`);
+    };
+
+    const fakeUpstream = async () => {
+      upstreamCalls += 1;
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    };
+
+    try {
+      const makeReq = () =>
+        new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: longChineseParagraph,
+            provider: "fish_audio",
+            voice_id: voiceId,
+          }),
+        });
+
+      const resp1 = await handleCachedTtsSynthesize(
+        makeReq(),
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        ctx,
         fakeUpstream
       );
       assert.equal(resp1.status, 200);
       assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "MISS");
       assert.equal(resp1.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
-      assert.match(capturedUrl, /\/custom-vercel-ai-gateway\/v4\/ai\/speech-model$/);
-      assert.equal(capturedHeaders["ai-model-id"], "fish-audio/s3-pro");
-      assert.equal(vercelCalls, 1);
+      assert.equal(vercelCalls, 1, "Must send the entire paragraph in a single unsplit Vercel Fish s3-pro call");
       assert.equal(upstreamCalls, 0);
+      assert.equal(requestedUrls.length, 2);
+      assert.match(requestedUrls[0], /\/custom-fish-audio\/v1\/tts$/);
+      assert.match(requestedUrls[1], /\/custom-vercel-ai-gateway\/v4\/ai\/speech-model$/);
+      assert.equal(capturedVercelHeaders["ai-model-id"], "fish-audio/s3-pro");
+      assert.equal(capturedVercelPayload.voice, voiceId);
+      assert.equal(capturedVercelPayload.text, longChineseParagraph);
+      assert.equal(capturedVercelPayload.providerOptions?.fishAudio?.conditionOnPreviousChunks, true);
       assert.deepEqual(new Uint8Array(await resp1.arrayBuffer()), fakeAudio);
+      await Promise.all(bg);
 
       const resp2 = await handleCachedTtsSynthesize(
-        makeFishReq(),
+        makeReq(),
         { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
-        undefined,
+        ctx,
         fakeUpstream
       );
       assert.equal(resp2.status, 200);
       assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "HIT");
+      assert.equal(resp2.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
       assert.equal(vercelCalls, 1);
       assert.equal(upstreamCalls, 0);
       assert.deepEqual(new Uint8Array(await resp2.arrayBuffer()), fakeAudio);
@@ -966,21 +1097,23 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     }
   });
 
-  it("handleCachedTtsSynthesize falls back Tier 1 -> Tier 2 (fish_audio_free) -> Tier 3 (edge_tts_fallback)", async () => {
+  it("handleCachedTtsSynthesize returns 503 with zero cross-voice fallback and zero R2 writes when both Fish native stream and Vercel Fish s3-pro fail", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
-    const edgeAudio = new Uint8Array([0x49, 0x44, 0x33, 0x09, 0x08, 0x07]);
-    const upstreamProviders = [];
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    const voiceId = "7d4cc998f68c413ba5605d892d7acc87";
+    const fetchedUrls = [];
+    let upstreamCalls = 0;
 
-    globalThis.fetch = async () => new Response("upstream error", { status: 503 });
+    globalThis.fetch = async (url) => {
+      fetchedUrls.push(String(url));
+      return new Response("upstream error", { status: 503 });
+    };
 
-    const fakeUpstream = async (req) => {
-      const body = JSON.parse(await req.text());
-      upstreamProviders.push(body.provider);
-      if (body.provider === "fish_audio") {
-        return new Response("queue full", { status: 503 });
-      }
-      return new Response(edgeAudio, {
+    const fakeUpstream = async () => {
+      upstreamCalls += 1;
+      return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
         status: 200,
         headers: { "Content-Type": "audio/mpeg" },
       });
@@ -991,28 +1124,84 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: "Fallback test sentence.",
+          text: "这是一段严禁跨音色回退的测试。",
           provider: "fish_audio",
-          voice_id: "933563129e564b19a115bedd57b7406a",
+          voice_id: voiceId,
         }),
       });
 
       const resp = await handleCachedTtsSynthesize(
         req,
         { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
-        undefined,
+        ctx,
         fakeUpstream
       );
-      assert.equal(resp.status, 200);
-      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "edge_tts_fallback");
+      assert.equal(resp.status, 503);
       assert.equal(resp.headers.get("Cache-Control"), "no-store");
-      assert.deepEqual(upstreamProviders, ["fish_audio", "edge_tts"]);
-      assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), edgeAudio);
-      assert.equal(
-        bucket.store.size,
-        0,
-        "edge_tts_fallback audio must NEVER be persisted into R2 under a fish_audio cache key"
+      const body = await resp.json();
+      assert.equal(body.code, "TTS_UPSTREAM_UNAVAILABLE");
+      assert.equal(body.provider, "fish_audio");
+      assert.equal(body.voice_id, voiceId);
+      assert.ok(fetchedUrls.some((u) => u.endsWith("/custom-fish-audio/v1/tts")));
+      assert.ok(fetchedUrls.some((u) => u.endsWith("/custom-vercel-ai-gateway/v4/ai/speech-model")));
+      assert.equal(upstreamCalls, 0, "fish_audio failure must NEVER fall back to edge_tts or Django upstream");
+      await Promise.all(bg);
+      assert.equal(bucket.store.size, 0, "Failed synthesis must NEVER write anything into R2");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize returns 503 with zero edge_tts fallback and zero R2 writes when xiaomi_mimo fails", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
+    const voiceId = "mimo_default";
+    const fetchedUrls = [];
+    let upstreamCalls = 0;
+
+    globalThis.fetch = async (url) => {
+      fetchedUrls.push(String(url));
+      return new Response("mimo upstream error", { status: 503 });
+    };
+
+    const fakeUpstream = async () => {
+      upstreamCalls += 1;
+      return new Response(new Uint8Array([0x49, 0x44, 0x33]), {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "MiMo voice failure must never silently switch to Edge TTS.",
+          provider: "xiaomi_mimo",
+          voice_id: voiceId,
+        }),
+      });
+
+      const resp = await handleCachedTtsSynthesize(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        ctx,
+        fakeUpstream
       );
+      assert.equal(resp.status, 503);
+      assert.equal(resp.headers.get("Cache-Control"), "no-store");
+      const body = await resp.json();
+      assert.equal(body.code, "TTS_UPSTREAM_UNAVAILABLE");
+      assert.equal(body.provider, "xiaomi_mimo");
+      assert.equal(body.voice_id, voiceId);
+      assert.equal(fetchedUrls.length, 1);
+      assert.match(fetchedUrls[0], /\/custom-xiaomi-mimo\/v1\/audio\/speech$/);
+      assert.equal(upstreamCalls, 0, "xiaomi_mimo failure must NEVER fall back to edge_tts or Django upstream");
+      await Promise.all(bg);
+      assert.equal(bucket.store.size, 0, "Failed xiaomi_mimo synthesis must NEVER write anything into R2");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1021,6 +1210,8 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
   it("handleCachedTtsSynthesize auto-heals previously poisoned edge_tts_fallback R2 cache entries under fish_audio keys", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
+    const bg = [];
+    const ctx = { waitUntil: (p) => bg.push(p) };
     const text = "玩复古科技曾经是一种小众追求，但在过去一年里随处可见。";
     const voiceId = "cf71d823861b4e0eadff1672d646da36";
     const hash = await sha256Hex(`fish_audio|${voiceId}||1|${normalizeCacheText(text)}`);
@@ -1031,10 +1222,26 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     });
 
     const realFishAudio = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x11, 0x22, 0x33, 0x44]);
-    let vercelCalls = 0;
-    globalThis.fetch = async () => {
-      vercelCalls += 1;
-      return Response.json({ audio: Buffer.from(realFishAudio).toString("base64"), format: "mp3" });
+    let fishCalls = 0;
+    let capturedUrl = "";
+    globalThis.fetch = async (url) => {
+      fishCalls += 1;
+      capturedUrl = String(url);
+      let emitted = false;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (!emitted) {
+            emitted = true;
+            controller.enqueue(realFishAudio);
+          } else {
+            controller.close();
+          }
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
     };
 
     try {
@@ -1047,119 +1254,28 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
 
       const resp1 = await handleCachedTtsSynthesize(
         makeReq(),
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        ctx
       );
       assert.equal(resp1.status, 200);
       assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "MISS");
-      assert.equal(resp1.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
-      assert.equal(vercelCalls, 1);
+      assert.equal(resp1.headers.get("X-ReaderPod-TTS-Provider"), "fish_audio_stream");
+      assert.equal(fishCalls, 1);
+      assert.match(capturedUrl, /\/custom-fish-audio\/v1\/tts$/);
       assert.deepEqual(new Uint8Array(await resp1.arrayBuffer()), realFishAudio);
+      await Promise.all(bg);
 
-      // 2nd call hits healed R2 cache with vercel_fish_s3_pro
+      // 2nd call hits healed R2 cache with fish_audio_stream
       const resp2 = await handleCachedTtsSynthesize(
         makeReq(),
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        ctx
       );
       assert.equal(resp2.status, 200);
       assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "HIT");
-      assert.equal(resp2.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
-      assert.equal(vercelCalls, 1);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it("handleCachedTtsSynthesize chunks long CJK paragraphs across parallel Vercel Fish S3 Pro calls and strips ID3 tags", async () => {
-    const originalFetch = globalThis.fetch;
-    const bucket = createInMemoryR2Bucket();
-    const longChineseParagraph =
-      "玩复古科技曾经是一种小众追求，甚至可能让你被贴上卢德分子的标签，但在过去一年里，它却随处可见。" +
-      "DVD和蓝光光盘的销量正在激增。人们突然觉得好像所有人都在用有线耳机，而即时成像相机和功能机也已成为闪亮的新身份象征，受众涵盖了从社会精英到厌倦屏幕的青少年的各类群体。" +
-      "拓麻歌子自推出以来在全球累计销量已达一亿台，近期的销量激增则是受到了大顽童的推动，他们希望与自己的子女分享童年的热情。" +
-      "挤满了复古街机框体游戏的街机厅纷纷开业，让电子游戏重新具备了社交属性。荷兰和纽约还举办了远离智能手机的反大型科技公司节庆活动。";
-
-    const requestedChunks = [];
-    // Prefix each chunk with a synthetic 10-byte ID3v2 header + 4-byte raw MP3 frame to verify metadata stripping
-    globalThis.fetch = async (_url, init) => {
-      const payload = JSON.parse(String(init?.body || "{}"));
-      requestedChunks.push({ text: payload.text, voice: payload.voice });
-      const idx = requestedChunks.length;
-      const id3Header = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-      const mp3Frame = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, idx, idx + 1]);
-      const combined = new Uint8Array(id3Header.length + mp3Frame.length);
-      combined.set(id3Header, 0);
-      combined.set(mp3Frame, id3Header.length);
-      return Response.json({ audio: Buffer.from(combined).toString("base64"), format: "mp3" });
-    };
-
-    try {
-      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: longChineseParagraph,
-          provider: "fish_audio",
-          voice_id: "cf71d823861b4e0eadff1672d646da36",
-        }),
-      });
-
-      const resp = await handleCachedTtsSynthesize(
-        req,
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }
-      );
-      assert.equal(resp.status, 200);
-      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
-      assert.ok(requestedChunks.length >= 2, `Expected long paragraph to be chunked, got ${requestedChunks.length} chunk(s)`);
-      for (const ch of requestedChunks) {
-        assert.equal(ch.voice, "cf71d823861b4e0eadff1672d646da36");
-        assert.ok(ch.text.length <= 200, `Chunk too long: ${ch.text.length} chars`);
-      }
-      assert.equal(requestedChunks.map((c) => c.text).join(""), longChineseParagraph);
-      const outBytes = new Uint8Array(await resp.arrayBuffer());
-      // Every concatenated chunk should have its ID3v2 prefix stripped, leaving 6 bytes per chunk
-      assert.equal(outBytes.byteLength, requestedChunks.length * 6);
-      assert.equal(outBytes[0], 0xff);
-      assert.equal(outBytes[1], 0xfb);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
-
-  it("handleCachedTtsSynthesize preserves male voice gender if Fish Audio truly falls back to Edge TTS", async () => {
-    const originalFetch = globalThis.fetch;
-    const bucket = createInMemoryR2Bucket();
-    const edgeAudio = new Uint8Array([0xff, 0xf3, 0x64, 0xc4, 0x05, 0x06]);
-    let fallbackVoiceId = "";
-
-    globalThis.fetch = async () => new Response("upstream error", { status: 503 });
-    const fakeUpstream = async (req) => {
-      const body = JSON.parse(await req.text());
-      if (body.provider === "fish_audio") {
-        return new Response("busy", { status: 503 });
-      }
-      fallbackVoiceId = body.voice_id;
-      return new Response(edgeAudio, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
-    };
-
-    try {
-      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: "这是一段男声测试。",
-          provider: "fish_audio",
-          voice_id: "7d4cc998f68c413ba5605d892d7acc87", // 建国 (男性)
-        }),
-      });
-      const resp = await handleCachedTtsSynthesize(
-        req,
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
-        undefined,
-        fakeUpstream
-      );
-      assert.equal(resp.status, 200);
-      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "edge_tts_fallback");
-      assert.equal(fallbackVoiceId, "zh-CN-YunxiNeural");
+      assert.equal(resp2.headers.get("X-ReaderPod-TTS-Provider"), "fish_audio_stream");
+      assert.equal(fishCalls, 1);
+      assert.deepEqual(new Uint8Array(await resp2.arrayBuffer()), realFishAudio);
     } finally {
       globalThis.fetch = originalFetch;
     }
