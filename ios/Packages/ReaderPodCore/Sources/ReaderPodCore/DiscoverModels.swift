@@ -157,6 +157,11 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let durationSeconds: Int?
     public let reason: DiscoverReasonLabel
     public let isSaved: Bool
+    public let publisherSiteName: String?
+    public let publisherBrandColor: String?
+    public let publisherLogoURL: String?
+    public let publisherLogoSVGURL: String?
+    public let publisherIconURL: String?
 
     enum CodingKeys: String, CodingKey {
         case catalogItemID = "catalog_item_id"
@@ -185,6 +190,11 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case durationSeconds = "duration_seconds"
         case reason
         case isSaved = "is_saved"
+        case publisherSiteName = "publisher_site_name"
+        case publisherBrandColor = "publisher_brand_color"
+        case publisherLogoURL = "publisher_logo_url"
+        case publisherLogoSVGURL = "publisher_logo_svg_url"
+        case publisherIconURL = "publisher_icon_url"
     }
 
     public init(
@@ -213,7 +223,12 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         audioEnclosureURL: String? = nil,
         durationSeconds: Int? = nil,
         reason: DiscoverReasonLabel,
-        isSaved: Bool = false
+        isSaved: Bool = false,
+        publisherSiteName: String? = nil,
+        publisherBrandColor: String? = nil,
+        publisherLogoURL: String? = nil,
+        publisherLogoSVGURL: String? = nil,
+        publisherIconURL: String? = nil
     ) {
         self.catalogItemID = catalogItemID
         self.articleID = articleID
@@ -241,6 +256,11 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.durationSeconds = durationSeconds
         self.reason = reason
         self.isSaved = isSaved
+        self.publisherSiteName = publisherSiteName
+        self.publisherBrandColor = publisherBrandColor
+        self.publisherLogoURL = publisherLogoURL
+        self.publisherLogoSVGURL = publisherLogoSVGURL
+        self.publisherIconURL = publisherIconURL
     }
 
     public init(from decoder: any Decoder) throws {
@@ -272,6 +292,11 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.durationSeconds = try container.decodeIfPresent(Int.self, forKey: .durationSeconds)
         self.reason = try container.decode(DiscoverReasonLabel.self, forKey: .reason)
         self.isSaved = try container.decode(Bool.self, forKey: .isSaved)
+        self.publisherSiteName = try container.decodeIfPresent(String.self, forKey: .publisherSiteName)
+        self.publisherBrandColor = try container.decodeIfPresent(String.self, forKey: .publisherBrandColor)
+        self.publisherLogoURL = try container.decodeIfPresent(String.self, forKey: .publisherLogoURL)
+        self.publisherLogoSVGURL = try container.decodeIfPresent(String.self, forKey: .publisherLogoSVGURL)
+        self.publisherIconURL = try container.decodeIfPresent(String.self, forKey: .publisherIconURL)
     }
 }
 

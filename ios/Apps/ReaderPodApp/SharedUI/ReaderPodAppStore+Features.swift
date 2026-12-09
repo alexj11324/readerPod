@@ -178,33 +178,132 @@ public extension ReaderPodAppStore {
         return result
     }
 
+    internal func ensureItemsIndexUpToDate() {
+        let currentRevision = itemsRevision
+        guard indexedItemsRevision != currentRevision else { return }
+
+        var newSavedCanonicalURLKeys = Set<String>()
+        var newSavedItemIDs = Set<String>()
+        var newSavedArticleIDs = Set<String>()
+        var newIndexByID: [String: Int] = [:]
+        var newIndexByCanonicalURLKey: [String: Int] = [:]
+        var newIndexByArticleID: [String: Int] = [:]
+        var newItemIDsByArticleID: [String: [String]] = [:]
+
+        newSavedCanonicalURLKeys.reserveCapacity(items.count)
+        newSavedItemIDs.reserveCapacity(items.count)
+        newSavedArticleIDs.reserveCapacity(items.count)
+        newIndexByID.reserveCapacity(items.count)
+        newIndexByCanonicalURLKey.reserveCapacity(items.count)
+        newIndexByArticleID.reserveCapacity(items.count)
+        newItemIDsByArticleID.reserveCapacity(items.count)
+
+        for (idx, item) in items.enumerated() {
+            if newIndexByID[item.id] == nil {
+                newIndexByID[item.id] = idx
+                newItemIDsByArticleID[item.articleID, default: []].append(item.id)
+            }
+            if !item.articleID.isEmpty, newIndexByArticleID[item.articleID] == nil {
+                newIndexByArticleID[item.articleID] = idx
+            }
+            let urlKey = Self.normalizedCanonicalURLKey(item.canonicalURL)
+            if !urlKey.isEmpty, newIndexByCanonicalURLKey[urlKey] == nil {
+                newIndexByCanonicalURLKey[urlKey] = idx
+            }
+            if item.state == .queue {
+                newSavedItemIDs.insert(item.id)
+                if !item.articleID.isEmpty {
+                    newSavedArticleIDs.insert(item.articleID)
+                }
+                if !urlKey.isEmpty {
+                    newSavedCanonicalURLKeys.insert(urlKey)
+                }
+            }
+        }
+
+        savedCanonicalURLKeys = newSavedCanonicalURLKeys
+        savedItemIDs = newSavedItemIDs
+        savedArticleIDs = newSavedArticleIDs
+        itemIndexByID = newIndexByID
+        itemIndexByCanonicalURLKey = newIndexByCanonicalURLKey
+        itemIndexByArticleID = newIndexByArticleID
+        itemIDsByArticleID = newItemIDsByArticleID
+        indexedItemsRevision = currentRevision
+    }
+
+    private func matchingLibraryItemIndex(
+        forCanonicalURL canonicalURL: String,
+        articleID: String,
+        id: String? = nil
+    ) -> Int? {
+        ensureItemsIndexUpToDate()
+        if let id, let idx = itemIndexByID[id], items.indices.contains(idx) {
+            return idx
+        }
+        let targetKey = Self.normalizedCanonicalURLKey(canonicalURL)
+        let urlIdx = targetKey.isEmpty ? nil : itemIndexByCanonicalURLKey[targetKey]
+        let articleIdx = articleID.isEmpty ? nil : itemIndexByArticleID[articleID]
+        let resolvedIdx: Int?
+        switch (urlIdx, articleIdx) {
+        case let (u?, a?): resolvedIdx = min(u, a)
+        case let (u?, nil): resolvedIdx = u
+        case let (nil, a?): resolvedIdx = a
+        case (nil, nil): resolvedIdx = nil
+        }
+        if let resolvedIdx, items.indices.contains(resolvedIdx) {
+            return resolvedIdx
+        }
+        return nil
+    }
+
     private func matchingLibraryItem(
         forCanonicalURL canonicalURL: String,
         articleID: String,
         id: String? = nil
     ) -> LibraryItemViewModel? {
-        if let id, let byID = items.first(where: { $0.id == id }) {
-            return byID
+        guard let idx = matchingLibraryItemIndex(
+            forCanonicalURL: canonicalURL,
+            articleID: articleID,
+            id: id
+        ) else {
+            return nil
         }
-        let targetKey = Self.normalizedCanonicalURLKey(canonicalURL)
-        return items.first { item in
-            if !targetKey.isEmpty, Self.normalizedCanonicalURLKey(item.canonicalURL) == targetKey {
-                return true
-            }
-            return !articleID.isEmpty && item.articleID == articleID
-        }
+        return items[idx]
+    }
+
+    func isCanonicalURLSaved(_ urlString: String) -> Bool {
+        ensureItemsIndexUpToDate()
+        let key = Self.normalizedCanonicalURLKey(urlString)
+        return !key.isEmpty && savedCanonicalURLKeys.contains(key)
+    }
+
+    internal func isArticleIDSaved(_ articleID: String) -> Bool {
+        guard !articleID.isEmpty else { return false }
+        ensureItemsIndexUpToDate()
+        return savedArticleIDs.contains(articleID)
     }
 
     func isDiscoverCardSaved(_ card: DiscoverCardItem) -> Bool {
-        matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID)?.state == .queue
+        ensureItemsIndexUpToDate()
+        if savedItemIDs.contains(card.id) {
+            return true
+        }
+        if !card.articleID.isEmpty, savedArticleIDs.contains(card.articleID) {
+            return true
+        }
+        let targetKey = Self.normalizedCanonicalURLKey(card.canonicalURL)
+        return !targetKey.isEmpty && savedCanonicalURLKeys.contains(targetKey)
     }
 
     func isItemSavedInQueue(_ item: LibraryItemViewModel) -> Bool {
-        matchingLibraryItem(
+        guard let idx = matchingLibraryItemIndex(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
             id: item.id
-        )?.state == .queue
+        ) else {
+            return false
+        }
+        return items[idx].state == .queue
     }
 
     func resolvedLibraryItem(for item: LibraryItemViewModel) -> LibraryItemViewModel {
@@ -548,26 +647,80 @@ public extension ReaderPodAppStore {
 
     // MARK: - 004 Highlights, Notes & Notebook
 
-    func annotations(for itemID: String) -> [ReaderAnnotation] {
-        let matchingArticleID = items.first(where: { $0.id == itemID })?.articleID
-        return annotations
-            .filter { ann in
-                ann.itemID == itemID
-                    || ann.articleID == itemID
-                    || (matchingArticleID != nil && ann.articleID == matchingArticleID)
+    internal func ensureAnnotationsIndexUpToDate() {
+        let currentAnnotationsRevision = annotationsRevision
+        let currentItemsRevision = itemsRevision
+        guard indexedAnnotationsRevision != currentAnnotationsRevision
+            || indexedAnnotationsItemsRevision != currentItemsRevision else {
+            return
+        }
+
+        if annotations.isEmpty {
+            if !annotationsByItemID.isEmpty {
+                annotationsByItemID.removeAll(keepingCapacity: true)
             }
-            .sorted { $0.createdAt > $1.createdAt }
+            if !annotationsByItemAndLocator.isEmpty {
+                annotationsByItemAndLocator.removeAll(keepingCapacity: true)
+            }
+            indexedAnnotationsRevision = currentAnnotationsRevision
+            indexedAnnotationsItemsRevision = currentItemsRevision
+            return
+        }
+
+        ensureItemsIndexUpToDate()
+
+        let sortedAnnotations = annotations.sorted { $0.createdAt > $1.createdAt }
+        var byItemID: [String: [ReaderAnnotation]] = [:]
+        var byItemAndLocator: [String: [String: [ReaderAnnotation]]] = [:]
+        byItemID.reserveCapacity(sortedAnnotations.count)
+        byItemAndLocator.reserveCapacity(sortedAnnotations.count)
+
+        for ann in sortedAnnotations {
+            var keys: [String] = [ann.itemID]
+            if ann.articleID != ann.itemID {
+                keys.append(ann.articleID)
+            }
+            if let linkedItemIDs = itemIDsByArticleID[ann.articleID] {
+                for linkedID in linkedItemIDs where !keys.contains(linkedID) {
+                    keys.append(linkedID)
+                }
+            }
+
+            for key in keys {
+                byItemID[key, default: []].append(ann)
+                byItemAndLocator[key, default: [:]][ann.locatorID, default: []].append(ann)
+            }
+        }
+
+        annotationsByItemID = byItemID
+        annotationsByItemAndLocator = byItemAndLocator
+        indexedAnnotationsRevision = currentAnnotationsRevision
+        indexedAnnotationsItemsRevision = currentItemsRevision
+    }
+
+    func annotations(for itemID: String) -> [ReaderAnnotation] {
+        ensureAnnotationsIndexUpToDate()
+        return annotationsByItemID[itemID] ?? []
+    }
+
+    func annotations(for itemID: String, locatorID: String) -> [ReaderAnnotation] {
+        ensureAnnotationsIndexUpToDate()
+        return annotationsByItemAndLocator[itemID]?[locatorID] ?? []
     }
 
     func annotation(for itemID: String, locatorID: String) -> ReaderAnnotation? {
-        let matchingArticleID = items.first(where: { $0.id == itemID })?.articleID
-        return annotations.first { ann in
-            ann.locatorID == locatorID && (
-                ann.itemID == itemID
-                    || ann.articleID == itemID
-                    || (matchingArticleID != nil && ann.articleID == matchingArticleID)
-            )
-        }
+        ensureAnnotationsIndexUpToDate()
+        return annotationsByItemAndLocator[itemID]?[locatorID]?.first
+    }
+
+    func annotationCount(for itemID: String) -> Int {
+        ensureAnnotationsIndexUpToDate()
+        return annotationsByItemID[itemID]?.count ?? 0
+    }
+
+    func hasAnnotations(for itemID: String) -> Bool {
+        ensureAnnotationsIndexUpToDate()
+        return !(annotationsByItemID[itemID]?.isEmpty ?? true)
     }
 
     internal func rekeyAnnotations(

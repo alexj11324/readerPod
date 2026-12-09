@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (54 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (59 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -993,13 +993,461 @@ if os.path.exists(masthead_view_path):
                 "NO_SEED_WHITELIST_IN_MASTHEAD",
                 masthead_view_path,
                 i,
-                "ArticlePublicationMastheadView must not look up AuthorDirectory.curatedSeedProfile; use first-party EditorialBrandMetadataCache / BrandfetchLogoService."
+                "ArticlePublicationMastheadView must not look up AuthorDirectory.curatedSeedProfile; use permanent Cloudflare R2 EditorialBrandMetadataCache / PublisherWordmarkService."
             )
+
+# Rule 55b: Zero Direct Brandfetch Client ID / CDN Coupling on iOS
+for path in swift_files:
+    if not path.startswith(app_dir):
+        continue
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if "BRANDFETCH_CLIENT_ID" in line or "cdn.brandfetch.io" in line:
+            emit(
+                "NO_DIRECT_BRANDFETCH_ON_IOS",
+                path,
+                i,
+                "iOS must NEVER depend on BRANDFETCH_CLIENT_ID or hotlink cdn.brandfetch.io; consume Edge R2 PNG assets (/v1/publishers/asset/:key) converted via @resvg/resvg-wasm."
+            )
+
+# Rules 56-59: Permanent SwiftUI Main-Thread Hitch & Invalidation Prevention Guards (ReaderPodApp)
+_swift_code_special_re = re.compile(r'//|/\*|#+"|#+/|"')
+
+def _strip_swift_lines(lines):
+    """Strip Swift // comments, nested /* ... */ comments, extended #/.../# regexes, and string
+    literals (including raw #"..."# and multiline \"\"\"...\"\"\") while preserving code tokens
+    (including inside \\(...) interpolations) and exact brace/paren balance."""
+    out = []
+    block_comment_depth = 0
+    regex_hashes = 0
+    # Stack entries: (hashes_count, is_multiline, interp_paren_depth)
+    # interp_paren_depth == -1 means scanning literal chars; >= 0 means inside \(...)
+    str_stack = []
+    for raw in lines:
+        if block_comment_depth == 0 and regex_hashes == 0 and not str_stack:
+            if '"' not in raw and "/" not in raw:
+                out.append(raw)
+                continue
+        i = 0
+        n = len(raw)
+        buf = []
+        while i < n:
+            if block_comment_depth == 0 and regex_hashes == 0 and not str_stack:
+                m = _swift_code_special_re.search(raw, i)
+                if not m:
+                    buf.append(raw[i:])
+                    break
+                if m.start() > i:
+                    buf.append(raw[i:m.start()])
+                i = m.start()
+            ch = raw[i]
+            nxt = raw[i + 1] if i + 1 < n else ""
+            if block_comment_depth > 0:
+                if ch == "/" and nxt == "*":
+                    block_comment_depth += 1
+                    i += 2
+                elif ch == "*" and nxt == "/":
+                    block_comment_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if regex_hashes > 0:
+                if ch == "/" and raw[i + 1:i + 1 + regex_hashes] == "#" * regex_hashes:
+                    i += 1 + regex_hashes
+                    regex_hashes = 0
+                    buf.append(" ")
+                else:
+                    i += 1
+                continue
+            if str_stack and str_stack[-1][2] == -1:
+                hashes, is_multi, _ = str_stack[-1]
+                if (
+                    ch == "\\"
+                    and raw[i + 1:i + 1 + hashes] == "#" * hashes
+                    and i + 1 + hashes < n
+                    and raw[i + 1 + hashes] == "("
+                ):
+                    str_stack[-1] = (hashes, is_multi, 0)
+                    buf.append(" ")
+                    i += 2 + hashes
+                    continue
+                if ch == "\\" and raw[i + 1:i + 1 + hashes] == "#" * hashes:
+                    i += 2 + hashes
+                    continue
+                if is_multi:
+                    if raw[i:i + 3] == '"""' and raw[i + 3:i + 3 + hashes] == "#" * hashes:
+                        str_stack.pop()
+                        buf.append('""')
+                        i += 3 + hashes
+                        continue
+                else:
+                    if ch == '"' and raw[i + 1:i + 1 + hashes] == "#" * hashes:
+                        str_stack.pop()
+                        buf.append('""')
+                        i += 1 + hashes
+                        continue
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                block_comment_depth += 1
+                i += 2
+                continue
+            if ch == "#":
+                j = i
+                while j < n and raw[j] == "#":
+                    j += 1
+                if j < n and raw[j] == '"':
+                    hashes = j - i
+                    if raw[j:j + 3] == '"""':
+                        str_stack.append((hashes, True, -1))
+                        i = j + 3
+                        continue
+                    str_stack.append((hashes, False, -1))
+                    i = j + 1
+                    continue
+                if j < n and raw[j] == "/":
+                    regex_hashes = j - i
+                    i = j + 1
+                    continue
+            if ch == '"':
+                if raw[i:i + 3] == '"""':
+                    str_stack.append((0, True, -1))
+                    i += 3
+                    continue
+                str_stack.append((0, False, -1))
+                i += 1
+                continue
+            if str_stack and str_stack[-1][2] >= 0:
+                if ch == "(":
+                    h, m_flag, pd = str_stack[-1]
+                    str_stack[-1] = (h, m_flag, pd + 1)
+                elif ch == ")":
+                    h, m_flag, pd = str_stack[-1]
+                    if pd == 0:
+                        str_stack[-1] = (h, m_flag, -1)
+                        i += 1
+                        continue
+                    str_stack[-1] = (h, m_flag, pd - 1)
+                buf.append(ch)
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        out.append("".join(buf))
+    return out
+
+def _split_trailing_parens(hdr):
+    """If hdr ends with a balanced (...) group, return (prefix_before_parens, inner_args); else (hdr, None)."""
+    s = hdr.rstrip()
+    if not s.endswith(")"):
+        return s, None
+    depth = 0
+    for idx in range(len(s) - 1, -1, -1):
+        ch = s[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return s[:idx].rstrip(), s[idx + 1:-1]
+    return s, None
+
+def _has_filter_after_annotations_call(tail):
+    """Return True if tail (starting at `store.annotations(for:`) closes its parens and immediately chains `.filter`."""
+    open_idx = tail.find("(")
+    if open_idx == -1:
+        return False
+    depth = 0
+    end_idx = -1
+    for i in range(open_idx, len(tail)):
+        ch = tail[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end_idx = i
+                break
+    if end_idx == -1:
+        return False
+    if re.search(r"\blocatorID\s*:", tail[open_idx + 1:end_idx]):
+        return False
+    return bool(re.match(r"\s*\.filter\b", tail[end_idx + 1:]))
+
+app_swift_files = sorted(glob.glob(f"{app_dir}/**/*.swift", recursive=True))
+
+r56_on_geom_re = re.compile(r"\.onGeometryChange\s*\(")
+r56_geom_call_re = re.compile(r"\bGeometryReader\s*\(")
+r56_geom_trailing_re = re.compile(r"\bGeometryReader\s*$")
+r56_no_allowlist_files = {"ArticleReaderView.swift", "AuthorDetailView.swift"}
+
+r57_userdefaults_re = re.compile(r"\bUserDefaults\.standard\b")
+r57_view_decl_re = re.compile(
+    r"\bvar\s+body\s*:\s*some\s+View\b|\bvar\s+\w+\s*:\s*some\s+View\b|\bfunc\s+\w+[^{]*->\s*some\s+View\b"
+)
+r57_view_builder_decl_re = re.compile(r"@ViewBuilder\b[^{()]*\b(?:var|func)\s+\w+")
+r57_callback_mod_tail_re = re.compile(
+    r"\.(?:onAppear|onDisappear|onChange|task|onSubmit|onReceive|onTapGesture|onLongPressGesture|refreshable|onOpenURL|onContinueUserActivity|onGeometryChange|onScrollGeometryChange|onScrollTargetVisibilityChange|onPreferenceChange|onMove|onDelete|onDrag|onDrop|onHover|onKeyPress)\s*$"
+)
+r57_callback_label_tail_re = re.compile(
+    r"\b(?:action|perform|completion|dismiss|set|on[A-Z][A-Za-z0-9_]*)\s*:\s*$"
+)
+r57_task_tail_re = re.compile(r"\bTask(?:\.detached)?\s*$")
+r57_button_tail_re = re.compile(r"\bButton\s*$")
+r57_other_decl_re = re.compile(
+    r"(?<!\.)\b(?:(?:struct|class|enum|actor|extension|protocol)\s+\w+|init\s*\(|func\s+\w+)"
+)
+
+r58_ann_for_re = re.compile(r"\bstore\.annotations\s*\(\s*for:")
+
+for path in app_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    basename = os.path.basename(path)
+    brace_depth = 0
+    paren_depth = 0
+    # Entries: (brace_depth_before_open, kind) where kind in {"foreach", "view_body", "callback", "other_decl"}
+    scope_stack = []
+    # Paren depths at which `ForEach(` opened
+    pending_foreach_parens = []
+    recent_header = ""
+
+    def _in_foreach():
+        return any(k == "foreach" for _, k in scope_stack)
+
+    def _in_sync_view_body():
+        for _, k in reversed(scope_stack):
+            if k in ("callback", "other_decl"):
+                return False
+            if k == "view_body":
+                return True
+        return False
+
+    def _in_callback():
+        for _, k in reversed(scope_stack):
+            if k == "callback":
+                return True
+            if k in ("foreach", "view_body", "other_decl"):
+                return False
+        return False
+
+    for idx, (raw, code) in enumerate(zip(raw_lines, code_lines)):
+        line_no = idx + 1
+        prev_raw = raw_lines[idx - 1] if idx > 0 else ""
+        has_r56_allow = (
+            basename not in r56_no_allowlist_files
+            and ("guard:allow-foreach-geometry" in raw or "guard:allow-foreach-geometry" in prev_raw)
+        )
+
+        parts = re.split(r"([{}])", code)
+        for part in parts:
+            if part == "{":
+                hdr = recent_header.strip()
+                tail_before_parens, tail_args = _split_trailing_parens(hdr)
+                stmt_hdr = hdr.rsplit(";", 1)[-1].strip()
+
+                # Rule 56: GeometryReader { inside ForEach
+                if _in_foreach() and r56_geom_trailing_re.search(hdr) and not has_r56_allow:
+                    emit(
+                        "NO_PER_CELL_GEOMETRY_IN_FOREACH",
+                        path,
+                        line_no,
+                        "Forbid GeometryReader inside ForEach (causes per-row MainActor layout callbacks during scroll/swipe-back); use container-level .onScrollTargetVisibilityChange(idType:) or .onScrollGeometryChange instead."
+                    )
+
+                pushed_kinds = []
+                if pending_foreach_parens:
+                    fp = pending_foreach_parens[-1]
+                    if paren_depth == fp or (paren_depth == fp + 1 and re.search(r"\bcontent\s*:\s*$", hdr)):
+                        pending_foreach_parens.pop()
+                        pushed_kinds.append("foreach")
+
+                # Classify block for Rule 57/58 scope tracking
+                is_view_decl = bool(r57_view_decl_re.search(stmt_hdr)) or bool(r57_view_builder_decl_re.search(stmt_hdr))
+                if is_view_decl:
+                    pushed_kinds.append("view_body")
+                elif (
+                    r57_callback_label_tail_re.search(hdr)
+                    or r57_callback_mod_tail_re.search(tail_before_parens)
+                    or r57_task_tail_re.search(tail_before_parens)
+                    or (
+                        r57_button_tail_re.search(tail_before_parens)
+                        and (tail_args is None or not re.search(r"\baction\s*:", tail_args))
+                    )
+                ):
+                    pushed_kinds.append("callback")
+                elif r57_other_decl_re.search(stmt_hdr) and not r57_view_decl_re.search(stmt_hdr):
+                    pushed_kinds.append("other_decl")
+
+                for k in pushed_kinds:
+                    scope_stack.append((brace_depth, k))
+                brace_depth += 1
+                recent_header = ""
+            elif part == "}":
+                brace_depth = max(0, brace_depth - 1)
+                while scope_stack and brace_depth <= scope_stack[-1][0]:
+                    scope_stack.pop()
+                recent_header = ""
+            else:
+                # Rule 56: .onGeometryChange( or GeometryReader( inside ForEach
+                if _in_foreach() and (r56_on_geom_re.search(part) or r56_geom_call_re.search(part)):
+                    if not has_r56_allow:
+                        emit(
+                            "NO_PER_CELL_GEOMETRY_IN_FOREACH",
+                            path,
+                            line_no,
+                            "Forbid .onGeometryChange / GeometryReader inside ForEach (triggers per-row MainActor callbacks during scroll and interactive swipe-back); use container-level .onScrollTargetVisibilityChange(idType:) or .onScrollGeometryChange instead."
+                        )
+
+                # Rule 57: Synchronous UserDefaults.standard inside SwiftUI body / @ViewBuilder
+                if _in_sync_view_body() and r57_userdefaults_re.search(part):
+                    emit(
+                        "NO_USERDEFAULTS_IN_SWIFTUI_BODY",
+                        path,
+                        line_no,
+                        "Do not call UserDefaults.standard synchronously inside SwiftUI body or @ViewBuilder properties; snapshot into @State in .onAppear/.task or use @AppStorage."
+                    )
+
+                # Rule 58: O(blocks x annotations) store.annotations(for:).filter inside ForEach render body
+                if _in_foreach() and not _in_callback() and "annotations" in part:
+                    for am in r58_ann_for_re.finditer(part):
+                        tail = part[am.start():] + "\n" + "\n".join(code_lines[idx + 1:min(len(code_lines), idx + 3)])
+                        if _has_filter_after_annotations_call(tail):
+                            emit(
+                                "NO_ANNOTATION_FILTER_IN_FOREACH",
+                                path,
+                                line_no,
+                                "Do not chain store.annotations(for:).filter inside ForEach (O(blocks x annotations) per render); pre-group with Dictionary(grouping:) before ForEach or use O(1) store.annotations(for:locatorID:)."
+                            )
+
+                # Track ForEach(...) paren balance precisely across lines (fast-path when no ForEach active)
+                if not pending_foreach_parens and "ForEach" not in part:
+                    paren_depth = max(0, paren_depth + part.count("(") - part.count(")"))
+                else:
+                    fe_starts = {m.end() - 1 for m in re.finditer(r"\bForEach\s*\(", part)}
+                    for ci, ch in enumerate(part):
+                        if ci in fe_starts:
+                            pending_foreach_parens.append(paren_depth)
+                        if ch == "(":
+                            paren_depth += 1
+                        elif ch == ")":
+                            paren_depth = max(0, paren_depth - 1)
+                        elif not ch.isspace() and pending_foreach_parens and paren_depth == pending_foreach_parens[-1]:
+                            pending_foreach_parens.pop()
+
+                if part.strip():
+                    recent_header = (recent_header + "\n" + part)[-400:]
+
+# Rule 59: NO_UNGUARDED_READER_DEPTH_THRASH
+# Ensure ArticleReaderView.swift never unconditionally decrements store.activeReaderDepth in .onDisappear
+# when pushing child routes like AuthorDetailView (isShowingAuthorDetail) or similar articles (pushedSimilarArticle).
+if os.path.exists(article_reader_view):
+    r59_raw = open(article_reader_view, encoding="utf-8").readlines()
+    r59_code = _strip_swift_lines(r59_raw)
+    r59_dec_re = re.compile(r"\bactiveReaderDepth\s*(?:-=|=[^{;\n]*\bactiveReaderDepth\s*-\s*1\b)")
+    r59_cond_open_re = re.compile(r"\b(?:if|else|switch)\b")
+
+    def _extract_brace_block(code_list, start_line_idx, start_col=0):
+        """Given line index and column of the construct opening '{', return list of (line_no, code_slice) through its matching '}'."""
+        depth = 0
+        started = False
+        block = []
+        for li in range(start_line_idx, len(code_list)):
+            cl = code_list[li][start_col:] if li == start_line_idx else code_list[li]
+            line_chars = []
+            for ch in cl:
+                line_chars.append(ch)
+                if ch == "{":
+                    depth += 1
+                    started = True
+                elif ch == "}":
+                    depth -= 1
+                    if started and depth == 0:
+                        block.append((li + 1, "".join(line_chars)))
+                        return block
+            block.append((li + 1, "".join(line_chars)))
+        return block
+
+    # Collect helper computed vars/funcs in ArticleReaderView whose body checks isShowingAuthorDetail / pushedSimilarArticle
+    r59_guard_tokens = {"isShowingAuthorDetail", "pushedSimilarArticle", "isReaderInNavigationStack"}
+    r59_member_blocks = {}
+    for li, cl in enumerate(r59_code):
+        for mm in re.finditer(r"\b(?:var|func)\s+(\w+)\b", cl):
+            if "{" in cl[mm.start():]:
+                mname = mm.group(1)
+                blk = _extract_brace_block(r59_code, li, mm.start())
+                r59_member_blocks[mname] = blk
+                blk_text = "\n".join(x for _, x in blk)
+                if "isShowingAuthorDetail" in blk_text or "pushedSimilarArticle" in blk_text:
+                    r59_guard_tokens.add(mname)
+
+    r59_guard_token_re = re.compile(r"\b(?:" + "|".join(re.escape(t) for t in sorted(r59_guard_tokens)) + r")\b")
+
+    def _check_r59_block(block_lines):
+        """Check a .onDisappear (or helper called from .onDisappear) block for unguarded activeReaderDepth decrements."""
+        rel_depth = 0
+        cond_depths = []
+        guard_depths = []
+        seen_text = []
+        for lno, cl in block_lines:
+            # Check inline `if ... { ... activeReaderDepth ... }` before mutating stack
+            if r59_dec_re.search(cl):
+                before_dec = cl.split("activeReaderDepth", 1)[0]
+                prefix_text = "\n".join(seen_text + [before_dec])
+                is_inline_cond = bool(re.search(r"\bif\b[^{]*\{", before_dec))
+                has_active_guard = any(gd <= rel_depth for gd in guard_depths)
+                is_conditional = bool(cond_depths) or has_active_guard or is_inline_cond
+                has_route_guard = bool(r59_guard_token_re.search(prefix_text))
+                if not (is_conditional and has_route_guard):
+                    emit(
+                        "NO_UNGUARDED_READER_DEPTH_THRASH",
+                        article_reader_view,
+                        lno,
+                        "ArticleReaderView must guard store.activeReaderDepth decrements in .onDisappear against pushed child routes (isShowingAuthorDetail / pushedSimilarArticle / isReaderInNavigationStack) so push/swipe-back transitions never bounce activeReaderDepth 1 -> 0 -> 1."
+                    )
+            seen_text.append(cl)
+            # Detect `guard ... else` statements active at current block depth
+            if rel_depth >= 1 and re.search(r"\bguard\b", cl):
+                guard_depths.append(rel_depth)
+            # Track conditional brace depth inside block
+            hdr_buf = ""
+            for part in re.split(r"([{}])", cl):
+                if part == "{":
+                    if rel_depth >= 1 and r59_cond_open_re.search(hdr_buf):
+                        cond_depths.append(rel_depth)
+                    rel_depth += 1
+                    hdr_buf = ""
+                elif part == "}":
+                    rel_depth = max(0, rel_depth - 1)
+                    while cond_depths and rel_depth <= cond_depths[-1]:
+                        cond_depths.pop()
+                    while guard_depths and rel_depth < guard_depths[-1]:
+                        guard_depths.pop()
+                    hdr_buf = ""
+                else:
+                    hdr_buf += part
+
+    for li, cl in enumerate(r59_code):
+        for odm in re.finditer(r"\.onDisappear\b", cl):
+            if "{" in cl[odm.start():]:
+                od_block = _extract_brace_block(r59_code, li, odm.start())
+                _check_r59_block(od_block)
+                od_text = "\n".join(x for _, x in od_block)
+                # Also audit any helper func directly invoked from .onDisappear
+                for fn_name, fn_block in r59_member_blocks.items():
+                    if re.search(rf"\b{re.escape(fn_name)}\s*\(", od_text):
+                        fn_text = "\n".join(x for _, x in fn_block)
+                        if r59_dec_re.search(fn_text):
+                            _check_r59_block(fn_block)
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (55 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (59 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

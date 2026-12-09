@@ -6,6 +6,8 @@ set -euo pipefail
 # 2) Validates golden JSON response schemas for Edge Worker endpoints consumed by iOS:
 #    - POST /v1/extract
 #    - GET  /v1/authors/resolve
+#    - GET  /v1/publishers/brand
+#    - GET  /v1/publishers/asset/:key
 #    - POST /v1/translations/blocks
 #    - POST /v1/co-reader/co-reader/ask
 #    - POST /v1/co-reader/co-reader/summary
@@ -87,6 +89,10 @@ import path from "node:path";
 
 import { handleWebExtract } from "./workers/extract.ts";
 import { handleAuthorResolve } from "./workers/authors.ts";
+import {
+  handlePublisherAssetServe,
+  handlePublisherBrandGet,
+} from "./workers/publisher-brand.ts";
 import {
   handleLiveBlockTranslation,
   handleLiveCoReaderAsk,
@@ -303,6 +309,158 @@ function assertKeys(obj, keys, label) {
   } finally {
     globalThis.fetch = originalFetch;
   }
+}
+
+// 5. GET /v1/publishers/brand & GET /v1/publishers/asset/:key contracts
+{
+  const store = new Map();
+  const bucket = {
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        size: entry.bytes.byteLength,
+        body: null,
+        httpMetadata: entry.httpMetadata,
+        async text() {
+          return new TextDecoder().decode(entry.bytes);
+        },
+        async json() {
+          return JSON.parse(new TextDecoder().decode(entry.bytes));
+        },
+        async arrayBuffer() {
+          return entry.bytes.buffer.slice(
+            entry.bytes.byteOffset,
+            entry.bytes.byteOffset + entry.bytes.byteLength
+          );
+        },
+      };
+    },
+    async put(key, value, options) {
+      const bytes =
+        typeof value === "string"
+          ? new TextEncoder().encode(value)
+          : value instanceof Uint8Array
+            ? value
+            : new Uint8Array(value);
+      store.set(key, { bytes, httpMetadata: options?.httpMetadata || {} });
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+  };
+
+  const pngBytes = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 30"><rect width="120" height="30" fill="#3cffd0"/></svg>';
+  const pngKey = `${"a".repeat(64)}.png`;
+  const svgKey = `${"b".repeat(64)}.svg`;
+
+  await bucket.put(`publishers/assets/${pngKey}`, pngBytes, {
+    httpMetadata: { contentType: "image/png" },
+  });
+  await bucket.put(`publishers/assets/${svgKey}`, svgMarkup, {
+    httpMetadata: { contentType: "image/svg+xml; charset=utf-8" },
+  });
+  await bucket.put(
+    "publishers/by-domain/theverge.com.json",
+    JSON.stringify({
+      schema_version: 1,
+      domain: "theverge.com",
+      site_name: "The Verge",
+      brand_color_hex: "#3cffd0",
+      brand_color_source: "firecrawl_brandfetch",
+      brand_colors: [
+        { hex: "#3cffd0", name: "Aquamarine", rgb: [60, 255, 208], role: "accent", is_chromatic: true },
+      ],
+      logo_light_r2_key: `publishers/assets/${pngKey}`,
+      logo_dark_r2_key: null,
+      logo_light_svg_r2_key: `publishers/assets/${svgKey}`,
+      logo_dark_svg_r2_key: null,
+      symbol_svg_r2_key: null,
+      icon_r2_key: `publishers/assets/${pngKey}`,
+      logo_source: "brandfetch_logo_api",
+      brand_description: "Technology and media publication.",
+      brand_industry: "Media",
+      social_links: ["https://x.com/verge"],
+      status: "complete",
+      firecrawl_used: true,
+      firecrawl_attempted_at: "2026-12-09T00:00:00.000Z",
+      updated_at: "2026-12-09T00:00:00.000Z",
+    })
+  );
+
+  const brandReq = new Request("https://api.readerpod.app/v1/publishers/brand?domain=theverge.com");
+  const brandResp = await handlePublisherBrandGet(brandReq, { CONTENT_BUCKET: bucket });
+  assert.equal(brandResp.status, 200);
+  const brandData = await brandResp.json();
+  assertKeys(
+    brandData,
+    [
+      "schema_version",
+      "domain",
+      "site_name",
+      "brand_color_hex",
+      "brand_color_source",
+      "brand_colors",
+      "logo_light_url",
+      "logo_dark_url",
+      "logo_light_svg_url",
+      "logo_dark_svg_url",
+      "symbol_svg_url",
+      "icon_url",
+      "logo_source",
+      "brand_description",
+      "brand_industry",
+      "social_links",
+      "status",
+      "cache_status",
+      "firecrawl_used",
+      "updated_at",
+    ],
+    "GET /v1/publishers/brand"
+  );
+  assert.equal(brandData.schema_version, 1);
+  assert.equal(brandData.cache_status, "hit");
+  assert.equal(brandData.brand_color_hex, "#3cffd0");
+  assert.equal(brandData.logo_light_url, `https://api.readerpod.app/v1/publishers/asset/${pngKey}`);
+  assert.equal(brandData.logo_light_svg_url, `https://api.readerpod.app/v1/publishers/asset/${svgKey}`);
+  assert.ok(Array.isArray(brandData.brand_colors) && brandData.brand_colors.length === 1);
+  assert.ok(Array.isArray(brandData.social_links));
+  console.log("  ✔ GET /v1/publishers/brand contract verified");
+
+  const pngAssetResp = await handlePublisherAssetServe(
+    new Request(`https://api.readerpod.app/v1/publishers/asset/${pngKey}`),
+    pngKey,
+    { CONTENT_BUCKET: bucket }
+  );
+  assert.equal(pngAssetResp.status, 200);
+  assert.equal(pngAssetResp.headers.get("Content-Type"), "image/png");
+  assert.equal(pngAssetResp.headers.get("Cache-Control"), "public, max-age=31536000, immutable");
+  assert.equal(pngAssetResp.headers.get("X-Content-Type-Options"), "nosniff");
+
+  const svgAssetResp = await handlePublisherAssetServe(
+    new Request(`https://api.readerpod.app/v1/publishers/asset/${svgKey}`),
+    svgKey,
+    { CONTENT_BUCKET: bucket }
+  );
+  assert.equal(svgAssetResp.status, 200);
+  assert.equal(svgAssetResp.headers.get("Content-Type"), "image/svg+xml; charset=utf-8");
+  assert.equal(
+    svgAssetResp.headers.get("Content-Security-Policy"),
+    "sandbox; default-src 'none'; style-src 'unsafe-inline'"
+  );
+
+  const traversalResp = await handlePublisherAssetServe(
+    new Request("https://api.readerpod.app/v1/publishers/asset/..%2Fsecret.png"),
+    "..%2Fsecret.png",
+    { CONTENT_BUCKET: bucket }
+  );
+  assert.equal(traversalResp.status, 400);
+  console.log("  ✔ GET /v1/publishers/asset/:key contract verified");
 }
 
 console.log("PASS: All Edge Worker & Django Ninja API contracts verified.");
