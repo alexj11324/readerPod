@@ -1717,23 +1717,47 @@ export function extractInlineLocatorCitations(
 ): { cleanedMarkdown: string; citations: Array<{ locator_id: string; quoted_text: string }> } {
   const citations: Array<{ locator_id: string; quoted_text: string }> = [];
   const seen = new Set<string>();
+  const recordCitation = (rawId: string): void => {
+    const id = rawId.trim();
+    const text = blockTextById.get(id);
+    if (text && !seen.has(id) && citations.length < 3) {
+      seen.add(id);
+      citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
+    }
+  };
+  const recordMulti = (rawList: string): void => {
+    for (const part of rawList.split(/[,;、\s]+/)) {
+      if (part.trim()) recordCitation(part);
+    }
+  };
+
   const cleanedMarkdown = markdown
-    .replace(/[ \t]*\[\[([A-Za-z0-9_:-]+)\]\](?=[，。！？；：、.,!?;:])/g, (_match, rawId: string) => {
-      const id = rawId.trim();
-      const text = blockTextById.get(id);
-      if (text && !seen.has(id) && citations.length < 3) {
-        seen.add(id);
-        citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
-      }
+    // Double-bracket citations (single or comma-separated)
+    .replace(/[ \t]*\[\[([A-Za-z0-9_:,;\s-]+)\]\](?=[，。！？；：、.,!?;:])/g, (_match, rawList: string) => {
+      recordMulti(rawList);
       return "";
     })
-    .replace(/\[\[([A-Za-z0-9_:-]+)\]\]/g, (_match, rawId: string) => {
-      const id = rawId.trim();
-      const text = blockTextById.get(id);
-      if (text && !seen.has(id) && citations.length < 3) {
-        seen.add(id);
-        citations.push({ locator_id: id, quoted_text: text.slice(0, 140) });
+    .replace(/\[\[([A-Za-z0-9_:,;\s-]+)\]\]/g, (_match, rawList: string) => {
+      recordMulti(rawList);
+      return "";
+    })
+    // Single-bracket / parenthesized / backticked / bare internal blk_v* or seg_v* locator IDs
+    .replace(
+      /[ \t]*(?:\[|\(|`)\s*((?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*)\s*(?:\]|\)|`)(?=[，。！？；：、.,!?;:])/gi,
+      (_match, rawList: string) => {
+        recordMulti(rawList);
+        return "";
       }
+    )
+    .replace(
+      /(?:\[|\(|`)\s*((?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*)\s*(?:\]|\)|`)/gi,
+      (_match, rawList: string) => {
+        recordMulti(rawList);
+        return "";
+      }
+    )
+    .replace(/\b(?:blk|seg)_v\d+_[A-Za-z0-9_]+\b/gi, (match: string) => {
+      recordCitation(match);
       return "";
     })
     .replace(/[ \t]{2,}/g, " ")

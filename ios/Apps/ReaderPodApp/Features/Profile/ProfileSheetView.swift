@@ -307,7 +307,7 @@ struct SubscriptionStatusView: View {
     private static let proHighlights: [ProHighlight] = [
         ProHighlight(id: "translate", icon: "globe", title: "Side-by-side article translation"),
         ProHighlight(id: "audio", icon: "waveform", title: "Natural AI voices & synced audio"),
-        ProHighlight(id: "ai", icon: "sparkles", title: "Article summaries & Q&A")
+        ProHighlight(id: "ai", icon: "text.alignleft", title: "Article summaries & Q&A")
     ]
 
     private var statusBadgeTitle: String? {

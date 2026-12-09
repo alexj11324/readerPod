@@ -278,7 +278,7 @@ public struct FolioSheetView: View {
 
     private var emptyChatPrompt: some View {
         VStack(spacing: 10) {
-            Image(systemName: "sparkles")
+            Image(systemName: "bubble.left.and.text.bubble.right")
                 .font(.title2)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)

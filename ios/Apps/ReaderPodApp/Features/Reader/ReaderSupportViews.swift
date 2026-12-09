@@ -166,19 +166,10 @@ struct ArticleLoadingSkeletonView: View {
                 }
             }
             .padding(.top, 8)
-
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Loading article…")
-                    .font(.subheadline)
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 12)
         }
         .redacted(reason: .placeholder)
         .padding(.top, 12)
+        .accessibilityLabel("Loading article")
     }
 }
 

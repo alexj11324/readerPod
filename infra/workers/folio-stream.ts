@@ -144,8 +144,17 @@ export function computeStreamableMarkdown(rawText: string): {
   }
 
   const safeMarkdown = visibleRaw
-    .replace(/[ \t]*\[\[[A-Za-z0-9_:-]+\]\](?=[，。！？；：、.,!?;:])/g, "")
-    .replace(/\[\[[A-Za-z0-9_:-]+\]\]/g, "")
+    .replace(/[ \t]*\[\[[A-Za-z0-9_:,;\s-]+\]\](?=[，。！？；：、.,!?;:])/g, "")
+    .replace(/\[\[[A-Za-z0-9_:,;\s-]+\]\]/g, "")
+    .replace(
+      /[ \t]*(?:\[|\(|`)\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*\s*(?:\]|\)|`)(?=[，。！？；：、.,!?;:])/gi,
+      ""
+    )
+    .replace(
+      /(?:\[|\(|`)\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+(?:\s*[,;、]\s*(?:blk|seg)_v\d+_[A-Za-z0-9_]+)*\s*(?:\]|\)|`)/gi,
+      ""
+    )
+    .replace(/\b(?:blk|seg)_v\d+_[A-Za-z0-9_]+\b/gi, "")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

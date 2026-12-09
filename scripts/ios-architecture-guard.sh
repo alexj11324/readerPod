@@ -1446,8 +1446,18 @@ if os.path.exists(article_reader_view):
 PYEOF
 )
 
+# Rule 60: NO_SPARKLES_AI_SLOP — permanently ban the generic four-pointed `sparkles` SF Symbol across iOS app UI.
+while IFS= read -r hit; do
+  [[ -z "$hit" ]] && continue
+  file_path="${hit%%:*}"
+  rest="${hit#*:}"
+  line_num="${rest%%:*}"
+  echo "::error file=${file_path},line=${line_num}::[NO_SPARKLES_AI_SLOP] Do not use the generic 'sparkles' SF Symbol; use domain-specific editorial icons (e.g. text.alignleft, bubble.left, flame)."
+  violations=$((violations + 1))
+done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
+
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (59 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (60 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

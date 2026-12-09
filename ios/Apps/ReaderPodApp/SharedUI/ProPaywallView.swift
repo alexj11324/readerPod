@@ -93,7 +93,7 @@ public struct ProPaywallView: View {
         ),
         ProBenefit(
             id: "ai",
-            icon: "sparkles",
+            icon: "text.alignleft",
             title: "Folio AI Summaries & Q&A",
             subtitle: "Ask Folio questions, get key takeaways, and cite exact passages."
         ),
