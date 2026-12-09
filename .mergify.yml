@@ -1,10 +1,87 @@
-# Mergify Merge Protections & Exclusive Merge Queue Configuration
+# Mergify Merge Protections & Exclusive Parallel Merge Queue Configuration
 # Aligned 1:1 with GitHub `main` Repository Ruleset (#29108623 — Exclusive Mode):
 # - Only Mergify (App ID 10562, bypass_mode: exempt) may update/merge `main` (Restrict updates enabled).
 # - Every PR MUST pass `Mergify Merge Protections` and flow through Mergify's Merge Queue.
-# - Apply `ready-to-merge` (default batch queue) or `urgent` (priority single-PR lane) to auto-queue.
+# - Parallel mode + Scopes: disjoint areas (ios, backend, edge, docs, tooling) test & merge concurrently
+#   and qualify for Direct Merge when `main` advances only in unrelated scopes.
+# - Dynamic batch_size (1..8) + max_parallel_checks (5): 0 wait on light queues (size 1),
+#   scales dynamically up to 8 PRs/batch with clean power-of-2 bisection under burst load.
+# - Single-step CI (omitting separate `merge_conditions`) unlocks Direct Merge when a PR is already
+#   up-to-date with `main` or behind only in disjoint scopes, avoiding redundant queue CI runs.
+# - Apply `ready-to-merge` (default dynamic parallel queue) or `urgent` (high-priority solo lane).
 # - Branch cleanup is handled natively by GitHub (`delete_branch_on_merge: true`).
 # - Uses modern `merge_protections_settings.auto_merge_conditions` + `merge_protections` + `queue_rules`.
+
+merge_queue:
+  mode: parallel
+  max_parallel_checks: 5
+  skip_intermediate_results: true
+
+scopes:
+  source:
+    files:
+      ios:
+        include:
+          - ios/**/*
+          - .swiftlint.yml
+          - .periphery.yml
+          - scripts/ios-*.sh
+      backend:
+        include:
+          - backend/**/*
+      edge:
+        include:
+          - infra/**/*
+          - evals/**/*
+          - scripts/extraction-regression-gate.sh
+          - scripts/ai-eval-gate.mjs
+          - scripts/synthetic-canary.sh
+      docs:
+        include:
+          - docs/**/*
+          - specs/**/*
+          - design/**/*
+          - "**/*.md"
+          - LICENSE*
+          - NOTICE*
+      tooling:
+        include:
+          - scripts/**/*
+          - tools/**/*
+          - agent/**/*
+          - .agents/**/*
+          - .claude/**/*
+          - .specify/**/*
+          - .githooks/**/*
+          - .gitleaks.toml
+          - .gitignore
+          - .dockerignore
+          - skills-lock.json
+          - .github/ISSUE_TEMPLATE/**/*
+          - .github/dependabot.yml
+          - .github/CODEOWNERS
+        exclude:
+          - scripts/ios-*.sh
+          - scripts/extraction-regression-gate.sh
+          - scripts/ai-eval-gate.mjs
+          - scripts/synthetic-canary.sh
+          - scripts/ci-governance-guard.sh
+          - scripts/contract-check.sh
+  barrier_files:
+    include:
+      - .github/workflows/**/*
+      - .mergify.yml
+      - scripts/ci-governance-guard.sh
+      - scripts/contract-check.sh
+  capacities:
+    ios: 2
+
+priority_rules:
+  - name: urgent hotfix
+    conditions:
+      - label = urgent
+    priority: high
+    allow_checks_interruption: false
 
 merge_protections_settings:
   reporting_method: check-runs
@@ -40,7 +117,6 @@ queue_rules:
       - -closed
       - -label = do-not-merge
       - label = urgent
-    merge_conditions:
       - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
       - check-success = SwiftLint Strict Gate (macOS)
       - check-success = Backend CI Gate
@@ -48,8 +124,10 @@ queue_rules:
 
   - name: default
     merge_method: squash
-    batch_size: 3
-    batch_max_wait_time: 2 min
+    batch_size:
+      min: 1
+      max: 8
+    batch_max_wait_time: 10 s
     queue_conditions:
       - base = main
       - -draft
@@ -57,11 +135,6 @@ queue_rules:
       - -closed
       - -label = do-not-merge
       - label = ready-to-merge
-      - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
-      - check-success = SwiftLint Strict Gate (macOS)
-      - check-success = Backend CI Gate
-      - check-success = iOS Core & Build Gate
-    merge_conditions:
       - check-success = Verify Spec Kit integrity, hygiene & SDD traceability
       - check-success = SwiftLint Strict Gate (macOS)
       - check-success = Backend CI Gate
