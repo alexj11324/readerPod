@@ -200,8 +200,12 @@ public struct ArticleReaderView: View {
     private var hasQueuedPlaceholderBlock: Bool {
         liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") }
     }
+    private var hasFailedPlaceholderBlock: Bool {
+        liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") }
+    }
     private var hasPlaceholderOnlyBlocks: Bool {
         hasQueuedPlaceholderBlock
+            || hasFailedPlaceholderBlock
             || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary")
     }
 
@@ -1178,7 +1182,7 @@ public struct ArticleReaderView: View {
     private func updateProgress(for block: ContentBlock) {
         activeLocatorID = block.locatorID
         guard liveItem.sourceType != .podcast, liveItem.sourceType != .youtube,
-              !displayBlocks.isEmpty, !hasQueuedPlaceholderBlock,
+              !displayBlocks.isEmpty, !hasPlaceholderOnlyBlocks,
               let idx = displayBlocks.firstIndex(where: { $0.id == block.id }) else { return }
         let ratio = (isNearArticleEnd && displayBlocks.count <= 4) ? 1.0 : min(1.0, Double(idx + 1) / Double(displayBlocks.count))
         if abs(ratio - lastPersistedProgressRatio) >= 0.08 || idx == displayBlocks.count - 1 || ratio >= 0.99 {

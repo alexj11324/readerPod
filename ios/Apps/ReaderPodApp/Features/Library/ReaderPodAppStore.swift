@@ -311,6 +311,35 @@ public final class ReaderPodAppStore {
         )
     }
 
+    #if DEBUG
+    /// Ensures `--acceptance-screen queue` UI & performance tests always start with a ready,
+    /// unread Queue article row (without persisting legacy stubs to SQLite) even on a fresh
+    /// simulator or if prior acceptance/fuzz tests mutated Queue state or failed live network extraction.
+    public func ensureDeterministicAcceptanceQueueItemIfNeeded() {
+        queueFilter.reset()
+        queueSort = .manual
+        let hasReadyUnreadQueueItem = items.contains { item in
+            item.state == .queue
+                && item.progressRatio < 0.95
+                && !item.isTranscriptItem
+                && item.importStatus == "ready"
+                && item.blocks.count >= 4
+        }
+        guard !hasReadyUnreadQueueItem,
+              var fallback = Self.sampleItems.first(where: {
+                  $0.state == .queue && $0.progressRatio < 0.95 && !$0.isTranscriptItem
+              }) else {
+            return
+        }
+        let topOrder = items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0
+        fallback.queueOrder = topOrder - 100.0
+        fallback.savedAt = Date()
+        fallback.isPinned = false
+        items.removeAll { $0.id == fallback.id }
+        items.insert(fallback, at: 0)
+    }
+    #endif
+
     public static func openPersistentDatabase() -> ReaderPodDatabase? {
         if let sharedDB = try? ReaderPodDatabase.appGroup(identifier: appGroupIdentifier) {
             return sharedDB
