@@ -83,11 +83,12 @@ struct ArticlePublicationMastheadView: View {
         colorScheme: ColorScheme
     ) -> Bool {
         let isXSource = sourceType == .xPost || sourceType == .xArticle
-        let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
-        let brandHex = isXSource ? nil : EditorialBrandColorExtractor.cachedTrueBrandHex(for: normalizedDomain)
-        let darkSurfaceHex = isXSource ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: normalizedDomain)
+        let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
+        let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
+        let brandHex = isXSource ? nil : EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+        let darkSurfaceHex = (isXSource || skipRemoteBrand) ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
         #if canImport(UIKit)
-        let wordmarks = isXSource ? nil : PublisherWordmarkService.cachedWordmarkSet(for: normalizedDomain)
+        let wordmarks = (isXSource || skipRemoteBrand) ? nil : PublisherWordmarkService.cachedWordmarkSet(for: brandDomain)
         let darkMetrics = wordmarks?.lightCanvasLogo?.metrics
         let lightMetrics = wordmarks?.darkCanvasLogo?.metrics
         #else
@@ -127,20 +128,21 @@ struct ArticlePublicationMastheadView: View {
         self.publicationTitle = publicationTitle
         self.theme = theme
         self.onSurfacePolarityChanged = onSurfacePolarityChanged
-        let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
+        let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
         let isXSource = sourceType == .xPost || sourceType == .xArticle
+        let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
         self._resolvedBrandHex = State(
-            initialValue: isXSource ? nil : EditorialBrandColorExtractor.cachedTrueBrandHex(for: normalizedDomain)
+            initialValue: isXSource ? nil : EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
         )
         self._resolvedDarkSurfaceHex = State(
-            initialValue: isXSource ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: normalizedDomain)
+            initialValue: (isXSource || skipRemoteBrand) ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
         )
         self._resolvedSiteName = State(
-            initialValue: EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            initialValue: EditorialBrandMetadataCache.siteName(for: brandDomain)
         )
         #if canImport(UIKit)
         self._resolvedWordmarkSet = State(
-            initialValue: isXSource ? nil : PublisherWordmarkService.cachedWordmarkSet(for: normalizedDomain)
+            initialValue: (isXSource || skipRemoteBrand) ? nil : PublisherWordmarkService.cachedWordmarkSet(for: brandDomain)
         )
         #endif
     }
@@ -218,8 +220,9 @@ struct ArticlePublicationMastheadView: View {
             onSurfacePolarityChanged?(isDark)
         }
         .task(id: "\(domain)|\(sourceType.rawValue)|\(publicationTitle)") {
-            let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
-            resolvedSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
+            let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
+            resolvedSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain)
             if isXSource {
                 resolvedBrandHex = nil
                 resolvedDarkSurfaceHex = nil
@@ -228,29 +231,29 @@ struct ArticlePublicationMastheadView: View {
                 #endif
                 return
             }
-            guard !normalizedDomain.isEmpty, normalizedDomain.contains(".") else { return }
+            guard !brandDomain.isEmpty, brandDomain.contains(".") else { return }
 
-            resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: normalizedDomain)
-            resolvedDarkSurfaceHex = EditorialBrandMetadataCache.darkSurfaceColorHex(for: normalizedDomain)
+            resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+            resolvedDarkSurfaceHex = skipRemoteBrand ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
             #if canImport(UIKit)
-            resolvedWordmarkSet = PublisherWordmarkService.cachedWordmarkSet(for: normalizedDomain)
+            resolvedWordmarkSet = skipRemoteBrand ? nil : PublisherWordmarkService.cachedWordmarkSet(for: brandDomain)
             #endif
 
-            if !EditorialBrandMetadataCache.hasPermanentBrandMetadata(for: normalizedDomain) {
-                let localThemeHex = EditorialBrandMetadataCache.themeColorHex(for: normalizedDomain)
-                let localSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            if !skipRemoteBrand && !EditorialBrandMetadataCache.hasPermanentBrandMetadata(for: brandDomain) {
+                let localThemeHex = EditorialBrandMetadataCache.themeColorHex(for: brandDomain)
+                let localSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain)
                 if let profile = await PublisherBrandRegistryClient.resolve(
-                    domain: normalizedDomain,
+                    domain: brandDomain,
                     themeColorHint: localThemeHex,
                     siteNameHint: localSiteName
                 ) {
                     guard !Task.isCancelled else { return }
-                    if let updatedSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain) ?? profile.siteName,
+                    if let updatedSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain) ?? profile.siteName,
                        !updatedSiteName.isEmpty {
                         resolvedSiteName = updatedSiteName
                     }
-                    resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: normalizedDomain)
-                    resolvedDarkSurfaceHex = EditorialBrandMetadataCache.darkSurfaceColorHex(for: normalizedDomain)
+                    resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+                    resolvedDarkSurfaceHex = EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
                     brandMetadataRevision += 1
                 }
             }
@@ -258,13 +261,14 @@ struct ArticlePublicationMastheadView: View {
             guard !Task.isCancelled else { return }
 
             if resolvedBrandHex == nil,
-               let extractedHex = await EditorialBrandColorExtractor.resolveTrueBrandHex(for: normalizedDomain) {
+               let extractedHex = await EditorialBrandColorExtractor.resolveTrueBrandHex(for: brandDomain) {
                 guard !Task.isCancelled else { return }
                 resolvedBrandHex = extractedHex
             }
 
             #if canImport(UIKit)
-            if let refreshedSet = await PublisherWordmarkService.resolveWordmarkSet(for: normalizedDomain) {
+            if !skipRemoteBrand,
+               let refreshedSet = await PublisherWordmarkService.resolveWordmarkSet(for: brandDomain) {
                 guard !Task.isCancelled else { return }
                 resolvedWordmarkSet = refreshedSet
             }
