@@ -1,0 +1,73 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { DjangoBackendContainer } from "../index.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const INFRA_DIR = path.resolve(__dirname, "../..");
+
+describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
+  it("wrangler.jsonc declares CLOUDFLARE_R2_ENDPOINT matching CF_ACCOUNT_ID", () => {
+    const wranglerRaw = fs.readFileSync(path.join(INFRA_DIR, "wrangler.jsonc"), "utf8");
+    const parsed = JSON.parse(wranglerRaw);
+    const accountId = parsed.vars?.CF_ACCOUNT_ID;
+    assert.ok(accountId, "CF_ACCOUNT_ID must be defined in wrangler.jsonc");
+    assert.equal(
+      parsed.vars?.CLOUDFLARE_R2_ENDPOINT,
+      `https://${accountId}.r2.cloudflarestorage.com`,
+      "CLOUDFLARE_R2_ENDPOINT must be configured in wrangler.jsonc vars"
+    );
+    assert.equal(parsed.vars?.CLOUDFLARE_R2_BUCKET, "readerpod-content");
+  });
+
+  it("DjangoBackendContainer forwards DATABASE_URL and all R2 S3 credentials to container envVars", () => {
+    const container = new DjangoBackendContainer(
+      {},
+      {
+        CF_ACCOUNT_ID: "d8f6630c7869111a5139bc5ed4d24ace",
+        CLOUDFLARE_R2_BUCKET: "readerpod-content",
+        CLOUDFLARE_R2_ENDPOINT: "https://d8f6630c7869111a5139bc5ed4d24ace.r2.cloudflarestorage.com",
+        CLOUDFLARE_R2_ACCESS_KEY_ID: "r2-test-key-id",
+        CLOUDFLARE_R2_SECRET_ACCESS_KEY: "r2-test-secret",
+        DATABASE_URL: "postgres://user:pass@gcp-us-east4-1.pg.psdb.cloud/postgres?sslmode=require",
+        DJANGO_AUTO_MIGRATE: "false",
+      }
+    );
+    assert.equal(
+      container.envVars.CLOUDFLARE_R2_ENDPOINT,
+      "https://d8f6630c7869111a5139bc5ed4d24ace.r2.cloudflarestorage.com"
+    );
+    assert.equal(container.envVars.CLOUDFLARE_R2_ACCESS_KEY_ID, "r2-test-key-id");
+    assert.equal(container.envVars.CLOUDFLARE_R2_SECRET_ACCESS_KEY, "r2-test-secret");
+    assert.equal(container.envVars.CLOUDFLARE_R2_BUCKET, "readerpod-content");
+    assert.equal(
+      container.envVars.DATABASE_URL,
+      "postgres://user:pass@gcp-us-east4-1.pg.psdb.cloud/postgres?sslmode=require"
+    );
+    assert.equal(container.envVars.DJANGO_AUTO_MIGRATE, "false");
+  });
+
+  it("DjangoBackendContainer derives CLOUDFLARE_R2_ENDPOINT from CF_ACCOUNT_ID when omitted", () => {
+    const container = new DjangoBackendContainer(
+      {},
+      {
+        CF_ACCOUNT_ID: "abc123account",
+      }
+    );
+    assert.equal(
+      container.envVars.CLOUDFLARE_R2_ENDPOINT,
+      "https://abc123account.r2.cloudflarestorage.com"
+    );
+  });
+
+  it("Dockerfile installs and runs entrypoint.sh for boot migration/R2 parity checks", () => {
+    const dockerfile = fs.readFileSync(path.join(INFRA_DIR, "containers", "Dockerfile"), "utf8");
+    const entrypointPath = path.join(INFRA_DIR, "containers", "entrypoint.sh");
+    assert.ok(fs.existsSync(entrypointPath), "infra/containers/entrypoint.sh must exist");
+    assert.match(dockerfile, /COPY infra\/containers\/entrypoint\.sh \/app\/entrypoint\.sh/);
+    assert.match(dockerfile, /CMD \["\/app\/entrypoint\.sh"\]/);
+  });
+});

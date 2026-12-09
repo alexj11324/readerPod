@@ -14,6 +14,8 @@ COPY backend/pyproject.toml backend/uv.lock /app/
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY backend/ /app/
+COPY infra/containers/entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
 
 EXPOSE 8000
-CMD ["/app/.venv/bin/gunicorn", "readerpod.wsgi:application", "--bind", "0.0.0.0:8000", "--workers", "2", "--threads", "4", "--timeout", "60"]
+CMD ["/app/entrypoint.sh"]
