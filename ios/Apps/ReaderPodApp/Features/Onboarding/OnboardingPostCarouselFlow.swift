@@ -40,6 +40,7 @@ struct OnboardingPostCarouselFlow: View {
     @State private var selectedUseCases: Set<String> = []
     @State private var isPresentingImportPicker: Bool = false
     @State private var importedFileCount: Int = 0
+    @State private var activeImportTask: Task<Void, Never>?
     @State private var hasOpenedShareMenu: Bool = false
     @State private var copiedForwardingAddress: Bool = false
     @FocusState private var isEmailFocused: Bool
@@ -163,6 +164,10 @@ struct OnboardingPostCarouselFlow: View {
             allowedContentTypes: FileImportService.supportedContentTypes
         ) { result in
             handleOnboardingFileImport(result)
+        }
+        .onDisappear {
+            activeImportTask?.cancel()
+            activeImportTask = nil
         }
     }
 
@@ -1086,25 +1091,37 @@ struct OnboardingPostCarouselFlow: View {
     private func handleOnboardingFileImport(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
-            do {
-                let entries = try FileImportService.importFile(at: url)
-                if entries.isEmpty {
-                    alertAction = .retryImport
-                    alertTitle = "Nothing Imported"
-                    alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
-                } else {
-                    onImportEntries?(entries)
-                    importedFileCount += entries.count
-                    alertAction = .none
-                    alertTitle = "Import Complete"
-                    alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+            activeImportTask?.cancel()
+            activeImportTask = Task {
+                defer {
+                    if !Task.isCancelled {
+                        activeImportTask = nil
+                    }
                 }
-                isShowingAlert = true
-            } catch {
-                alertAction = .retryImport
-                alertTitle = "Couldn’t Import File"
-                alertMessage = OnboardingErrorMapper.friendlyImportMessage(for: error)
-                isShowingAlert = true
+                do {
+                    let entries = try await FileImportService.importFileAsync(at: url)
+                    guard !Task.isCancelled else { return }
+                    if entries.isEmpty {
+                        alertAction = .retryImport
+                        alertTitle = "Nothing Imported"
+                        alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
+                    } else {
+                        onImportEntries?(entries)
+                        importedFileCount += entries.count
+                        alertAction = .none
+                        alertTitle = "Import Complete"
+                        alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                    }
+                    isShowingAlert = true
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    alertAction = .retryImport
+                    alertTitle = "Couldn’t Import File"
+                    alertMessage = OnboardingErrorMapper.friendlyImportMessage(for: error)
+                    isShowingAlert = true
+                }
             }
         case .failure(let error):
             alertAction = .retryImport

@@ -348,6 +348,7 @@ struct ImportLibraryView: View {
     @State private var importAlertMessage: String = ""
     @State private var importAlertAllowRetry: Bool = false
     @State private var isPresentingImportAlert: Bool = false
+    @State private var activeImportTask: Task<Void, Never>?
 
     private let supportedBrands: [(name: String, asset: String)] = [
         ("Instapaper", "BrandInstapaper"),
@@ -440,28 +441,40 @@ struct ImportLibraryView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                do {
-                    let entries = try FileImportService.importFile(at: url)
-                    let summary = store.importParsedEntries(entries)
-                    if summary.totalAdded == 0 {
-                        importAlertTitle = "Nothing Imported"
-                        importAlertMessage = "No new articles, highlights, or feeds were found in this file."
-                        importAlertAllowRetry = true
-                    } else {
-                        importAlertTitle = "Import Complete"
-                        importAlertMessage = Self.formattedImportSummary(
-                            articlesAdded: summary.itemsAdded,
-                            highlightsAdded: summary.highlightsAdded,
-                            feedsAdded: summary.feedsAdded
-                        )
-                        importAlertAllowRetry = false
+                activeImportTask?.cancel()
+                activeImportTask = Task {
+                    defer {
+                        if !Task.isCancelled {
+                            activeImportTask = nil
+                        }
                     }
-                    isPresentingImportAlert = true
-                } catch {
-                    importAlertTitle = "Couldn’t Import File"
-                    importAlertMessage = Self.friendlyImportErrorMessage(for: error)
-                    importAlertAllowRetry = true
-                    isPresentingImportAlert = true
+                    do {
+                        let entries = try await FileImportService.importFileAsync(at: url)
+                        guard !Task.isCancelled else { return }
+                        let summary = store.importParsedEntries(entries)
+                        if summary.totalAdded == 0 {
+                            importAlertTitle = "Nothing Imported"
+                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
+                            importAlertAllowRetry = true
+                        } else {
+                            importAlertTitle = "Import Complete"
+                            importAlertMessage = Self.formattedImportSummary(
+                                articlesAdded: summary.itemsAdded,
+                                highlightsAdded: summary.highlightsAdded,
+                                feedsAdded: summary.feedsAdded
+                            )
+                            importAlertAllowRetry = false
+                        }
+                        isPresentingImportAlert = true
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        importAlertTitle = "Couldn’t Import File"
+                        importAlertMessage = Self.friendlyImportErrorMessage(for: error)
+                        importAlertAllowRetry = true
+                        isPresentingImportAlert = true
+                    }
                 }
             case .failure:
                 importAlertTitle = "Couldn’t Import File"
@@ -469,6 +482,10 @@ struct ImportLibraryView: View {
                 importAlertAllowRetry = true
                 isPresentingImportAlert = true
             }
+        }
+        .onDisappear {
+            activeImportTask?.cancel()
+            activeImportTask = nil
         }
         .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
             if importAlertAllowRetry {

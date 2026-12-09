@@ -38,3 +38,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0033` | `#33` | Accepted | [Markdown-First Authoritative Content Architecture, Conformance Contract & Phased Migration](ADR-0033-markdown-first-content-architecture.md) |
 | `ADR-0038` | `#38` | Accepted | [Feed & Newsletter Ingestion Standardization (Content G — PostalMime, Feedsmith & Markdown-First Integration)](ADR-0038-feed-and-newsletter-ingestion-standardization.md) |
 | `ADR-0049` | `#49`, `#30` | Accepted | [Feed & Reader Reliability, Unified Async ImageIO Media Pipeline, and Production Observability](ADR-0049-feed-reader-reliability-image-pipeline-and-observability.md) |
+| `ADR-0050` | `#50` | Accepted | [Mature EPUB/ZIP Extraction, PDFKit + On-Device Vision OCR, and Local HTML Alignment](ADR-0050-mature-epub-zip-and-pdfkit-vision-ocr.md) |
