@@ -1,0 +1,271 @@
+name: iOS Apple Diagnostics Nightly (RuntimeAPI / ASan / TSan / UBSan)
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+    inputs:
+      plans:
+        description: "Diagnostic scope to execute"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - core-sanitizers
+          - runtime-api
+          - asan
+          - tsan
+          - ubsan
+      run_negative_probe_proof:
+        description: "Also run opt-in negative diagnostic probes (TSan/ASan/MTC) and verify non-zero failure"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-apple-gate-registry:
+    name: Validate Apple Diagnostics Registry & Self-Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run_simulator: ${{ steps.resolve_plans.outputs.run_simulator }}
+      plans_json: ${{ steps.resolve_plans.outputs.plans_json }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run Apple Diagnostics Gate Validator
+        run: bash scripts/verify-apple-gates.sh --validate-only
+      - name: Run Apple Diagnostics Gate Fail-Closed Self-Test
+        run: bash scripts/verify-apple-gates.sh --self-test
+      - name: Resolve Nightly Diagnostic Matrix Plans
+        id: resolve_plans
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SELECTED_PLANS: ${{ inputs.plans }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ] || [ -z "$SELECTED_PLANS" ] || [ "$SELECTED_PLANS" = "all" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["RuntimeAPI","ASan","TSan","UBSan"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "runtime-api" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["RuntimeAPI"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "asan" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["ASan"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "tsan" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["TSan"]' >> "$GITHUB_OUTPUT"
+          elif [ "$SELECTED_PLANS" = "ubsan" ]; then
+            echo 'run_simulator=true' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["UBSan"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'run_simulator=false' >> "$GITHUB_OUTPUT"
+            echo 'plans_json=["RuntimeAPI"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  core-sanitizers:
+    name: ReaderPodCore SwiftPM Sanitizers (ASan / TSan / UBSan)
+    needs: [validate-apple-gate-registry]
+    if: github.event_name == 'schedule' || inputs.plans == 'all' || inputs.plans == 'core-sanitizers'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache SwiftPM dependencies (ReaderPodCore)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ios/Packages/ReaderPodCore/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-core-diag-${{ hashFiles('ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-core-diag-
+      - name: Run ReaderPodCore under Thread Sanitizer (TSan — separate from ASan)
+        working-directory: ios/Packages/ReaderPodCore
+        run: swift test --sanitize=thread
+      - name: Run ReaderPodCore under Address Sanitizer (ASan — separate from TSan)
+        working-directory: ios/Packages/ReaderPodCore
+        run: swift test --sanitize=address
+      - name: Run ReaderPodCore under Undefined Behavior Sanitizer (UBSan)
+        working-directory: ios/Packages/ReaderPodCore
+        run: swift test --sanitize=undefined
+      - name: Prove Opt-In Negative TSan & ASan Probes Fail Non-Zero
+        if: github.event_name == 'workflow_dispatch' && inputs.run_negative_probe_proof == true
+        working-directory: ios/Packages/ReaderPodCore
+        run: |
+          set -euo pipefail
+          if READERPOD_DIAGNOSTIC_NEGATIVE_PROBE=tsan_race swift test --sanitize=thread --filter AppleDiagnosticsGateFixtureTests; then
+            echo "::error::Negative TSan probe unexpectedly exited 0!"
+            exit 1
+          fi
+          echo "PASS: Negative TSan probe exited non-zero as required."
+          if READERPOD_DIAGNOSTIC_NEGATIVE_PROBE=asan_oob swift test --sanitize=address --filter AppleDiagnosticsGateFixtureTests; then
+            echo "::error::Negative ASan probe unexpectedly exited 0!"
+            exit 1
+          fi
+          echo "PASS: Negative ASan probe exited non-zero as required."
+
+  ios-simulator-diagnostics:
+    name: iOS Simulator Test Plan (${{ matrix.plan }})
+    needs: [validate-apple-gate-registry]
+    if: needs.validate-apple-gate-registry.outputs.run_simulator == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: ${{ fromJson(needs.validate-apple-gate-registry.outputs.plans_json) }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Cache XcodeGen SPM SourcePackages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ios/.spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-app-
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+      - name: Verify Effective Swift 6 & Extension-Safe Build Settings
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP_SETTINGS=$(xcodebuild -project ReaderPod.xcodeproj -scheme ReaderPodApp -configuration Debug -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath .spm-cache -showBuildSettings)
+          echo "$APP_SETTINGS" | grep -Eq 'SWIFT_VERSION = 6\.0'
+          echo "$APP_SETTINGS" | grep -Eq 'SWIFT_STRICT_CONCURRENCY = complete'
+          echo "$APP_SETTINGS" | grep -Eq 'SWIFT_TREAT_WARNINGS_AS_ERRORS = YES'
+          EXT_SETTINGS=$(xcodebuild -project ReaderPod.xcodeproj -target ShareExtension -configuration Debug -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath .spm-cache -showBuildSettings)
+          echo "$EXT_SETTINGS" | grep -Eq 'APPLICATION_EXTENSION_API_ONLY = YES'
+          echo "PASS: Effective Xcode build settings verified (Swift 6 strict concurrency, Werror, ShareExtension API-only)."
+      - name: Resolve Available iPhone Simulator
+        id: sim
+        run: |
+          set -euo pipefail
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          preferred = ["iPhone 16 Pro", "iPhone 16", "iPhone 15 Pro", "iPhone 15"]
+          candidates = []
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      candidates.append((d["name"], d["udid"]))
+          for name in preferred:
+              for cand_name, udid in candidates:
+                  if cand_name == name:
+                      print(udid)
+                      sys.exit(0)
+          if candidates:
+              print(candidates[0][1])
+              sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
+          echo "Selected iOS Simulator UDID: ${SIM_UDID}"
+      - name: Run Xcode Test Plan (${{ matrix.plan }})
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf "../build/Diagnostics-${{ matrix.plan }}.xcresult"
+          mkdir -p ../build
+          xcodebuild test \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan "${{ matrix.plan }}" \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -resultBundlePath "../build/Diagnostics-${{ matrix.plan }}.xcresult" \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Verify Fail-Closed .xcresult Artifact & Toolchain Metadata
+        run: |
+          set -euo pipefail
+          bash scripts/verify-apple-gates.sh \
+            --ci-mode \
+            --require-tool xcodebuild \
+            --require-xcresult "build/Diagnostics-${{ matrix.plan }}.xcresult" \
+            --json-report "build/Diagnostics-${{ matrix.plan }}-report.json"
+      - name: Prove Opt-In Negative Main Thread Checker Probe Fails Non-Zero
+        if: github.event_name == 'workflow_dispatch' && inputs.run_negative_probe_proof == true && matrix.plan == 'RuntimeAPI'
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf ../build/NegativeProbe-MainThreadChecker.xcresult
+          if TEST_RUNNER_READERPOD_DIAGNOSTIC_NEGATIVE_PROBE=main_thread_ui xcodebuild test \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -only-testing:ReaderPodAppTests/AppleRuntimeAPIDiagnosticFixtureTests/testMainThreadCheckerNegativeProbe \
+            -resultBundlePath ../build/NegativeProbe-MainThreadChecker.xcresult \
+            CODE_SIGNING_ALLOWED=NO; then
+            echo "::error::Negative Main Thread Checker probe unexpectedly exited 0!"
+            exit 1
+          fi
+          echo "PASS: Negative Main Thread Checker probe exited non-zero under RuntimeAPI.xctestplan."
+      - name: Upload Diagnostics xcresult & Gate Report (${{ matrix.plan }})
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-diagnostics-${{ matrix.plan }}-xcresult
+          path: |
+            build/Diagnostics-${{ matrix.plan }}.xcresult
+            build/Diagnostics-${{ matrix.plan }}-report.json
+            build/NegativeProbe-MainThreadChecker.xcresult
+          retention-days: 14
+          if-no-files-found: ignore
+
+  nightly-diagnostics-summary:
+    name: Apple Diagnostics Nightly Summary Gate
+    needs: [validate-apple-gate-registry, core-sanitizers, ios-simulator-diagnostics]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate Nightly Apple Diagnostics Gate
+        run: |
+          set -euo pipefail
+          {
+            echo "### Apple Diagnostics Nightly Report (Issue #29)"
+            echo "| Suite | Status | Environment |"
+            echo "|---|---|---|"
+            echo "| Gate Registry & Self-Test | \`${{ needs.validate-apple-gate-registry.result }}\` | \`ubuntu-latest\` |"
+            echo "| ReaderPodCore ASan/TSan/UBSan | \`${{ needs.core-sanitizers.result }}\` | \`macos-26\` |"
+            echo "| iOS Simulator Test Plans (RuntimeAPI/ASan/TSan/UBSan) | \`${{ needs.ios-simulator-diagnostics.result }}\` | \`macos-26\` (ci_macos_simulator) |"
+            echo "| Physical iPhone Release Perf & MetricKit | \`blocked_no_device\` | Cloud CI has no tethered iOS hardware (Gate B #30) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ needs.validate-apple-gate-registry.result }}" != "success" ]; then
+            echo "::error::Apple Diagnostics registry validation failed."
+            exit 1
+          fi
+          if [ "${{ needs.core-sanitizers.result }}" = "failure" ] || [ "${{ needs.core-sanitizers.result }}" = "cancelled" ]; then
+            echo "::error::ReaderPodCore sanitizer suite failed (${{ needs.core-sanitizers.result }})."
+            exit 1
+          fi
+          if [ "${{ needs.ios-simulator-diagnostics.result }}" = "failure" ] || [ "${{ needs.ios-simulator-diagnostics.result }}" = "cancelled" ]; then
+            echo "::error::iOS Simulator diagnostic Test Plans failed (${{ needs.ios-simulator-diagnostics.result }})."
+            exit 1
+          fi
+          echo "PASS: Nightly Apple Diagnostics gate green (ci_macos_simulator)."

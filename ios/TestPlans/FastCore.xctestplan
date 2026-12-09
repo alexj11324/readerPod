@@ -1,0 +1,43 @@
+{
+  "configurations" : [
+    {
+      "id" : "A1000001-0001-4000-8000-000000000001",
+      "name" : "FastCore",
+      "options" : {
+
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "addressSanitizer" : {
+      "enabled" : false
+    },
+    "codeCoverage" : false,
+    "defaultTestExecutionTimeAllowance" : 60,
+    "mainThreadCheckerDetectionPolicy" : {
+      "severity" : "failure"
+    },
+    "maximumTestExecutionTimeAllowance" : 120,
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:ReaderPod.xcodeproj",
+      "identifier" : "93188134D0466F5E5D7AAFF5",
+      "name" : "ReaderPodApp"
+    },
+    "testExecutionOrdering" : "alphabetical",
+    "testRepetitionMode" : "none",
+    "testTimeoutsEnabled" : true,
+    "threadSanitizerEnabled" : false,
+    "undefinedBehaviorSanitizerEnabled" : false
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:ReaderPod.xcodeproj",
+        "identifier" : "DC4286A686026066C130C369",
+        "name" : "ReaderPodAppTests"
+      }
+    }
+  ],
+  "version" : 1
+}

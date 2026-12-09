@@ -29,6 +29,7 @@ rm -rf "$RESULT_BUNDLE"
 xcodebuild test \
   -project ios/ReaderPod.xcodeproj \
   -scheme ReaderPodApp \
+  -testPlan RuntimeAPI \
   -configuration Debug \
   -destination "platform=iOS Simulator,id=${BOOTED_UDID}" \
   -derivedDataPath /tmp/readerpod-sim-dd \
