@@ -18,6 +18,11 @@ import {
 import { parseCanonicalFeed } from "./feed-parser";
 import { isBlocklistedDomain } from "./extract";
 import {
+  DISCOVER_CONTRACT,
+  assertDiscoverCandidateBudget,
+  assertDiscoverProviderAllowed,
+} from "./cost-budget-guard";
+import {
   DEFAULT_JEV_ARTICLE_BATCH_SIZE,
   DEFAULT_JEV_BATCH_CONCURRENCY,
   JEV_ARTICLE_INTEL_VERSION,
@@ -2379,10 +2384,16 @@ export async function refreshDiscoverCatalog(
         });
 
       if (unassessedAll.length > 0) {
+        // Gate D / Issue #11 hard daily candidate ceiling (420-700 daily raw candidates)
+        const boundedCandidates = unassessedAll.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
+        assertDiscoverCandidateBudget(boundedCandidates.length);
+        assertDiscoverProviderAllowed(DISCOVER_CONTRACT.soleDefaultPaidSku, {
+          allowJevPaid: true,
+        });
         const preloadedLedger = await readJevBudgetLedger(env);
         const batchResult = await classifyDiscoverArticleBatchWithJev(
           env,
-          unassessedAll.map((item) => ({
+          boundedCandidates.map((item) => ({
             title: item.title,
             summary: item.summary,
             source_name: item.source_name,
@@ -2399,8 +2410,8 @@ export async function refreshDiscoverCatalog(
 
         jevBatchRequestCount = batchResult.requestCount;
         jevLastError = batchResult.lastError;
-        for (let idx = 0; idx < unassessedAll.length; idx += 1) {
-          const item = unassessedAll[idx];
+        for (let idx = 0; idx < boundedCandidates.length; idx += 1) {
+          const item = boundedCandidates[idx];
           const decision = batchResult.decisions[idx];
           if (!decision?.ok || decision.triageAction === "unassessed") {
             continue;

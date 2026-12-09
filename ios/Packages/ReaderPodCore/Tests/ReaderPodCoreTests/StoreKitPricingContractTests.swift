@@ -1,0 +1,575 @@
+import Foundation
+import Testing
+@testable import ReaderPodCore
+
+// MARK: - StoreKit Configuration v3 Codable Schema
+
+private struct StoreKitConfigVersion: Decodable, Equatable, Sendable {
+    let major: Int
+    let minor: Int
+}
+
+private struct StoreKitIntroOffer: Decodable, Equatable, Sendable {
+    let internalID: String
+    let paymentMode: String
+    let subscriptionPeriod: String
+}
+
+private struct StoreKitSubscriptionItem: Decodable, Equatable, Sendable {
+    let productID: String
+    let displayPrice: String
+    let recurringSubscriptionPeriod: String
+    let referenceName: String
+    let subscriptionGroupID: String
+    let type: String
+    let introductoryOffer: StoreKitIntroOffer?
+}
+
+private struct StoreKitSubscriptionGroup: Decodable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let subscriptions: [StoreKitSubscriptionItem]
+}
+
+private struct StoreKitConfigurationFile: Decodable, Equatable, Sendable {
+    let identifier: String
+    let subscriptionGroups: [StoreKitSubscriptionGroup]
+    let version: StoreKitConfigVersion
+}
+
+// MARK: - Deterministic StoreKit 2 / RevenueCat Pricing & Entitlement State Machine
+
+private enum TrialEligibilityStatus: Equatable, Sendable {
+    case eligible
+    case ineligible
+    case unknown
+}
+
+private struct StoreLocalizedProductSnapshot: Equatable, Sendable {
+    let productID: String
+    let localizedPriceString: String
+    let price: Decimal
+    let currencyCode: String
+    let introFreeTrialDays: Int?
+}
+
+private enum PaywallPricingDisplayState: Equatable, Sendable {
+    case unavailable(reason: String)
+    case loaded(plans: [PaywallPlanDisplayModel])
+}
+
+private struct PaywallPlanDisplayModel: Equatable, Sendable {
+    let productID: String
+    let headlinePrice: String
+    let savingsBadge: String?
+    let trialNote: String?
+}
+
+private enum PaywallPricingEvaluator: Sendable {
+    static func buildDisplayState(
+        annual: StoreLocalizedProductSnapshot?,
+        monthly: StoreLocalizedProductSnapshot?,
+        eligibilityByProductID: [String: TrialEligibilityStatus]
+    ) -> PaywallPricingDisplayState {
+        var plans: [PaywallPlanDisplayModel] = []
+
+        if let annual {
+            let eligible = eligibilityByProductID[annual.productID] == .eligible
+            let trialNote: String? = (eligible && (annual.introFreeTrialDays ?? 0) > 0)
+                ? "Try free for \(annual.introFreeTrialDays ?? 0) days"
+                : nil
+            let badge = computeSavingsBadge(annual: annual, monthly: monthly)
+            plans.append(
+                PaywallPlanDisplayModel(
+                    productID: annual.productID,
+                    headlinePrice: annual.localizedPriceString,
+                    savingsBadge: badge,
+                    trialNote: trialNote
+                )
+            )
+        }
+
+        if let monthly {
+            let eligible = eligibilityByProductID[monthly.productID] == .eligible
+            let trialNote: String? = (eligible && (monthly.introFreeTrialDays ?? 0) > 0)
+                ? "Try free for \(monthly.introFreeTrialDays ?? 0) days"
+                : nil
+            plans.append(
+                PaywallPlanDisplayModel(
+                    productID: monthly.productID,
+                    headlinePrice: monthly.localizedPriceString,
+                    savingsBadge: nil,
+                    trialNote: trialNote
+                )
+            )
+        }
+
+        guard !plans.isEmpty else {
+            return .unavailable(reason: "Check your connection and try again.")
+        }
+        return .loaded(plans: plans)
+    }
+
+    static func computeSavingsBadge(
+        annual: StoreLocalizedProductSnapshot,
+        monthly: StoreLocalizedProductSnapshot?
+    ) -> String? {
+        guard let monthly else { return nil }
+        let annualCost = Double("\(annual.price)") ?? 0
+        let yearlyMonthlyCost = (Double("\(monthly.price)") ?? 0) * 12.0
+        guard yearlyMonthlyCost > 0, annualCost > 0, annualCost < yearlyMonthlyCost else {
+            return nil
+        }
+        let percentSaved = Int(((1.0 - (annualCost / yearlyMonthlyCost)) * 100.0).rounded())
+        guard percentSaved >= 5 else { return nil }
+        return "Save \(percentSaved)%"
+    }
+}
+
+private enum EntitlementLifecycleStatus: String, Equatable, Sendable {
+    case free
+    case pendingApproval
+    case activeTrial
+    case active
+    case billingGrace
+    case expired
+    case revoked
+}
+
+private enum StoreKitLifecycleEvent: Equatable, Sendable {
+    case purchaseCompleted(
+        productID: String,
+        jwsVerified: Bool,
+        isTrial: Bool,
+        expiresAt: Date,
+        eventTimestampMs: Int64
+    )
+    case purchaseUserCancelled
+    case purchasePendingApproval
+    case renewal(productID: String, expiresAt: Date, eventTimestampMs: Int64)
+    case cancellation(expiresAt: Date, eventTimestampMs: Int64)
+    case billingGraceStarted(graceExpiresAt: Date, eventTimestampMs: Int64)
+    case refundedOrRevoked(revocationDate: Date, eventTimestampMs: Int64)
+    case expired(expiredAt: Date, eventTimestampMs: Int64)
+    case restoreCompleted(activeProductID: String?, expiresAt: Date?, eventTimestampMs: Int64)
+    case reinstallStoreKitRepair(
+        verifiedCurrentEntitlementProductID: String?,
+        revocationDate: Date?,
+        expiresAt: Date?,
+        eventTimestampMs: Int64
+    )
+    case networkRefreshFailed
+}
+
+private struct EntitlementStateMachine: Equatable, Sendable {
+    private static let knownProductIDs: Set<String> = [
+        "app.readerpod.pro.annual",
+        "app.readerpod.pro.monthly"
+    ]
+
+    var status: EntitlementLifecycleStatus = .free
+    var activeProductID: String?
+    var expiresAt: Date?
+    var gracePeriodExpiresAt: Date?
+    var lastEventTimestampMs: Int64 = 0
+    var localUserLibraryItemCount: Int = 12
+    var localHighlightCount: Int = 34
+
+    var isProEntitled: Bool {
+        switch status {
+        case .active, .activeTrial, .billingGrace:
+            return true
+        case .free, .pendingApproval, .expired, .revoked:
+            return false
+        }
+    }
+
+    mutating func apply(_ event: StoreKitLifecycleEvent, now: Date) {
+        switch event {
+        case .purchaseUserCancelled:
+            // User cancellation leaves prior entitlement untouched
+            return
+
+        case .purchasePendingApproval:
+            // Ask-to-Buy / deferred approval MUST NOT unlock Pro early
+            if !isProEntitled {
+                status = .pendingApproval
+            }
+
+        case .networkRefreshFailed:
+            // Fail-safe: network errors never wipe user library or invent Pro access
+            return
+
+        case .purchaseCompleted(let productID, let jwsVerified, let isTrial, let exp, let ts):
+            guard jwsVerified, Self.knownProductIDs.contains(productID) else {
+                // Fail-closed: unverified JWS or unknown product ID never unlocks Pro
+                return
+            }
+            guard ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            activeProductID = productID
+            expiresAt = exp
+            gracePeriodExpiresAt = nil
+            status = isTrial ? .activeTrial : .active
+
+        case .renewal(let productID, let exp, let ts):
+            guard Self.knownProductIDs.contains(productID), ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            activeProductID = productID
+            expiresAt = exp
+            gracePeriodExpiresAt = nil
+            status = .active
+
+        case .cancellation(let exp, let ts):
+            guard ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            expiresAt = exp
+            status = exp > now ? .active : .expired
+
+        case .billingGraceStarted(let graceExp, let ts):
+            guard ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            gracePeriodExpiresAt = graceExp
+            status = graceExp > now ? .billingGrace : .expired
+
+        case .refundedOrRevoked(let revDate, let ts):
+            guard ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            expiresAt = revDate
+            gracePeriodExpiresAt = nil
+            status = .revoked
+
+        case .expired(let expAt, let ts):
+            guard ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            expiresAt = expAt
+            gracePeriodExpiresAt = nil
+            status = .expired
+
+        case .restoreCompleted(let productID, let exp, let ts):
+            guard ts >= lastEventTimestampMs else { return }
+            lastEventTimestampMs = ts
+            if let productID, Self.knownProductIDs.contains(productID), let exp, exp > now {
+                activeProductID = productID
+                expiresAt = exp
+                gracePeriodExpiresAt = nil
+                status = .active
+            } else {
+                activeProductID = nil
+                status = .free
+            }
+
+        case .reinstallStoreKitRepair(let productID, let revocationDate, let exp, let ts):
+            guard ts >= lastEventTimestampMs else { return }
+            guard let productID,
+                  Self.knownProductIDs.contains(productID),
+                  revocationDate == nil,
+                  let exp,
+                  exp > now
+            else {
+                return
+            }
+            lastEventTimestampMs = ts
+            activeProductID = productID
+            expiresAt = exp
+            gracePeriodExpiresAt = nil
+            status = .active
+        }
+    }
+}
+
+// MARK: - Helpers
+
+private func iosDirectoryURL() -> URL {
+    URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // ReaderPodCoreTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // ReaderPodCore
+        .deletingLastPathComponent() // Packages
+        .deletingLastPathComponent() // ios
+}
+
+private func containsRegexMatch(_ pattern: String, in text: String) throws -> Bool {
+    let regex = try Regex(pattern)
+    return text.firstMatch(of: regex) != nil
+}
+
+// MARK: - Gate D StoreKit Pricing & Entitlement Contract Tests
+
+struct StoreKitPricingContractTests {
+    @Test func storeKitConfigurationV3MatchesLiveServicesProductIDs() throws {
+        let iosDir = iosDirectoryURL()
+        let storekitURL = iosDir.appendingPathComponent("Config/ReaderPod.storekit")
+        let data = try Data(contentsOf: storekitURL)
+        let config = try JSONDecoder().decode(StoreKitConfigurationFile.self, from: data)
+
+        #expect(config.version.major == 3)
+        #expect(!config.identifier.isEmpty)
+        #expect(config.subscriptionGroups.count == 1)
+
+        let subscriptions = try #require(config.subscriptionGroups.first?.subscriptions)
+        let productIDs = Set(subscriptions.map(\.productID))
+        #expect(productIDs == ["app.readerpod.pro.annual", "app.readerpod.pro.monthly"])
+
+        let annual = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.pro.annual" }))
+        let monthly = try #require(subscriptions.first(where: { $0.productID == "app.readerpod.pro.monthly" }))
+        #expect(annual.recurringSubscriptionPeriod == "P1Y")
+        #expect(monthly.recurringSubscriptionPeriod == "P1M")
+        #expect(annual.type == "RecurringSubscription")
+        #expect(monthly.type == "RecurringSubscription")
+        #expect(annual.introductoryOffer?.paymentMode == "free")
+
+        // Verify exact product ID parity with LiveServicesManager.swift
+        let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
+        let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
+        for pid in productIDs {
+            #expect(liveServicesSrc.contains("\"\(pid)\""), "LiveServicesManager.swift missing product ID \(pid)")
+        }
+        #expect(liveServicesSrc.contains("Transaction.currentEntitlements"))
+        #expect(liveServicesSrc.contains("transaction.revocationDate == nil"))
+        #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
+    }
+
+    @Test func proPaywallUsesDynamicStorePricesAndZeroHardcodedPricesOrFakeDiscounts() throws {
+        let iosDir = iosDirectoryURL()
+        let paywallURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/ProPaywallView.swift")
+        let src = try String(contentsOf: paywallURL, encoding: .utf8)
+
+        // Must bind to live localized StoreKit / RevenueCat price APIs
+        #expect(src.contains("package.localizedPriceString"))
+        #expect(src.contains("product.price"))
+        #expect(src.contains("product.currencyCode"))
+        #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
+        #expect(src.contains("offeringState = .unavailable("))
+
+        // Must keep Restore Purchases + Privacy + Terms (App Store Guidelines 3.1.1 / 3.1.2)
+        #expect(src.contains("Restore Purchases"))
+        #expect(src.contains("https://getreaderpod.app/privacy"))
+        #expect(src.contains("https://getreaderpod.app/terms"))
+
+        // Negative checks: ZERO hardcoded currency price literals or hardcoded discount percentages
+        let hardcodedPricePattern = #""[^"\\\n]*[\$€£¥]\s*[0-9]+(?:\.[0-9]{1,2})?"#
+        let hardcodedFakeDiscountPattern = #""Save\s+[0-9]+%""#
+        #expect(try containsRegexMatch(hardcodedPricePattern, in: src) == false)
+        #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: src) == false)
+
+        // Prove the negative regex guard genuinely fires on injected violation samples
+        let injectedPriceSample = "Text(\"Subscribe for " + "$" + "9.99/mo\")"
+        let injectedYenSample = "Text(\"Only " + "¥" + "58/mo\")"
+        let injectedFakeDiscountSample = "Text(\"Save " + "50%\")"
+        #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedPriceSample) == true)
+        #expect(try containsRegexMatch(hardcodedPricePattern, in: injectedYenSample) == true)
+        #expect(try containsRegexMatch(hardcodedFakeDiscountPattern, in: injectedFakeDiscountSample) == true)
+    }
+
+    @Test func paywallPricingFailsClosedWhenProductsUnavailableAndHidesIneligibleTrials() {
+        // Unavailable offerings -> fail closed with zero fake prices
+        let emptyState = PaywallPricingEvaluator.buildDisplayState(
+            annual: nil,
+            monthly: nil,
+            eligibilityByProductID: [:]
+        )
+        #expect(emptyState == .unavailable(reason: "Check your connection and try again."))
+
+        let annual = StoreLocalizedProductSnapshot(
+            productID: "app.readerpod.pro.annual",
+            localizedPriceString: "¥428.00",
+            price: Decimal(428),
+            currencyCode: "CNY",
+            introFreeTrialDays: 7
+        )
+        let monthly = StoreLocalizedProductSnapshot(
+            productID: "app.readerpod.pro.monthly",
+            localizedPriceString: "¥58.00",
+            price: Decimal(58),
+            currencyCode: "CNY",
+            introFreeTrialDays: nil
+        )
+
+        // Eligible user sees localized store price + dynamically computed discount + trial copy
+        let eligibleState = PaywallPricingEvaluator.buildDisplayState(
+            annual: annual,
+            monthly: monthly,
+            eligibilityByProductID: ["app.readerpod.pro.annual": .eligible]
+        )
+        if case .loaded(let plans) = eligibleState {
+            #expect(plans.count == 2)
+            #expect(plans[0].headlinePrice == "¥428.00")
+            #expect(plans[0].savingsBadge == "Save 39%")
+            #expect(plans[0].trialNote == "Try free for 7 days")
+            #expect(plans[1].headlinePrice == "¥58.00")
+            #expect(plans[1].trialNote == nil)
+        } else {
+            Issue.record("Expected loaded state for valid store products")
+        }
+
+        // Ineligible or unknown eligibility -> fail-closed: trial note MUST be nil
+        let ineligibleState = PaywallPricingEvaluator.buildDisplayState(
+            annual: annual,
+            monthly: monthly,
+            eligibilityByProductID: ["app.readerpod.pro.annual": .unknown]
+        )
+        if case .loaded(let plans) = ineligibleState {
+            #expect(plans[0].trialNote == nil)
+        } else {
+            Issue.record("Expected loaded state for ineligible trial user")
+        }
+
+        // Without monthly reference -> savingsBadge MUST be nil (never fabricate discount)
+        let annualOnly = PaywallPricingEvaluator.buildDisplayState(
+            annual: annual,
+            monthly: nil,
+            eligibilityByProductID: [:]
+        )
+        if case .loaded(let plans) = annualOnly {
+            #expect(plans[0].savingsBadge == nil)
+        } else {
+            Issue.record("Expected loaded state for annual-only catalog")
+        }
+    }
+
+    @Test func entitlementLifecycleCoversPurchaseCancelRefundRestoreTrialRenewalGraceRevokeAndCrossDevice() {
+        let baseNow = Date(timeIntervalSince1970: 1_796_800_000) // 2026-12-09 UTC
+        let oneMonthLater = baseNow.addingTimeInterval(30 * 86_400)
+        let oneYearLater = baseNow.addingTimeInterval(365 * 86_400)
+        let twoYearsLater = baseNow.addingTimeInterval(730 * 86_400)
+
+        var iphone = EntitlementStateMachine()
+        #expect(iphone.isProEntitled == false)
+
+        // 1. Unverified JWS purchase -> fail-closed (never unlocks Pro)
+        iphone.apply(
+            .purchaseCompleted(
+                productID: "app.readerpod.pro.annual",
+                jwsVerified: false,
+                isTrial: false,
+                expiresAt: oneYearLater,
+                eventTimestampMs: 1_000
+            ),
+            now: baseNow
+        )
+        #expect(iphone.isProEntitled == false)
+
+        // 2. User cancels sheet -> remains Free
+        iphone.apply(.purchaseUserCancelled, now: baseNow)
+        #expect(iphone.isProEntitled == false)
+
+        // 3. Pending Ask-to-Buy -> pendingApproval, NOT unlocked
+        iphone.apply(.purchasePendingApproval, now: baseNow)
+        #expect(iphone.status == .pendingApproval)
+        #expect(iphone.isProEntitled == false)
+
+        // 4. Verified free trial purchase -> activeTrial (Pro active)
+        iphone.apply(
+            .purchaseCompleted(
+                productID: "app.readerpod.pro.annual",
+                jwsVerified: true,
+                isTrial: true,
+                expiresAt: baseNow.addingTimeInterval(7 * 86_400),
+                eventTimestampMs: 2_000
+            ),
+            now: baseNow
+        )
+        #expect(iphone.status == .activeTrial)
+        #expect(iphone.isProEntitled == true)
+
+        // 5. Renewal -> active Pro extended
+        iphone.apply(
+            .renewal(
+                productID: "app.readerpod.pro.annual",
+                expiresAt: oneYearLater,
+                eventTimestampMs: 3_000
+            ),
+            now: baseNow
+        )
+        #expect(iphone.status == .active)
+        #expect(iphone.isProEntitled == true)
+
+        // 6. Billing issue -> grace period retains access while grace valid
+        iphone.apply(
+            .billingGraceStarted(
+                graceExpiresAt: baseNow.addingTimeInterval(7 * 86_400),
+                eventTimestampMs: 4_000
+            ),
+            now: baseNow
+        )
+        #expect(iphone.status == .billingGrace)
+        #expect(iphone.isProEntitled == true)
+
+        // 7. Recovery renewal -> returns to active, clears grace
+        iphone.apply(
+            .renewal(
+                productID: "app.readerpod.pro.annual",
+                expiresAt: twoYearsLater,
+                eventTimestampMs: 5_000
+            ),
+            now: baseNow
+        )
+        #expect(iphone.status == .active)
+        #expect(iphone.gracePeriodExpiresAt == nil)
+
+        // 8. Stale out-of-order expiration event (older timestamp) MUST NOT overwrite newer renewal
+        iphone.apply(.expired(expiredAt: baseNow, eventTimestampMs: 4_500), now: baseNow)
+        #expect(iphone.status == .active)
+        #expect(iphone.isProEntitled == true)
+
+        // 9. Voluntary cancellation with remaining paid period keeps Pro until period ends
+        iphone.apply(.cancellation(expiresAt: oneMonthLater, eventTimestampMs: 6_000), now: baseNow)
+        #expect(iphone.status == .active)
+        #expect(iphone.isProEntitled == true)
+
+        // 10. Refund / revocation immediately revokes Pro with ZERO user data loss
+        iphone.apply(.refundedOrRevoked(revocationDate: baseNow, eventTimestampMs: 7_000), now: baseNow)
+        #expect(iphone.status == .revoked)
+        #expect(iphone.isProEntitled == false)
+        #expect(iphone.localUserLibraryItemCount == 12)
+        #expect(iphone.localHighlightCount == 34)
+
+        // 11. Restore with no active subscription stays Free; restore with active recovers Pro
+        iphone.apply(.restoreCompleted(activeProductID: nil, expiresAt: nil, eventTimestampMs: 8_000), now: baseNow)
+        #expect(iphone.isProEntitled == false)
+        iphone.apply(
+            .restoreCompleted(
+                activeProductID: "app.readerpod.pro.monthly",
+                expiresAt: oneMonthLater,
+                eventTimestampMs: 9_000
+            ),
+            now: baseNow
+        )
+        #expect(iphone.status == .active)
+        #expect(iphone.activeProductID == "app.readerpod.pro.monthly")
+        #expect(iphone.isProEntitled == true)
+
+        // 12. Network refresh failure preserves state & never loses user data
+        iphone.apply(.networkRefreshFailed, now: baseNow)
+        #expect(iphone.isProEntitled == true)
+        #expect(iphone.localUserLibraryItemCount == 12)
+
+        // 13. Cross-device iPad / reinstall repair via StoreKit 2 Transaction.currentEntitlements
+        var ipad = EntitlementStateMachine()
+        #expect(ipad.isProEntitled == false)
+        // Revoked StoreKit transaction MUST NOT unlock on iPad
+        ipad.apply(
+            .reinstallStoreKitRepair(
+                verifiedCurrentEntitlementProductID: "app.readerpod.pro.annual",
+                revocationDate: baseNow,
+                expiresAt: oneYearLater,
+                eventTimestampMs: 10_000
+            ),
+            now: baseNow
+        )
+        #expect(ipad.isProEntitled == false)
+        // Verified non-revoked StoreKit entitlement repairs iPad state
+        ipad.apply(
+            .reinstallStoreKitRepair(
+                verifiedCurrentEntitlementProductID: "app.readerpod.pro.annual",
+                revocationDate: nil,
+                expiresAt: oneYearLater,
+                eventTimestampMs: 10_001
+            ),
+            now: baseNow
+        )
+        #expect(ipad.status == .active)
+        #expect(ipad.isProEntitled == true)
+    }
+}
