@@ -581,6 +581,7 @@ private struct ArticleNotebookContentView: View {
         .accessibilityLabel(isPresentedAsSheet ? "Notebook options" : "Highlights options")
     }
 
+    @MainActor
     private struct ArticleHighlightResolutionContext {
         let blocksByLocator: [String: ContentBlock]
         let aliases: [String: String]?
