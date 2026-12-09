@@ -9,8 +9,10 @@ import UIKit
 // MARK: - Add Tags Sheet (Figma `03B_tagging_sheet`)
 
 struct AddTagsSheetView: View {
+    let itemTitle: String
     let existingTags: [String]
-    let onCommit: ([String]) -> Void
+    let suggestedTags: [String]
+    let onSave: ([String]) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -18,62 +20,110 @@ struct AddTagsSheetView: View {
     @State private var committedTags: [String]
     @State private var isConfirmingDiscard: Bool = false
 
-    init(existingTags: [String], onCommit: @escaping ([String]) -> Void) {
-        self.existingTags = existingTags
-        self.onCommit = onCommit
-        self._committedTags = State(initialValue: existingTags)
+    init(
+        itemTitle: String = "",
+        existingTags: [String],
+        suggestedTags: [String] = [],
+        onSave: @escaping ([String]) -> Void
+    ) {
+        let normalizedExisting = Self.normalizeList(existingTags)
+        self.itemTitle = itemTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.existingTags = normalizedExisting
+        self.suggestedTags = Self.normalizeList(suggestedTags)
+        self.onSave = onSave
+        self._committedTags = State(initialValue: normalizedExisting)
     }
 
     private var hasUnsavedChanges: Bool {
-        Set(committedTags) != Set(existingTags)
+        committedTags != existingTags
             || !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var hasPendingInput: Bool {
+        !Self.parseInput(inputText).isEmpty
+    }
+
+    private var availableSuggestedTags: [String] {
+        let existingSet = Set(committedTags)
+        return suggestedTags.filter { !existingSet.contains($0) }
+    }
+
     private var sheetBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.14, green: 0.14, blue: 0.15)
-            : Color(red: 0.96, green: 0.96, blue: 0.97)
+        DesignTokens.Colors.canvas(for: colorScheme)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Button("Cancel") {
-                    if hasUnsavedChanges {
-                        isConfirmingDiscard = true
-                    } else {
-                        dismiss()
+        NavigationStack {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                if !itemTitle.isEmpty {
+                    Text(itemTitle)
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .lineLimit(2)
+                }
+
+                tagInputField
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                        if !committedTags.isEmpty {
+                            currentTagsSection
+                        }
+
+                        if !availableSuggestedTags.isEmpty {
+                            suggestedTagsSection
+                        }
                     }
                 }
-                .font(.body)
-                .foregroundStyle(.secondary)
-                .frame(minHeight: 44)
-
-                Spacer()
-
-                Text("Add tags")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.primary)
-
-                Spacer()
-
-                Button("Done") {
-                    commitPendingInput()
-                    onCommit(committedTags)
-                    dismiss()
-                }
-                .font(.body.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
-                .frame(minHeight: 44)
             }
-            .padding(.top, 14)
+            .padding(.horizontal, DesignTokens.Spacing.xl)
+            .padding(.top, DesignTokens.Spacing.sm)
+            .padding(.bottom, DesignTokens.Spacing.lg)
+            .background(sheetBackground.ignoresSafeArea())
+            .navigationTitle("Tags")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            isConfirmingDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .accessibilityIdentifier("add_tags_cancel_button")
+                }
 
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        commitPendingInput()
+                        onSave(committedTags)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("add_tags_save_button")
+                }
+            }
+            .accessibilityIdentifier("add_tags_sheet")
+            .confirmationDialog("Discard tag changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
+            }
+        }
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(sheetBackground)
+    }
+
+    private var tagInputField: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             TextField("Add tags, separated by commas", text: $inputText)
+                .font(DesignTokens.Typography.body)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .submitLabel(.done)
+                .accessibilityIdentifier("add_tags_input_field")
                 .onChange(of: inputText) { _, newValue in
                     if newValue.contains(",") {
                         commitPendingInput()
@@ -83,55 +133,122 @@ struct AddTagsSheetView: View {
                     commitPendingInput()
                 }
 
-            if !committedTags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(committedTags, id: \.self) { tag in
-                            HStack(spacing: 2) {
-                                Text(tag)
-                                    .font(.subheadline.weight(.medium))
-                                Button {
-                                    committedTags.removeAll { $0 == tag }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.secondary)
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Remove \(tag)")
+            if hasPendingInput {
+                Button {
+                    commitPendingInput()
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                        .font(DesignTokens.Typography.cardTitle)
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Add tag")
+            }
+        }
+        .padding(.leading, DesignTokens.Spacing.md)
+        .padding(.trailing, hasPendingInput ? DesignTokens.Spacing.xs : DesignTokens.Spacing.md)
+        .frame(minHeight: 44)
+        .readerPodGroupedSurface(cornerRadius: DesignTokens.Radius.md)
+    }
+
+    private var currentTagsSection: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            Text("Current Tags")
+                .font(DesignTokens.Typography.captionSemibold)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    ForEach(committedTags, id: \.self) { tag in
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Text("#\(tag)")
+                                .font(DesignTokens.Typography.subheadlineMedium)
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+
+                            Button {
+                                committedTags.removeAll { $0 == tag }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(DesignTokens.Typography.badge)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
-                            .padding(.leading, 12)
-                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove \(tag)")
                         }
+                        .padding(.leading, DesignTokens.Spacing.md)
+                        .readerPodGroupedCapsule()
                     }
                 }
             }
+        }
+    }
 
-            Spacer()
+    private var suggestedTagsSection: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            Text("Suggested")
+                .font(DesignTokens.Typography.captionSemibold)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    ForEach(availableSuggestedTags, id: \.self) { tag in
+                        Button {
+                            addTag(tag)
+                        } label: {
+                            HStack(spacing: DesignTokens.Spacing.xs) {
+                                Image(systemName: "plus")
+                                    .font(DesignTokens.Typography.badge)
+                                    .foregroundStyle(DesignTokens.Colors.accent)
+                                Text("#\(tag)")
+                                    .font(DesignTokens.Typography.subheadlineMedium)
+                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            }
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                            .frame(minHeight: 44)
+                            .readerPodGroupedCapsule()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Add suggested tag \(tag)")
+                    }
+                }
+            }
         }
-        .padding(.horizontal, 20)
-        .background(sheetBackground.ignoresSafeArea())
-        .interactiveDismissDisabled(hasUnsavedChanges)
-        .confirmationDialog("Discard tag changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
-            Button("Discard Changes", role: .destructive) { dismiss() }
-            Button("Keep Editing", role: .cancel) {}
-        }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(sheetBackground)
+    }
+
+    private func addTag(_ raw: String) {
+        let normalized = Self.normalizeTag(raw)
+        guard !normalized.isEmpty, !committedTags.contains(normalized) else { return }
+        committedTags.append(normalized)
     }
 
     private func commitPendingInput() {
-        let parts = inputText
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { !$0.isEmpty }
-        for part in parts where !committedTags.contains(part) {
+        for part in Self.parseInput(inputText) where !committedTags.contains(part) {
             committedTags.append(part)
         }
         inputText = ""
+    }
+
+    private static func parseInput(_ raw: String) -> [String] {
+        normalizeList(raw.split(separator: ",").map(String.init))
+    }
+
+    private static func normalizeTag(_ raw: String) -> String {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix("#") {
+            clean.removeFirst()
+        }
+        return clean.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func normalizeList(_ tags: [String]) -> [String] {
+        var seen = Set<String>()
+        return tags
+            .map(normalizeTag)
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 }
 
@@ -171,7 +288,7 @@ final class ArticleAISummaryCache {
         } catch {
             Self.logger.error("Failed to create Folio summary cache directory: \(error.localizedDescription, privacy: .public)")
         }
-        cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v1.json", isDirectory: false)
+        cacheFileURL = cacheFolder.appendingPathComponent("folio_summaries_v2.json", isDirectory: false)
         entries = Self.loadFromDisk(at: cacheFileURL)
     }
 
@@ -207,6 +324,14 @@ final class ArticleAISummaryCache {
         entries[key] = value
         pruneIfNeeded()
         persistToDisk()
+    }
+
+    func clearAll() {
+        entries.removeAll()
+        let targetURL = cacheFileURL
+        diskQueue.async {
+            try? FileManager.default.removeItem(at: targetURL)
+        }
     }
 
     private static func normalizedArticleIdentity(
@@ -277,6 +402,25 @@ final class ArticleAISummaryCache {
     }
 }
 
+// MARK: - Highlight Color Preference (Scalar UserDefaults)
+
+enum HighlightColorPreference {
+    private static let storageKey = "readerpod.reader.lastHighlightColor"
+
+    static var lastSelected: HighlightColor {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: storageKey),
+                  let color = HighlightColor(rawValue: raw) else {
+                return .yellow
+            }
+            return color
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: storageKey)
+        }
+    }
+}
+
 // MARK: - Block Highlight & Note Editor Sheet
 
 struct BlockAnnotationEditorSheet: View {
@@ -288,7 +432,9 @@ struct BlockAnnotationEditorSheet: View {
     let onSave: (HighlightColor, String) -> Void
     let onDelete: () -> Void
 
+    private let initialColor: HighlightColor
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedColor: HighlightColor
     @State private var noteText: String
     @State private var isConfirmingDiscard: Bool = false
     @FocusState private var isNoteFocused: Bool
@@ -309,6 +455,9 @@ struct BlockAnnotationEditorSheet: View {
         self.viewLanguage = viewLanguage
         self.onSave = onSave
         self.onDelete = onDelete
+        let resolvedColor = existing?.color ?? HighlightColorPreference.lastSelected
+        self.initialColor = resolvedColor
+        self._selectedColor = State(initialValue: resolvedColor)
         self._noteText = State(initialValue: existing?.noteBody ?? "")
     }
 
@@ -321,6 +470,7 @@ struct BlockAnnotationEditorSheet: View {
     private var hasUnsavedChanges: Bool {
         let initialNote = (existing?.noteBody ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return noteText.trimmingCharacters(in: .whitespacesAndNewlines) != initialNote
+            || selectedColor != initialColor
     }
 
     var body: some View {
@@ -329,7 +479,7 @@ struct BlockAnnotationEditorSheet: View {
                 Section("Highlight") {
                     HStack(alignment: .top, spacing: 10) {
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(HighlightColor.yellow.tintColor)
+                            .fill(selectedColor.tintColor)
                             .frame(width: 3.5)
                         Text(previewText)
                             .font(.subheadline)
@@ -337,6 +487,8 @@ struct BlockAnnotationEditorSheet: View {
                             .lineLimit(6)
                     }
                     .padding(.vertical, 4)
+
+                    highlightColorSwatchRow
                 }
 
                 Section("Note") {
@@ -363,6 +515,7 @@ struct BlockAnnotationEditorSheet: View {
                             onDelete()
                             dismiss()
                         }
+                        .foregroundStyle(DesignTokens.Colors.destructive)
                     }
                 }
             }
@@ -380,7 +533,8 @@ struct BlockAnnotationEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        onSave(.yellow, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        HighlightColorPreference.lastSelected = selectedColor
+                        onSave(selectedColor, noteText.trimmingCharacters(in: .whitespacesAndNewlines))
                         dismiss()
                     }
                     .fontWeight(.semibold)
@@ -400,6 +554,52 @@ struct BlockAnnotationEditorSheet: View {
         .interactiveDismissDisabled(hasUnsavedChanges)
         .presentationDetents([.large])
         .presentationBackground(Color(uiColor: .systemGroupedBackground))
+    }
+
+    private var highlightColorSwatchRow: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            Text("Color")
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+
+            Spacer(minLength: DesignTokens.Spacing.sm)
+
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                ForEach(HighlightColor.allCases) { color in
+                    let isSelected = selectedColor == color
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            selectedColor = color
+                        }
+                        HighlightColorPreference.lastSelected = color
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(color.tintColor)
+                                .frame(width: 26, height: 26)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            isSelected ? DesignTokens.Colors.textPrimary : Color.primary.opacity(0.18),
+                                            lineWidth: isSelected ? 2 : 0.75
+                                        )
+                                )
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(DesignTokens.Typography.badge)
+                                    .foregroundStyle(color == .yellow ? Color.black : Color.white)
+                            }
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(color.label) highlight")
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .accessibilityIdentifier("annotation_color_\(color.rawValue)")
+                }
+            }
+        }
     }
 }
 

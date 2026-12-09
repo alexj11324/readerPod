@@ -25,124 +25,98 @@ private enum ClipboardPatternDetector {
 }
 #endif
 
-/// Privacy-first clipboard URL quick-add prompt.
+/// Native iOS center `.alert` modifier for quick-adding a copied web link.
 ///
-/// Uses `UIPasteboard.general.detectPatterns(for: [.probableWebURL])` on foreground activation
-/// so iOS NEVER shows an unsolicited system paste permission alert. Reading the URL only happens
-/// when the user explicitly taps the native SwiftUI `PasteButton(payloadType: URL.self)`.
-public struct ClipboardLinkPromptBanner: View {
+/// Flow (strictly ordered):
+/// 1. Fast zero-permission pre-filter (`hasURLs` or `detectPatterns([.probableWebURL])`) so normal
+///    text never triggers a paste check.
+/// 2. Read & strictly validate the actual clipboard URL FIRST (triggering iOS's native `Allow Paste`
+///    sheet before any in-app dialog). Multi-line text, code/CSS snippets, and prose containing
+///    tokens like `.me` or `uv.y` are rejected silently.
+/// 3. ONLY when a verified `http(s)` web URL is confirmed (and not already in the library),
+///    present the native alert displaying the actual website host and URL.
+public struct ClipboardLinkPromptModifier: ViewModifier {
     private static let changeCountKey = "readerpod.clipboard.lastHandledChangeCount"
     private static let autoPromptEnabledKey = "readerpod.clipboard.autoPromptEnabled"
 
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.colorScheme) private var colorScheme
     @AppStorage(Self.autoPromptEnabledKey) private var isAutoPromptEnabled: Bool = true
 
     @State private var isPromptVisible: Bool = false
     @State private var pendingChangeCount: Int = 0
+    @State private var pendingURL: URL?
+    @State private var isCheckingClipboard: Bool = false
+
+    public static func markInternalCopyHandled() {
+        #if canImport(UIKit)
+        let current = UIPasteboard.general.changeCount
+        if current > 0 {
+            UserDefaults.standard.set(current, forKey: Self.changeCountKey)
+        }
+        #endif
+    }
 
     public init(store: ReaderPodAppStore) {
         self.store = store
     }
 
-    public var body: some View {
-        Group {
-            if isPromptVisible {
-                bannerCard
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .padding(.bottom, 4)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+    public func body(content: Content) -> some View {
+        content
+            .alert(alertTitle, isPresented: $isPromptVisible, presenting: pendingURL) { url in
+                Button("Not Now", role: .cancel) {
+                    dismissPrompt()
+                }
+                Button("Add") {
+                    acceptClipboardLink(url)
+                }
+            } message: { url in
+                Text(Self.formattedPromptMessage(for: url))
             }
-        }
-        .animation(.snappy(duration: 0.25), value: isPromptVisible)
-        .task {
-            await checkClipboardForProbableURL()
-        }
-        .onChange(of: scenePhase) { _, newPhase in
-            guard newPhase == .active else { return }
-            Task {
-                await checkClipboardForProbableURL()
+            .task {
+                await checkClipboardForVerifiedWebURL()
             }
-        }
+            .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresenting in
+                if isPresenting {
+                    isPromptVisible = false
+                    pendingURL = nil
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                guard newPhase == .active else { return }
+                Task {
+                    await checkClipboardForVerifiedWebURL()
+                }
+            }
     }
 
-    private var bannerCard: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08))
-                    .frame(width: 36, height: 36)
-                Image(systemName: "link.badge.plus")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-            }
-            .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Add copied link to Queue?")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text("Detected a web link on your clipboard")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            PasteButton(payloadType: URL.self) { urls in
-                handlePastedURLs(urls)
-            }
-            .labelStyle(.titleAndIcon)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
-            .tint(.primary)
-
-            Button {
-                dismissPrompt()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .padding(.trailing, -10)
-            .accessibilityLabel("Not Now")
+    private var alertTitle: String {
+        if let host = pendingURL?.host?.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression),
+           !host.isEmpty {
+            return "Add link from \(host)?"
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 10)
-        .padding(.vertical, 8)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09),
-                    lineWidth: 0.5
-                )
-        )
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08),
-            radius: 12,
-            x: 0,
-            y: 4
-        )
-        .accessibilityElement(children: .contain)
+        return "Add copied link to Queue?"
+    }
+
+    private static func formattedPromptMessage(for url: URL) -> String {
+        let raw = url.absoluteString
+        if raw.count <= 140 {
+            return raw
+        }
+        return String(raw.prefix(137)) + "…"
     }
 
     @MainActor
-    private func checkClipboardForProbableURL() async {
+    private func checkClipboardForVerifiedWebURL() async {
         #if canImport(UIKit)
-        guard isAutoPromptEnabled else {
+        guard !isCheckingClipboard else { return }
+        isCheckingClipboard = true
+        defer { isCheckingClipboard = false }
+
+        guard isAutoPromptEnabled, !store.isPresentingSaveLinkSheet else {
             isPromptVisible = false
+            pendingURL = nil
             return
         }
         let currentCount = UIPasteboard.general.changeCount
@@ -151,48 +125,123 @@ public struct ClipboardLinkPromptBanner: View {
             return
         }
 
-        if let hasProbableWebURL = await ClipboardPatternDetector.detectProbableWebURL() {
-            if hasProbableWebURL {
-                pendingChangeCount = currentCount
-                isPromptVisible = true
-            } else {
-                UserDefaults.standard.set(currentCount, forKey: Self.changeCountKey)
-                isPromptVisible = false
+        // Step 1: Fast zero-permission pre-filter so plain non-URL text never triggers Allow Paste.
+        let mightContainURL: Bool
+        if UIPasteboard.general.hasURLs {
+            mightContainURL = true
+        } else {
+            guard let detected = await ClipboardPatternDetector.detectProbableWebURL() else {
+                return
             }
+            mightContainURL = detected
         }
+
+        guard mightContainURL else {
+            UserDefaults.standard.set(currentCount, forKey: Self.changeCountKey)
+            isPromptVisible = false
+            pendingURL = nil
+            return
+        }
+
+        // Step 2: Read & strictly validate the real clipboard content FIRST (triggers iOS Allow Paste).
+        // Mark this changeCount handled regardless of outcome so prose/code never re-prompts.
+        UserDefaults.standard.set(currentCount, forKey: Self.changeCountKey)
+        guard let validURL = Self.extractStrictClipboardWebURL() else {
+            isPromptVisible = false
+            pendingURL = nil
+            return
+        }
+
+        // Skip if already saved in the user's library.
+        guard !store.items.contains(where: {
+            $0.canonicalURL.caseInsensitiveCompare(validURL.absoluteString) == .orderedSame
+        }) else {
+            isPromptVisible = false
+            pendingURL = nil
+            return
+        }
+
+        // Step 3: Present native alert with the verified website host & URL.
+        pendingChangeCount = currentCount
+        pendingURL = validURL
+        isPromptVisible = true
         #endif
     }
 
     @MainActor
-    private func handlePastedURLs(_ urls: [URL]) {
+    private func acceptClipboardLink(_ validURL: URL) {
         markCurrentClipboardHandled()
         isPromptVisible = false
+        pendingURL = nil
 
-        guard let validURL = urls.first(where: { url in
-            guard let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https",
-                  let host = url.host,
-                  !host.isEmpty else {
-                return false
-            }
-            return true
-        }) else {
-            store.bannerMessage = "Clipboard does not contain a valid web link."
-            return
-        }
+        guard !store.items.contains(where: {
+            $0.canonicalURL.caseInsensitiveCompare(validURL.absoluteString) == .orderedSame
+        }) else { return }
 
         if let saved = store.saveURL(validURL.absoluteString, savedVia: .manual) {
             if saved.item.accessState == .paywallPreview
                 || LiveWebArticleExtractor.isNonAllowlistedPaywallURL(validURL) {
-                store.pendingPaywallNoticeItem = saved.item
+                let paywallItem = saved.item
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    store.pendingPaywallNoticeItem = paywallItem
+                }
             }
         }
     }
+
+    #if canImport(UIKit)
+    @MainActor
+    private static func extractStrictClipboardWebURL() -> URL? {
+        if let pasteboardURL = UIPasteboard.general.url,
+           isValidArticleWebURL(pasteboardURL) {
+            return pasteboardURL
+        }
+        guard let rawString = UIPasteboard.general.string?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawString.isEmpty,
+              rawString.count <= 2048,
+              !rawString.contains(where: \.isWhitespace) else {
+            return nil
+        }
+        // Require explicit http:// or https:// scheme so CSS/code tokens like ".me" or "uv.y"
+        // are NEVER misclassified as web links.
+        let lower = rawString.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://"),
+              let parsed = URL(string: rawString),
+              isValidArticleWebURL(parsed) else {
+            return nil
+        }
+        return parsed
+    }
+
+    private static func isValidArticleWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty,
+              host.contains("."),
+              !host.hasPrefix("."),
+              !host.hasSuffix(".") else {
+            return false
+        }
+        let labels = host.split(separator: ".")
+        guard labels.count >= 2,
+              labels.allSatisfy({ !$0.isEmpty }),
+              let tld = labels.last,
+              tld.count >= 2,
+              tld.allSatisfy(\.isLetter) else {
+            return false
+        }
+        return true
+    }
+    #endif
 
     @MainActor
     private func dismissPrompt() {
         markCurrentClipboardHandled()
         isPromptVisible = false
+        pendingURL = nil
     }
 
     @MainActor
@@ -203,5 +252,11 @@ public struct ClipboardLinkPromptBanner: View {
             UserDefaults.standard.set(current, forKey: Self.changeCountKey)
         }
         #endif
+    }
+}
+
+public extension View {
+    func clipboardLinkPrompt(store: ReaderPodAppStore) -> some View {
+        modifier(ClipboardLinkPromptModifier(store: store))
     }
 }

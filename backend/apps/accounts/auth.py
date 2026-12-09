@@ -1,3 +1,5 @@
+import hmac
+import os
 from functools import lru_cache
 from typing import Any
 
@@ -13,10 +15,66 @@ def _get_jwks_client(jwks_url: str) -> jwt.PyJWKClient:
     return jwt.PyJWKClient(jwks_url, cache_keys=True)
 
 
+def _get_worker_shared_secret() -> str:
+    configured = getattr(settings, "WORKER_SHARED_SECRET", None)
+    if configured is None:
+        configured = (
+            os.environ.get("WORKER_SHARED_SECRET")
+            or os.environ.get("INTERNAL_WORKER_SECRET")
+            or ""
+        )
+    return str(configured).strip()
+
+
+def _extract_header(request: Any, header_name: str, meta_key: str) -> str:
+    headers = getattr(request, "headers", None)
+    if headers is not None:
+        val = headers.get(header_name)
+        if val:
+            return str(val).strip()
+    meta = getattr(request, "META", None)
+    if isinstance(meta, dict):
+        val = meta.get(meta_key)
+        if val:
+            return str(val).strip()
+    return ""
+
+
 class ClerkBearerAuth(HttpBearer):
-    """Verifies Clerk-issued Bearer JWTs via JWKS and resolves UserProfile (ADR 0003)."""
+    """Verifies Edge-forwarded API users (X-Worker-Secret) or Clerk RS256 JWTs via JWKS (ADR 0003)."""
+
+    def _authenticate_worker_api_user(self, request: Any) -> UserProfile | None:
+        expected_secret = _get_worker_shared_secret()
+        if not expected_secret:
+            return None
+
+        provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            return None
+
+        api_user_id = _extract_header(
+            request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID"
+        )
+        if not api_user_id or len(api_user_id) > 128:
+            return None
+
+        user, _ = UserProfile.objects.get_or_create(
+            clerk_user_id=api_user_id,
+            defaults={"email": ""},
+        )
+        return user
+
+    def __call__(self, request: Any) -> UserProfile | None:
+        worker_user = self._authenticate_worker_api_user(request)
+        if worker_user is not None:
+            return worker_user
+        return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
+        worker_user = self._authenticate_worker_api_user(request)
+        if worker_user is not None:
+            return worker_user
+
         jwks_url = settings.CLERK_JWKS_URL
         if not jwks_url:
             return None

@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import ReaderPodCore
 import SwiftUI
+import UserNotifications
 
 // MARK: - Main App Store
 
@@ -9,21 +10,34 @@ import SwiftUI
 @Observable
 public final class ReaderPodAppStore {
     public static let appGroupIdentifier = "group.app.readerpod.shared"
+    public static weak var current: ReaderPodAppStore?
     private static let onboardingDefaultsKey = "readerpod.hasCompletedOnboarding"
     private static let seedVersionKey = "readerpod.seedVersion"
     private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"
     private static let startTabDefaultsKey = "readerpod.customize.startTab"
-    private static let readerThemeDefaultsKey = "readerpod.appearance.readerTheme"
+    private static let readerThemeDefaultsKey = "readerpod.reader.theme"
+    private static let legacyReaderThemeDefaultsKey = "readerpod.appearance.readerTheme"
+    private static let readerFontFamilyDefaultsKey = "readerpod.reader.fontFamily"
+    private static let readerChineseFontFamilyDefaultsKey = "readerpod.reader.chineseFontFamily"
+    private static let readerFontSizeDefaultsKey = "readerpod.reader.fontSize"
+    private static let readerLineSpacingDefaultsKey = "readerpod.reader.lineSpacing"
+    private static let readerMarginWidthDefaultsKey = "readerpod.reader.marginWidth"
+    private static let previewStyleDefaultsKey = "readerpod.library.previewStyle"
+    private static let queueSortDefaultsKey = "readerpod.library.queueSort"
+    private static let personalizationEnabledDefaultsKey = "readerpod.discover.personalizationEnabled"
+    private static let dismissedDiscoverTargetsDefaultsKey = "readerpod.discover.dismissedTargets.v1"
+    private static let readingActivityTimestampsDefaultsKey = "readerpod.readingActivity.lastReadAt.v1"
     private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
     private static let subscriptionsDefaultsKey = "readerpod.persisted.subscriptions.v1"
     private static let annotationsDefaultsKey = "readerpod.persisted.annotations.v1"
     private static let languagePreferencesDefaultsKey = "readerpod.persisted.languagePreferences.v1"
+    internal nonisolated static let forwardingAliasDefaultsKey = "readerpod.forwarding.inboxAlias"
     private static let currentSeedVersion = 5
 
     private var isHydratingPersistedState: Bool = true
 
-    public var isAuthenticated: Bool = true
+    public var isAuthenticated: Bool = LiveServicesManager.isSignedIn
     public var hasCompletedOnboarding: Bool {
         didSet {
             UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingDefaultsKey)
@@ -46,7 +60,7 @@ public final class ReaderPodAppStore {
     public var isAddingArticleToastVisible: Bool {
         activeSaveCount > 0
     }
-    public var kindleDeliveryEmail: String = "kindle_delivery_uySGUnlw@getreaderpod.app"
+    public var kindleDeliveryEmail: String = "kindle@getreaderpod.app"
     public var userKindleEmail: String = UserDefaults.standard.string(forKey: "readerpod.connections.kindleEmail") ?? "" {
         didSet {
             UserDefaults.standard.set(userKindleEmail, forKey: Self.kindleEmailDefaultsKey)
@@ -61,8 +75,18 @@ public final class ReaderPodAppStore {
     /// Incremented whenever background artwork backfill updates `PodcastArtworkCache` so rows refresh immediately.
     public var artworkRevision: Int = 0
 
-    public var previewStyle: ListPreviewStyle = .summary
-    public var queueSort: LibrarySortOption = .manual
+    public var previewStyle: ListPreviewStyle = .summary {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            UserDefaults.standard.set(previewStyle.rawValue, forKey: Self.previewStyleDefaultsKey)
+        }
+    }
+    public var queueSort: LibrarySortOption = .manual {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            UserDefaults.standard.set(queueSort.rawValue, forKey: Self.queueSortDefaultsKey)
+        }
+    }
     public var queueFilter = LibraryFilterCriteria()
     public var inboxFilter = LibraryFilterCriteria()
 
@@ -85,17 +109,41 @@ public final class ReaderPodAppStore {
     public var isRefreshingFeeds: Bool = false
     public var undoSnapshot: LibraryUndoSnapshot?
     private var undoPreviousAnnotations: [ReaderAnnotation]?
+    private var undoAutoDismissTask: Task<Void, Never>?
     public var bannerMessage: String?
 
-    // MARK: - 002–007 Feature State (100% Cloud-Driven — Zero Local Pre-Baked Content)
+    // MARK: - 002–007 Feature State (Live Edge/Cloud Discover + Bounded Disk Cache)
     public var discoverCatalog: [DiscoverSectionModel] = []
+    public var liveDiscoverSections: [LiveDiscoverSectionModel] = []
+    public var discoverRankingEngine: String? = nil
     public var isLoadingDiscover: Bool = false
     public var discoverErrorMessage: String? = nil
-    public var personalizationEnabled: Bool = true
-    public var dismissedDiscoverTargets: [NotInterestedTarget] = []
+    public var personalizationEnabled: Bool = true {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            UserDefaults.standard.set(personalizationEnabled, forKey: Self.personalizationEnabledDefaultsKey)
+        }
+    }
+    public var dismissedDiscoverTargets: [NotInterestedTarget] = [] {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            persistDismissedDiscoverTargets()
+        }
+    }
     public var lastDismissedTarget: NotInterestedTarget? = nil
 
-    public var appearance = ReaderAppearanceSettings()
+    public var appearance = ReaderAppearanceSettings() {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            persistAppearance()
+        }
+    }
+    public var lastReadTimestamps: [String: TimeInterval] = [:] {
+        didSet {
+            guard !isHydratingPersistedState else { return }
+            persistReadingActivityTimestamps()
+        }
+    }
     public var languagePreferences = LanguageAudioPreferences() {
         didSet {
             guard !isHydratingPersistedState else { return }
@@ -109,17 +157,43 @@ public final class ReaderPodAppStore {
         }
     }
     public var audioPlayer = AudioPlayerController()
-    public var coReaderThreads: [String: [CoReaderMessage]] = [:]
+    public var folioThreads: [String: [FolioMessage]] = [:]
     public var isOfflineMode: Bool = false
     public var pendingJumpLocatorID: String? = nil
 
-    public var newsletterForwardingAddress: String = "reader-a7f2@mail.getreaderpod.app"
+    public var newsletterForwardingAddress: String = ReaderPodAppStore.loadOrCreateForwardingAddress()
     public var lastExportStatusMessage: String? = nil
+
+    public nonisolated static func generateForwardingAlias() -> String {
+        let raw = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        return String(raw.prefix(8))
+    }
+
+    public nonisolated static func loadOrCreateForwardingAddress() -> String {
+        if let existing = UserDefaults.standard.string(forKey: forwardingAliasDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           existing.count >= 6 {
+            return "reader-\(existing)@mail.getreaderpod.app"
+        }
+        let alias = generateForwardingAlias()
+        UserDefaults.standard.set(alias, forKey: forwardingAliasDefaultsKey)
+        return "reader-\(alias)@mail.getreaderpod.app"
+    }
 
     private let database: ReaderPodDatabase?
     private let libraryStore: LibraryStore?
+    private let apiBaseURL: URL?
+    private let authTokenProvider: (any AuthTokenProvider)?
     private let apiClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
+    private var autoTagAttemptedItemIDs: Set<String> = []
+    private var isBackfillingAutoTags: Bool = false
+    private var isHealingIncompleteQueueItems: Bool = false
+    private var healQueueAttemptedItemIDs: Set<String> = []
+    private var mediaHealAttemptedItemIDs: Set<String> = []
+    private var avatarHydrationAttemptedItemIDs: Set<String> = []
+    private var podcastArtworkAttemptedItemIDs: Set<String> = []
 
     public init(
         database: ReaderPodDatabase? = nil,
@@ -132,6 +206,8 @@ public final class ReaderPodAppStore {
         let resolvedDatabase = database ?? Self.openPersistentDatabase()
         self.database = resolvedDatabase
         self.libraryStore = resolvedDatabase.map { LibraryStore(database: $0) }
+        self.apiBaseURL = apiBaseURL
+        self.authTokenProvider = authTokenProvider
         if let apiBaseURL {
             let client = ReaderPodAPIClient(
                 baseURL: apiBaseURL,
@@ -148,8 +224,18 @@ public final class ReaderPodAppStore {
             ?? UserDefaults.standard.bool(forKey: Self.onboardingDefaultsKey)
         self.subscriptions = subscriptions.isEmpty ? Self.loadPersistedSubscriptions() : subscriptions
         self.annotations = Self.loadPersistedAnnotations()
-        if let savedLanguagePrefs = Self.loadPersistedLanguagePreferences() {
-            self.languagePreferences = savedLanguagePrefs
+        let persistedLanguagePrefs = Self.loadPersistedLanguagePreferences()
+        var initialLanguagePrefs = persistedLanguagePrefs ?? LanguageAudioPreferences()
+        if LanguagePreferences.shared.followsSystemLanguage || persistedLanguagePrefs == nil {
+            let resolvedLanguage = LanguagePreferences.shared.preferredReadingLanguage
+            initialLanguagePrefs.preferredReadLanguage = resolvedLanguage
+            if persistedLanguagePrefs == nil {
+                initialLanguagePrefs.preferredAudioLanguage = resolvedLanguage
+            }
+            self.languagePreferences = initialLanguagePrefs
+        } else {
+            self.languagePreferences = initialLanguagePrefs
+            LanguagePreferences.shared.preferredReadingLanguage = initialLanguagePrefs.preferredReadLanguage
         }
         self.items = []
         if let savedStartTab = UserDefaults.standard.string(forKey: Self.startTabDefaultsKey),
@@ -157,16 +243,35 @@ public final class ReaderPodAppStore {
             self.selectedPrimaryTab = destination
             self.selectedSidebarDestination = .primary(destination)
         }
-        if let savedThemeRaw = UserDefaults.standard.string(forKey: Self.readerThemeDefaultsKey),
-           let savedTheme = ReaderTheme(rawValue: savedThemeRaw) {
-            self.appearance.theme = savedTheme
+        self.appearance = Self.loadPersistedAppearance()
+        if let savedPreviewRaw = UserDefaults.standard.string(forKey: Self.previewStyleDefaultsKey),
+           let savedPreview = ListPreviewStyle(rawValue: savedPreviewRaw) {
+            self.previewStyle = savedPreview
         }
+        if let savedSortRaw = UserDefaults.standard.string(forKey: Self.queueSortDefaultsKey),
+           let savedSort = LibrarySortOption(rawValue: savedSortRaw) {
+            self.queueSort = savedSort
+        }
+        if UserDefaults.standard.object(forKey: Self.personalizationEnabledDefaultsKey) != nil {
+            self.personalizationEnabled = UserDefaults.standard.bool(forKey: Self.personalizationEnabledDefaultsKey)
+        }
+        self.dismissedDiscoverTargets = Self.loadPersistedDismissedDiscoverTargets()
+        self.lastReadTimestamps = Self.loadPersistedReadingActivityTimestamps()
 
         loadOrSeedFromDatabase(seedItems: seedItems)
+        purgePoisonedGmailItems()
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
+        if let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
+            applyLiveDiscoverResponse(cachedDiscover)
+        }
         if apiBaseURL != nil {
+            if database == nil {
+                Self.current = self
+            } else if Self.current == nil {
+                Self.current = self
+            }
             Task { [weak self] in
                 await self?.refreshFromCloud()
             }
@@ -196,8 +301,33 @@ public final class ReaderPodAppStore {
         return try? ReaderPodDatabase.inMemory()
     }
 
+    public func reconcileAuthenticationState() {
+        LiveServicesManager.configureIfNeeded()
+        let signedIn = LiveServicesManager.isSignedIn
+        isAuthenticated = signedIn
+        if signedIn {
+            if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !email.isEmpty {
+                UserDefaults.standard.set(email, forKey: "readerpod.account.email")
+            }
+        } else {
+            UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
+        }
+    }
+
+    public func completeSignIn() {
+        reconcileAuthenticationState()
+        NotificationCenter.default.post(
+            name: Notification.Name("app.readerpod.authDidChange"),
+            object: nil
+        )
+        Task { [weak self] in
+            await self?.refreshFromCloud()
+        }
+    }
+
     public func completeOnboarding() {
-        isAuthenticated = true
+        reconcileAuthenticationState()
         hasCompletedOnboarding = true
         isPresentingOnboardingReplay = false
         Task { [weak self] in
@@ -206,20 +336,145 @@ public final class ReaderPodAppStore {
     }
 
     public func signOut() async {
+        audioPlayer.stop()
+        dismissUndo()
         await LiveServicesManager.signOut()
         isAuthenticated = false
         isProEntitled = false
         hasCompletedOnboarding = false
-        for item in items {
-            try? libraryStore?.deleteItem(id: item.id)
-        }
+        try? database?.wipeAllTables()
         items = []
         subscriptions = []
         annotations = []
-        coReaderThreads = [:]
+        folioThreads = [:]
+        lastReadTimestamps = [:]
+        dismissedDiscoverTargets = []
+        lastDismissedTarget = nil
         selectedArticleID = nil
-        UserDefaults.standard.removeObject(forKey: Self.subscriptionsDefaultsKey)
-        UserDefaults.standard.removeObject(forKey: Self.annotationsDefaultsKey)
+        userKindleEmail = ""
+
+        let credentialKeys: [IntegrationCredentialKey] = [
+            .gmailAccessToken,
+            .gmailRefreshToken,
+            .gmailAccountEmail,
+            .gmailTokenExpiresAt,
+            .notionAPIKey,
+            .notionDatabaseID,
+            .readwiseToken
+        ]
+        for key in credentialKeys {
+            IntegrationCredentialStore.delete(key)
+        }
+        IntegrationsService.setGmailSessionExpired(false)
+        IntegrationsService.setNotionAuthInvalid(false)
+        IntegrationsService.setReadwiseAuthInvalid(false)
+        IntegrationsService.setKindleVerified(false)
+
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: Self.subscriptionsDefaultsKey)
+        defaults.removeObject(forKey: Self.annotationsDefaultsKey)
+        defaults.removeObject(forKey: Self.readingActivityTimestampsDefaultsKey)
+        defaults.removeObject(forKey: Self.dismissedDiscoverTargetsDefaultsKey)
+        defaults.removeObject(forKey: "readerpod.gmail.followedSendersJSON")
+        defaults.removeObject(forKey: "readerpod.gmail.lastSyncTimestamp")
+        defaults.removeObject(forKey: "readerpod.gmail.lastSyncCount")
+        defaults.removeObject(forKey: Self.forwardingAliasDefaultsKey)
+        newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
+
+        clearLocalCachesAndNotifications()
+
+        NotificationCenter.default.post(
+            name: Notification.Name("app.readerpod.gmailAuthDidChange"),
+            object: nil
+        )
+        NotificationCenter.default.post(
+            name: Notification.Name("app.readerpod.authDidChange"),
+            object: nil
+        )
+    }
+
+    internal func wipeAllPersistedLocalDataForAccountDeletion() {
+        isHydratingPersistedState = true
+        defer { isHydratingPersistedState = false }
+
+        try? database?.wipeAllTables()
+
+        items.removeAll()
+        annotations.removeAll()
+        folioThreads.removeAll()
+        subscriptions.removeAll()
+        dismissedDiscoverTargets.removeAll()
+        lastDismissedTarget = nil
+        liveDiscoverSections.removeAll()
+        discoverCatalog.removeAll()
+        lastReadTimestamps.removeAll()
+        selectedArticleID = nil
+        appearance = ReaderAppearanceSettings()
+        var resetLangPrefs = LanguageAudioPreferences()
+        let defaultLang = LanguagePreferences.defaultPreferredLanguage()
+        resetLangPrefs.preferredReadLanguage = defaultLang
+        resetLangPrefs.preferredAudioLanguage = defaultLang
+        languagePreferences = resetLangPrefs
+        previewStyle = .summary
+        queueSort = .manual
+        personalizationEnabled = true
+        userKindleEmail = ""
+        isGetStartedDismissed = false
+        hasEnabledSaveFromPhone = false
+        hasCompletedOnboarding = false
+        isProEntitled = false
+        isAuthenticated = false
+    }
+
+    public func persistAppearance() {
+        let defaults = UserDefaults.standard
+        defaults.set(appearance.theme.rawValue, forKey: Self.readerThemeDefaultsKey)
+        defaults.set(appearance.theme.rawValue, forKey: Self.legacyReaderThemeDefaultsKey)
+        defaults.set(appearance.fontFamily.rawValue, forKey: Self.readerFontFamilyDefaultsKey)
+        defaults.set(appearance.chineseFontFamily.rawValue, forKey: Self.readerChineseFontFamilyDefaultsKey)
+        defaults.set(appearance.fontSize, forKey: Self.readerFontSizeDefaultsKey)
+        defaults.set(appearance.lineSpacing, forKey: Self.readerLineSpacingDefaultsKey)
+        defaults.set(appearance.marginWidth.rawValue, forKey: Self.readerMarginWidthDefaultsKey)
+    }
+
+    public func syncThemeForSystemColorScheme(_ scheme: ColorScheme) {
+        let defaults = UserDefaults.standard
+        guard !defaults.bool(forKey: "readerpod.reader.themeExplicitOverride") else { return }
+        let themeMode = defaults.string(forKey: "readerpod.appearance.appTheme") ?? "system"
+        guard themeMode == "system" else { return }
+        let resolved: ReaderTheme
+        if scheme == .dark {
+            let darkID = defaults.string(forKey: "readerpod.appearance.darkInterfaceColor") ?? "carbon"
+            switch darkID {
+            case "black": resolved = .pureBlack
+            case "winter": resolved = .winter
+            case "forest": resolved = .forest
+            default: resolved = .carbon
+            }
+        } else {
+            let lightID = defaults.string(forKey: "readerpod.appearance.lightInterfaceColor") ?? "white"
+            switch lightID {
+            case "sepia": resolved = .sepia
+            case "dawn": resolved = .dawn
+            case "paper": resolved = .paper
+            default: resolved = .light
+            }
+        }
+        if appearance.theme != resolved {
+            appearance.theme = resolved
+        }
+    }
+
+    /// Returns the actual reading activity date for an item, falling back to `savedAt` only for
+    /// historical completed items that predate reading-timestamp tracking.
+    public func lastReadDate(for item: LibraryItemViewModel) -> Date? {
+        if let ts = lastReadTimestamps[item.id] ?? lastReadTimestamps[item.articleID] {
+            return Date(timeIntervalSince1970: ts)
+        }
+        if item.progressRatio >= 0.95 {
+            return item.savedAt
+        }
+        return nil
     }
 
     private func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {
@@ -288,6 +543,9 @@ public final class ReaderPodAppStore {
             if !hydrated.isEmpty {
                 var merged = items
                 for remote in hydrated {
+                    if Self.isPoisonedGmailLoginItem(remote) {
+                        continue
+                    }
                     let remoteURL = remote.canonicalURL.lowercased()
                     if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
                         let existing = merged[idx]
@@ -296,9 +554,15 @@ public final class ReaderPodAppStore {
                                 || remote.authorsDisplay.hasPrefix("http")
                                 || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
                                 || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
+                        let existingHasCover = existing.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                        let remoteHasCover = remote.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                        let existingImageCount = existing.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                        let remoteImageCount = remote.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
                         let keepLocalContent = isDirtyRemoteX
                             || existing.sourceType == .podcast
                             || existing.sourceType == .youtube
+                            || (existingHasCover && !remoteHasCover && existing.blocks.count > 3)
+                            || (existingImageCount > remoteImageCount && existing.blocks.count > 3)
                             || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
 
                         var updated = remote
@@ -333,9 +597,34 @@ public final class ReaderPodAppStore {
                             updated.accessState = .publicFull
                             updated.fallbackReason = nil
                         }
+                        // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
+                        var seenTags = Set<String>()
+                        let mergedTags = (existing.tags + updated.tags)
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                            .filter { !$0.isEmpty && seenTags.insert($0).inserted }
+                        let shouldPushLocalTags = !existing.tags.isEmpty && remote.tags.isEmpty
+                        updated.tags = mergedTags
+                        updated.isFavorite = existing.isFavorite || updated.isFavorite
+                        updated.isPinned = existing.isPinned || updated.isPinned
+                        if !existing.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && updated.note.isEmpty {
+                            updated.note = existing.note
+                        }
+                        if existing.progressRatio > updated.progressRatio {
+                            updated.progressRatio = existing.progressRatio
+                            updated.progressLocatorID = existing.progressLocatorID
+                        }
                         updated.queueOrder = existing.queueOrder
                         updated.savedAt = max(updated.savedAt, existing.savedAt)
                         merged[idx] = updated
+                        if shouldPushLocalTags {
+                            let itemID = updated.id
+                            Task { [apiClient] in
+                                _ = try? await apiClient.updateLibraryItem(
+                                    itemID: itemID,
+                                    patch: UpdateLibraryItemPatch(tags: mergedTags)
+                                )
+                            }
+                        }
                     } else {
                         merged.append(remote)
                     }
@@ -352,73 +641,78 @@ public final class ReaderPodAppStore {
         }
     }
 
-    public func fetchDiscoverFromCloud() async {
-        let baseURL = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
-        isLoadingDiscover = true
+    public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
+        // Hydrate instantaneously from bounded disk cache if memory is empty.
+        if liveDiscoverSections.isEmpty,
+           let cached = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
+            applyLiveDiscoverResponse(cached)
+        }
+
+        isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
         discoverErrorMessage = nil
         defer { isLoadingDiscover = false }
 
-        do {
-            var request = URLRequest(url: baseURL)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 15
-            if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
-                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            }
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                discoverErrorMessage = "Cloud Discover returned an unexpected status."
-                return
-            }
-            let decoded = try JSONDecoder().decode(CloudDiscoverFeedResponse.self, from: data)
-            let tones: [EditorialCoverTone] = [.terracotta, .navy, .slate, .sage, .deepInk, .warmPaper]
-            var sectionModels: [DiscoverSectionModel] = []
-            for section in decoded.sections {
-                let key = DiscoverSectionKey(rawValue: section.section_key) ?? .topPicks
-                let cards: [DiscoverCardItem] = section.cards.enumerated().map { idx, card in
-                    let authorNames = card.authors.map(\.name)
-                    let displayAuthor = authorNames.isEmpty ? card.source_name : authorNames.joined(separator: ", ")
-                    let parsedDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(card.published_at))
-                        ?? (try? Date.ISO8601FormatStyle().parse(card.published_at))
-                        ?? Date()
-                    let topic = card.topics.first?.capitalized ?? card.source_name
-                    return DiscoverCardItem(
-                        id: card.catalog_item_id,
-                        articleID: card.article_id,
-                        canonicalURL: card.canonical_url,
-                        sourceName: card.source_name,
-                        sourceDomain: card.source_domain,
-                        authors: authorNames.isEmpty ? [displayAuthor] : authorNames,
-                        title: card.title,
-                        summary: card.summary,
-                        detectedLanguage: card.detected_language ?? "en",
-                        translatedTitle: card.translated_title,
-                        translatedSummary: card.translated_summary,
-                        readingTimeMinutes: max(1, card.reading_time_minutes),
-                        coverImageURL: card.cover_image_url,
-                        editorialTone: tones[idx % tones.count],
-                        topics: card.topics,
-                        reasonKind: key == .timelessClassics ? .timelessClassic : .editorialPick,
-                        reasonLabel: card.reason?.label ?? topic,
-                        publishedAt: parsedDate,
-                        blocks: [
-                            ContentBlock(
-                                locatorID: "blk_0001_summary",
-                                position: 0,
-                                blockType: "paragraph",
-                                plainText: card.summary
-                            )
-                        ]
-                    )
-                }
-                if !cards.isEmpty {
-                    sectionModels.append(DiscoverSectionModel(key: key, items: cards))
-                }
-            }
-            discoverCatalog = sectionModels
-        } catch {
-            discoverErrorMessage = "Unable to load live Discover feed from server."
+        let topics = preferredDiscoverTopics()
+        if let liveResponse = await LiveDiscoverService.shared.fetchFeed(
+            topics: topics,
+            forceRefresh: forceRefresh
+        ) {
+            applyLiveDiscoverResponse(liveResponse)
+            return
         }
+
+        // Offline / unreachable fallback: keep disk-cached live feed if present; never inject hardcoded seed articles.
+        if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
+            discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
+        } else if forceRefresh {
+            discoverErrorMessage = "Offline — showing cached Discover feed."
+        }
+    }
+
+    public func sendDiscoverSignal(itemURL: String, signal: String, section: String? = nil) {
+        let trimmed = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        LiveServicesManager.track(
+            "discover_signal_sent",
+            properties: [
+                "signal": signal,
+                "section": section ?? "unknown"
+            ]
+        )
+        Task {
+            await LiveDiscoverService.shared.sendSignal(
+                itemURL: trimmed,
+                signal: signal,
+                section: section
+            )
+        }
+    }
+
+    private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
+        let mapped = LiveDiscoverService.mapSections(from: response)
+        guard !mapped.liveSections.isEmpty else { return }
+        liveDiscoverSections = mapped.liveSections
+        discoverCatalog = mapped.catalogSections
+        discoverRankingEngine = response.rankingEngine
+        discoverErrorMessage = nil
+    }
+
+    private func preferredDiscoverTopics() -> [String] {
+        var counts: [String: Int] = [:]
+        for item in items.prefix(30) {
+            for tag in item.tags {
+                let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !normalized.isEmpty else { continue }
+                counts[normalized, default: 0] += 1
+            }
+        }
+        return counts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(8)
+            .map(\.key)
     }
 
     public func replayOnboarding() {
@@ -602,7 +896,9 @@ public final class ReaderPodAppStore {
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let safariExtracted = LiveWebArticleExtractor.consumeAndExtractCapturedSafariHTML(for: parsed)
+        // Check non-destructively so `SharedCaptures/*.html` remains intact for Edge `/v1/extract`
+        // inside `LiveWebArticleExtractor.fetchAndExtractResult(url:)`.
+        let hasSafariCapture = LiveWebArticleExtractor.hasCapturedSafariHTML(for: parsed)
 
         if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
             var updated = items[existingIndex]
@@ -627,14 +923,9 @@ public final class ReaderPodAppStore {
                 items[existingIndex] = updated
                 persist(updated, includeContent: false)
             }
-            if let safariExtracted {
-                applyExtractedWebArticle(safariExtracted, targetID: updated.id, fallbackLocalID: updated.id, showSavedBanner: false)
-                let refreshed = items.first(where: { $0.id == updated.id }) ?? updated
-                bannerMessage = "Updated from Safari: \(refreshed.title)"
-                return (refreshed, true)
-            }
             let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
-            let needsReExtract = updated.accessState != .publicFull
+            let needsReExtract = hasSafariCapture
+                || updated.accessState != .publicFull
                 || existingTextBlocks < 2
                 || updated.importStatus != "ready"
             if needsReExtract {
@@ -650,7 +941,9 @@ public final class ReaderPodAppStore {
                 }
             }
             if !silentDuplicateBanner {
-                if needsReExtract {
+                if hasSafariCapture {
+                    bannerMessage = "Updating from Safari…"
+                } else if needsReExtract {
                     bannerMessage = "Re-extracting article in Queue…"
                 } else if wasInQueue {
                     bannerMessage = "Already in your Queue."
@@ -709,9 +1002,6 @@ public final class ReaderPodAppStore {
         items.insert(newItem, at: 0)
         persist(newItem, includeContent: true)
         let localID = newItem.id
-        if let safariExtracted {
-            applyExtractedWebArticle(safariExtracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: false)
-        }
         activeSaveCount += 1
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
             ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
@@ -735,10 +1025,9 @@ public final class ReaderPodAppStore {
                     let content = try? await apiClient.getArticleContent(itemID: dto.id)
                     let backendBlocks = content?.blocks ?? []
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
-                    let safariTextCount = safariExtracted?.blocks.filter { $0.blockType != "image" }.count ?? 0
-                    let useSafariCapture = safariExtracted != nil && safariTextCount >= backendTextCount
                     let existingIdx = self.items.firstIndex(where: { $0.id == localID || $0.id == dto.id })
                     let existingItem = existingIdx.map { self.items[$0] }
+                    let oldArticleID = existingItem?.articleID ?? newItem.articleID
                     var synced = self.makeViewModel(
                         from: dto,
                         blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
@@ -757,18 +1046,41 @@ public final class ReaderPodAppStore {
                     } else {
                         self.items.insert(synced, at: 0)
                     }
+                    if synced.id != localID || synced.articleID != oldArticleID {
+                        self.rekeyAnnotations(
+                            fromItemID: localID,
+                            oldArticleID: oldArticleID,
+                            toItemID: synced.id,
+                            newArticleID: synced.articleID,
+                            title: synced.title,
+                            sourceDomain: synced.sourceDomain
+                        )
+                        if self.selectedArticleID == localID {
+                            self.selectedArticleID = synced.id
+                        }
+                    }
                     if synced.id != localID {
                         try? self.libraryStore?.deleteItem(id: localID)
                     }
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
 
-                    if useSafariCapture, let safariExtracted {
-                        self.applyExtractedWebArticle(safariExtracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: false)
-                    } else if backendTextCount < 2 || synced.accessState != .publicFull {
+                    let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                    let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                    if hasSafariCapture
+                        || backendTextCount < 2
+                        || synced.accessState != .publicFull
+                        || (synced.sourceType == .web && !backendHasCover) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                         case .success(let extracted):
-                            self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
+                            let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                            let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                            let extractedTextCount = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }.count
+                            let improvesMedia = (extractedHasCover && !backendHasCover)
+                                || (extractedImageCount > backendImageCount && extractedTextCount >= max(2, backendTextCount / 2))
+                            if hasSafariCapture || backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
+                                self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
+                            }
                         case .failure(let error):
                             if backendTextCount == 0 {
                                 self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
@@ -785,14 +1097,12 @@ public final class ReaderPodAppStore {
                             xSaveMode: coreXSaveMode
                         )
                     }
-                    // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast on-device.
-                    if safariExtracted == nil {
-                        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
-                        case .success(let extracted):
-                            self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
-                        case .failure(let error):
-                            self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
-                        }
+                    // Backend unavailable or unauthenticated (e.g. 401): extract real article/podcast (including Safari capture).
+                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    case .success(let extracted):
+                        self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
+                    case .failure(let error):
+                        self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
                     }
                 }
             }
@@ -809,18 +1119,16 @@ public final class ReaderPodAppStore {
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
-                if safariExtracted == nil {
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
-                    case .success(let extracted):
-                        self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
-                    case .failure(let error):
-                        self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
-                    }
+                switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                case .success(let extracted):
+                    self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
+                case .failure(let error):
+                    self.markExtractionFailed(targetID: localID, fallbackLocalID: localID, error: error, showBanner: true)
                 }
             }
         }
         let resolvedItem = items.first(where: { $0.id == localID }) ?? newItem
-        bannerMessage = safariExtracted != nil ? "Saved from Safari: \(resolvedItem.title)" : "Saved to your Queue."
+        bannerMessage = hasSafariCapture ? "Saving from Safari…" : "Saved to your Queue."
         return (resolvedItem, false)
     }
 
@@ -926,6 +1234,14 @@ public final class ReaderPodAppStore {
                 if selectedArticleID == loser.id {
                     selectedArticleID = merged.id
                 }
+                rekeyAnnotations(
+                    fromItemID: loser.id,
+                    oldArticleID: loser.articleID,
+                    toItemID: merged.id,
+                    newArticleID: merged.articleID,
+                    title: merged.title,
+                    sourceDomain: merged.sourceDomain
+                )
                 kept[idx] = merged
                 modifiedWinnerIDs.insert(merged.id)
                 deletedIDs.append(loser.id)
@@ -960,13 +1276,77 @@ public final class ReaderPodAppStore {
         }
     }
 
+    /// Returns `true` for Gmail or forwarded newsletter items that MUST NEVER be scraped
+    /// via `LiveWebArticleExtractor` (scraping `mail.google.com` redirects to `accounts.google.com`
+    /// and poisons the item with Google's "Sign in to continue to Gmail" page).
+    public nonisolated static func isEmailNewsletterItem(_ item: LibraryItemViewModel) -> Bool {
+        let articleIDLower = item.articleID.lowercased()
+        let itemIDLower = item.id.lowercased()
+        let domainLower = item.sourceDomain.lowercased()
+        let urlLower = item.canonicalURL.lowercased()
+        return articleIDLower.hasPrefix("gmail-")
+            || articleIDLower.hasPrefix("fwd-")
+            || itemIDLower.hasPrefix("gmail-")
+            || itemIDLower.hasPrefix("fwd-")
+            || domainLower.contains("mail.google.com")
+            || domainLower.contains("accounts.google.com")
+            || urlLower.contains("mail.google.com")
+            || urlLower.contains("accounts.google.com")
+            || urlLower.hasPrefix("readerpod-mail://")
+    }
+
+    /// Identifies items previously poisoned by scraping an unauthenticated Gmail login wall.
+    public nonisolated static func isPoisonedGmailLoginItem(_ item: LibraryItemViewModel) -> Bool {
+        let domainLower = item.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if domainLower == "accounts.google.com" || domainLower.hasSuffix(".accounts.google.com") {
+            return true
+        }
+        let titleTrimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let containsSignInPrompt = item.blocks.contains { block in
+            block.plainText.localizedCaseInsensitiveContains("Sign in to continue to Gmail")
+        } || item.summary.localizedCaseInsensitiveContains("Sign in to continue to Gmail")
+        if titleTrimmed.caseInsensitiveCompare("Gmail") == .orderedSame && containsSignInPrompt {
+            return true
+        }
+        if Self.isEmailNewsletterItem(item) && containsSignInPrompt {
+            return true
+        }
+        return false
+    }
+
+    /// Automatically removes any previously poisoned Gmail login-wall records from memory and GRDB.
+    @MainActor
+    @discardableResult
+    public func purgePoisonedGmailItems() -> Int {
+        let poisoned = items.filter { Self.isPoisonedGmailLoginItem($0) }
+        guard !poisoned.isEmpty else { return 0 }
+        let poisonedIDs = Set(poisoned.map(\.id))
+        let poisonedArticleIDs = Set(poisoned.map(\.articleID))
+        items.removeAll { poisonedIDs.contains($0.id) }
+        annotations.removeAll { poisonedIDs.contains($0.itemID) || poisonedArticleIDs.contains($0.articleID) }
+        if let selectedArticleID, poisonedIDs.contains(selectedArticleID) {
+            self.selectedArticleID = nil
+        }
+        for id in poisonedIDs {
+            try? libraryStore?.deleteItem(id: id)
+        }
+        return poisonedIDs.count
+    }
+
     @MainActor
     /// Automatically self-heals any existing Queue/Inbox items that still have numeric fallback titles
     /// (e.g. `Id1674008350`), `"Queued for extraction..."` placeholders, duplicates, or missing podcast artwork.
     public func healIncompleteQueueItems() async {
+        guard !isHealingIncompleteQueueItems else { return }
+        isHealingIncompleteQueueItems = true
+        defer { isHealingIncompleteQueueItems = false }
+
+        purgePoisonedGmailItems()
         deduplicateLibraryItems()
 
         let candidates = items.filter { item in
+            guard !Self.isEmailNewsletterItem(item) else { return false }
+            guard !healQueueAttemptedItemIDs.contains(item.id) else { return false }
             let hasNumericTitle = item.title.lowercased().hasPrefix("id")
                 && item.title.count > 2
                 && item.title.dropFirst(2).allSatisfy(\.isNumber)
@@ -977,9 +1357,12 @@ public final class ReaderPodAppStore {
                     || item.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
                     || item.authorsDisplay.lowercased() == "x.com"
                     || item.blocks.first?.mediaRef?.contains("profile_images") == true)
-            return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape
+            let isVideoArticleMissingVideoBlock = ArticleHeroVideoDescriptor.isKnownVideoArticleURL(item.canonicalURL)
+                && ArticleHeroVideoDescriptor.resolve(for: item) == nil
+            return hasNumericTitle || hasPlaceholder || item.importStatus == "queued" || isLegacyXScrape || isVideoArticleMissingVideoBlock
         }
         for candidate in candidates.prefix(6) {
+            healQueueAttemptedItemIDs.insert(candidate.id)
             await ensureExtractedIfPlaceholder(for: candidate.id)
         }
 
@@ -988,11 +1371,13 @@ public final class ReaderPodAppStore {
 
         // Backfill real podcast show artwork (`artworkUrl600`) for existing podcast items missing cover art
         let podcastsMissingArtwork = items.filter { item in
-            (item.sourceType == .podcast || item.sourceDomain.contains("podcasts.apple.com"))
+            !podcastArtworkAttemptedItemIDs.contains(item.id)
+                && (item.sourceType == .podcast || item.sourceDomain.contains("podcasts.apple.com"))
                 && ArticleEditorialMetadata.heroImageURL(for: item) == nil
         }
         var didUpdateArtwork = false
         for pod in podcastsMissingArtwork.prefix(12) {
+            podcastArtworkAttemptedItemIDs.insert(pod.id)
             if let artworkURL = await LiveWebArticleExtractor.fetchPodcastArtworkURL(
                 title: pod.title,
                 author: pod.authorsDisplay,
@@ -1010,12 +1395,15 @@ public final class ReaderPodAppStore {
         // Universal avatar hydration (zero domain whitelists): works for ANY independent site,
         // newsroom, blog, or multi-author platform whose author/publication avatar isn't cached yet.
         let itemsMissingAvatar = items.filter { item in
-            item.sourceType != .podcast
+            !avatarHydrationAttemptedItemIDs.contains(item.id)
+                && item.sourceType != .podcast
+                && !Self.isEmailNewsletterItem(item)
                 && !item.canonicalURL.isEmpty
                 && AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
                 && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
+            avatarHydrationAttemptedItemIDs.insert(candidate.id)
             var resolvedAvatar: URL?
             var resolvedAuthor = candidate.authorsDisplay
             if let remoteProfile = await AuthorDirectory.resolveRemote(
@@ -1026,7 +1414,10 @@ public final class ReaderPodAppStore {
                 if !remoteProfile.displayName.isEmpty {
                     resolvedAuthor = remoteProfile.displayName
                 }
-            } else if let url = URL(string: candidate.canonicalURL),
+            } else if !Self.isEmailNewsletterItem(candidate),
+                      let url = URL(string: candidate.canonicalURL),
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "http" || scheme == "https",
                       let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
                       let avatarURL = extracted.authorAvatarURL {
                 resolvedAvatar = avatarURL
@@ -1048,8 +1439,172 @@ public final class ReaderPodAppStore {
         }
     }
 
+    private struct AutoTagClassifyCandidate: Sendable {
+        let itemID: String
+        let title: String
+        let summary: String?
+        let content: String?
+        let url: String?
+    }
+
+    private struct AutoTagClassifyRequest: Encodable, Sendable {
+        let title: String
+        let summary: String?
+        let content: String?
+        let url: String?
+        let max_tags: Int
+    }
+
+    private struct AutoTagClassifyResponse: Decodable, Sendable {
+        let tags: [String]?
+        let status: String?
+    }
+
+    /// Backfills canonical Gemini Decisions auto-tags (`POST /v1/articles/classify`) for existing
+    /// untagged Queue items in visible top-to-bottom order (Unread -> Pinned -> `queueOrder`).
+    /// Caps each pass at 12 unattempted items with bounded concurrency (max 3 in-flight) and
+    /// never overwrites user-entered manual tags.
+    public func backfillMissingAutoTagsIfNeeded() async {
+        guard !isBackfillingAutoTags, let apiBaseURL else { return }
+        isBackfillingAutoTags = true
+        defer { isBackfillingAutoTags = false }
+
+        let candidates: [AutoTagClassifyCandidate] = items
+            .filter { item in
+                item.state == .queue
+                    && item.tags.isEmpty
+                    && !autoTagAttemptedItemIDs.contains(item.id)
+                    && !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            .sorted { lhs, rhs in
+                let lhsUnread = lhs.progressRatio < 0.95
+                let rhsUnread = rhs.progressRatio < 0.95
+                if lhsUnread != rhsUnread { return lhsUnread }
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                if lhs.queueOrder != rhs.queueOrder { return lhs.queueOrder < rhs.queueOrder }
+                return lhs.savedAt > rhs.savedAt
+            }
+            .prefix(12)
+            .map { item in
+                autoTagAttemptedItemIDs.insert(item.id)
+                let trimmedTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                let snippet = item.blocks
+                    .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .prefix(8)
+                    .joined(separator: "\n")
+                let boundedContent = snippet.isEmpty ? nil : String(snippet.prefix(1500))
+                let trimmedURL = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                return AutoTagClassifyCandidate(
+                    itemID: item.id,
+                    title: trimmedTitle,
+                    summary: trimmedSummary.isEmpty ? nil : trimmedSummary,
+                    content: boundedContent,
+                    url: trimmedURL.isEmpty ? nil : trimmedURL
+                )
+            }
+
+        guard !candidates.isEmpty else { return }
+
+        let versionedBase = apiBaseURL.path.contains("/v1")
+            ? apiBaseURL
+            : apiBaseURL.appendingPathComponent("v1")
+        let endpoint = versionedBase
+            .appendingPathComponent("articles")
+            .appendingPathComponent("classify")
+        let bearerToken = try? await authTokenProvider?.bearerToken()
+
+        let maxConcurrency = 3
+        let results: [(String, [String])] = await withTaskGroup(of: (String, [String])?.self) { group in
+            var collected: [(String, [String])] = []
+            var nextIndex = 0
+
+            func enqueueNext() {
+                guard nextIndex < candidates.count else { return }
+                let candidate = candidates[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    guard let tags = await Self.fetchAutoTags(
+                        for: candidate,
+                        endpoint: endpoint,
+                        bearerToken: bearerToken
+                    ) else { return nil }
+                    return (candidate.itemID, tags)
+                }
+            }
+
+            for _ in 0..<min(maxConcurrency, candidates.count) {
+                enqueueNext()
+            }
+
+            for await result in group {
+                if let result {
+                    collected.append(result)
+                }
+                enqueueNext()
+            }
+            return collected
+        }
+
+        for (itemID, tags) in results {
+            guard let idx = items.firstIndex(where: { $0.id == itemID }),
+                  items[idx].tags.isEmpty else { continue }
+            items[idx].tags = tags
+            persist(items[idx], includeContent: false)
+            if let apiClient {
+                Task {
+                    _ = try? await apiClient.updateLibraryItem(
+                        itemID: itemID,
+                        patch: UpdateLibraryItemPatch(tags: tags)
+                    )
+                }
+            }
+        }
+    }
+
+    private nonisolated static func fetchAutoTags(
+        for candidate: AutoTagClassifyCandidate,
+        endpoint: URL,
+        bearerToken: String?
+    ) async -> [String]? {
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken, !bearerToken.isEmpty {
+            request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        let payload = AutoTagClassifyRequest(
+            title: candidate.title,
+            summary: candidate.summary,
+            content: candidate.content,
+            url: candidate.url,
+            max_tags: 3
+        )
+        guard let body = try? JSONEncoder().encode(payload) else { return nil }
+        request.httpBody = body
+
+        guard let (data, response) = try? await ResilientHTTPClient.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(AutoTagClassifyResponse.self, from: data),
+              decoded.status == "ok" else {
+            return nil
+        }
+
+        var seen = Set<String>()
+        let normalized = (decoded.tags ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+        return normalized.isEmpty ? nil : normalized
+    }
+
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
+        if Self.isEmailNewsletterItem(item) {
+            return
+        }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
         let hasSubstantialContent = item.blocks.count > 3 && totalTextLength >= 600
         let hasNumericFallbackTitle = item.title.lowercased().hasPrefix("id")
@@ -1078,27 +1633,97 @@ public final class ReaderPodAppStore {
             && (AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
                 || hasNoiseAvatarBlock
                 || item.blocks.contains(where: { $0.blockType == "paragraph" && $0.plainText.contains(/[\p{Han}]\s+[\p{Han}]/) }))
-        let isReadyPaywallHandoff = item.accessState == .paywallPreview && item.importStatus == "ready"
-        let needsPodcastTranscript = item.sourceType == .podcast && !hasSubstantialContent
-        let needsExtraction = !isReadyPaywallHandoff && (isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || (!hasSubstantialContent && (
-            item.importStatus == "queued"
+        let isVideoArticleMissingVideoBlock = ArticleHeroVideoDescriptor.isKnownVideoArticleURL(item.canonicalURL)
+            && ArticleHeroVideoDescriptor.resolve(for: item) == nil
+        // Backfill structured transcriptSegments immediately when an existing YouTube/podcast item
+        // already has timestamped `[MM:SS]` blocks from an earlier extraction.
+        if (item.sourceType == .youtube || item.sourceType == .podcast),
+           item.transcriptSegments.isEmpty {
+            let parsedExisting = Self.parseTranscriptSegments(from: item.blocks)
+            if !parsedExisting.isEmpty,
+               let idx = items.firstIndex(where: { $0.id == itemID }) {
+                var updated = items[idx]
+                updated.transcriptSegments = parsedExisting
+                if updated.transcriptMetadata == nil {
+                    let detectedLang = LanguagePreferences.detectArticleLanguage(title: updated.title, blocks: updated.blocks)
+                    updated.transcriptMetadata = TranscriptMetadata(
+                        audioLanguage: detectedLang,
+                        transcriptLanguage: detectedLang,
+                        sourceKind: updated.sourceType == .youtube ? .manualCaption : .rssTranscript,
+                        isTranslatedTrack: false
+                    )
+                }
+                items[idx] = updated
+                persist(updated, includeContent: true)
+            }
+        }
+
+        let refreshedItemForCheck = items.first(where: { $0.id == itemID }) ?? item
+        let isReadyPaywallHandoff = refreshedItemForCheck.accessState == .paywallPreview && refreshedItemForCheck.importStatus == "ready"
+        let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
+            && refreshedItemForCheck.transcriptSegments.isEmpty
+            && !hasSubstantialContent
+        let existingHasCoverOrVideo = refreshedItemForCheck.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+        let existingImageCount = refreshedItemForCheck.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+        let hasCachedEditorialArtwork = PodcastArtworkCache.url(
+            itemID: refreshedItemForCheck.id,
+            canonicalURL: refreshedItemForCheck.canonicalURL,
+            title: refreshedItemForCheck.title
+        ) != nil
+        // One-time signal-driven self-heal for previously saved web articles missing their cover block or
+        // stripped of inline images by an earlier extractor version (zero hardcoded domain checks).
+        let needsMediaHeal = !isReadyPaywallHandoff
+            && refreshedItemForCheck.sourceType == .web
+            && hasSubstantialContent
+            && !existingHasCoverOrVideo
+            && !mediaHealAttemptedItemIDs.contains(itemID)
+            && (hasCachedEditorialArtwork || existingImageCount == 0)
+        let needsExtraction = !isReadyPaywallHandoff && (isLegacyXScrape || isXArticleMissingEmbeddedTweets || isLegacyWeChatScrape || hasNoiseAvatarBlock || isVideoArticleMissingVideoBlock || (!hasSubstantialContent && (
+            refreshedItemForCheck.importStatus == "queued"
                 || hasNumericFallbackTitle
                 || needsPodcastTranscript
-                || item.blocks.isEmpty
-                || item.blocks.count <= 1
+                || refreshedItemForCheck.blocks.isEmpty
+                || refreshedItemForCheck.blocks.count <= 1
                 || totalTextLength < 180
         )))
-        if needsExtraction,
+        if (needsExtraction || needsMediaHeal),
            let url = URL(string: item.canonicalURL),
            let scheme = url.scheme?.lowercased(),
            scheme == "http" || scheme == "https" {
+            if needsMediaHeal {
+                mediaHealAttemptedItemIDs.insert(itemID)
+            }
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
-                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
+                let extractedHasCoverOrVideo = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                let improvesMedia = (extractedHasCoverOrVideo && !existingHasCoverOrVideo)
+                    || extractedImageCount > existingImageCount
+                if needsExtraction || improvesMedia {
+                    applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
+                }
             case .success:
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+                if needsExtraction {
+                    markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+                }
             case .failure(let error):
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
+                if needsExtraction {
+                    markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
+                }
+            }
+        }
+
+        // Self-healing re-hydration for already-saved articles whose embedded X tweet blocks fell
+        // back to the "View post on X" placeholder (e.g. from prior unthrottled bursts).
+        if let currentItem = items.first(where: { $0.id == itemID }),
+           LiveWebArticleExtractor.hasPlaceholderTweetBlocks(currentItem.blocks) {
+            let healedBlocks = await LiveWebArticleExtractor.rehydratePlaceholderTweetBlocks(currentItem.blocks)
+            if healedBlocks != currentItem.blocks,
+               let idx = items.firstIndex(where: { $0.id == itemID }) {
+                var updated = items[idx]
+                updated.blocks = healedBlocks
+                items[idx] = updated
+                persist(updated, includeContent: true)
             }
         }
 
@@ -1106,7 +1731,9 @@ public final class ReaderPodAppStore {
         // and if the feed has none, automatically generate the transcript via Cloud AI STT (never show an error wall).
         if let refreshedPod = items.first(where: { $0.id == itemID }),
            refreshedPod.sourceType == .podcast,
+           refreshedPod.transcriptSegments.isEmpty,
            refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
+            var usedCloudSTT = false
             var transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
                 title: refreshedPod.title,
                 author: refreshedPod.authorsDisplay
@@ -1117,11 +1744,28 @@ public final class ReaderPodAppStore {
                     audioURL: audioURL,
                     bearerToken: token
                 )
+                usedCloudSTT = !transcriptBlocks.isEmpty
             }
             if !transcriptBlocks.isEmpty,
                let idx = items.firstIndex(where: { $0.id == itemID }) {
                 var updated = items[idx]
                 updated.blocks = transcriptBlocks
+                let parsedSegments = Self.parseTranscriptSegments(
+                    from: transcriptBlocks,
+                    synthesizeIfPlainText: usedCloudSTT
+                )
+                if !parsedSegments.isEmpty {
+                    updated.transcriptSegments = parsedSegments
+                    if updated.transcriptMetadata == nil {
+                        let detectedLang = LanguagePreferences.detectArticleLanguage(title: updated.title, blocks: transcriptBlocks)
+                        updated.transcriptMetadata = TranscriptMetadata(
+                            audioLanguage: detectedLang,
+                            transcriptLanguage: detectedLang,
+                            sourceKind: usedCloudSTT ? .stt : .rssTranscript,
+                            isTranslatedTrack: false
+                        )
+                    }
+                }
                 updated.accessState = .publicFull
                 updated.fallbackReason = nil
                 items[idx] = updated
@@ -1243,6 +1887,12 @@ public final class ReaderPodAppStore {
         if let publishedAt = extracted.publishedAt {
             updated.publishedAt = publishedAt
         }
+        if updated.tags.isEmpty, !extracted.suggestedTags.isEmpty {
+            var seenSuggestedTags = Set<String>()
+            updated.tags = extracted.suggestedTags
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seenSuggestedTags.insert($0).inserted }
+        }
         updated.importStatus = "ready"
         if extracted.isPodcast, let audioStreamURL = extracted.audioStreamURL {
             updated.sourceType = .podcast
@@ -1254,6 +1904,21 @@ public final class ReaderPodAppStore {
                     sourceKind: .rssTranscript,
                     isTranslatedTrack: false
                 )
+            }
+        }
+        if updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast {
+            let parsedSegments = Self.parseTranscriptSegments(from: extracted.blocks)
+            if !parsedSegments.isEmpty {
+                updated.transcriptSegments = parsedSegments
+                if updated.transcriptMetadata == nil {
+                    let detectedLang = LanguagePreferences.detectArticleLanguage(title: updated.title, blocks: extracted.blocks)
+                    updated.transcriptMetadata = TranscriptMetadata(
+                        audioLanguage: detectedLang,
+                        transcriptLanguage: detectedLang,
+                        sourceKind: updated.sourceType == .youtube ? .manualCaption : .rssTranscript,
+                        isTranslatedTrack: false
+                    )
+                }
             }
         }
         if let authorAvatarURL = extracted.authorAvatarURL {
@@ -1281,6 +1946,63 @@ public final class ReaderPodAppStore {
         }
     }
 
+    /// Parses timestamped `[MM:SS]` or `[H:MM:SS]` caption/transcript blocks into structured `TranscriptSegment`s.
+    internal nonisolated static func parseTranscriptSegments(
+        from blocks: [ContentBlock],
+        synthesizeIfPlainText: Bool = false
+    ) -> [TranscriptSegment] {
+        let timestampRegex = #/^\[\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*\]\s*(.+)$/#
+        var parsedEntries: [(startMS: Int, text: String)] = []
+
+        for block in blocks {
+            guard block.blockType != "image", block.blockType != "video", block.blockType != "divider" else { continue }
+            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let match = trimmed.firstMatch(of: timestampRegex) {
+                let first = Int(match.output.1) ?? 0
+                let second = Int(match.output.2) ?? 0
+                let startSeconds: Int
+                if let thirdRaw = match.output.3, let third = Int(thirdRaw) {
+                    startSeconds = first * 3600 + second * 60 + third
+                } else {
+                    startSeconds = first * 60 + second
+                }
+                let body = String(match.output.4).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !body.isEmpty else { continue }
+                parsedEntries.append((max(0, startSeconds * 1000), body))
+            }
+        }
+
+        if parsedEntries.isEmpty && synthesizeIfPlainText {
+            var cursorMS = 0
+            for block in blocks {
+                guard block.blockType != "image", block.blockType != "video", block.blockType != "divider" else { continue }
+                let body = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !body.isEmpty else { continue }
+                parsedEntries.append((cursorMS, body))
+                cursorMS += max(8_000, min(30_000, body.count * 60))
+            }
+        }
+
+        guard !parsedEntries.isEmpty else { return [] }
+        return parsedEntries.enumerated().map { idx, entry in
+            let fallbackEnd = entry.startMS + max(4_000, min(30_000, entry.text.count * 60))
+            let endMS: Int
+            if idx + 1 < parsedEntries.count, parsedEntries[idx + 1].startMS > entry.startMS {
+                endMS = parsedEntries[idx + 1].startMS
+            } else {
+                endMS = fallbackEnd
+            }
+            return TranscriptSegment(
+                locatorID: LocatorBuilder.transcriptLocator(position: idx, startMS: entry.startMS, text: entry.text),
+                startMS: entry.startMS,
+                endMS: endMS,
+                speaker: nil,
+                text: entry.text
+            )
+        }
+    }
+
     // MARK: - Single-Item Triage & Reader Progress
 
     public func moveItem(_ id: String, to newState: LibraryState) {
@@ -1293,6 +2015,11 @@ public final class ReaderPodAppStore {
         }
         _ = try? libraryStore?.triage(itemID: id, to: newState)
         persist(items[index])
+        if newState == .queue && items[index].tags.isEmpty {
+            Task { [weak self] in
+                await self?.backfillMissingAutoTagsIfNeeded()
+            }
+        }
     }
 
     public func togglePin(_ id: String) {
@@ -1311,11 +2038,20 @@ public final class ReaderPodAppStore {
         recordUndo(actionLabel: "Deleted item")
         let removedArticleID = items.first(where: { $0.id == id })?.articleID
         items.removeAll { $0.id == id }
+        lastReadTimestamps.removeValue(forKey: id)
+        if let removedArticleID {
+            lastReadTimestamps.removeValue(forKey: removedArticleID)
+        }
         annotations.removeAll { $0.itemID == id || (removedArticleID != nil && $0.articleID == removedArticleID) }
         if selectedArticleID == id {
             selectedArticleID = nil
         }
         try? libraryStore?.deleteItem(id: id)
+        if let apiClient {
+            Task {
+                try? await apiClient.deleteLibraryItem(itemID: id)
+            }
+        }
     }
 
     public func reorderQueueItems(visibleIDs: [String], from source: IndexSet, to destination: Int) {
@@ -1332,9 +2068,13 @@ public final class ReaderPodAppStore {
 
     public func updateReadingProgress(itemID: String, locatorID: String, ratio: Double) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        let previousRatio = items[index].progressRatio
         let clamped = min(max(ratio, 0), 1)
         items[index].progressLocatorID = locatorID
         items[index].progressRatio = clamped
+        if clamped > previousRatio || (clamped > 0 && lastReadTimestamps[itemID] == nil) {
+            lastReadTimestamps[itemID] = Date().timeIntervalSince1970
+        }
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
     }
 
@@ -1345,6 +2085,12 @@ public final class ReaderPodAppStore {
         let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
         items[index].progressRatio = newRatio
         items[index].progressLocatorID = newLocator
+        if isRead {
+            lastReadTimestamps[itemID] = Date().timeIntervalSince1970
+        } else {
+            lastReadTimestamps.removeValue(forKey: itemID)
+            lastReadTimestamps.removeValue(forKey: items[index].articleID)
+        }
         _ = try? libraryStore?.updateProgress(
             itemID: itemID,
             locatorID: newLocator ?? "",
@@ -1357,10 +2103,22 @@ public final class ReaderPodAppStore {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         var seen = Set<String>()
         let normalized = tags
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .map { raw -> String in
+                var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                while clean.hasPrefix("#") { clean.removeFirst() }
+                return clean.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
         items[index].tags = normalized
         persist(items[index])
+        if let apiClient {
+            Task {
+                _ = try? await apiClient.updateLibraryItem(
+                    itemID: itemID,
+                    patch: UpdateLibraryItemPatch(tags: normalized)
+                )
+            }
+        }
     }
 
     public func updateNote(_ note: String, for itemID: String) {
@@ -1392,16 +2150,26 @@ public final class ReaderPodAppStore {
     }
 
     public func bulkAddTag(_ tag: String, to ids: Set<String>) {
-        let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix("#") { clean.removeFirst() }
+        let normalized = clean.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !ids.isEmpty, !normalized.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Tagged \(label) with #\(normalized)")
         for idx in items.indices where ids.contains(items[idx].id) {
-            if !items[idx].tags.contains(normalized) {
-                items[idx].tags.append(normalized)
-            }
+            items[idx].tags.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
+            items[idx].tags.insert(normalized, at: 0)
+            persist(items[idx], includeContent: false)
         }
         _ = try? libraryStore?.performBulkAction(.addTags([normalized]), itemIDs: Array(ids))
+        if let apiClient {
+            let itemIDs = Array(ids)
+            Task {
+                _ = try? await apiClient.bulkUpdateLibraryItems(
+                    BulkUpdateLibraryItemsRequest(itemIDs: itemIDs, action: .addTags, tags: [normalized])
+                )
+            }
+        }
     }
 
     public func bulkDelete(_ ids: Set<String>) {
@@ -1410,11 +2178,25 @@ public final class ReaderPodAppStore {
         recordUndo(actionLabel: "Deleted \(label)")
         let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
         items.removeAll { ids.contains($0.id) }
+        for id in ids {
+            lastReadTimestamps.removeValue(forKey: id)
+        }
+        for articleID in removedArticleIDs {
+            lastReadTimestamps.removeValue(forKey: articleID)
+        }
         annotations.removeAll { ids.contains($0.itemID) || removedArticleIDs.contains($0.articleID) }
         if let selected = selectedArticleID, ids.contains(selected) {
             selectedArticleID = nil
         }
         _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
+        if let apiClient {
+            let itemIDs = Array(ids)
+            Task {
+                _ = try? await apiClient.bulkUpdateLibraryItems(
+                    BulkUpdateLibraryItemsRequest(itemIDs: itemIDs, action: .delete)
+                )
+            }
+        }
     }
 
     public func performUndo() {
@@ -1429,17 +2211,167 @@ public final class ReaderPodAppStore {
         if let previousAnnotations = undoPreviousAnnotations {
             annotations = previousAnnotations
         }
+        undoAutoDismissTask?.cancel()
+        undoAutoDismissTask = nil
         undoSnapshot = nil
         undoPreviousAnnotations = nil
         persistAllToLocalDatabase(includeContent: true)
     }
 
     public func dismissUndo() {
+        undoAutoDismissTask?.cancel()
+        undoAutoDismissTask = nil
         undoSnapshot = nil
         undoPreviousAnnotations = nil
     }
 
     // MARK: - RSS Subscriptions & Live Feed Fetching
+
+    public static func friendlyFeedErrorMessage(for error: Error) -> String {
+        if let feedError = error as? RSSFeedFetcherError {
+            switch feedError {
+            case .invalidURL:
+                return "This feed address isn't valid. Check the URL and try again."
+            case .httpError(let status):
+                if status == 404 {
+                    return "This feed couldn't be found right now."
+                } else if status == 403 || status == 401 {
+                    return "This feed requires access permissions and couldn't be loaded."
+                } else if (500...599).contains(status) {
+                    return "The publisher's server is temporarily unavailable. Try again later."
+                }
+                return "Couldn't reach this feed right now. Try again later."
+            case .parseFailed:
+                return "No readable RSS or Atom feed was found at this URL."
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost:
+                return "You're offline. Connect to the internet to load this feed."
+            case .timedOut:
+                return "The feed took too long to respond. Try again."
+            default:
+                return "Couldn't reach this feed right now. Check your connection and try again."
+            }
+        }
+        return "Couldn't load this feed right now. Try again later."
+    }
+
+    public func validateAndSubscribeFeed(
+        urlString: String,
+        title: String? = nil
+    ) async -> Result<FeedSubscriptionItem, Error> {
+        guard let inputURL = normalizedWebURL(from: urlString) else {
+            return .failure(RSSFeedFetcherError.invalidURL)
+        }
+        do {
+            let (parsed, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
+                from: inputURL.absoluteString,
+                maxEntries: 12
+            )
+            let normalizedFeedURL = resolvedURL.absoluteString
+            let cleanHost = (resolvedURL.host ?? inputURL.host ?? "")
+                .lowercased()
+                .replacingOccurrences(of: "www.", with: "")
+            let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedTitle = parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = (parsedTitle?.isEmpty == false ? parsedTitle : nil)
+                ?? (customTitle?.isEmpty == false ? customTitle : nil)
+                ?? cleanHost
+
+            let subscription: FeedSubscriptionItem
+            if let idx = subscriptions.firstIndex(where: {
+                $0.feedURL.caseInsensitiveCompare(normalizedFeedURL) == .orderedSame
+            }) {
+                subscriptions[idx].status = .active
+                subscriptions[idx].consecutiveFailures = 0
+                subscriptions[idx].lastErrorCode = nil
+                subscription = subscriptions[idx]
+            } else {
+                let newSub = FeedSubscriptionItem(
+                    feedURL: normalizedFeedURL,
+                    title: resolvedTitle,
+                    siteDomain: cleanHost,
+                    status: .active
+                )
+                subscriptions.insert(newSub, at: 0)
+                subscription = newSub
+            }
+
+            let inserted = ingestParsedFeed(
+                parsed,
+                subscriptionID: subscription.id,
+                fallbackDomain: cleanHost,
+                fallbackTitle: resolvedTitle,
+                allowTitleUpdate: false
+            )
+            if inserted > 0 {
+                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Inbox from \(resolvedTitle)."
+            }
+            if let apiClient {
+                Task {
+                    _ = try? await apiClient.subscribeFeed(feedURL: normalizedFeedURL)
+                }
+            }
+            let updatedSub = subscriptions.first(where: { $0.id == subscription.id }) ?? subscription
+            return .success(updatedSub)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Targeted single-feed refresh returning `nil` on success or a user-friendly error message on failure.
+    @discardableResult
+    public func refreshRSSFeed(id: String) async -> String? {
+        guard let sub = subscriptions.first(where: { $0.id == id }) else {
+            return "This subscription could not be found."
+        }
+        do {
+            let (parsed, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
+                from: sub.feedURL,
+                maxEntries: 12
+            )
+            let resolvedFeedURL = resolvedURL.absoluteString
+            if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }),
+               !resolvedFeedURL.isEmpty,
+               subscriptions[idx].feedURL.caseInsensitiveCompare(resolvedFeedURL) != .orderedSame {
+                subscriptions[idx].feedURL = resolvedFeedURL
+            }
+            let inserted = ingestParsedFeed(
+                parsed,
+                subscriptionID: sub.id,
+                fallbackDomain: sub.siteDomain,
+                fallbackTitle: sub.title,
+                allowTitleUpdate: false
+            )
+            if inserted > 0 {
+                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") from \(sub.title)."
+            }
+            return nil
+        } catch {
+            let friendly = Self.friendlyFeedErrorMessage(for: error)
+            if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
+                subscriptions[idx].consecutiveFailures += 1
+                subscriptions[idx].lastErrorCode = friendly
+                if subscriptions[idx].consecutiveFailures >= 3 {
+                    subscriptions[idx].status = .error
+                }
+            }
+            return friendly
+        }
+    }
+
+    /// Restores a previously unfollowed subscription in place without triggering a network re-fetch
+    /// (prevents offline Undo from mutating feed status into `.error`).
+    public func restoreSubscription(_ sub: FeedSubscriptionItem) {
+        guard !subscriptions.contains(where: {
+            $0.id == sub.id || $0.feedURL.caseInsensitiveCompare(sub.feedURL) == .orderedSame
+        }) else {
+            return
+        }
+        subscriptions.insert(sub, at: 0)
+    }
 
     public func subscribeFeed(urlString: String, title: String? = nil) -> Bool {
         guard let url = normalizedWebURL(from: urlString),
@@ -1527,7 +2459,7 @@ public final class ReaderPodAppStore {
             case .failure(let error):
                 if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
                     subscriptions[idx].consecutiveFailures += 1
-                    subscriptions[idx].lastErrorCode = error.localizedDescription
+                    subscriptions[idx].lastErrorCode = Self.friendlyFeedErrorMessage(for: error)
                     if subscriptions[idx].consecutiveFailures >= 3 {
                         subscriptions[idx].status = .error
                     }
@@ -1561,11 +2493,12 @@ public final class ReaderPodAppStore {
                 bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Inbox from \(parsed.feedTitle ?? fallbackTitle)."
             }
         } catch {
+            let friendly = Self.friendlyFeedErrorMessage(for: error)
             if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
                 subscriptions[idx].consecutiveFailures += 1
-                subscriptions[idx].lastErrorCode = error.localizedDescription
+                subscriptions[idx].lastErrorCode = friendly
             }
-            bannerMessage = "Couldn't fetch feed: \(error.localizedDescription)"
+            bannerMessage = friendly
         }
     }
 
@@ -1577,6 +2510,9 @@ public final class ReaderPodAppStore {
         fallbackTitle: String,
         allowTitleUpdate: Bool
     ) -> Int {
+        guard subscriptions.contains(where: { $0.id == subscriptionID }) else {
+            return 0
+        }
         var existingCanonicalURLs = Set(items.map { $0.canonicalURL.lowercased() })
         var insertedCount = 0
         let feedDisplayName = (parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
@@ -1590,13 +2526,10 @@ public final class ReaderPodAppStore {
 
             let entryDomain = (entryURL.host?.lowercased().replacingOccurrences(of: "www.", with: "")) ?? fallbackDomain
             let authorName = entry.author ?? feedDisplayName
-            let blocks = Self.makeBlocks(
-                title: entry.title,
-                paragraphs: entry.paragraphs.map { ("paragraph", $0) }
-            )
-            let wordCount = entry.paragraphs.reduce(0) { $0 + $1.split(whereSeparator: \.isWhitespace).count }
-            let estimatedMinutes = max(2, min(45, max(1, wordCount / 220)))
             let stableID = "rss-\(UUID().uuidString.prefix(12))"
+            let blocks = entry.contentBlocks(idPrefix: stableID)
+            let wordCount = blocks.reduce(0) { $0 + $1.plainText.split(whereSeparator: \.isWhitespace).count }
+            let estimatedMinutes = max(2, min(45, max(1, wordCount / 220)))
 
             let newItem = normalizeAuthors(for: LibraryItemViewModel(
                 id: stableID,
@@ -1760,8 +2693,14 @@ public final class ReaderPodAppStore {
     }
 
     private func recordUndo(actionLabel: String) {
+        undoAutoDismissTask?.cancel()
         undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
         undoPreviousAnnotations = annotations
+        undoAutoDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.dismissUndo()
+        }
     }
 
     internal func persistImportedItem(_ item: LibraryItemViewModel, includeContent: Bool = true) {
@@ -1829,6 +2768,7 @@ public final class ReaderPodAppStore {
     }
 
     private func persistLanguagePreferences() {
+        LanguagePreferences.shared.preferredReadingLanguage = languagePreferences.preferredReadLanguage
         let dto = PersistedLanguagePreferencesDTO(from: languagePreferences)
         if let data = try? JSONEncoder().encode(dto) {
             UserDefaults.standard.set(data, forKey: Self.languagePreferencesDefaultsKey)
@@ -1841,6 +2781,86 @@ public final class ReaderPodAppStore {
             return nil
         }
         return dto.toModel()
+    }
+
+    private static func loadPersistedAppearance() -> ReaderAppearanceSettings {
+        let defaults = UserDefaults.standard
+        var loaded = ReaderAppearanceSettings()
+        if let savedThemeRaw = defaults.string(forKey: readerThemeDefaultsKey)
+            ?? defaults.string(forKey: legacyReaderThemeDefaultsKey),
+           let savedTheme = ReaderTheme(rawValue: savedThemeRaw) {
+            loaded.theme = savedTheme
+        }
+        if let savedFontRaw = defaults.string(forKey: readerFontFamilyDefaultsKey),
+           let savedFont = ReaderFontFamily(rawValue: savedFontRaw) {
+            if let migratedChinese = savedFont.migratedChineseFont {
+                loaded.chineseFontFamily = migratedChinese
+                loaded.fontFamily = .newsreader
+            } else if savedFont.isLatinScript {
+                loaded.fontFamily = savedFont
+            }
+        }
+        if let savedChineseRaw = defaults.string(forKey: readerChineseFontFamilyDefaultsKey),
+           let savedChinese = ReaderChineseFontFamily(rawValue: savedChineseRaw) {
+            loaded.chineseFontFamily = savedChinese
+        }
+        if defaults.object(forKey: readerFontSizeDefaultsKey) != nil {
+            let size = defaults.double(forKey: readerFontSizeDefaultsKey)
+            if size >= 12 && size <= 36 {
+                loaded.fontSize = size
+            }
+        }
+        if defaults.object(forKey: readerLineSpacingDefaultsKey) != nil {
+            let spacing = defaults.double(forKey: readerLineSpacingDefaultsKey)
+            if spacing >= 0 && spacing <= 24 {
+                loaded.lineSpacing = spacing
+            }
+        }
+        if let savedMarginRaw = defaults.string(forKey: readerMarginWidthDefaultsKey),
+           let savedMargin = ReaderMarginWidth(rawValue: savedMarginRaw) {
+            loaded.marginWidth = savedMargin
+        }
+        return loaded
+    }
+
+    private func persistDismissedDiscoverTargets() {
+        let bounded = Array(dismissedDiscoverTargets.suffix(500))
+        let dtos = bounded.map(PersistedNotInterestedTargetDTO.init(from:))
+        if let data = try? JSONEncoder().encode(dtos) {
+            UserDefaults.standard.set(data, forKey: Self.dismissedDiscoverTargetsDefaultsKey)
+        }
+    }
+
+    private static func loadPersistedDismissedDiscoverTargets() -> [NotInterestedTarget] {
+        guard let data = UserDefaults.standard.data(forKey: dismissedDiscoverTargetsDefaultsKey),
+              let dtos = try? JSONDecoder().decode([PersistedNotInterestedTargetDTO].self, from: data) else {
+            return []
+        }
+        return dtos.compactMap { $0.toModel() }
+    }
+
+    private func persistReadingActivityTimestamps() {
+        var payload = lastReadTimestamps
+        if payload.count > 250 {
+            let newest = payload.sorted { $0.value > $1.value }.prefix(250)
+            payload = Dictionary(uniqueKeysWithValues: newest.map { ($0.key, $0.value) })
+        }
+        UserDefaults.standard.set(payload, forKey: Self.readingActivityTimestampsDefaultsKey)
+    }
+
+    private static func loadPersistedReadingActivityTimestamps() -> [String: TimeInterval] {
+        guard let raw = UserDefaults.standard.dictionary(forKey: readingActivityTimestampsDefaultsKey) else {
+            return [:]
+        }
+        var result: [String: TimeInterval] = [:]
+        for (key, value) in raw {
+            if let ts = value as? TimeInterval {
+                result[key] = ts
+            } else if let intVal = value as? Int {
+                result[key] = TimeInterval(intVal)
+            }
+        }
+        return result
     }
 
     private func normalizedWebURL(from rawURL: String) -> URL? {
@@ -1908,47 +2928,6 @@ public final class ReaderPodAppStore {
     }
 }
 
-
-// MARK: - Live Cloud Discover Feed DTOs (`GET /v1/discover/feed`)
-
-private struct CloudDiscoverFeedResponse: Decodable {
-    let personalization_state: String?
-    let sections: [CloudDiscoverSectionDTO]
-}
-
-private struct CloudDiscoverSectionDTO: Decodable {
-    let section_key: String
-    let title: String
-    let subtitle: String?
-    let cards: [CloudDiscoverCardDTO]
-}
-
-private struct CloudDiscoverCardDTO: Decodable {
-    let catalog_item_id: String
-    let article_id: String
-    let canonical_url: String
-    let title: String
-    let summary: String
-    let detected_language: String?
-    let translated_title: String?
-    let translated_summary: String?
-    let authors: [CloudDiscoverAuthorDTO]
-    let source_name: String
-    let source_domain: String
-    let cover_image_url: String?
-    let topics: [String]
-    let reading_time_minutes: Int
-    let published_at: String
-    let reason: CloudDiscoverReasonDTO?
-}
-
-private struct CloudDiscoverAuthorDTO: Decodable {
-    let name: String
-}
-
-private struct CloudDiscoverReasonDTO: Decodable {
-    let label: String
-}
 
 // MARK: - UserDefaults Persistence DTOs
 
@@ -2050,12 +3029,45 @@ private struct PersistedLanguagePreferencesDTO: Codable {
     }
 
     func toModel() -> LanguageAudioPreferences {
+        let fallback = LanguagePreferences.defaultPreferredLanguage()
         var prefs = LanguageAudioPreferences()
-        prefs.preferredReadLanguage = SupportedLanguage(rawValue: preferredReadLanguageRaw) ?? .zhHans
+        prefs.preferredReadLanguage = SupportedLanguage(rawValue: preferredReadLanguageRaw) ?? fallback
         prefs.autoTranslateArticles = autoTranslateArticles
         prefs.translateDiscoverCards = translateDiscoverCards
         prefs.ttsFollowsReadingLanguage = ttsFollowsReadingLanguage
-        prefs.preferredAudioLanguage = SupportedLanguage(rawValue: preferredAudioLanguageRaw) ?? .zhHans
+        prefs.preferredAudioLanguage = SupportedLanguage(rawValue: preferredAudioLanguageRaw) ?? fallback
         return prefs
+    }
+}
+
+private struct PersistedNotInterestedTargetDTO: Codable {
+    let kind: String
+    let value: String
+
+    init(from target: NotInterestedTarget) {
+        switch target {
+        case .article(let id):
+            self.kind = "article"
+            self.value = id
+        case .author(let name):
+            self.kind = "author"
+            self.value = name
+        case .source(let domain):
+            self.kind = "source"
+            self.value = domain
+        case .topic(let topic):
+            self.kind = "topic"
+            self.value = topic
+        }
+    }
+
+    func toModel() -> NotInterestedTarget? {
+        switch kind {
+        case "article": return .article(value)
+        case "author": return .author(value)
+        case "source": return .source(value)
+        case "topic": return .topic(value)
+        default: return nil
+        }
     }
 }

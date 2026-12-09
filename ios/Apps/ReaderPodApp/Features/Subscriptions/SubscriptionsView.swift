@@ -1,3 +1,4 @@
+import ReaderPodCore
 import SwiftUI
 
 /// Figma 04B · Following, Feeds & Writers (`28:307`):
@@ -13,15 +14,28 @@ public struct SubscriptionsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private enum SubscriptionsActiveSheet: String, Identifiable {
+        case forwardNewsletters
+        case gmailSync
+        case manageGmailSync
+
+        var id: String { rawValue }
+    }
+
+    @AppStorage(GmailFollowedSendersStore.storageKey) private var followedGmailSendersJSON: String = "[]"
+    @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
     @State private var searchText: String = ""
     @State private var activeFilter: FeedKindFilter? = nil
     @State private var isPushingDiscoverWriters: Bool = false
-    @State private var isShowingGmailComingSoonAlert: Bool = false
-    @State private var isShowingForwardNewsletters: Bool = false
+    @State private var activeSheet: SubscriptionsActiveSheet? = nil
     @State private var didSanitizeSeededFeeds: Bool = false
     @State private var toastMessage: String?
     @State private var toastUndoAction: (() -> Void)?
+    @State private var toastDismissTask: Task<Void, Never>?
+    @State private var feedErrorAlertTitle: String = "Couldn't Refresh Feed"
     @State private var feedErrorAlertMessage: String?
+    @State private var canRetryFeedRefresh: Bool = false
+    @State private var pendingUnfollowSubscription: FeedSubscriptionItem? = nil
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -38,16 +52,16 @@ public struct SubscriptionsView: View {
         var title: String {
             switch self {
             case .newsletters: return "Newsletters"
-            case .writerFeeds: return "Writer Feeds"
-            case .rssFeeds: return "RSS Feeds"
+            case .writerFeeds: return "Writers"
+            case .rssFeeds: return "Feeds"
             }
         }
 
         var singularSubtitle: String {
             switch self {
             case .newsletters: return "Newsletter"
-            case .writerFeeds: return "Writer Feed"
-            case .rssFeeds: return "RSS Feed"
+            case .writerFeeds: return "Writer"
+            case .rssFeeds: return "Feed"
             }
         }
     }
@@ -61,6 +75,40 @@ public struct SubscriptionsView: View {
             let domain = sub.siteDomain.lowercased()
             let url = sub.feedURL.lowercased()
             return !domain.contains("example-broken-blog") && !url.contains("example-broken-blog")
+        }
+    }
+
+    private var followedGmailSenders: [String] {
+        guard gmailHealth != .disconnected else { return [] }
+        return GmailFollowedSendersStore.decode(followedGmailSendersJSON).sorted()
+    }
+
+    private var filteredGmailSenders: [String] {
+        if let activeFilter, activeFilter != .newsletters {
+            return []
+        }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return followedGmailSenders }
+        return followedGmailSenders.filter { $0.lowercased().contains(query) }
+    }
+
+    private var hasAnyFollowingSources: Bool {
+        !cleanSubscriptions.isEmpty || !followedGmailSenders.isEmpty
+    }
+
+    private var gmailMenuLabel: String {
+        switch gmailHealth {
+        case .disconnected: return "Connect Gmail"
+        case .connected: return "Manage Gmail Sync"
+        case .sessionExpired: return "Reconnect Gmail"
+        }
+    }
+
+    private var gmailMenuSystemImage: String {
+        switch gmailHealth {
+        case .disconnected: return "envelope.fill"
+        case .connected: return "envelope.badge.fill"
+        case .sessionExpired: return "exclamationmark.triangle.fill"
         }
     }
 
@@ -90,266 +138,187 @@ public struct SubscriptionsView: View {
             surfaceBackground.ignoresSafeArea()
 
             ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 14) {
-                    // Inline top search bar (Figma 32:1080 / 32:1203)
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-
-                        TextField("Search Following", text: $searchText)
-                            .font(.subheadline)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-
-                        if !searchText.isEmpty {
-                            Button {
-                                searchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear search")
+                if !hasAnyFollowingSources {
+                    ContentUnavailableView {
+                        Label("Not Following Anything Yet", systemImage: "dot.radiowaves.up.forward")
+                    } description: {
+                        Text("Follow writers, newsletters, or RSS feeds to receive new posts in your Inbox.")
+                    } actions: {
+                        primaryCapsuleButton("Explore Writers & Feeds") {
+                            isPushingDiscoverWriters = true
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .readerPodGlassCapsule(prominent: false)
-                    .padding(.horizontal, 16)
+                    .padding(.bottom, 48)
+                    .containerRelativeFrame(.vertical)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        // Horizontal filter chips
+                        filterChipsBar
 
-                    // Horizontal filter chips (Figma 32:1142 / 32:1203)
-                    filterChipsBar
-
-                    if filteredFollowing.isEmpty {
-                        VStack(spacing: 12) {
-                            Text(searchText.isEmpty ? "No matching feeds." : "No results for \"\(searchText)\".")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.secondary)
-
-                            if !searchText.isEmpty && activeFilter != nil {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        searchText = ""
-                                        activeFilter = nil
-                                    }
-                                } label: {
-                                    Text("Clear filters")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 44)
-                                        .readerPodGlassCapsule(prominent: true)
-                                }
-                                .buttonStyle(.plain)
-                            } else if !searchText.isEmpty {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        searchText = ""
-                                    }
-                                } label: {
-                                    Text("Clear search")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 44)
-                                        .readerPodGlassCapsule(prominent: true)
-                                }
-                                .buttonStyle(.plain)
-                            } else if activeFilter != nil {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.18)) {
-                                        activeFilter = nil
-                                    }
-                                } label: {
-                                    Text("Clear filters")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 44)
-                                        .readerPodGlassCapsule(prominent: true)
-                                }
-                                .buttonStyle(.plain)
-                            } else {
-                                Button {
-                                    isPushingDiscoverWriters = true
-                                } label: {
-                                    Text("Discover Writers")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(Color(uiColor: .systemBackground))
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 44)
-                                        .readerPodGlassCapsule(prominent: true)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 64)
-                    } else {
-                        LazyVStack(spacing: 16) {
-                            ForEach(filteredFollowing) { subscription in
-                                HStack(spacing: 12) {
-                                    NavigationLink {
-                                        FeedDetailView(
-                                            store: store,
-                                            target: .subscription(subscription),
-                                            usesSplitDetailSelection: usesSplitDetailSelection,
-                                            onToast: { showToast($0) }
-                                        )
-                                    } label: {
-                                        FollowingFeedLinkContent(
-                                            subscription: subscription,
-                                            subtitle: rowSubtitle(for: subscription),
-                                            unreadCount: unreadCount(for: subscription),
-                                            isCircularAvatar: AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-
-                                    Button {
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            store.unsubscribeFeed(subscription.id, clearUnreadInbox: false)
+                        if filteredFollowing.isEmpty && filteredGmailSenders.isEmpty {
+                            ContentUnavailableView {
+                                Label(
+                                    searchText.isEmpty ? "No Matching Feeds" : "No Results",
+                                    systemImage: searchText.isEmpty ? "line.3.horizontal.decrease.circle" : "magnifyingglass"
+                                )
+                            } description: {
+                                Text(searchText.isEmpty ? "No feeds match the current filter." : "No results for \"\(searchText)\".")
+                            } actions: {
+                                if !searchText.isEmpty && activeFilter != nil {
+                                    primaryCapsuleButton("Clear Filters") {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            searchText = ""
+                                            activeFilter = nil
                                         }
-                                        showToast("Unfollowed \(subscription.title)") {
-                                            withAnimation(.easeInOut(duration: 0.2)) {
-                                                let ok = store.subscribeFeed(urlString: subscription.feedURL, title: subscription.title)
-                                                if !ok {
-                                                    feedErrorAlertMessage = "Unable to re-follow \(subscription.title). Please verify the feed URL and try again."
-                                                }
+                                    }
+                                } else if !searchText.isEmpty {
+                                    primaryCapsuleButton("Clear Search") {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            searchText = ""
+                                        }
+                                    }
+                                } else if activeFilter != nil {
+                                    primaryCapsuleButton("Clear Filter") {
+                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                            activeFilter = nil
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(.top, 48)
+                        } else {
+                            if !filteredFollowing.isEmpty {
+                                LazyVStack(spacing: 16) {
+                                    ForEach(filteredFollowing) { subscription in
+                                        HStack(spacing: 12) {
+                                            NavigationLink {
+                                                FeedDetailView(
+                                                    store: store,
+                                                    target: .subscription(subscription),
+                                                    usesSplitDetailSelection: usesSplitDetailSelection,
+                                                    onToast: { showToast($0) }
+                                                )
+                                            } label: {
+                                                FollowingFeedLinkContent(
+                                                    subscription: subscription,
+                                                    subtitle: rowSubtitle(for: subscription),
+                                                    unreadCount: unreadCount(for: subscription),
+                                                    isCircularAvatar: AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
+                                                )
                                             }
+                                            .buttonStyle(.plain)
+
+                                            Button {
+                                                pendingUnfollowSubscription = subscription
+                                            } label: {
+                                                Text("Following")
+                                                    .font(DesignTokens.Typography.subheadlineMedium)
+                                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                                    .padding(.horizontal, 16)
+                                                    .frame(height: 36)
+                                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                                    .frame(minHeight: 44)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Unfollow \(subscription.title)")
                                         }
-                                    } label: {
-                                        Text("Following")
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                            .padding(.horizontal, 16)
-                                            .frame(height: 36)
-                                            .readerPodGlassCapsule(prominent: false)
-                                            .frame(minHeight: 44)
-                                            .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Unfollow \(subscription.title)")
                                 }
+                                .padding(.horizontal, 16)
+                                .padding(.top, 4)
+                            }
+
+                            if !filteredGmailSenders.isEmpty {
+                                gmailNewslettersSection
                             }
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
                     }
+                    .padding(.top, 8)
+                    .padding(.bottom, 72)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 72)
             }
             .readerPodSoftScrollEdges()
+            .scrollDismissesKeyboard(.interactively)
             .refreshable {
-                if store.isRefreshingFeeds {
-                    showToast("Already refreshing feeds…")
-                    return
-                }
-                let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
-                let added = await store.refreshAllRSSFeeds()
-                let newlyFailed = store.subscriptions.filter { sub in
-                    sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
-                }
-                if added > 0 {
-                    showToast("Fetched \(added) new \(added == 1 ? "article" : "articles") to Inbox")
-                }
-                if let firstFailed = newlyFailed.first {
-                    let detail = firstFailed.lastErrorCode ?? "The feed could not be reached."
-                    if newlyFailed.count == 1 {
-                        feedErrorAlertMessage = "Couldn't refresh \(firstFailed.title): \(detail)"
-                    } else {
-                        feedErrorAlertMessage = "Couldn't refresh \(newlyFailed.count) feeds. Last error (\(firstFailed.title)): \(detail)"
-                    }
-                } else if added == 0 {
-                    showToast("All feeds are up to date")
-                }
+                await refreshFollowingFeeds()
             }
 
-            // Full-width glass toast with optional Undo action (Figma 32:1325)
             if let toastMessage {
-                HStack(spacing: 10) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            self.toastMessage = nil
-                            self.toastUndoAction = nil
-                        }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss message")
-
-                    Text(toastMessage)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 0)
-
-                    if let undoAction = toastUndoAction {
-                        Button {
+                DiscoverDarkToastBar(
+                    message: toastMessage,
+                    undoTitle: toastUndoAction != nil ? "Undo" : nil,
+                    onUndo: toastUndoAction.map { undoAction in
+                        {
+                            self.toastDismissTask?.cancel()
                             undoAction()
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 self.toastMessage = nil
                                 self.toastUndoAction = nil
                             }
-                        } label: {
-                            Text("Undo")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.blue)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                     }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                .readerPodGlassCapsule(prominent: false, interactive: false)
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                )
                 .padding(.horizontal, 16)
-                .padding(.bottom, 14)
+                .padding(.bottom, store.audioPlayer.hasActiveSession ? 84 : 16)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .navigationTitle("Following")
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(ConditionalSearchableModifier(isEnabled: hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .confirmationDialog(
+            "Unfollow \(pendingUnfollowSubscription?.title ?? "Feed")?",
+            isPresented: Binding(
+                get: { pendingUnfollowSubscription != nil },
+                set: { if !$0 { pendingUnfollowSubscription = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Unfollow", role: .destructive) {
+                if let sub = pendingUnfollowSubscription {
+                    pendingUnfollowSubscription = nil
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
+                    }
+                    showToast("Unfollowed \(sub.title)") {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            store.restoreSubscription(sub)
+                        }
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingUnfollowSubscription = nil
+            }
+        } message: {
+            Text("New issues from this feed will stop appearing in your Inbox.")
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Menu {
                         Button {
-                            isShowingGmailComingSoonAlert = true
+                            activeSheet = gmailHealth == .disconnected ? .gmailSync : .manageGmailSync
                         } label: {
-                            Label {
-                                Text("Connect Gmail")
-                            } icon: {
-                                Image("BrandGmail")
-                            }
+                            Label(gmailMenuLabel, systemImage: gmailMenuSystemImage)
                         }
 
                         Button {
-                            isShowingForwardNewsletters = true
+                            activeSheet = .forwardNewsletters
                         } label: {
-                            Label("Via Forwarding", systemImage: "arrowshape.turn.up.right")
+                            Label("Forward via Email", systemImage: "arrowshape.turn.up.right")
                         }
                     } label: {
-                        Label("Add Newsletters", systemImage: "list.bullet.rectangle")
+                        Label("Add Newsletters", systemImage: "envelope.badge.plus")
                     }
 
                     Button {
                         isPushingDiscoverWriters = true
                     } label: {
-                        Label("Add Feeds", systemImage: "dot.radiowaves.up.forward")
+                        Label("Add Feeds & Writers", systemImage: "dot.radiowaves.up.forward")
                     }
                 } label: {
                     Image(systemName: "plus")
@@ -365,29 +334,45 @@ public struct SubscriptionsView: View {
                 onToast: { showToast($0) }
             )
         }
-        .sheet(isPresented: $isShowingForwardNewsletters) {
-            ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
-        }
-        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailComingSoonAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Direct Gmail OAuth newsletter sync is rolling out soon. In the meantime, you can subscribe to newsletters via RSS/Feed URL or email forwarding today.")
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .forwardNewsletters:
+                ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress, store: store)
+            case .gmailSync:
+                SyncNewslettersView(store: store)
+            case .manageGmailSync:
+                ManageGmailSyncView(store: store)
+            }
         }
         .alert(
-            "Feed Error",
+            feedErrorAlertTitle,
             isPresented: Binding(
                 get: { feedErrorAlertMessage != nil },
                 set: { if !$0 { feedErrorAlertMessage = nil } }
             )
         ) {
-            Button("OK", role: .cancel) {
-                feedErrorAlertMessage = nil
+            if canRetryFeedRefresh {
+                Button("Retry") {
+                    feedErrorAlertMessage = nil
+                    Task { await refreshFollowingFeeds() }
+                }
+                Button("Cancel", role: .cancel) {
+                    feedErrorAlertMessage = nil
+                }
+            } else {
+                Button("OK", role: .cancel) {
+                    feedErrorAlertMessage = nil
+                }
             }
         } message: {
             Text(feedErrorAlertMessage ?? "")
         }
         .onAppear {
             sanitizeSeededFeedsIfNeeded()
+            gmailHealth = IntegrationsService.gmailConnectionHealth
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
+            gmailHealth = IntegrationsService.gmailConnectionHealth
         }
     }
 
@@ -406,7 +391,11 @@ public struct SubscriptionsView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.primary)
                             .frame(width: 36, height: 36)
-                            .readerPodGlassCircle()
+                            .background(Color(.secondarySystemGroupedBackground), in: Circle())
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                            )
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -422,8 +411,9 @@ public struct SubscriptionsView: View {
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(Color(uiColor: .systemBackground))
                             .padding(.horizontal, 16)
-                            .frame(height: 36)
-                            .readerPodGlassCapsule(prominent: true)
+                            .padding(.vertical, 8)
+                            .frame(minHeight: 36)
+                            .background(Color.primary, in: Capsule())
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -439,8 +429,13 @@ public struct SubscriptionsView: View {
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 16)
-                                .frame(height: 36)
-                                .readerPodGlassCapsule(prominent: false)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: 36)
+                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                                )
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                         }
@@ -454,7 +449,108 @@ public struct SubscriptionsView: View {
         .readerPodSoftScrollEdges()
     }
 
+    // MARK: - Gmail Newsletters Section (Unified Following Visibility)
+
+    private var gmailNewslettersSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Gmail Newsletters")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                Spacer()
+                Button {
+                    activeSheet = .manageGmailSync
+                } label: {
+                    Text(gmailHealth == .sessionExpired ? "Reconnect" : "Manage")
+                        .font(DesignTokens.Typography.footnote.weight(.medium))
+                        .foregroundStyle(gmailHealth == .sessionExpired ? .orange : DesignTokens.Colors.accent)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            LazyVStack(spacing: 14) {
+                ForEach(filteredGmailSenders, id: \.self) { senderEmail in
+                    let domain = senderEmail.split(separator: "@").last.map(String.init) ?? senderEmail
+                    let displayName = senderEmail.split(separator: "@").first.map(String.init) ?? senderEmail
+                    Button {
+                        activeSheet = .manageGmailSync
+                    } label: {
+                        HStack(spacing: 12) {
+                            SourceFaviconView(
+                                domain: domain,
+                                fallbackTitle: displayName,
+                                size: 44,
+                                cornerRadius: 11,
+                                isCircular: false
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(senderEmail)
+                                    .font(DesignTokens.Typography.body.weight(.semibold))
+                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                    .lineLimit(1)
+                                Text(gmailHealth == .sessionExpired ? "Gmail · Session Expired" : "Gmail Newsletter")
+                                    .font(DesignTokens.Typography.footnote)
+                                    .foregroundStyle(gmailHealth == .sessionExpired ? .orange : DesignTokens.Colors.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(DesignTokens.Typography.captionSemibold)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, filteredFollowing.isEmpty ? 4 : 12)
+    }
+
+    @MainActor
+    private func refreshFollowingFeeds() async {
+        if store.isRefreshingFeeds {
+            showToast("Already refreshing feeds…")
+            return
+        }
+        let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
+        let added = await store.refreshAllRSSFeeds()
+        let newlyFailed = store.subscriptions.filter { sub in
+            sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+        }
+        if added > 0 {
+            showToast("\(added) new \(added == 1 ? "article" : "articles") added")
+        }
+        if let firstFailed = newlyFailed.first {
+            canRetryFeedRefresh = true
+            feedErrorAlertTitle = "Couldn't Refresh Feed"
+            if newlyFailed.count == 1 {
+                feedErrorAlertMessage = "We couldn't reach \(firstFailed.title) right now. Check your connection and try again."
+            } else {
+                feedErrorAlertMessage = "We couldn't reach \(newlyFailed.count) feeds right now. Check your connection and try again."
+            }
+        } else if added == 0 {
+            showToast("Up to date")
+        }
+    }
+
     // MARK: - Helpers
+
+    private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(uiColor: .systemBackground))
+                .padding(.horizontal, 18)
+                .frame(minHeight: 44)
+                .background(Color.primary, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+    }
 
     private func sanitizeSeededFeedsIfNeeded() {
         guard !didSanitizeSeededFeeds else { return }
@@ -499,10 +595,8 @@ public struct SubscriptionsView: View {
 
     private func rowSubtitle(for subscription: FeedSubscriptionItem) -> String {
         let kindLabel = inferKind(for: subscription).singularSubtitle
-        if (subscription.status == .error || subscription.consecutiveFailures > 0),
-           let errorCode = subscription.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !errorCode.isEmpty {
-            return "\(kindLabel) · \(errorCode)"
+        if subscription.status == .error || subscription.consecutiveFailures > 0 {
+            return "\(kindLabel) · Couldn't refresh"
         }
         guard let latestDate = latestItemDate(for: subscription) else {
             return kindLabel
@@ -511,32 +605,26 @@ public struct SubscriptionsView: View {
     }
 
     private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
-        let subDomain = subscription.siteDomain
-            .lowercased()
-            .replacingOccurrences(of: "www.", with: "")
-        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let subDomain = AuthorIdentityMatcher.normalizedDomain(from: subscription.siteDomain)
+        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let feedLower = subscription.feedURL.lowercased()
         let isMultiAuthorFeed = feedLower.contains("/author/")
+            || feedLower.contains("/authors/")
+            || feedLower.contains("/profile/")
             || feedLower.contains("/column/")
-            || subDomain == "theatlantic.com"
-            || subDomain == "nytimes.com"
-            || subDomain == "medium.com"
+            || AuthorIdentityMatcher.isSharedHostingDomain(subDomain)
+        let targetNames: Set<String> = subTitle.isEmpty ? [] : [subTitle]
 
         return store.items.filter { item in
-            let itemDomain = item.sourceDomain
-                .lowercased()
-                .replacingOccurrences(of: "www.", with: "")
-            let domainMatches = !subDomain.isEmpty && !itemDomain.isEmpty && (
-                itemDomain == subDomain
-                    || itemDomain.hasSuffix(".\(subDomain)")
-                    || subDomain.hasSuffix(".\(itemDomain)")
+            AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetNames,
+                targetDomain: subDomain,
+                isMultiAuthorHost: isMultiAuthorFeed,
+                itemAuthors: item.authors,
+                itemAuthorsDisplay: item.authorsDisplay,
+                itemDomain: item.sourceDomain,
+                itemCanonicalURL: item.canonicalURL
             )
-            let authorMatches = !subTitle.isEmpty && item.authorsDisplay.lowercased().contains(subTitle)
-
-            if isMultiAuthorFeed {
-                return authorMatches
-            }
-            return domainMatches || authorMatches
         }
     }
 
@@ -553,17 +641,17 @@ public struct SubscriptionsView: View {
     }
 
     private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {
+        toastDismissTask?.cancel()
         withAnimation(.easeInOut(duration: 0.2)) {
             toastMessage = message
             toastUndoAction = undoAction
         }
-        Task { @MainActor in
+        toastDismissTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
-                if toastMessage == message {
-                    toastMessage = nil
-                    toastUndoAction = nil
-                }
+                toastMessage = nil
+                toastUndoAction = nil
             }
         }
     }
@@ -718,14 +806,15 @@ struct FollowingFeedLinkContent: View {
                         HStack(spacing: 3) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 10, weight: .semibold))
-                            Text("Error")
+                            Text("Issue")
                                 .font(.system(size: 11, weight: .semibold))
                         }
                         .foregroundStyle(errorForeground)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(errorBackground, in: Capsule())
-                        .accessibilityLabel("Feed refresh error")
+                        .fixedSize()
+                        .accessibilityLabel("Couldn't refresh feed")
                     } else if unreadCount > 0 {
                         Text("\(unreadCount) unread")
                             .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -746,6 +835,25 @@ struct FollowingFeedLinkContent: View {
             Spacer(minLength: 8)
         }
         .contentShape(Rectangle())
+    }
+}
+
+private struct ConditionalSearchableModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var text: String
+    let prompt: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.searchable(
+                text: $text,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: prompt
+            )
+        } else {
+            content
+        }
     }
 }
 

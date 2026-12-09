@@ -119,10 +119,16 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let sourceName: String
     public let sourceDomain: String
     public let coverImageURL: String?
+    public let coverImageWidth: Int?
+    public let coverImageHeight: Int?
+    public let coverImageAspectRatio: Double?
     public let detectedLanguage: String
     public let topics: [String]
     public let readingTimeMinutes: Int
-    public let publishedAt: Date
+    public let publishedAt: Date?
+    public let contentKind: String
+    public let audioEnclosureURL: String?
+    public let durationSeconds: Int?
     public let reason: DiscoverReasonLabel
     public let isSaved: Bool
 
@@ -139,10 +145,16 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case sourceName = "source_name"
         case sourceDomain = "source_domain"
         case coverImageURL = "cover_image_url"
+        case coverImageWidth = "cover_image_width"
+        case coverImageHeight = "cover_image_height"
+        case coverImageAspectRatio = "cover_image_aspect_ratio"
         case detectedLanguage = "detected_language"
         case topics
         case readingTimeMinutes = "reading_time_minutes"
         case publishedAt = "published_at"
+        case contentKind = "content_kind"
+        case audioEnclosureURL = "audio_enclosure_url"
+        case durationSeconds = "duration_seconds"
         case reason
         case isSaved = "is_saved"
     }
@@ -160,10 +172,16 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         sourceName: String,
         sourceDomain: String,
         coverImageURL: String? = nil,
+        coverImageWidth: Int? = nil,
+        coverImageHeight: Int? = nil,
+        coverImageAspectRatio: Double? = nil,
         detectedLanguage: String = "en",
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
-        publishedAt: Date = Date(),
+        publishedAt: Date? = Date(),
+        contentKind: String = "article",
+        audioEnclosureURL: String? = nil,
+        durationSeconds: Int? = nil,
         reason: DiscoverReasonLabel,
         isSaved: Bool = false
     ) {
@@ -179,10 +197,16 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.sourceName = sourceName
         self.sourceDomain = sourceDomain
         self.coverImageURL = coverImageURL
+        self.coverImageWidth = coverImageWidth
+        self.coverImageHeight = coverImageHeight
+        self.coverImageAspectRatio = coverImageAspectRatio
         self.detectedLanguage = detectedLanguage
         self.topics = topics
         self.readingTimeMinutes = max(1, readingTimeMinutes)
         self.publishedAt = publishedAt
+        self.contentKind = contentKind
+        self.audioEnclosureURL = audioEnclosureURL
+        self.durationSeconds = durationSeconds
         self.reason = reason
         self.isSaved = isSaved
     }
@@ -193,7 +217,7 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.articleID = try container.decode(String.self, forKey: .articleID)
         self.canonicalURL = try container.decode(String.self, forKey: .canonicalURL)
         self.title = try container.decode(String.self, forKey: .title)
-        self.summary = try container.decode(String.self, forKey: .summary)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
         self.translatedTitle = try container.decodeIfPresent(String.self, forKey: .translatedTitle)
         self.translatedSummary = try container.decodeIfPresent(String.self, forKey: .translatedSummary)
         self.translationDisclosure = try container.decodeIfPresent(String.self, forKey: .translationDisclosure)
@@ -201,10 +225,16 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.sourceName = try container.decode(String.self, forKey: .sourceName)
         self.sourceDomain = try container.decode(String.self, forKey: .sourceDomain)
         self.coverImageURL = try container.decodeIfPresent(String.self, forKey: .coverImageURL)
+        self.coverImageWidth = try container.decodeIfPresent(Int.self, forKey: .coverImageWidth)
+        self.coverImageHeight = try container.decodeIfPresent(Int.self, forKey: .coverImageHeight)
+        self.coverImageAspectRatio = try container.decodeIfPresent(Double.self, forKey: .coverImageAspectRatio)
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.topics = try container.decodeIfPresent([String].self, forKey: .topics) ?? []
         self.readingTimeMinutes = try container.decode(Int.self, forKey: .readingTimeMinutes)
-        self.publishedAt = try container.decode(Date.self, forKey: .publishedAt)
+        self.publishedAt = try container.decodeIfPresent(Date.self, forKey: .publishedAt)
+        self.contentKind = try container.decodeIfPresent(String.self, forKey: .contentKind) ?? "article"
+        self.audioEnclosureURL = try container.decodeIfPresent(String.self, forKey: .audioEnclosureURL)
+        self.durationSeconds = try container.decodeIfPresent(Int.self, forKey: .durationSeconds)
         self.reason = try container.decode(DiscoverReasonLabel.self, forKey: .reason)
         self.isSaved = try container.decode(Bool.self, forKey: .isSaved)
     }

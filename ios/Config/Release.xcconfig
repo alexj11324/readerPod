@@ -3,7 +3,7 @@
 // Production credentials MUST be injected via CI / Xcode Cloud secrets at archive time.
 
 READERPOD_ENVIRONMENT = production
-API_BASE_URL = https:/$()/api.readerpod.app/v1
+API_BASE_URL = https:/$()/getreaderpod.app/v1
 CLERK_PUBLISHABLE_KEY = $(READERPOD_PROD_CLERK_PUBLISHABLE_KEY)
 POSTHOG_HOST = https:/$()/us.i.posthog.com
 POSTHOG_PROJECT_TOKEN = $(READERPOD_PROD_POSTHOG_PROJECT_TOKEN)

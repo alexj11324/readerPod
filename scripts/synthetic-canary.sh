@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # ReaderPod L3: Live Synthetic Canary Gate
-# Probes 4 real live targets against the ReaderPod Edge Gateway extraction & author pipeline.
-# Exits 0 only if all 4 checks pass; exits non-zero immediately on any regression.
+# Probes 5 real live targets against the ReaderPod Edge Gateway extraction, author, and Vertex AI translation pipelines.
+# Exits 0 only if all 5 checks pass; exits non-zero immediately on any regression.
 
 EDGE_BASE_URL="${EDGE_BASE_URL:-https://readerpod-edge-gateway.orvilo-preview.workers.dev}"
 EDGE_BASE_URL="${EDGE_BASE_URL%/}"
@@ -22,7 +22,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 PASS_COUNT=0
 FAIL_COUNT=0
-TOTAL_COUNT=4
+TOTAL_COUNT=5
 RESULTS=()
 
 record_result() {
@@ -178,6 +178,44 @@ if [[ ${#ill_errs[@]} -eq 0 ]]; then
   record_result "open_illustrated" "PASS" "$ill_http" "$ill_ms" "words=${ill_words}, img_head=${ill_img_head}, policy=${ill_policy}"
 else
   record_result "open_illustrated" "FAIL" "$ill_http" "$ill_ms" "$(IFS='; '; echo "${ill_errs[*]}")"
+fi
+
+# ---------------------------------------------------------------------------
+# Check 5: Live Vertex AI block translation (en -> zh-Hans)
+# ---------------------------------------------------------------------------
+TRANS_FILE="$TMP_DIR/translation.json"
+TRANS_PAYLOAD="$(jq -nc '{
+  target_lang: "zh-Hans",
+  article_title: "Synthetic Canary",
+  blocks: [
+    {
+      locator_id: "canary_b1",
+      text: "Good engineering teams verify critical paths with live synthetic checks before users notice a failure."
+    }
+  ]
+}')"
+read -r trans_http trans_sec <<<"$(
+  curl -sS --max-time "$CURL_TIMEOUT" \
+    -X POST "${EDGE_BASE_URL}/v1/translations/blocks" \
+    -H "Content-Type: application/json" \
+    -d "$TRANS_PAYLOAD" \
+    -o "$TRANS_FILE" \
+    -w "%{http_code} %{time_total}" 2>/dev/null || echo "000 0"
+)"
+trans_ms="$(to_ms "$trans_sec")"
+trans_text="$(jq -r '.blocks[0].translated_text // empty' "$TRANS_FILE" 2>/dev/null || true)"
+trans_cjk_chars="$(jq -r '(.blocks[0].translated_text // "") | explode | map(select(. >= 19968 and . <= 40959)) | length' "$TRANS_FILE" 2>/dev/null || echo "0")"
+trans_model="$(jq -r '.provider_model // "unknown"' "$TRANS_FILE" 2>/dev/null || echo "unknown")"
+
+trans_errs=()
+[[ "$trans_http" == "200" ]] || trans_errs+=("HTTP $trans_http != 200")
+[[ -n "$trans_text" ]] || trans_errs+=("translated_text is empty")
+[[ "$trans_cjk_chars" -ge 4 ]] || trans_errs+=("cjk_chars $trans_cjk_chars < 4")
+
+if [[ ${#trans_errs[@]} -eq 0 ]]; then
+  record_result "live_translation" "PASS" "$trans_http" "$trans_ms" "cjk_chars=${trans_cjk_chars}, model=${trans_model}"
+else
+  record_result "live_translation" "FAIL" "$trans_http" "$trans_ms" "$(IFS='; '; echo "${trans_errs[*]}")"
 fi
 
 # ---------------------------------------------------------------------------

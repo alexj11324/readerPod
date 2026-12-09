@@ -4,9 +4,16 @@
 
 **Created**: 2026-12-07
 
-**Last Updated**: 2026-12-07
+**Last Updated**: 2026-12-09
 
-**Status**: Draft (Aligned with Constitution v1.1.0, ADRs 0001–0005, and 2026-12-07 Discover Layout Decision)
+**Status**: Active — Updated with 2026-12-09 Discover V2 Product Contract (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`; `ADR-0011` & `ADR-0014`)
+
+> **2026-12-09 Discover V2 Superseding Contract (Binding)**:
+> 1. **24-Hour Uniform Collection Cadence**: All active, license-verified public Discover sources run **once every 24 hours** (single daily Cron + bounded Queue fan-out, idempotent per `source_id + daily_run_date`).
+> 2. **Full Qualified Metadata Retention**: Budget assumption is **420–700 raw daily candidates** (articles + popular podcast episodes, including duplicates). All qualified, permitted metadata is stored in the shared catalog rather than truncating to 20–30 items; `Top Picks` (5–10 diverse picks/day) is a display subset and NEVER the sole candidate pool for `For You`.
+> 3. **Free-First Supply & Extraction**: RSS/Atom/JSON feeds, Kagi Small Web, HN API, Lobsters, Techmeme, Longreads, Arts & Letters Daily, curated Substack/Medium/traditional publishers, Apple Podcasts Top Episodes, and free **FxTwitter** (`api.fxtwitter.com`) for X Articles/Posts come first. `Workers fetch + Readability/Defuddle/SemanticHTMLParser` → `Firecrawl Local` (on-demand Linux Container, cloud disabled) → bounded `CF Browser Run` when dynamic rendering is required. Paid web search / Firecrawl Cloud / Exa / Apify / TwitterAPI.io / X Paid API / Google Ranking / Embedding are **disabled by default** in Discover with zero automatic paid fallback. Sources with unverified or restrictive terms (including XWorkMind) MUST remain disabled until commercial licensing is obtained.
+> 4. **SQL Bounded Recall + TypeSafe Jev (Replaces `pgvector`/Embedding/Google Ranking)**: Discover V2 removes `pgvector` HNSW, Vertex/Gemini Embeddings, user interest vectors, and Google Ranking API as Discover dependencies. Bounded SQL queries (`LIMIT <= 150`, indexed columns, zero full-table Python scans) + **TypeSafe Jev** (`POST /v1/systemone`, `typesafe-sdk`, `$5/mo` initial shared hard budget cap) handle semantic classification, anti-slop quality triage, semantic dedup (`ArticlePairRelation`), related recommendations, and optional selective personalized reranking, degrading cleanly to deterministic SQL rules when unconfigured or over budget.
+> 5. **Zero Background Generative AI in Discover**: Discover cards render original-language titles and original publisher descriptions (omitted when absent — never synthesized). Discover background jobs, save, open, refresh, and sync MUST generate **0** calls to translation (including Batch API), AI summary generation, TTS (including free Aria, Fish, MiMo, Edge TTS), STT, Embedding, or paid search/X APIs. User-initiated on-demand Reader/Folio translation, summary, Q&A, TTS, and STT remain intact under `#5`/`#7`/`#8`/`#14`.
 
 **Input**: Issue #1 Section P0.1 ("全球内容发现、冷启动与可解释推荐") and Constitution v1.1.0 Principle I — Deliver ReaderPod's Matter-first **Discover** experience using the **Section-based Editorial Layout** (outer vertical scroll with per-section horizontal carousels for `Top Picks`, `For You`, `Because You Read`, `Trending`, `Favorite Authors`, and `Timeless Classics`), zero-user cold-start ingestion (compliant RSS, Hacker News API, and Django Admin editorial picks), truthful reason labels, privacy-respecting trending aggregation, explainable lightweight personalization with `"Not Interested"` and personalization reset, and strict 4-tab IA across native iOS and iPadOS.
 
@@ -90,6 +97,15 @@ As a reader with evolving interests, I want lightweight, explainable personaliza
 
 ## Clarifications
 
+### Session 2026-12-09 (Discover V2 — Free-First Supply, TypeSafe Jev & Zero Background AI)
+
+- **Q4: Are `pgvector`, Gemini Embeddings, or Google Ranking API still required for Discover personalization/related?**
+  - **Resolved (Supersedes Q2)**: No. Per Issue `#11` (2026-12-09) and `ADR-0011`, Discover V2 replaces `pgvector` ANN / embeddings / Google Ranking API with **bounded SQL candidate recall** + **TypeSafe Jev** (`ArticleDecision`, `ArticlePairRelation`) and deterministic code truth tables/composite scoring. Existing `embedding` / `interest_embedding` columns are kept nullable for safe rollback and migration hygiene only.
+- **Q5: Does Discover pre-translate titles/summaries or pre-warm AI summaries/TTS/STT in the background?**
+  - **Resolved (Supersedes FR-011 background assumptions)**: Strictly NO. Discover cards keep original-language titles and original publisher descriptions (`translate_discover_cards` defaults to `false`). Background translation (including Batch), AI summaries, TTS (even free Aria/Fish/MiMo/Edge TTS), and Podcast STT are disabled across Discover Cron, Queues, save, open, refresh, and sync (`ADR-0014`).
+- **Q6: How are missing publish dates and unassessed quality scores handled?**
+  - **Resolved**: Unknown publish dates MUST remain `null` (`discovered_at` recorded separately — never use ingestion timestamp as `published_at`). Unassessed items keep `quality_score = null` (never hardcode `0.92` or display fake AI quality scores in the UI).
+
 ### Session 2026-12-07 (Constitution v1.1.0 & ADRs 0001–0005 Alignment)
 
 - **Q1: Should Discover use a pure vertical Mixed Editorial Feed or Section-based Editorial Layout?**
@@ -110,7 +126,8 @@ As a reader with evolving interests, I want lightweight, explainable personaliza
 - **FR-005 (Catalog Hygiene & Quality Filtering)**: Cold-start ingestion MUST perform canonical URL deduplication, language detection (BCP-47), topic tagging, extraction quality verification (`HTTP 200` != completeness), periodic dead-link checks, and automatic suppression of dead or paywalled items.
 - **FR-006 (Strict Zone A Isolation)**: Only items with `visibility_zone = 'public'` and `access_state = 'public_full'` MAY enter `DiscoveryCatalogItem` or platform trending aggregates. Zero Zone B private library records or Zone C paywalled/private full texts may ever leak into Discover.
 - **FR-007 (Privacy-Respecting Trending & Honest Fallback)**: Platform trending MUST aggregate deduplicated unique-user valid engagement signals (`valid_read`, `completion`, `favorite`, `highlight`, `share`, `valid_listen`) with time decay and bot/anomaly filtering. When internal signal volume is below threshold, `Trending` MUST explicitly surface permitted external hotlists or editorial picks with honest labels (`"External Trending"` or `"Editorial Pick"`).
-- **FR-008 (Explainable Lightweight Personalization)**: For authenticated users with `personalization_enabled = true`, Discover MUST combine topic/author affinity and PlanetScale Postgres `pgvector` semantic similarity with freshness decay and per-source diversity caps, attaching a truthful, human-readable `reason` payload to every card.
+- **FR-008 (Explainable Lightweight Personalization — SQL + Jev)**: For authenticated users with `personalization_enabled = true`, Discover MUST combine bounded SQL candidate recall (indexed freshness/topic/author windows, zero full-table Python scans), persisted TypeSafe Jev `ArticleDecision` features, deterministic topic/author affinity + freshness decay + per-source diversity caps, and optional budget-capped selective Jev personalized reranking (anonymized interest profile only — zero PII/user_id), attaching a truthful human-readable `reason` payload to every card.
+- **FR-013 (24h Daily Cadence, Zero Background AI & Free-First Supply)**: Public Discover collection MUST execute at most once every 24 hours per licensed source (retaining all qualified metadata from daily 420–700 raw candidates, including Apple Podcasts Top Episodes and free FxTwitter X Articles). Unlicensed/restricted sources (e.g., XWorkMind) MUST remain disabled. Discover Cron, Queues, save, open, refresh, and sync MUST emit `0` calls to translation, summary, TTS, STT, embedding, Google Ranking API, paid search, and paid X APIs, with zero automatic paid fallback on free-channel failure.
 - **FR-009 (User Agency — "Not Interested" & Reset)**: Users MUST be able to mark any card `"Not Interested"` (by article, author, source, or topic) with Undo, toggle `personalization_enabled`, and reset personalization history/dismissals — taking effect immediately on subsequent feed refreshes without affecting saved library items.
 - **FR-010 (One-Tap Save & Offline Snapshot)**: Tapping save on any Discover card MUST invoke `001`'s idempotent `Queue` import flow (or local offline queue when disconnected). The iOS/iPadOS client MUST cache the latest Discover section snapshot in `GRDB.swift` for instant cold open and offline viewing.
 - **FR-011 (Cross-Language Readiness)**: Discover cards MUST expose `detected_language` and support optional translated title/summary fields populated by `003-cross-language-reading` without breaking schema compatibility.
@@ -137,9 +154,11 @@ As a reader with evolving interests, I want lightweight, explainable personaliza
 - **SC-005 (Observable Baselines)**: Reproducible baselines for catalog freshness (median article age), section diversity (max share from a single domain <= 25% per carousel), and `GET /v1/discover/feed` p50/p95 latency are measured and recorded before locking production SLAs.
 - **SC-006 (Native iPhone & iPad Acceptance)**: Real iPhone and iPad simulator/device verification confirms smooth outer vertical scroll + horizontal carousel snapping with next-item peek, strict 4-tab IA, Dark/Light + Dynamic Type + VoiceOver + Reduce Motion compliance, and offline snapshot rendering.
 
+- **SC-007 (7-Day Zero-Background-AI & Budget Compliance Gate)**: Production-equivalent 7-day daily run trace + client action verification proves `0` Discover calls to translation, summary, TTS, STT, embedding, Google Ranking API, paid search, and paid X APIs; once-per-24h idempotent source collection; zero duplicate Jev classifications on duplicate candidates; restricted sources disabled; shared Jev spend bounded under the `$5/mo` hard cap; and all user-initiated on-demand Reader/Folio/TTS/STT/translation flows working with authorized R2 cache hits.
+
 ## Assumptions
 
 - Canonical article extraction, URL canonicalization, SSRF protection, and `Queue` saving are provided by `001-article-import-and-library`.
-- Translated Discover titles/summaries and one-tap original reveal are layered cleanly onto `DiscoverCard` by `003-cross-language-reading`.
-- Embedding generation for `pgvector` semantic recall routes through Cloudflare AI Gateway (`/compat`) per ADR 0004; if embedding quota or provider is unavailable, `For You` and `Because You Read` degrade cleanly to rule-based topic/author/freshness ranking.
-- Bespoke deep-learning recommenders and Google Agent Search / Ranking API / Media Recommendations are explicitly out of P0 scope unless justified by a future ADR.
+- On-demand full-text translation (`003-cross-language-reading`), TTS (`004`), STT (`#7`), and Folio (`005`) are triggered ONLY by explicit user requests inside the Reader and NEVER by Discover background jobs, save, open, refresh, or sync.
+- TypeSafe Jev (`typesafe-sdk`, `POST https://api.typesafe.ai/v1/systemone`, `jev-1.14.0`) is the sole default paid API for Discover semantic decisions (`$5/mo` initial shared budget cap); when unconfigured, rate-limited, or over budget, Discover degrades cleanly to deterministic SQL rules and persisted `DiscoverRecommendationSnapshot` without any paid fallback.
+- `pgvector` HNSW, Vertex/Gemini Embeddings, Google Ranking API, Exa Search, Firecrawl Cloud, Apify, TwitterAPI.io, and X Paid API are explicitly excluded from Discover V2 P0 defaults (`ADR-0011`).

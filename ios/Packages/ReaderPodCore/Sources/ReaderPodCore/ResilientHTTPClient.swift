@@ -52,6 +52,7 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
 
     public let configuration: ResilientHTTPClientConfiguration
     private let transport: any HTTPTransport
+    private let streamingSession: URLSession
     private let sleeper: @Sendable (TimeInterval) async throws -> Void
     private let nowProvider: @Sendable () -> Date
     private let randomUnit: @Sendable () -> Double
@@ -60,11 +61,22 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
     public init(
         configuration: ResilientHTTPClientConfiguration = ResilientHTTPClientConfiguration(),
         transport: (any HTTPTransport)? = nil,
+        streamingSession: URLSession? = nil,
         sleeper: (@Sendable (TimeInterval) async throws -> Void)? = nil,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         randomUnit: @escaping @Sendable () -> Double = { Double.random(in: 0...1) }
     ) {
         self.configuration = configuration
+        if let injectedSession = streamingSession ?? (transport as? URLSession) {
+            self.streamingSession = injectedSession
+        } else {
+            let streamConfig = URLSessionConfiguration.default
+            streamConfig.timeoutIntervalForRequest = max(configuration.defaultTimeout, 30)
+            streamConfig.timeoutIntervalForResource = max(configuration.defaultTimeout * 3, 90)
+            streamConfig.urlCache = nil
+            streamConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+            self.streamingSession = URLSession(configuration: streamConfig)
+        }
         if let transport {
             self.transport = transport
         } else {
@@ -84,7 +96,8 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let host = request.url?.host?.lowercased() ?? "unknown"
-        try checkCircuitBreaker(host: host)
+        let scope = Self.circuitBreakerScope(for: request.url)
+        try checkCircuitBreaker(scope: scope, host: host)
 
         var effectiveRequest = request
         if effectiveRequest.timeoutInterval <= 0 {
@@ -99,13 +112,13 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
             do {
                 let (data, response) = try await transport.data(for: effectiveRequest)
                 guard let http = response as? HTTPURLResponse else {
-                    recordSuccess(host: host)
+                    recordSuccess(scope: scope)
                     return (data, response)
                 }
 
                 if configuration.retryableStatusCodes.contains(http.statusCode) {
                     if http.statusCode >= 500 {
-                        recordFailure(host: host)
+                        recordFailure(scope: scope)
                     }
                     if attempt + 1 < maxAttempts {
                         let delay = retryDelay(forAttempt: attempt, response: http)
@@ -116,14 +129,14 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
                     return (data, response)
                 }
 
-                recordSuccess(host: host)
+                recordSuccess(scope: scope)
                 return (data, response)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlError as URLError where urlError.code == .cancelled {
                 throw urlError
             } catch let urlError as URLError where Self.isRetryableURLError(urlError) {
-                recordFailure(host: host)
+                recordFailure(scope: scope)
                 if attempt + 1 < maxAttempts {
                     let delay = retryDelay(forAttempt: attempt, response: nil)
                     try await sleeper(delay)
@@ -137,6 +150,36 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         }
 
         throw ResilientHTTPClientError.invalidHTTPResponse
+    }
+
+    /// Opens a cancellable HTTP byte stream (e.g., SSE translation streaming) governed by the
+    /// per-service circuit breaker without bypassing `ResilientHTTPClient` via `URLSession.shared`.
+    public func bytes(for request: URLRequest) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        let host = request.url?.host?.lowercased() ?? "unknown"
+        let scope = Self.circuitBreakerScope(for: request.url)
+        try checkCircuitBreaker(scope: scope, host: host)
+        try Task.checkCancellation()
+
+        var effectiveRequest = request
+        if effectiveRequest.timeoutInterval <= 0 {
+            effectiveRequest.timeoutInterval = max(configuration.defaultTimeout, 30)
+        }
+        do {
+            let (asyncBytes, response) = try await streamingSession.bytes(for: effectiveRequest)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 500 {
+                recordFailure(scope: scope)
+            } else {
+                recordSuccess(scope: scope)
+            }
+            return (asyncBytes, response)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            throw urlError
+        } catch let urlError as URLError where Self.isRetryableURLError(urlError) {
+            recordFailure(scope: scope)
+            throw urlError
+        }
     }
 
     public func decodeJSON<T: Decodable>(
@@ -159,10 +202,37 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         }
     }
 
+    /// Computes an isolated circuit-breaker bucket key so failures on one backend service route
+    /// (e.g. `/v1/extract` returning 502 on third-party publisher 403s, or `/v1/reader-audio/audio/transcribe`
+    /// failing on long podcast STT) never open the breaker for unrelated services sharing the same
+    /// API gateway host (such as `/v1/reader-audio/audio/synthesize`, `/v1/reader-audio/audio/voices`,
+    /// `/v1/translations`, `/v1/discover`, or `/v1/co-reader`).
+    public static func circuitBreakerScope(for url: URL?) -> String {
+        let host = url?.host?.lowercased() ?? "unknown"
+        guard let url else { return host }
+        let segments = url.pathComponents
+            .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased() }
+            .filter { !$0.isEmpty }
+        guard segments.count >= 2,
+              segments[0].hasPrefix("v"),
+              segments[0].count > 1,
+              segments[0].dropFirst().allSatisfy(\.isNumber) else {
+            return host
+        }
+        if segments[1] == "reader-audio", segments.count >= 4, segments[2] == "audio" {
+            return "\(host)/\(segments[0])/\(segments[1])/\(segments[3])"
+        }
+        return "\(host)/\(segments[0])/\(segments[1])"
+    }
+
     public func resetCircuitBreaker(forHost host: String? = nil) {
         circuitState.withLock { state in
             if let host {
-                state.removeValue(forKey: host.lowercased())
+                let normalizedHost = host.lowercased()
+                let prefix = "\(normalizedHost)/"
+                for key in Array(state.keys) where key == normalizedHost || key.hasPrefix(prefix) {
+                    _ = state.removeValue(forKey: key)
+                }
             } else {
                 state.removeAll()
             }
@@ -193,10 +263,10 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         return max(0, min(configuration.maxBackoffSeconds, capped + offset))
     }
 
-    private func checkCircuitBreaker(host: String) throws {
+    private func checkCircuitBreaker(scope: String, host: String) throws {
         let now = nowProvider()
         let remaining: TimeInterval? = circuitState.withLock { state in
-            guard var hostState = state[host], let openUntil = hostState.openUntil else {
+            guard var hostState = state[scope], let openUntil = hostState.openUntil else {
                 return nil
             }
             if openUntil > now {
@@ -204,7 +274,7 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
             }
             // Cooldown elapsed: transition to half-open by allowing the probe request.
             hostState.openUntil = nil
-            state[host] = hostState
+            state[scope] = hostState
             return nil
         }
         if let remaining {
@@ -212,21 +282,21 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         }
     }
 
-    private func recordSuccess(host: String) {
+    private func recordSuccess(scope: String) {
         circuitState.withLock { state in
-            state.removeValue(forKey: host)
+            _ = state.removeValue(forKey: scope)
         }
     }
 
-    private func recordFailure(host: String) {
+    private func recordFailure(scope: String) {
         let now = nowProvider()
         circuitState.withLock { state in
-            var hostState = state[host] ?? HostCircuitState()
+            var hostState = state[scope] ?? HostCircuitState()
             hostState.consecutiveFailures += 1
             if hostState.consecutiveFailures >= configuration.circuitBreakerFailureThreshold {
                 hostState.openUntil = now.addingTimeInterval(configuration.circuitBreakerCooldownSeconds)
             }
-            state[host] = hostState
+            state[scope] = hostState
         }
     }
 

@@ -1,0 +1,925 @@
+import MarkdownUI
+import ReaderPodCore
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+/// Folio Chat Sheet — calm Claude / ChatGPT / Vercel-style multi-turn AI reading assistant canvas.
+///
+/// Architectural guarantees (Nielsen H1–H10 + Apple iOS 26 HIG):
+/// - Single `NavigationStack` sheet with native Close / Article Title / `...` Menu toolbar chrome
+/// - Full-width bubble-less AI replies + right-aligned soft gray user pill + contextual follow-up pills
+/// - Block-level Markdown renderer with native `.textSelection(.enabled)` long-press copy
+/// - Quiet Stop button (stopping generation never surfaces an orange error banner)
+/// - Consistent app UI locale chrome (never mixes Chinese body chrome with hardcoded English menus)
+public struct FolioSheetView: View {
+    public let item: LibraryItemViewModel
+    @Bindable var store: ReaderPodAppStore
+    public let selectedBlock: ContentBlock?
+    public let initialPrompt: String?
+    public let onJumpToLocator: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
+    @ScaledMetric(relativeTo: .body) private var markdownBaseFontSize: CGFloat = 16
+    private let articleLanguage: ArticleLanguageCode
+    private let languagePreferences: LanguagePreferences
+    @State private var activeSelectedBlock: ContentBlock?
+    @State private var lastSubmittedBlock: ContentBlock?
+    @State private var promptText: String = ""
+    @State private var didDispatchInitialPrompt: Bool = false
+    @State private var isConfirmingClearConversation: Bool = false
+
+    // Live Q&A State
+    @State private var isSending: Bool = false
+    @State private var streamingMessageID: String? = nil
+    @State private var activeSendTask: Task<Void, Never>? = nil
+    @State private var activeRequestID: UUID? = nil
+    @State private var activeBackendThreadID: String? = nil
+    @State private var errorMessage: String? = nil
+    @State private var failedPrompt: String? = nil
+
+    public init(
+        item: LibraryItemViewModel,
+        store: ReaderPodAppStore,
+        selectedBlock: ContentBlock? = nil,
+        initialPrompt: String? = nil,
+        onJumpToLocator: @escaping (String) -> Void
+    ) {
+        self.item = item
+        self.store = store
+        self.selectedBlock = selectedBlock
+        self._activeSelectedBlock = State(initialValue: selectedBlock)
+        self.initialPrompt = initialPrompt
+        self.onJumpToLocator = onJumpToLocator
+        let prefs = LanguagePreferences.shared
+        let detectedLang = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
+        self.articleLanguage = detectedLang
+        self.languagePreferences = prefs
+    }
+
+    private var navigationHeaderTitle: String {
+        let trimmed = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Folio" : trimmed
+    }
+
+    private var targetLanguage: SupportedLanguage {
+        languagePreferences.resolvedSummaryLanguage(articleLanguage: articleLanguage)
+    }
+
+    /// Follows the user's app UI locale (never the AI answer output language) so toolbar menus,
+    /// confirmation dialogs, section headers, buttons, placeholders, and banners stay consistent.
+    private var isChineseUI: Bool {
+        let code = locale.language.languageCode?.identifier.lowercased() ?? ""
+        return code.hasPrefix("zh")
+    }
+
+    private var messages: [FolioMessage] {
+        store.folioMessages(for: item.id)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        if store.isOfflineMode {
+                            HStack(spacing: 8) {
+                                Image(systemName: "wifi.slash")
+                                    .foregroundStyle(.orange)
+                                Text(
+                                    isChineseUI
+                                        ? "当前处于离线状态，联网后可继续向 Folio 提问。"
+                                        : "Connect to the internet to ask Folio about this article."
+                                )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        if let activeSelectedBlock {
+                            selectedPassageBanner(activeSelectedBlock)
+                        }
+
+                        if messages.isEmpty && !isSending && errorMessage == nil {
+                            emptyChatPrompt
+                        } else {
+                            editorialAnswerFeed
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                    .padding(.bottom, 64)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .background(Color(uiColor: .systemBackground))
+                .onChange(of: messages.count) { _, _ in
+                    if let lastID = messages.last?.id {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo(lastID, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: isSending) { _, sending in
+                    if sending {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("folioStatusAnchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: errorMessage) { _, newError in
+                    if newError != nil {
+                        withAnimation(.easeOut(duration: 0.25)) {
+                            proxy.scrollTo("folioStatusAnchor", anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(isChineseUI ? "关闭" : "Close")
+                }
+                ToolbarItem(placement: .principal) {
+                    Text(navigationHeaderTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Menu {
+                            Button {
+                                languagePreferences.folioSummaryLanguageMode = .myLanguage
+                            } label: {
+                                responseLanguageMenuLabel(
+                                    title: isChineseUI
+                                        ? "阅读语言（\(languagePreferences.preferredReadingLanguage.displayName)）"
+                                        : "Reading Language (\(languagePreferences.preferredReadingLanguage.displayName))",
+                                    isSelected: languagePreferences.folioSummaryLanguageMode == .myLanguage
+                                )
+                            }
+
+                            Button {
+                                languagePreferences.folioSummaryLanguageMode = .matchArticle
+                            } label: {
+                                responseLanguageMenuLabel(
+                                    title: isChineseUI
+                                        ? "原文语言（\(LanguagePreferences.displayName(for: articleLanguage))）"
+                                        : "Article Language (\(LanguagePreferences.displayName(for: articleLanguage)))",
+                                    isSelected: languagePreferences.folioSummaryLanguageMode == .matchArticle
+                                )
+                            }
+
+                            Divider()
+
+                            ForEach(SupportedLanguage.allCases) { lang in
+                                Button {
+                                    languagePreferences.folioSummaryLanguageMode = .pinned(lang)
+                                } label: {
+                                    responseLanguageMenuLabel(
+                                        title: lang.displayName,
+                                        isSelected: languagePreferences.folioSummaryLanguageMode == .pinned(lang)
+                                    )
+                                }
+                            }
+                        } label: {
+                            Label(isChineseUI ? "回答语言" : "Answer Language", systemImage: "globe")
+                        }
+
+                        if !messages.isEmpty {
+                            Divider()
+                            Button(role: .destructive) {
+                                isConfirmingClearConversation = true
+                            } label: {
+                                Label(isChineseUI ? "清空对话" : "Clear Conversation", systemImage: "trash")
+                            }
+                            .disabled(isSending)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel(isChineseUI ? "Folio 选项" : "Folio options")
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                composerPill
+                    .padding(.horizontal, 16)
+                    .padding(.top, 24)
+                    .padding(.bottom, 8)
+                    .background(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(uiColor: .systemBackground).opacity(0), location: 0.0),
+                                .init(color: Color(uiColor: .systemBackground), location: 0.34),
+                                .init(color: Color(uiColor: .systemBackground), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                    )
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(Color(uiColor: .systemBackground))
+        .task(id: initialPrompt) {
+            if let initialPrompt,
+               !initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !didDispatchInitialPrompt {
+                didDispatchInitialPrompt = true
+                if store.isOfflineMode {
+                    errorMessage = isChineseUI
+                        ? "离线状态下无法发送问题，请联网后重试。"
+                        : "You're offline. Connect to the internet to ask Folio about this article."
+                    failedPrompt = initialPrompt
+                } else {
+                    submit(initialPrompt)
+                }
+            }
+        }
+        .onDisappear {
+            cancelActiveSend()
+        }
+        .confirmationDialog(
+            isChineseUI ? "清空对话？" : "Clear conversation?",
+            isPresented: $isConfirmingClearConversation,
+            titleVisibility: .visible
+        ) {
+            Button(isChineseUI ? "清空对话" : "Clear Conversation", role: .destructive) {
+                cancelActiveSend()
+                store.clearFolioThread(for: item.id)
+                activeBackendThreadID = nil
+                errorMessage = nil
+                failedPrompt = nil
+            }
+            Button(isChineseUI ? "取消" : "Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                isChineseUI
+                    ? "这将清除当前文章的所有 Folio 问答记录。"
+                    : "This clears all Folio questions and answers for this article."
+            )
+        }
+    }
+
+    // MARK: - Calm Empty Chat State
+
+    private var emptyChatPrompt: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "sparkles")
+                .font(.title2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            Text(isChineseUI ? "向 Folio 提问" : "Ask Folio")
+                .font(.headline)
+                .foregroundStyle(.primary)
+
+            Text(
+                isChineseUI
+                    ? "可以追问本文核心论点、具体细节，或结合背景深入理解。"
+                    : "Ask Folio about this article, its arguments, or related context."
+            )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 300)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 36)
+        .padding(.bottom, 24)
+    }
+
+    // MARK: - Selected Passage Context Banner
+
+    private func selectedPassageBanner(_ block: ContentBlock) -> some View {
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Color.accentColor)
+                .frame(width: 3, height: 28)
+            Text(block.plainText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button {
+                activeSelectedBlock = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isChineseUI ? "清除选中段落" : "Clear selected passage")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    @ViewBuilder
+    private func responseLanguageMenuLabel(title: String, isSelected: Bool) -> some View {
+        if isSelected {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    // MARK: - Claude / ChatGPT-Style Bubble-Less Editorial Conversation Feed
+
+    private var editorialAnswerFeed: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(messages) { message in
+                Group {
+                    if message.isUser {
+                        HStack(alignment: .top, spacing: 0) {
+                            Spacer(minLength: 48)
+                            VStack(alignment: .leading, spacing: 6) {
+                                if let quote = message.selectedQuote, !quote.isEmpty {
+                                    Text("“\(quote)”")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                Text(message.text)
+                                    .font(.body)
+                                    .foregroundStyle(Color(uiColor: .label))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                            .padding(.horizontal, 15)
+                            .padding(.vertical, 10)
+                            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 12) {
+                            formattedMarkdownBlocks(message.text, fontSize: markdownBaseFontSize, lineSpacingEm: 0.45)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if !message.citations.isEmpty {
+                                citationJumpChips(message.citations)
+                            }
+
+                            if !message.externalSources.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(isChineseUI ? "网页来源" : "Web Sources")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    ForEach(message.externalSources) { source in
+                                        if let url = URL(string: source.url) {
+                                            Link(destination: url) {
+                                                externalSourceRow(source, isLink: true)
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            externalSourceRow(source, isLink: false)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !isSending,
+                               message.id == messages.last?.id,
+                               !message.suggestedFollowUps.isEmpty {
+                                followUpSuggestionPills(Array(message.suggestedFollowUps.prefix(3)))
+                                    .transition(.opacity)
+                            }
+                        }
+                    }
+                }
+                .id(message.id)
+            }
+
+            if isSending && streamingMessageID == nil {
+                HStack(alignment: .center, spacing: 0) {
+                    FolioThinkingDots(isChineseUI: isChineseUI)
+                        .padding(.vertical, 6)
+                    Spacer(minLength: 0)
+                }
+            } else if !isSending, let errorMessage {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.orange)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if failedPrompt != nil, !store.isOfflineMode {
+                        Button {
+                            retryFailedPrompt()
+                        } label: {
+                            Text(isChineseUI ? "重试" : "Retry")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .systemBlue))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isChineseUI ? "重试提问" : "Retry question")
+                    }
+                }
+                .padding(12)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Color.clear
+                .frame(height: 1)
+                .id("folioStatusAnchor")
+        }
+    }
+
+    private func citationJumpChips(_ citations: [FolioCitation]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                ForEach(citations) { citation in
+                    let snippet = citation.quotedSnippet
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacing(/\s+/, with: " ")
+                    let chipTitle: String = {
+                        if snippet.isEmpty {
+                            return isChineseUI
+                                ? "\(citation.index) · 跳转原文"
+                                : "\(citation.index) · Jump to passage"
+                        }
+                        let preview = snippet.count > 44 ? "\(snippet.prefix(44))…" : snippet
+                        return "\(citation.index) · “\(preview)”"
+                    }()
+
+                    Button {
+                        dismiss()
+                        onJumpToLocator(citation.locatorID)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "text.quote")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text(chipTitle)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .frame(minHeight: 44)
+                        .frame(maxWidth: 280, alignment: .leading)
+                        .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        isChineseUI
+                            ? (snippet.isEmpty
+                                ? "跳转到引用段落 \(citation.index)"
+                                : "跳转到引用段落 \(citation.index)：\(snippet)")
+                            : (snippet.isEmpty
+                                ? "Jump to cited passage \(citation.index)"
+                                : "Jump to cited passage \(citation.index): \(snippet)")
+                    )
+                    .accessibilityHint(
+                        isChineseUI
+                            ? "关闭 Folio 并跳转到文章中的此段落"
+                            : "Closes Folio and jumps to this paragraph in the article"
+                    )
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func followUpSuggestionPills(_ suggestions: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(suggestions.enumerated()), id: \.offset) { _, suggestion in
+                Button {
+                    submit(suggestion)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(suggestion)
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
+                    .background(
+                        Color(uiColor: .secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isOfflineMode || isSending)
+                .opacity((store.isOfflineMode || isSending) ? 0.45 : 1.0)
+            }
+        }
+    }
+
+    private func externalSourceRow(_ source: FolioExternalSource, isLink: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.leading)
+                Text(source.disclaimer)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+            }
+            Spacer(minLength: 4)
+            if isLink {
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    // MARK: - MarkdownUI Renderer (CommonMark + GFM + CJK Flanking Fix)
+
+    @ViewBuilder
+    private func formattedMarkdownBlocks(
+        _ markdown: String,
+        fontSize: CGFloat = 16,
+        lineSpacingEm: Double = 0.45
+    ) -> some View {
+        let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(markdown)
+        Markdown(normalized)
+            .markdownTheme(askMarkdownTheme(fontSize: fontSize, lineSpacingEm: lineSpacingEm))
+    }
+
+    private func askMarkdownTheme(fontSize: CGFloat, lineSpacingEm: Double) -> MarkdownUI.Theme {
+        MarkdownUI.Theme()
+            .text {
+                ForegroundColor(Color(uiColor: .label))
+                FontSize(fontSize)
+            }
+            .strong {
+                FontWeight(.semibold)
+            }
+            .code {
+                FontFamilyVariant(.monospaced)
+                FontSize(.em(0.9))
+                BackgroundColor(Color(uiColor: .tertiarySystemFill))
+            }
+            .link {
+                ForegroundColor(Color(uiColor: .systemBlue))
+            }
+            .heading1 { configuration in
+                configuration.label
+                    .markdownMargin(top: 18, bottom: 6)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(fontSize + 2)
+                    }
+            }
+            .heading2 { configuration in
+                configuration.label
+                    .markdownMargin(top: 18, bottom: 6)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(fontSize + 1)
+                    }
+            }
+            .heading3 { configuration in
+                configuration.label
+                    .markdownMargin(top: 16, bottom: 6)
+                    .markdownTextStyle {
+                        FontWeight(.semibold)
+                        FontSize(fontSize + 0.5)
+                    }
+            }
+            .paragraph { configuration in
+                configuration.label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .relativeLineSpacing(.em(lineSpacingEm))
+                    .markdownMargin(top: .zero, bottom: .em(0.95))
+            }
+            .list { configuration in
+                configuration.label
+                    .markdownMargin(top: 14, bottom: 14)
+            }
+            .listItem { configuration in
+                configuration.label
+                    .relativeLineSpacing(.em(lineSpacingEm))
+                    .markdownMargin(top: 8, bottom: 0)
+            }
+            .blockquote { configuration in
+                HStack(spacing: 0) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(Color.secondary.opacity(0.35))
+                        .frame(width: 3)
+                    configuration.label
+                        .markdownTextStyle {
+                            ForegroundColor(.secondary)
+                        }
+                        .padding(.leading, 10)
+                }
+                .markdownMargin(top: 6, bottom: 12)
+            }
+            .codeBlock { configuration in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    configuration.label
+                        .relativeLineSpacing(.em(0.24))
+                        .markdownTextStyle {
+                            FontFamilyVariant(.monospaced)
+                            FontSize(.em(0.85))
+                        }
+                        .padding(12)
+                }
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .markdownMargin(top: 6, bottom: 12)
+            }
+    }
+
+    // MARK: - Unified Bottom Input Pill ("Ask...")
+
+    private var composerPill: some View {
+        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !store.isOfflineMode && !isSending && !trimmed.isEmpty
+
+        return HStack(alignment: .bottom, spacing: 8) {
+            TextField(
+                store.isOfflineMode
+                    ? (isChineseUI ? "联网后可用" : "Available when online")
+                    : (isChineseUI ? "向 Folio 提问…" : "Ask Folio..."),
+                text: $promptText,
+                axis: .vertical
+            )
+            .font(.body)
+            .lineLimit(1...4)
+            .submitLabel(.send)
+            .padding(.vertical, 10)
+            .disabled(store.isOfflineMode)
+            .onSubmit {
+                submit(promptText)
+            }
+
+            Button {
+                if isSending {
+                    cancelActiveSend()
+                } else {
+                    submit(promptText)
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill((isSending || canSend) ? Color.primary : Color(uiColor: .tertiarySystemFill))
+                        .frame(width: 32, height: 32)
+                    Image(systemName: isSending ? "stop.fill" : "arrow.up")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle((isSending || canSend) ? Color(uiColor: .systemBackground) : Color.secondary)
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!isSending && !canSend)
+            .accessibilityLabel(
+                isSending
+                    ? (isChineseUI ? "停止生成回答" : "Stop generating answer")
+                    : (isChineseUI ? "发送问题" : "Send question")
+            )
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 4)
+        .padding(.vertical, 4)
+        .readerPodGlassRoundedRect(cornerRadius: 26, interactive: true)
+    }
+
+    // MARK: - Live Q&A Submission & Retry
+
+    private func submit(_ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !store.isOfflineMode, !isSending else { return }
+        promptText = ""
+        errorMessage = nil
+        failedPrompt = nil
+
+        let submittedBlock = activeSelectedBlock
+        lastSubmittedBlock = submittedBlock
+        var priorHistory = store.folioThreads[item.id] ?? []
+        if priorHistory.last?.isUser == true {
+            priorHistory.removeLast()
+        }
+        var history = priorHistory
+        history.append(
+            FolioMessage(
+                isUser: true,
+                text: clean,
+                selectedQuote: submittedBlock.map { String($0.plainText.prefix(120)) }
+            )
+        )
+        store.folioThreads[item.id] = history
+        activeSelectedBlock = nil
+        sendToBackend(prompt: clean, priorHistory: priorHistory, selectedBlock: submittedBlock)
+    }
+
+    private func retryFailedPrompt() {
+        guard let prompt = failedPrompt, !store.isOfflineMode, !isSending else { return }
+        errorMessage = nil
+        failedPrompt = nil
+        let existing = store.folioThreads[item.id] ?? []
+        let priorHistory = existing.last?.isUser == true ? Array(existing.dropLast()) : existing
+        sendToBackend(prompt: prompt, priorHistory: priorHistory, selectedBlock: lastSubmittedBlock ?? activeSelectedBlock)
+    }
+
+    /// Quietly stops active generation without surfacing any orange error banner.
+    /// Keeps any already-streamed partial text; removes an empty streaming bubble cleanly if 0 chars arrived.
+    private func cancelActiveSend() {
+        activeRequestID = nil
+        activeSendTask?.cancel()
+        activeSendTask = nil
+        if let streamID = streamingMessageID {
+            var updated = store.folioThreads[item.id] ?? []
+            if let idx = updated.lastIndex(where: { $0.id == streamID }),
+               updated[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.remove(at: idx)
+                store.folioThreads[item.id] = updated
+            }
+        }
+        streamingMessageID = nil
+        isSending = false
+        errorMessage = nil
+        failedPrompt = nil
+    }
+
+    private func sendToBackend(
+        prompt: String,
+        priorHistory: [FolioMessage],
+        selectedBlock: ContentBlock?
+    ) {
+        activeSendTask?.cancel()
+        let requestID = UUID()
+        activeRequestID = requestID
+        streamingMessageID = nil
+        isSending = true
+        let targetItem = item
+        let targetBlock = selectedBlock
+        let responseLanguage = targetLanguage
+        let existingThreadID = activeBackendThreadID
+        let useChineseUI = isChineseUI
+
+        activeSendTask = Task { @MainActor in
+            let result = await FolioLiveClient.sendPrompt(
+                prompt: prompt,
+                item: targetItem,
+                selectedBlock: targetBlock,
+                allowExternalContext: true,
+                responseLanguage: responseLanguage,
+                existingThreadID: existingThreadID,
+                history: priorHistory,
+                onDelta: { partial in
+                    guard activeRequestID == requestID, !Task.isCancelled else { return }
+                    guard !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    var updated = store.folioThreads[targetItem.id] ?? []
+                    if let streamID = streamingMessageID,
+                       let idx = updated.lastIndex(where: { $0.id == streamID }) {
+                        let existingCreatedAt = updated[idx].createdAt
+                        updated[idx] = FolioMessage(
+                            id: streamID,
+                            isUser: false,
+                            text: partial,
+                            evidenceKind: .inArticle,
+                            createdAt: existingCreatedAt
+                        )
+                    } else {
+                        let newID = UUID().uuidString.lowercased()
+                        streamingMessageID = newID
+                        updated.append(
+                            FolioMessage(
+                                id: newID,
+                                isUser: false,
+                                text: partial,
+                                evidenceKind: .inArticle
+                            )
+                        )
+                    }
+                    store.folioThreads[targetItem.id] = updated
+                }
+            )
+
+            guard activeRequestID == requestID else { return }
+
+            guard !Task.isCancelled else {
+                activeRequestID = nil
+                streamingMessageID = nil
+                isSending = false
+                activeSendTask = nil
+                return
+            }
+
+            switch result {
+            case .success(let liveResult):
+                activeBackendThreadID = liveResult.threadID
+                var updated = store.folioThreads[targetItem.id] ?? []
+                if let streamID = streamingMessageID,
+                   let idx = updated.lastIndex(where: { $0.id == streamID }) {
+                    let existingCreatedAt = updated[idx].createdAt
+                    updated[idx] = FolioMessage(
+                        id: streamID,
+                        isUser: false,
+                        text: liveResult.message.text,
+                        selectedQuote: liveResult.message.selectedQuote,
+                        evidenceKind: liveResult.message.evidenceKind,
+                        citations: liveResult.message.citations,
+                        externalSources: liveResult.message.externalSources,
+                        suggestedFollowUps: liveResult.message.suggestedFollowUps,
+                        strippedCitationCount: liveResult.message.strippedCitationCount,
+                        isOnDeviceFallback: liveResult.message.isOnDeviceFallback,
+                        createdAt: existingCreatedAt
+                    )
+                } else {
+                    updated.append(liveResult.message)
+                }
+                store.folioThreads[targetItem.id] = updated
+            case .failure(let error):
+                if let streamID = streamingMessageID {
+                    var updated = store.folioThreads[targetItem.id] ?? []
+                    if let idx = updated.lastIndex(where: { $0.id == streamID }),
+                       updated[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        updated.remove(at: idx)
+                        store.folioThreads[targetItem.id] = updated
+                    }
+                }
+                if error != .cancelled {
+                    errorMessage = error.userFacingMessage(isChineseUI: useChineseUI)
+                    failedPrompt = prompt
+                }
+            }
+            activeRequestID = nil
+            streamingMessageID = nil
+            isSending = false
+            activeSendTask = nil
+        }
+    }
+}
+
+/// Subtle 3-dot pulsing indicator while waiting for a reply.
+private struct FolioThinkingDots: View {
+    let isChineseUI: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isAnimating: Bool = false
+
+    var body: some View {
+        HStack(spacing: 5) {
+            ForEach(0..<3, id: \.self) { idx in
+                let pulseAnimation: Animation? = reduceMotion
+                    ? nil
+                    : .easeInOut(duration: 0.55).repeatForever(autoreverses: true).delay(Double(idx) * 0.16)
+                Circle()
+                    .fill(Color.secondary)
+                    .frame(width: 6.5, height: 6.5)
+                    .scaleEffect(reduceMotion ? 1.0 : (isAnimating ? 1.0 : 0.65))
+                    .opacity(reduceMotion ? 0.65 : (isAnimating ? 0.85 : 0.3))
+                    .animation(pulseAnimation, value: isAnimating)
+            }
+        }
+        .onAppear {
+            if !reduceMotion {
+                isAnimating = true
+            }
+        }
+        .accessibilityLabel(isChineseUI ? "思考中" : "Thinking")
+    }
+}

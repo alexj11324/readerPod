@@ -27,7 +27,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
         switch self {
         case .discover: return "safari"
         case .inbox: return "tray"
-        case .queue: return "books.vertical"
+        case .queue: return "list.bullet"
         case .search: return "magnifyingglass"
         }
     }
@@ -92,10 +92,10 @@ public enum LibrarySortOption: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .manual: return "Manual (default)"
-        case .dateAdded: return "Date added"
-        case .length: return "Length"
-        case .publishDate: return "Publish date"
+        case .manual: return "Manual"
+        case .dateAdded: return "Date Added"
+        case .length: return "Reading Time"
+        case .publishDate: return "Publish Date"
         case .shuffle: return "Shuffle"
         }
     }
@@ -103,9 +103,9 @@ public enum LibrarySortOption: String, CaseIterable, Identifiable, Sendable {
     public var activeChipLabel: String? {
         switch self {
         case .manual: return nil
-        case .dateAdded: return "Date added: Newest first"
-        case .length: return "Length: Shortest first"
-        case .publishDate: return "Publish date: Newest first"
+        case .dateAdded: return "Newest Added"
+        case .length: return "Shortest"
+        case .publishDate: return "Newest Published"
         case .shuffle: return "Shuffled"
         }
     }
@@ -124,7 +124,7 @@ public enum ReadStatusFilter: String, CaseIterable, Identifiable, Sendable {
         case .all: return "All"
         case .unread: return "Unread"
         case .inProgress: return "In Progress"
-        case .read: return "Finished"
+        case .read: return "Read"
         }
     }
 }
@@ -156,7 +156,7 @@ public enum TranscriptSourceKind: String, Codable, Sendable {
         case .autoCaption: return "Auto Captions"
         case .rssTranscript: return "Creator Transcript"
         case .authorizedProvider: return "Authorized Transcript"
-        case .stt: return "Speech-to-Text"
+        case .stt: return "AI Transcript"
         }
     }
 }
@@ -403,14 +403,12 @@ public enum ContentCategoryFilter: String, CaseIterable, Identifiable, Sendable 
         let lowerDomain = item.sourceDomain.lowercased()
         let pathOnly = URL(string: lowerURL)?.path ?? lowerURL
         let isPDF = pathOnly.hasSuffix(".pdf")
-        let isNewsletter = lowerDomain.contains("substack.com")
+        let isNewsletter = lowerURL.hasPrefix("gmail://")
+            || lowerURL.hasPrefix("mailto:")
+            || lowerDomain.contains("substack.com")
             || lowerDomain.contains("beehiiv.com")
             || lowerDomain.contains("buttondown.")
             || lowerDomain.contains("ghost.io")
-            || lowerDomain.contains("stratechery.com")
-            || lowerDomain.contains("platformer.news")
-            || lowerDomain.contains("lennysnewsletter.com")
-            || lowerDomain.contains("pragmaticengineer.com")
             || item.tags.contains(where: { $0.localizedCaseInsensitiveContains("newsletter") })
         switch self {
         case .pdfs:

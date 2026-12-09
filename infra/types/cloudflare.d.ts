@@ -12,9 +12,34 @@ interface RequestInit {
   cf?: RequestInitCfProperties;
 }
 
+interface R2HTTPMetadata {
+  contentType?: string;
+  contentLanguage?: string;
+  contentDisposition?: string;
+  contentEncoding?: string;
+  cacheControl?: string;
+  cacheExpiry?: Date;
+}
+
+interface R2PutOptions {
+  httpMetadata?: R2HTTPMetadata;
+  customMetadata?: Record<string, string>;
+}
+
+interface R2ObjectBody {
+  readonly key: string;
+  readonly size: number;
+  readonly body: ReadableStream | null;
+  readonly httpMetadata?: R2HTTPMetadata;
+  readonly customMetadata?: Record<string, string>;
+  json<T = unknown>(): Promise<T>;
+  text(): Promise<string>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
 interface R2Bucket {
-  get(key: string): Promise<unknown>;
-  put(key: string, value: unknown): Promise<unknown>;
+  get(key: string): Promise<R2ObjectBody | null>;
+  put(key: string, value: unknown, options?: R2PutOptions): Promise<unknown>;
   delete(keys: string | string[]): Promise<void>;
 }
 
@@ -80,6 +105,14 @@ interface DurableObjectState {
   waitUntil(promise: Promise<unknown>): void;
 }
 
+interface EmailAttachment {
+  filename: string;
+  content: string | ArrayBuffer | ArrayBufferView;
+  type: string;
+  disposition?: "attachment" | "inline";
+  contentId?: string;
+}
+
 interface EmailSendMessage {
   to: string | string[];
   from: string | { email: string; name?: string };
@@ -88,6 +121,7 @@ interface EmailSendMessage {
   text?: string;
   replyTo?: string | { email: string; name?: string };
   headers?: Record<string, string>;
+  attachments?: EmailAttachment[];
 }
 
 interface SendEmail {

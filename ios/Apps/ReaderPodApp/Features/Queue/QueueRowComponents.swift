@@ -62,6 +62,18 @@ public struct MatterOverflowMenu: View {
 
     public var body: some View {
         Menu {
+            Section("Add & Import") {
+                Button {
+                    store.isPresentingSaveLinkSheet = true
+                } label: {
+                    Label("Save Link", systemImage: "plus")
+                }
+
+                Button(action: onOpenImport) {
+                    Label("Import", systemImage: "square.and.arrow.down")
+                }
+            }
+
             Menu {
                 ForEach(ListPreviewStyle.allCases) { style in
                     Button {
@@ -76,7 +88,7 @@ public struct MatterOverflowMenu: View {
                 }
             } label: {
                 Label {
-                    Text("View as")
+                    Text("View As")
                     Text(store.previewStyle.label)
                 } icon: {
                     Image(systemName: "list.bullet")
@@ -90,12 +102,6 @@ public struct MatterOverflowMenu: View {
 
                 Button(action: onOpenFromComputer) {
                     Label("From Computer", systemImage: "desktopcomputer")
-                }
-
-                Button {
-                    store.isPresentingSaveLinkSheet = true
-                } label: {
-                    Label("Save Via URL", systemImage: "link")
                 }
             }
 
@@ -137,9 +143,9 @@ public struct MatterOverflowMenu: View {
                         filter.maxMinutes = filter.maxMinutes == 5 ? nil : 5
                     } label: {
                         if filter.maxMinutes == 5 {
-                            Label("Quick read", systemImage: "checkmark")
+                            Label("Under 5 Min", systemImage: "checkmark")
                         } else {
-                            Text("Quick read")
+                            Text("Under 5 Min")
                         }
                     }
 
@@ -147,9 +153,9 @@ public struct MatterOverflowMenu: View {
                         filter.oldieOnly.toggle()
                     } label: {
                         if filter.oldieOnly {
-                            Label("Oldie", systemImage: "checkmark")
+                            Label("Older Saves", systemImage: "checkmark")
                         } else {
-                            Text("Oldie")
+                            Text("Older Saves")
                         }
                     }
 
@@ -191,8 +197,10 @@ public struct MatterOverflowMenu: View {
                 Button(action: onOpenTags) {
                     Label("Tags", systemImage: "tag")
                 }
+            }
 
-                if let onOpenArchive {
+            if let onOpenArchive {
+                Section("Library") {
                     Button(action: onOpenArchive) {
                         Label("Archive", systemImage: "archivebox")
                     }
@@ -200,10 +208,6 @@ public struct MatterOverflowMenu: View {
             }
 
             Section("Bulk Actions") {
-                Button(action: onOpenImport) {
-                    Label("Import", systemImage: "square.and.arrow.down")
-                }
-
                 Button(action: onStartSelect) {
                     Label("Select", systemImage: "checkmark.circle")
                 }
@@ -276,18 +280,6 @@ public struct LibraryRowView: View {
             return "\(remaining) min left"
         }
         return "\(minutes) min"
-    }
-
-    private func tagColor(for tag: String) -> Color {
-        let palette: [Color] = [
-            Color(red: 0.62, green: 0.22, blue: 0.25),
-            Color(red: 0.16, green: 0.44, blue: 0.26),
-            Color(red: 0.20, green: 0.35, blue: 0.60),
-            Color(red: 0.56, green: 0.34, blue: 0.10),
-            Color(red: 0.38, green: 0.26, blue: 0.58)
-        ]
-        let hash = tag.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return palette[abs(hash) % palette.count]
     }
 
     public var body: some View {
@@ -436,23 +428,12 @@ public struct LibraryRowView: View {
                             )
                         }
 
-                        ForEach(item.tags.prefix(2), id: \.self) { tag in
-                            Text(tag)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(tagColor(for: tag), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        ForEach(item.tags.prefix(3), id: \.self) { tag in
+                            ColoredTagPill(tag: tag)
                         }
 
-                        if item.tags.count > 2 {
-                            Text("+\(item.tags.count - 2)")
-                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                .accessibilityLabel("\(item.tags.count - 2) more tags")
+                        if item.tags.count > 3 {
+                            TagOverflowBadge(count: item.tags.count - 3)
                         }
                     }
                     .padding(.top, 2)

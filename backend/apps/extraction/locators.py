@@ -4,7 +4,20 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 ALLOWED_BLOCK_TYPES = frozenset(
-    {"heading", "paragraph", "blockquote", "list_item", "code", "table", "formula", "image", "divider"}
+    {
+        "heading",
+        "paragraph",
+        "blockquote",
+        "list_item",
+        "code",
+        "table",
+        "formula",
+        "image",
+        "cover",
+        "video",
+        "tweet",
+        "divider",
+    }
 )
 LOCATOR_BLOCK_RE = re.compile(r"^blk_v1_[0-9]{4}_[a-f0-9]{8}$")
 LOCATOR_TRANSCRIPT_RE = re.compile(r"^trn_v1_[0-9]{4}_[a-f0-9]{8}$")
@@ -63,15 +76,17 @@ def build_content_blocks(raw_blocks: list[dict[str, Any]]) -> list[ContentBlock]
         if block_type not in ALLOWED_BLOCK_TYPES:
             raise ValueError(f"Unsupported block_type: {block_type}")
         plain_text = item.get("plain_text", "")
+        media_ref = item.get("media_ref")
+        locator_seed = plain_text or (str(media_ref) if media_ref else block_type)
         blocks.append(
             ContentBlock(
-                locator_id=make_block_locator(idx, plain_text),
+                locator_id=make_block_locator(idx, locator_seed),
                 position=idx,
                 block_type=block_type,
                 plain_text=plain_text,
                 level=item.get("level"),
                 rich_spans=item.get("rich_spans") or [],
-                media_ref=item.get("media_ref"),
+                media_ref=media_ref,
             )
         )
     return blocks

@@ -4,7 +4,8 @@ import Foundation
 /// Every flag has a deterministic fail-safe local default so offline or
 /// unconfigured builds degrade cleanly without crashing.
 public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
-    case aiCoReaderEnabled = "ai_coreader_enabled"
+    /// PostHog remote kill-switch key retained as `"ai_coreader_enabled"` for backwards compatibility.
+    case aiFolioEnabled = "ai_coreader_enabled"
     case bilingualTranslationEnabled = "bilingual_translation_enabled"
     case extractionApifyFallback = "extraction_apify_fallback"
     case liquidGlassChrome = "liquid_glass_chrome"
@@ -13,7 +14,7 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
     /// or has not defined a remote value for this flag.
     public var defaultValue: Bool {
         switch self {
-        case .aiCoReaderEnabled:
+        case .aiFolioEnabled:
             return true
         case .bilingualTranslationEnabled:
             return true

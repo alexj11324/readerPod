@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs",
+    "deploy": "node -e 'if (process.env.CI !== \"true\") { console.error(\"BLOCKED: Production deploys MUST run via GitHub Actions (.github/workflows/deploy-cloudflare.yml), never directly from a local workstation.\"); process.exit(1); }' && wrangler deploy"
   },
   "keywords": [],
   "author": "",
@@ -13,6 +15,7 @@
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",
     "@mozilla/readability": "^0.6.0",
+    "defuddle": "^0.19.13",
     "linkedom": "^0.18.15"
   }
 }

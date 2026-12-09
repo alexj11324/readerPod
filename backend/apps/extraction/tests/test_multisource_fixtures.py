@@ -325,7 +325,30 @@ def test_web_partial_extraction_escalates_to_firecrawl_when_configured():
         },
         provider_name="firecrawl",
     )
-    service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+    # Default fail-closed: paid Firecrawl Cloud must NOT run unless explicitly opted in
+    default_service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+    default_result = default_service.extract(url)
+    assert firecrawl.calls == []
+    assert default_result.provider_used == "defuddle"
+
+    # Discover context NEVER escalates to paid Firecrawl Cloud even when allow_paid_fallback=True
+    discover_service = ContentExtractionService(
+        primary_fetcher=primary,
+        firecrawl_provider=firecrawl,
+        allow_paid_fallback=True,
+        context="discover",
+    )
+    discover_service.extract(url)
+    assert firecrawl.calls == []
+
+    # Explicit non-Discover reader opt-in allows paid Firecrawl Cloud fallback
+    primary.calls.clear()
+    service = ContentExtractionService(
+        primary_fetcher=primary,
+        firecrawl_provider=firecrawl,
+        allow_paid_fallback=True,
+        context="reader",
+    )
 
     result = service.extract(url)
 
@@ -364,6 +387,8 @@ def test_firecrawl_provider_adapter_parses_markdown_and_sends_bearer_token():
     service = ContentExtractionService(
         primary_fetcher=StubFetcher(responses={}),
         firecrawl_provider=provider,
+        allow_paid_fallback=True,
+        context="reader",
     )
 
     result = service.extract("https://example.com/md-post")
@@ -699,3 +724,63 @@ def test_podcast_stt_fallback_only_runs_when_missing_and_lawfully_accessible():
     assert allowed.source_kind == "stt"
     assert allowed.is_translated_track is False
     assert stt_provider.call_count == 1
+
+
+def test_django_html_parser_promotes_dom_verified_cover_and_responsive_picture_srcset():
+    url = "https://modern-magazine.example.org/2026/dec/08/feature"
+    html = """<!doctype html>
+    <html>
+      <head>
+        <title>Modern Feature Story</title>
+        <meta property="og:image" content="https://cdn.example.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=1200&overlay-base64=abc" />
+      </head>
+      <body>
+        <main class="dcr-root">
+          <div class="dcr-media-slot">
+            <figure>
+              <picture>
+                <source srcset="https://cdn.example.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/0_0_4500_3214/master/4500.jpg?width=1900&dpr=2&s=none" />
+                <img src="https://cdn.example.org/img/media/fc36049038b01b422a04a8503af12536fe60e446/0_0_4500_3214/master/4500.jpg?width=480&dpr=1&s=none" alt="Lead hero" />
+              </picture>
+              <figcaption>Lead photo caption</figcaption>
+            </figure>
+          </div>
+          <article>
+            <h1>Modern Feature Story</h1>
+            <p>First long editorial paragraph explaining the structural economics of modern digital media platforms and independent creators in detail.</p>
+            <p>Second substantial paragraph adding rich reporting context so the document clearly qualifies as a complete public full-text article.</p>
+            <figure>
+              <picture>
+                <source srcset="https://cdn.example.org/img/media/6990bd77d3a8a99be904ba15e42d5d11bd4acd96/0_0_3214_4500/master/3214.jpg?width=880&dpr=2&s=none" />
+                <img src="https://cdn.example.org/img/media/6990bd77d3a8a99be904ba15e42d5d11bd4acd96/0_0_3214_4500/master/3214.jpg?width=445&dpr=1&s=none" alt="Inline studio" />
+              </picture>
+              <figcaption>Inline studio photo</figcaption>
+            </figure>
+            <p>Third substantial paragraph concluding the investigation with concrete reader takeaways and zero dropped media assets.</p>
+          </article>
+        </main>
+      </body>
+    </html>"""
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="modern-magazine.example.org",
+                status_code=200,
+                html=html,
+                provider_used="defuddle",
+            )
+        }
+    )
+    service = ContentExtractionService(primary_fetcher=primary)
+    result = service.extract(url)
+
+    covers = [b for b in result.blocks if b.block_type == "cover"]
+    images = [b for b in result.blocks if b.block_type == "image"]
+    assert len(covers) == 1
+    assert result.blocks[0].block_type == "cover"
+    assert "width=1900" in (covers[0].media_ref or "")
+    assert covers[0].plain_text == "Lead photo caption"
+    assert len(images) == 1
+    assert "width=880" in (images[0].media_ref or "")

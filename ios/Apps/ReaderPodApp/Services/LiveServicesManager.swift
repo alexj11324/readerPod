@@ -1,6 +1,7 @@
 import AuthenticationServices
 import ClerkKit
 import Foundation
+import os
 import PostHog
 import ReaderPodCore
 import RevenueCat
@@ -9,6 +10,7 @@ import StoreKit
 /// Configures live Clerk, RevenueCat, and PostHog SDKs from Info.plist keys (zero hardcoded secrets in Swift).
 @MainActor
 public enum LiveServicesManager {
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveServicesManager")
     private static var isConfigured = false
     private static var isClerkConfigured = false
     private static var isPostHogConfigured = false
@@ -42,6 +44,29 @@ public enum LiveServicesManager {
                 return "Authentication is not configured in this build yet."
             case .notSignedIn:
                 return "You must be signed in to manage this account."
+            }
+        }
+    }
+
+    public enum AccountDeletionError: LocalizedError, Sendable {
+        case missingAuthToken
+        case serverErasureFailed(statusCode: Int?)
+        case tokenRevocationFailed(statusCode: Int?)
+
+        public var errorDescription: String? {
+            switch self {
+            case .missingAuthToken:
+                return "Unable to verify your session before deleting your account. Please sign in again."
+            case .serverErasureFailed(let code):
+                if let code {
+                    return "Server data erasure failed (HTTP \(code)). Your account was not deleted — please try again."
+                }
+                return "Couldn't reach ReaderPod servers to erase your data. Your account was not deleted — please try again."
+            case .tokenRevocationFailed(let code):
+                if let code {
+                    return "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again."
+                }
+                return "Couldn't revoke your personal API tokens. Your account was not deleted — please try again."
             }
         }
     }
@@ -131,7 +156,7 @@ public enum LiveServicesManager {
         PostHogSDK.shared.reloadFeatureFlags()
     }
 
-    /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Co-Reader, audio) into PostHog.
+    /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Folio, audio) into PostHog.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
         PostHogSDK.shared.capture(event, properties: properties)
     }
@@ -167,15 +192,25 @@ public enum LiveServicesManager {
     }
 
     /// Starts Clerk Email OTP sign-in (falling back to sign-up only when the account does not exist yet).
-    public static func sendEmailCode(to email: String) async throws -> ClerkEmailFlow {
+    /// When `reauthenticate` is `true`, signs out only the stale Clerk session first (without touching local app data)
+    /// so step-up reverification produces a freshly verified session instead of failing with `session_exists`.
+    public static func sendEmailCode(to email: String, reauthenticate: Bool = false) async throws -> ClerkEmailFlow {
         configureIfNeeded()
         guard isClerkConfigured else {
             throw AccountActionError.notConfigured
+        }
+        if reauthenticate && Clerk.shared.user != nil {
+            try? await Clerk.shared.auth.signOut()
         }
         do {
             let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
             return .signIn(signIn)
         } catch {
+            if reauthenticate && isAlreadySignedInError(error) {
+                try? await Clerk.shared.auth.signOut()
+                let signIn = try await Clerk.shared.auth.signInWithEmailCode(emailAddress: email)
+                return .signIn(signIn)
+            }
             guard isUserNotFoundError(error) else {
                 throw error
             }
@@ -183,6 +218,10 @@ public enum LiveServicesManager {
             let sent = try await signUp.sendEmailCode()
             return .signUp(sent)
         }
+    }
+
+    public static func startEmailSignIn(email: String, reauthenticate: Bool = false) async throws -> ClerkEmailFlow {
+        try await sendEmailCode(to: email, reauthenticate: reauthenticate)
     }
 
     public static func verifyEmailCode(_ code: String, flow: ClerkEmailFlow) async throws {
@@ -200,9 +239,13 @@ public enum LiveServicesManager {
     }
 
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
-    public static func signInWithGoogle() async throws -> Bool {
+    public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
-        if Clerk.shared.user != nil {
+        if reauthenticate {
+            if isClerkConfigured && Clerk.shared.user != nil {
+                try? await Clerk.shared.auth.signOut()
+            }
+        } else if Clerk.shared.user != nil {
             await syncAuthenticatedIdentity()
             return true
         }
@@ -211,21 +254,36 @@ public enum LiveServicesManager {
             await syncAuthenticatedIdentity()
             return true
         } catch {
-            if isAlreadySignedInError(error) {
-                await syncAuthenticatedIdentity()
-                return true
-            }
             if isUserCancelledAuthError(error) {
                 return false
+            }
+            if isAlreadySignedInError(error) {
+                if reauthenticate {
+                    try? await Clerk.shared.auth.signOut()
+                    do {
+                        _ = try await Clerk.shared.auth.signInWithOAuth(provider: .google)
+                        await syncAuthenticatedIdentity()
+                        return true
+                    } catch {
+                        if isUserCancelledAuthError(error) { return false }
+                        throw error
+                    }
+                }
+                await syncAuthenticatedIdentity()
+                return true
             }
             throw error
         }
     }
 
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
-    public static func signInWithApple() async throws -> Bool {
+    public static func signInWithApple(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
-        if Clerk.shared.user != nil {
+        if reauthenticate {
+            if isClerkConfigured && Clerk.shared.user != nil {
+                try? await Clerk.shared.auth.signOut()
+            }
+        } else if Clerk.shared.user != nil {
             await syncAuthenticatedIdentity()
             return true
         }
@@ -234,12 +292,23 @@ public enum LiveServicesManager {
             await syncAuthenticatedIdentity()
             return true
         } catch {
-            if isAlreadySignedInError(error) {
-                await syncAuthenticatedIdentity()
-                return true
-            }
             if isUserCancelledAuthError(error) {
                 return false
+            }
+            if isAlreadySignedInError(error) {
+                if reauthenticate {
+                    try? await Clerk.shared.auth.signOut()
+                    do {
+                        _ = try await Clerk.shared.auth.signInWithApple()
+                        await syncAuthenticatedIdentity()
+                        return true
+                    } catch {
+                        if isUserCancelledAuthError(error) { return false }
+                        throw error
+                    }
+                }
+                await syncAuthenticatedIdentity()
+                return true
             }
             throw error
         }
@@ -309,11 +378,34 @@ public enum LiveServicesManager {
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
 
+    private struct AccountErasureRequestPayload: Encodable, Sendable {
+        let confirmation_phrase: String
+        let recent_auth_token: String
+    }
+
+    private struct PersonalAPITokenSummary: Decodable, Sendable {
+        let id: String
+    }
+
+    private struct PersonalAPITokenListEnvelope: Decodable, Sendable {
+        let tokens: [PersonalAPITokenSummary]?
+    }
+
     public static func deleteCurrentAccount() async throws {
         configureIfNeeded()
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }
+        // Fail-closed preconditions: obtain a valid Clerk Bearer JWT, erase server-side Postgres/R2 data,
+        // and revoke all Edge personal API tokens BEFORE permanently deleting the Clerk user.
+        let rawToken = try await Clerk.shared.auth.getToken()
+        let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !bearerToken.isEmpty else {
+            throw AccountDeletionError.missingAuthToken
+        }
+        try await requestBackendAccountErasure(bearerToken: bearerToken)
+        try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
+
         _ = try await user.delete()
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
@@ -322,12 +414,114 @@ public enum LiveServicesManager {
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
 
+    private static func requestBackendAccountErasure(bearerToken: String) async throws {
+        let versionedBase = apiBaseURL.path.contains("/v1")
+            ? apiBaseURL
+            : apiBaseURL.appendingPathComponent("v1")
+        let endpoint = versionedBase
+            .appendingPathComponent("sync")
+            .appendingPathComponent("account")
+            .appendingPathComponent("erasure-requests")
+        let payload = AccountErasureRequestPayload(
+            confirmation_phrase: "DELETE MY ACCOUNT",
+            recent_auth_token: bearerToken
+        )
+        let body = try JSONEncoder().encode(payload)
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+
+        let (_, response) = try await ResilientHTTPClient.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AccountDeletionError.serverErasureFailed(statusCode: nil)
+        }
+        if (200...299).contains(http.statusCode) {
+            return
+        }
+        logger.error("Account erasure endpoint \(endpoint.path, privacy: .public) returned HTTP \(http.statusCode)")
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw AccountActionError.notSignedIn
+        }
+        throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
+    }
+
+    private static func revokeEdgePersonalAPITokens(bearerToken: String) async throws {
+        let versionedBase = apiBaseURL.path.contains("/v1")
+            ? apiBaseURL
+            : apiBaseURL.appendingPathComponent("v1")
+        let listEndpoint = versionedBase.appendingPathComponent("integrations").appendingPathComponent("tokens")
+        var listRequest = URLRequest(url: listEndpoint)
+        listRequest.httpMethod = "GET"
+        listRequest.timeoutInterval = 12
+        listRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        listRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+
+        let (data, response) = try await ResilientHTTPClient.shared.data(for: listRequest)
+        guard let http = response as? HTTPURLResponse else {
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
+        }
+        if http.statusCode == 404 {
+            return
+        }
+        if http.statusCode == 401 || http.statusCode == 403 {
+            throw AccountActionError.notSignedIn
+        }
+        guard (200...299).contains(http.statusCode) else {
+            logger.error("Failed to list personal API tokens during account deletion: HTTP \(http.statusCode)")
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: http.statusCode)
+        }
+        let tokens: [PersonalAPITokenSummary]
+        if let envelope = try? JSONDecoder().decode(PersonalAPITokenListEnvelope.self, from: data),
+           let wrapped = envelope.tokens {
+            tokens = wrapped
+        } else if let direct = try? JSONDecoder().decode([PersonalAPITokenSummary].self, from: data) {
+            tokens = direct
+        } else {
+            tokens = []
+        }
+        guard !tokens.isEmpty else { return }
+
+        for token in tokens {
+            let encodedID = token.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token.id
+            let revokeEndpoint = listEndpoint.appendingPathComponent(encodedID)
+            var revokeRequest = URLRequest(url: revokeEndpoint)
+            revokeRequest.httpMethod = "DELETE"
+            revokeRequest.timeoutInterval = 10
+            revokeRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+            revokeRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+
+            let (_, revokeResponse) = try await ResilientHTTPClient.shared.data(for: revokeRequest)
+            guard let revokeHTTP = revokeResponse as? HTTPURLResponse else {
+                throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
+            }
+            if (200...299).contains(revokeHTTP.statusCode) || revokeHTTP.statusCode == 404 {
+                continue
+            }
+            if revokeHTTP.statusCode == 401 || revokeHTTP.statusCode == 403 {
+                throw AccountActionError.notSignedIn
+            }
+            logger.error("Failed to revoke personal API token \(token.id, privacy: .public): HTTP \(revokeHTTP.statusCode)")
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: revokeHTTP.statusCode)
+        }
+    }
+
     public static func requestEmailChange(to newEmail: String) async throws -> EmailAddress {
         configureIfNeeded()
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }
-        let created = try await user.createEmailAddress(newEmail)
+        let trimmed = newEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let existing = user.emailAddresses.first(where: {
+            $0.emailAddress.caseInsensitiveCompare(trimmed) == .orderedSame
+        }) {
+            return try await existing.sendCode()
+        }
+        let created = try await user.createEmailAddress(trimmed)
         return try await created.sendCode()
     }
 

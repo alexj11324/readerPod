@@ -19,6 +19,7 @@ struct ReaderContentBlockView: View {
     let targetLanguage: SupportedLanguage
     let appearance: ReaderAppearanceSettings
     let annotation: ReaderAnnotation?
+    var paragraphAnnotations: [ReaderAnnotation] = []
     let isAudioPlayingBlock: Bool
     let isPlayingAudio: Bool
     let audioTickState: AudioPlaybackTickState?
@@ -26,19 +27,21 @@ struct ReaderContentBlockView: View {
     let searchQuery: String
     let isCurrentSearchMatch: Bool
     let isCitationFlash: Bool
-    let isHighlightPopoverVisible: Bool
-    let onToggleHighlightPopover: () -> Void
     let onQuickHighlight: (HighlightColor, String?) -> Void
     let onEditNote: (String?) -> Void
     let onCopyText: () -> Void
-    let onAskCoReader: (String?) -> Void
+    let onAskFolio: (String?) -> Void
     let onRemoveHighlight: () -> Void
+    var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
+    var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)? = nil
     let onListenFromHere: () -> Void
+    var onOpenFullScreen: ((URL) -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
 
     private var theme: ReaderTheme { appearance.theme }
     private var fontSize: CGFloat { CGFloat(appearance.fontSize) }
+    private var primaryAnnotation: ReaderAnnotation? { annotation ?? paragraphAnnotations.first }
 
     private var translatedText: String {
         if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
@@ -68,8 +71,8 @@ struct ReaderContentBlockView: View {
         if showCenteredAudioPreview {
             return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
         }
-        if annotation != nil, !isInlineTextKitBlock {
-            return HighlightColor.yellow.fillColor
+        if let primaryAnnotation, !isInlineTextKitBlock {
+            return primaryAnnotation.color.fillColor
         }
         return Color.clear
     }
@@ -87,17 +90,16 @@ struct ReaderContentBlockView: View {
             primaryBlockBody
 
             if languageMode == .bilingual
-                && targetLanguage != .en
                 && block.blockType != "code"
                 && block.blockType != "divider"
                 && block.blockType != "image"
                 && block.blockType != "video"
                 && block.blockType != "tweet"
                 && translatedText != block.plainText {
-                Text(highlightedAttributedString(translatedText))
-                    .font(appearance.fontFamily.bodyFont(size: max(14, fontSize - 1)))
+                let isListBlock = block.blockType == "list_item"
+                Text(bilingualTranslationAttributedString(translatedText))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .lineSpacing(CGFloat(appearance.lineSpacing))
+                    .lineSpacing(appearance.opticalChineseLineSpacing)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
@@ -105,10 +107,7 @@ struct ReaderContentBlockView: View {
                             .fill(Color.accentColor.opacity(0.45))
                             .frame(width: 2)
                     }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onToggleHighlightPopover()
-                    }
+                    .padding(.leading, isListBlock ? 16 : 0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -147,16 +146,6 @@ struct ReaderContentBlockView: View {
                 .accessibilityLabel("Play from here")
             }
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            #if canImport(UIKit)
-            if !isInlineTextKitBlock {
-                onToggleHighlightPopover()
-            }
-            #else
-            onToggleHighlightPopover()
-            #endif
-        }
         .zIndex(showCenteredAudioPreview ? 5 : 0)
         .overlay(alignment: .leading) {
             if isAudioPlayingBlock {
@@ -166,48 +155,6 @@ struct ReaderContentBlockView: View {
                     .offset(x: -8)
             }
         }
-    }
-
-    private var highlightActionPopover: some View {
-        HStack(spacing: 0) {
-            popoverActionButton(title: "Note", systemImage: "square.and.pencil") { onEditNote(annotation?.quotedText) }
-            popoverDivider
-            popoverActionButton(title: "Copy", systemImage: "doc.on.doc", action: onCopyText)
-            popoverDivider
-            popoverActionButton(title: "Folio", systemImage: "sparkles") { onAskCoReader(annotation?.quotedText) }
-            popoverDivider
-            popoverActionButton(title: "Remove", systemImage: "trash", isDestructive: true, action: onRemoveHighlight)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .fixedSize()
-    }
-
-    private func popoverActionButton(
-        title: String,
-        systemImage: String,
-        isDestructive: Bool = false,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.caption.weight(.semibold))
-                Text(title)
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundStyle(isDestructive ? Color.red : theme.primaryTextColor(for: systemColorScheme))
-            .padding(.horizontal, 10)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var popoverDivider: some View {
-        Rectangle()
-            .fill(theme.secondaryTextColor(for: systemColorScheme).opacity(0.25))
-            .frame(width: 0.75, height: 16)
     }
 
     private func highlightedAttributedString(_ text: String) -> AttributedString {
@@ -234,25 +181,36 @@ struct ReaderContentBlockView: View {
                 searchRange = range.upperBound..<attr.endIndex
             }
         }
-        if let annotation, !annotation.noteBody.isEmpty {
+        if let primaryAnnotation, !primaryAnnotation.noteBody.isEmpty {
             attr.underlineStyle = .single
             #if canImport(UIKit)
-            attr.underlineColor = UIColor(HighlightColor.yellow.tintColor)
+            attr.underlineColor = UIColor(primaryAnnotation.color.tintColor)
             #endif
         }
         return attr
     }
 
+    private func bilingualTranslationAttributedString(_ text: String) -> AttributedString {
+        var attr = highlightedAttributedString(text)
+        appearance.applyPairedTranslationFonts(to: &attr, sourceText: text)
+        return attr
+    }
+
+    private func headingAttributedString(_ text: String, level: Int) -> AttributedString {
+        var attr = highlightedAttributedString(text)
+        appearance.applyPairedHeadingFonts(to: &attr, sourceText: text, level: level, baseSize: fontSize)
+        return attr
+    }
+
     @ViewBuilder
     private var primaryBlockBody: some View {
-        let displayText = (languageMode == .fullTranslation && targetLanguage != .en)
+        let displayText = languageMode == .fullTranslation
             ? translatedText
             : block.plainText
 
         switch block.blockType {
         case "heading":
-            Text(highlightedAttributedString(displayText))
-                .font(appearance.fontFamily.headingFont(level: block.level ?? 2, baseSize: fontSize))
+            Text(headingAttributedString(displayText, level: block.level ?? 2))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                 .padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
@@ -263,26 +221,10 @@ struct ReaderContentBlockView: View {
                     .fill(Color.accentColor.opacity(0.65))
                     .frame(width: 3)
                 #if canImport(UIKit)
-                TextKit2ParagraphView(
+                makeTextKit2Paragraph(
                     text: displayText,
-                    font: appearance.fontFamily.bodyUIFont(size: fontSize, italic: true),
-                    lineSpacing: CGFloat(appearance.lineSpacing),
-                    primaryColor: UIColor(theme.secondaryTextColor(for: systemColorScheme)),
-                    dimmedColor: UIColor(theme.secondaryTextColor(for: systemColorScheme).opacity(0.36)),
-                    searchQuery: searchQuery,
-                    isCurrentSearchMatch: isCurrentSearchMatch,
-                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(HighlightColor.yellow.tintColor) : nil,
-                    highlightedQuote: annotation?.quotedText,
-                    highlightFillColor: annotation != nil ? UIColor(HighlightColor.yellow.fillColor) : nil,
-                    isAudioPlayingBlock: isAudioPlayingBlock,
-                    audioTickState: audioTickState,
-                    onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-                    onNoteSelection: { selected in onEditNote(selected.isEmpty ? annotation?.quotedText : selected) },
-                    onAskCoReaderSelection: { selected in onAskCoReader(selected.isEmpty ? annotation?.quotedText : selected) },
-                    onCopyHighlight: onCopyText,
-                    onRemoveHighlight: onRemoveHighlight,
-                    onListenFromHere: onListenFromHere,
-                    onTap: onToggleHighlightPopover
+                    font: appearance.pairedBodyUIFont(size: fontSize, italic: true),
+                    textColor: theme.secondaryTextColor(for: systemColorScheme)
                 )
                 #else
                 Text(highlightedAttributedString(displayText))
@@ -310,26 +252,10 @@ struct ReaderContentBlockView: View {
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .accessibilityHidden(true)
                 #if canImport(UIKit)
-                TextKit2ParagraphView(
+                makeTextKit2Paragraph(
                     text: displayText,
-                    font: appearance.fontFamily.bodyUIFont(size: fontSize),
-                    lineSpacing: CGFloat(appearance.lineSpacing),
-                    primaryColor: UIColor(theme.primaryTextColor(for: systemColorScheme)),
-                    dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
-                    searchQuery: searchQuery,
-                    isCurrentSearchMatch: isCurrentSearchMatch,
-                    noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(HighlightColor.yellow.tintColor) : nil,
-                    highlightedQuote: annotation?.quotedText,
-                    highlightFillColor: annotation != nil ? UIColor(HighlightColor.yellow.fillColor) : nil,
-                    isAudioPlayingBlock: isAudioPlayingBlock,
-                    audioTickState: audioTickState,
-                    onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-                    onNoteSelection: { selected in onEditNote(selected.isEmpty ? annotation?.quotedText : selected) },
-                    onAskCoReaderSelection: { selected in onAskCoReader(selected.isEmpty ? annotation?.quotedText : selected) },
-                    onCopyHighlight: onCopyText,
-                    onRemoveHighlight: onRemoveHighlight,
-                    onListenFromHere: onListenFromHere,
-                    onTap: onToggleHighlightPopover
+                    font: appearance.pairedBodyUIFont(size: fontSize),
+                    textColor: theme.primaryTextColor(for: systemColorScheme)
                 )
                 #else
                 Text(highlightedAttributedString(displayText))
@@ -351,11 +277,12 @@ struct ReaderContentBlockView: View {
             if let payload = EmbeddedTweetPayload.decode(from: block.mediaRef) {
                 EmbeddedTweetCardView(
                     payload: payload,
-                    translatedText: (languageMode != .original && targetLanguage != .en && translatedText != block.plainText)
+                    translatedText: (languageMode != .original && translatedText != block.plainText)
                         ? translatedText
                         : nil,
-                    showBilingual: languageMode == .bilingual && targetLanguage != .en,
-                    theme: theme
+                    showBilingual: languageMode == .bilingual && translatedText != block.plainText,
+                    theme: theme,
+                    onOpenFullScreen: onOpenFullScreen
                 )
             }
 
@@ -375,7 +302,8 @@ struct ReaderContentBlockView: View {
                         url: url,
                         cornerRadius: 10,
                         maxHeight: 460,
-                        surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                        surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                        onOpenFullScreen: onOpenFullScreen
                     )
                 }
                 if !displayText.isEmpty {
@@ -387,26 +315,10 @@ struct ReaderContentBlockView: View {
 
         default:
             #if canImport(UIKit)
-            TextKit2ParagraphView(
+            makeTextKit2Paragraph(
                 text: displayText,
-                font: appearance.fontFamily.bodyUIFont(size: fontSize),
-                lineSpacing: CGFloat(appearance.lineSpacing),
-                primaryColor: UIColor(theme.primaryTextColor(for: systemColorScheme)),
-                dimmedColor: UIColor(theme.primaryTextColor(for: systemColorScheme).opacity(0.36)),
-                searchQuery: searchQuery,
-                isCurrentSearchMatch: isCurrentSearchMatch,
-                noteUnderlineColor: (annotation?.noteBody.isEmpty == false) ? UIColor(HighlightColor.yellow.tintColor) : nil,
-                highlightedQuote: annotation?.quotedText,
-                highlightFillColor: annotation != nil ? UIColor(HighlightColor.yellow.fillColor) : nil,
-                isAudioPlayingBlock: isAudioPlayingBlock,
-                audioTickState: audioTickState,
-                onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
-                onNoteSelection: { selected in onEditNote(selected.isEmpty ? annotation?.quotedText : selected) },
-                onAskCoReaderSelection: { selected in onAskCoReader(selected.isEmpty ? annotation?.quotedText : selected) },
-                onCopyHighlight: onCopyText,
-                onRemoveHighlight: onRemoveHighlight,
-                onListenFromHere: onListenFromHere,
-                onTap: onToggleHighlightPopover
+                font: appearance.pairedBodyUIFont(size: fontSize),
+                textColor: theme.primaryTextColor(for: systemColorScheme)
             )
             #else
             Text(highlightedAttributedString(displayText))
@@ -416,6 +328,263 @@ struct ReaderContentBlockView: View {
                 .fixedSize(horizontal: false, vertical: true)
             #endif
         }
+    }
+
+    #if canImport(UIKit)
+    private func makeTextKit2Paragraph(text: String, font: UIFont, textColor: Color) -> TextKit2ParagraphView {
+        let resolvedNoteColor: UIColor? = {
+            guard let primaryAnnotation, !primaryAnnotation.noteBody.isEmpty else { return nil }
+            return UIColor(primaryAnnotation.color.tintColor)
+        }()
+        let hasCJK = ScriptFontRunDetector.containsCJK(text)
+        let effectiveCJKFont: UIFont? = (appearance.fontFamily.isLatinScript && hasCJK)
+            ? appearance.chineseBodyUIFont(size: fontSize, opticalScale: languageMode == .fullTranslation ? 0.90 : 0.92)
+            : nil
+        let effectiveLineSpacing = hasCJK
+            ? appearance.opticalChineseLineSpacing
+            : CGFloat(appearance.lineSpacing)
+        return TextKit2ParagraphView(
+            text: text,
+            font: font,
+            cjkFont: effectiveCJKFont,
+            lineSpacing: effectiveLineSpacing,
+            primaryColor: UIColor(textColor),
+            dimmedColor: UIColor(textColor.opacity(0.36)),
+            searchQuery: searchQuery,
+            isCurrentSearchMatch: isCurrentSearchMatch,
+            noteUnderlineColor: resolvedNoteColor,
+            highlightedQuote: primaryAnnotation?.quotedText,
+            highlightFillColor: primaryAnnotation.map { UIColor($0.color.fillColor) },
+            isAudioPlayingBlock: isAudioPlayingBlock,
+            audioTickState: audioTickState,
+            onHighlightSelection: { selected, color in onQuickHighlight(color, selected) },
+            onNoteSelection: { selected in onEditNote(selected.isEmpty ? primaryAnnotation?.quotedText : selected) },
+            onAskFolioSelection: { selected in onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected) },
+            onCopyHighlight: onCopyText,
+            onRemoveHighlight: onRemoveHighlight,
+            onListenFromHere: onListenFromHere,
+            paragraphAnnotations: paragraphAnnotations,
+            onChangeHighlightColor: onChangeHighlightColor,
+            onRemoveSpecificHighlight: onRemoveSpecificHighlight
+        )
+    }
+    #endif
+}
+
+enum ReaderAnnotationMatcher {
+    static func matchingAnnotation(
+        in blockAnnotations: [ReaderAnnotation],
+        selectedQuote: String?
+    ) -> ReaderAnnotation? {
+        guard let trimmed = selectedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return blockAnnotations.first
+        }
+        return blockAnnotations.first {
+            $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+    }
+}
+
+enum ReaderActiveSheet: Identifiable {
+    case folio(selectedBlock: ContentBlock?, selectedQuote: String?, initialPrompt: String?)
+    case audioPlayer, notebook, similar, editTags, appearance
+    case annotationEditor(block: ContentBlock, selectedQuote: String?)
+    case safari(URL)
+
+    var id: String {
+        switch self {
+        case .folio(let b, let q, let p): return "folio-\(b?.locatorID ?? "article")-\(q ?? "")-\(p ?? "")"
+        case .audioPlayer: return "audioPlayer"
+        case .notebook: return "notebook"
+        case .similar: return "similar"
+        case .editTags: return "editTags"
+        case .appearance: return "appearance"
+        case .annotationEditor(let b, _): return "annotationEditor-\(b.locatorID)"
+        case .safari(let url): return "safari-\(url.absoluteString)"
+        }
+    }
+}
+
+struct ReaderToastState: Equatable {
+    let icon: String
+    let message: String
+    let undoActionTitle: String?
+    let undoKind: UndoKind?
+    enum UndoKind: Equatable {
+        case restoreState
+        case restoreAnnotation(ReaderAnnotation)
+        case removeSavedItem(String)
+    }
+}
+
+/// Plain non-observed reference holder for 120Hz scroll geometry so scrolling never triggers
+/// full-view SwiftUI invalidation storms (only anchor locator ID changes invalidate).
+final class ReaderScrollMetrics {
+    var viewportHeight: CGFloat = 0
+    var scrollOffsetY: CGFloat = 0
+    var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
+
+    func centeredLocatorID() -> String? {
+        guard viewportHeight > 0, !blockFrames.isEmpty else { return nil }
+        let targetY = Double(viewportHeight) * 0.45
+        let inViewport = blockFrames.filter { $0.value.midY > 0 && $0.value.midY < Double(viewportHeight) }
+        let candidates = inViewport.isEmpty ? blockFrames : inViewport
+        return candidates.min(by: { abs($0.value.midY - targetY) < abs($1.value.midY - targetY) })?.key
+    }
+
+    @MainActor
+    func translationAnchorIndex(
+        blocks: [ContentBlock],
+        fallbackLocatorID: String?
+    ) -> Int {
+        let descriptors = blocks.map { block in
+            TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: LiveTranslationCache.isTranslatableBlock(block),
+                isTranslated: false
+            )
+        }
+        return TranslationViewportPlanner.firstVisibleAnchorIndex(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            isScrolledPastTop: scrollOffsetY >= 48,
+            fallbackLocatorID: fallbackLocatorID
+        )
+    }
+
+    @MainActor
+    func hasVisibleUntranslatedProse(
+        blocks: [ContentBlock],
+        targetLanguage: SupportedLanguage,
+        fallbackLocatorID: String?
+    ) -> Bool {
+        let descriptors = LiveTranslationCache.shared.viewportDescriptors(
+            for: blocks,
+            targetLanguage: targetLanguage
+        )
+        let anchorIdx = TranslationViewportPlanner.firstVisibleAnchorIndex(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            isScrolledPastTop: scrollOffsetY >= 48,
+            fallbackLocatorID: fallbackLocatorID
+        )
+        return TranslationViewportPlanner.hasVisibleUntranslatedProse(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            anchorIndex: anchorIdx
+        )
+    }
+}
+
+struct ReaderTranslationUnavailableBanner: View {
+    let articleID: String
+    let displayBlocks: [ContentBlock]
+    let targetLanguage: SupportedLanguage
+    let isOfflineMode: Bool
+    let theme: ReaderTheme
+    let onRetry: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
+        let hasCachedTranslations = displayBlocks.contains { block in
+            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+        }
+        let isUnavailable = !isTranslating && !hasCachedTranslations
+            && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)
+        if isUnavailable {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                Text("Translation unavailable")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                Spacer()
+                Button(action: onRetry) {
+                    Text("Retry")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isOfflineMode)
+            }
+            .padding(.horizontal, 14)
+            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+}
+
+struct ReaderUnavailableFallbackView: View {
+    let theme: ReaderTheme
+    let onOpenInSafari: () -> Void
+    let onRetry: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Reader View Unavailable", systemImage: "safari")
+        } description: {
+            Text("You can read the original page directly in Safari.")
+        } actions: {
+            HStack(spacing: 10) {
+                Button(action: onOpenInSafari) {
+                    Text("Open in Safari")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 44)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onRetry) {
+                    Text("Retry")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 44)
+                        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 24)
+    }
+}
+
+struct ReaderJumpToPlayingButton: View {
+    let isAboveViewportCenter: Bool
+    let onJump: () -> Void
+
+    var body: some View {
+        Button(action: onJump) {
+            HStack(spacing: 6) {
+                Image(systemName: isAboveViewportCenter ? "arrow.up" : "arrow.down")
+                    .font(.caption.weight(.bold))
+                Text("Jump to Playing")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .readerPodGlassCapsule()
+        }
+        .buttonStyle(.plain)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .accessibilityLabel("Jump to playing paragraph")
     }
 }
 
@@ -457,7 +626,7 @@ struct InlineVideoBlockView: View {
             } else {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(surfaceColor)
-                    .frame(height: 220)
+                    .frame(height: height)
             }
 
             Button {

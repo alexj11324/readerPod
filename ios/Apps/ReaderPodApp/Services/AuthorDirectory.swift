@@ -10,6 +10,7 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
     public let publishedAt: String?
     public let summary: String?
     public let sourceName: String?
+    public let coverImageURL: String?
 
     enum CodingKeys: String, CodingKey {
         case title
@@ -17,6 +18,7 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
         case publishedAt = "published_at"
         case summary
         case sourceName = "source_name"
+        case coverImageURL = "cover_image_url"
     }
 
     public init(
@@ -24,13 +26,15 @@ public struct AuthorResolvedArticle: Sendable, Equatable, Codable {
         url: String,
         publishedAt: String? = nil,
         summary: String? = nil,
-        sourceName: String? = nil
+        sourceName: String? = nil,
+        coverImageURL: String? = nil
     ) {
         self.title = title
         self.url = url
         self.publishedAt = publishedAt
         self.summary = summary
         self.sourceName = sourceName
+        self.coverImageURL = coverImageURL
     }
 }
 
@@ -100,23 +104,10 @@ public enum AuthorDirectory {
 
     private static var memoryCache: [String: CachedAuthorEntry]?
 
-    public nonisolated static let sharedHostingDomains: Set<String> = [
-        "podcasts.apple.com",
-        "youtube.com",
-        "youtu.be",
-        "x.com",
-        "twitter.com",
-        "medium.com",
-        "substack.com",
-        "mp.weixin.qq.com",
-        "open.spotify.com",
-        "podcasts.beehiiv.com",
-        "beehiiv.com",
-        "github.com"
-    ]
+    public nonisolated static let sharedHostingDomains: Set<String> = AuthorIdentityMatcher.sharedHostingDomains
 
     public nonisolated static func isSharedHostingDomain(_ rawDomain: String) -> Bool {
-        sharedHostingDomains.contains(normalizedDomain(from: rawDomain))
+        AuthorIdentityMatcher.isSharedHostingDomain(rawDomain)
     }
 
     private nonisolated static let curatedSeeds: [String: AuthorEntityProfile] = {
@@ -336,29 +327,12 @@ public enum AuthorDirectory {
     // MARK: - Domain Normalization & Nonisolated Seed Lookup
 
     public nonisolated static func normalizedDomain(from raw: String) -> String {
-        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !candidate.isEmpty else { return "" }
-
-        if candidate.contains("://"), let url = URL(string: candidate), let host = url.host?.lowercased() {
-            candidate = host
-        } else {
-            if let slashIdx = candidate.firstIndex(of: "/") {
-                candidate = String(candidate[..<slashIdx])
-            }
-            if let colonIdx = candidate.firstIndex(of: ":") {
-                candidate = String(candidate[..<colonIdx])
-            }
-        }
-
-        if candidate.hasPrefix("www.") {
-            candidate = String(candidate.dropFirst(4))
-        }
-        return candidate.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        AuthorIdentityMatcher.normalizedDomain(from: raw)
     }
 
     public nonisolated static func curatedSeedProfile(forDomain rawDomain: String) -> AuthorEntityProfile? {
         let domain = normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty, !sharedHostingDomains.contains(domain) else { return nil }
+        guard !domain.isEmpty, !isSharedHostingDomain(domain) else { return nil }
         return curatedSeeds[domain]
     }
 
@@ -375,7 +349,7 @@ public enum AuthorDirectory {
 
     public static func profile(forDomain rawDomain: String) -> AuthorEntityProfile? {
         let domain = normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty, !sharedHostingDomains.contains(domain) else { return nil }
+        guard !domain.isEmpty, !isSharedHostingDomain(domain) else { return nil }
 
         let cache = loadCacheIfNeeded()
         if let cached = cache[domain] {
@@ -394,16 +368,27 @@ public enum AuthorDirectory {
         return curatedSeeds[domain]
     }
 
-    public static func profile(forAuthorName name: String) -> AuthorEntityProfile? {
+    public static func profile(forAuthorName name: String, domain rawDomain: String? = nil) -> AuthorEntityProfile? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        let needle = trimmed.lowercased()
+        let cache = loadCacheIfNeeded()
+
+        if let rawDomain {
+            let cleanDomain = normalizedDomain(from: rawDomain)
+            if !cleanDomain.isEmpty {
+                let compositeKey = writerCacheKey(domain: cleanDomain, authorName: trimmed)
+                if let exactWriter = cache[compositeKey] {
+                    return exactWriter
+                }
+            }
+        }
 
         if let byDomain = profile(forDomain: trimmed) {
             return byDomain
         }
 
-        let needle = trimmed.lowercased()
-        let cache = loadCacheIfNeeded()
         if let cachedMatch = cache.values
             .sorted(by: { $0.domain.count < $1.domain.count })
             .first(where: { $0.displayName.lowercased() == needle })
@@ -416,6 +401,34 @@ public enum AuthorDirectory {
             .first(where: { $0.displayName.lowercased() == needle })
     }
 
+    private static func writerCacheKey(domain: String, authorName: String) -> String {
+        let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+        return "writer:\(domain):\(normAuthor)"
+    }
+
+    public static func recordWriterProfile(
+        domain: String,
+        authorName: String,
+        profile: AuthorEntityProfile
+    ) {
+        let cleanDomain = normalizedDomain(from: domain)
+        let normAuthor = AuthorIdentityMatcher.normalizedAuthorName(authorName)
+        guard !cleanDomain.isEmpty, !normAuthor.isEmpty else { return }
+
+        let key = writerCacheKey(domain: cleanDomain, authorName: authorName)
+        var entries = loadCacheEntriesIfNeeded()
+        guard entries[key]?.profile != profile else { return }
+        let now = Date()
+        entries[key] = CachedAuthorEntry(
+            profile: profile,
+            cachedAt: now,
+            lastAccessedAt: now
+        )
+        let bounded = Self.pruneEntries(entries, now: now)
+        memoryCache = bounded
+        saveCache(bounded)
+    }
+
     public static func recordDiscovered(
         domain: String,
         displayName: String?,
@@ -425,7 +438,7 @@ public enum AuthorDirectory {
         articles: [AuthorResolvedArticle]? = nil
     ) {
         let normalized = normalizedDomain(from: domain)
-        guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return }
+        guard !normalized.isEmpty, !isSharedHostingDomain(normalized) else { return }
 
         var entries = loadCacheEntriesIfNeeded()
         let curated = curatedSeeds[normalized]
@@ -484,13 +497,29 @@ public enum AuthorDirectory {
     public static func resolveRemote(
         domain rawDomain: String,
         sampleTitle: String? = nil,
+        xHandle: String? = nil,
+        articleURL: String? = nil,
         refresh: Bool = false
     ) async -> AuthorEntityProfile? {
         let normalized = normalizedDomain(from: rawDomain)
-        guard !normalized.isEmpty, !sharedHostingDomains.contains(normalized) else { return nil }
-
+        let isXAuthor = AuthorIdentityMatcher.isXHost(normalized)
+        let isSharedHost = AuthorIdentityMatcher.isSharedHostingDomain(normalized)
         let cleanedAuthorHint = sampleTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorLabel = (cleanedAuthorHint?.isEmpty == false) ? cleanedAuthorHint! : normalized
+        let isWriterDistinctFromDomain = (cleanedAuthorHint?.isEmpty == false)
+            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: cleanedAuthorHint!, domain: normalized)
+        let cleanedHandle = AuthorIdentityMatcher.sanitizeXHandle(xHandle)
+            ?? articleURL.flatMap(AuthorIdentityMatcher.extractXHandle(from:))
+        guard !normalized.isEmpty else { return nil }
+        if isSharedHost && !isXAuthor && (cleanedAuthorHint?.isEmpty ?? true) {
+            return nil
+        }
+        if isXAuthor,
+           (cleanedAuthorHint?.isEmpty ?? true),
+           cleanedHandle == nil {
+            return nil
+        }
+
+        let authorLabel = (cleanedAuthorHint?.isEmpty == false) ? cleanedAuthorHint! : (cleanedHandle ?? normalized)
 
         var components = URLComponents(
             url: LiveServicesManager.apiBaseURL
@@ -502,12 +531,18 @@ public enum AuthorDirectory {
         if let cleanedAuthorHint, !cleanedAuthorHint.isEmpty {
             queryItems.append(URLQueryItem(name: "author", value: cleanedAuthorHint))
         }
+        if let cleanedHandle {
+            queryItems.append(URLQueryItem(name: "handle", value: cleanedHandle))
+        }
+        if let cleanedURL = articleURL?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanedURL.isEmpty {
+            queryItems.append(URLQueryItem(name: "url", value: cleanedURL))
+        }
         if refresh {
             queryItems.append(URLQueryItem(name: "refresh", value: "1"))
         }
         components?.queryItems = queryItems
         guard let endpoint = components?.url else {
-            return profile(forDomain: normalized)
+            return isXAuthor ? nil : profile(forDomain: normalized)
         }
 
         var request = URLRequest(url: endpoint)
@@ -526,26 +561,63 @@ public enum AuthorDirectory {
                     reason: "author_resolve_http_error",
                     httpStatus: status >= 0 ? status : nil
                 )
-                return profile(forDomain: normalized)
+                return isXAuthor ? nil : profile(forDomain: normalized)
             }
 
             let decoded = try JSONDecoder().decode(ResolveEntityResponse.self, from: data)
             let decodedArticles = decoded.articles ?? []
-            recordDiscovered(
-                domain: normalized,
-                displayName: decoded.display_name,
-                avatarURL: decoded.avatar_url,
-                feedURL: decoded.feed_url,
-                isPersonalSite: decoded.is_personal_site ?? false,
+            let resolvedDomain = normalizedDomain(from: decoded.domain ?? normalized)
+            let effectiveDomain = resolvedDomain.isEmpty ? normalized : resolvedDomain
+            let resolvedDisplayName = decoded.display_name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? authorLabel
+            let resolvedAvatar = decoded.avatar_url?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let resolvedFeed = decoded.feed_url?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let avatarSource = (decoded.avatar_source ?? decoded.source ?? "").lowercased()
+            let hasVerifiedPersonalPortrait = resolvedAvatar != nil
+                && avatarSource != "multi_author_publication"
+                && avatarSource != "none"
+
+            // Fail-closed: trust server-verified `is_personal_site` (never assume unknown host is single-author).
+            let verifiedPersonalSite = decoded.is_personal_site ?? isXAuthor
+            let entityProfile = AuthorEntityProfile(
+                domain: effectiveDomain,
+                displayName: resolvedDisplayName,
+                isPersonalSite: verifiedPersonalSite,
+                avatarURL: resolvedAvatar,
+                feedURL: resolvedFeed,
                 articles: decodedArticles
             )
-            if decoded.is_personal_site == true,
-               let rawAvatar = decoded.avatar_url,
-               let avatarURL = URL(string: rawAvatar),
-               let name = decoded.display_name, !name.isEmpty {
-                AuthorAvatarCache.store(url: avatarURL, itemID: "", authorName: name)
+
+            if !verifiedPersonalSite || isXAuthor || isWriterDistinctFromDomain {
+                recordWriterProfile(
+                    domain: effectiveDomain,
+                    authorName: resolvedDisplayName,
+                    profile: entityProfile
+                )
+            } else if !isSharedHostingDomain(effectiveDomain) {
+                recordDiscovered(
+                    domain: effectiveDomain,
+                    displayName: resolvedDisplayName,
+                    avatarURL: resolvedAvatar,
+                    feedURL: resolvedFeed,
+                    isPersonalSite: true,
+                    articles: decodedArticles
+                )
             }
-            return profile(forDomain: normalized)
+
+            if (verifiedPersonalSite || hasVerifiedPersonalPortrait),
+               let rawAvatar = resolvedAvatar,
+               let avatarURL = URL(string: rawAvatar),
+               !resolvedDisplayName.isEmpty {
+                AuthorAvatarCache.store(url: avatarURL, itemID: "", authorName: resolvedDisplayName)
+            }
+
+            if verifiedPersonalSite && !isWriterDistinctFromDomain && !isSharedHostingDomain(effectiveDomain),
+               let cached = profile(forDomain: effectiveDomain) {
+                return cached
+            }
+
+            return entityProfile
         } catch {
             logger.warning("Remote author resolve failed for \(normalized, privacy: .public): \(error.localizedDescription, privacy: .public)")
             LiveServicesManager.trackAuthorFeedLoadFailed(
@@ -553,7 +625,7 @@ public enum AuthorDirectory {
                 author: authorLabel,
                 reason: "author_resolve_network_error:\(error.localizedDescription)"
             )
-            return profile(forDomain: normalized)
+            return isXAuthor ? nil : profile(forDomain: normalized)
         }
     }
 
@@ -681,10 +753,13 @@ private struct ResolveEntityRequest: Encodable {
 }
 
 private struct ResolveEntityResponse: Decodable {
+    let domain: String?
     let display_name: String?
     let is_personal_site: Bool?
     let avatar_url: String?
     let feed_url: String?
+    let source: String?
+    let avatar_source: String?
     let articles: [AuthorResolvedArticle]?
 }
 

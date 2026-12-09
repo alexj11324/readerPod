@@ -377,7 +377,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         }
     }
 
-    func testCoReaderSheetViewCJKMarkdownMultiTraitMatrix() throws {
+    func testFolioSheetViewCJKMarkdownMultiTraitMatrix() throws {
         let blocks = [
             ContentBlock(
                 locatorID: "p-1",
@@ -387,7 +387,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
             )
         ]
         let item = makeSampleLibraryItem(
-            id: "snap-coreader-cjk-matrix",
+            id: "snap-folio-cjk-matrix",
             canonicalURL: "https://example.com/essays/la-history-cjk",
             sourceDomain: "example.com",
             title: "洛杉矶历史记忆与城市治理",
@@ -419,7 +419,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
         )
 
         for trait in multiTraitMatrix {
-            let view = CoReaderSheetView(
+            let view = FolioSheetView(
                 item: item,
                 store: store,
                 selectedBlock: blocks.first,
@@ -429,7 +429,7 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
             let image = try renderAndAssertSnapshot(
                 view,
-                named: "Matrix_CoReaderSheetView_CJK_\(trait.suffix)",
+                named: "Matrix_FolioSheetView_CJK_\(trait.suffix)",
                 minHeight: 420,
                 trait: trait
             )

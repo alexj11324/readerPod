@@ -1,3 +1,4 @@
+import OSLog
 import ReaderPodCore
 import SwiftUI
 import UIKit
@@ -17,16 +18,30 @@ public struct InboxListView: View {
     @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
 
+    private enum InboxActiveSheet: String, Identifiable {
+        case filterPopover
+        case forwardNewsletters
+        case gmailSync
+        case manageGmailSync
+
+        var id: String { rawValue }
+    }
+
     private var isBulkSelecting: Bool { editMode.isEditing }
-    @State private var isShowingFilterPopover: Bool = false
+    @State private var activeSheet: InboxActiveSheet? = nil
+    @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
+    @State private var isConfirmingMarkAllRead: Bool = false
+    @State private var isRefreshingInbox: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
 
-    @State private var isShowingGmailComingSoonAlert: Bool = false
-    @State private var isShowingForwardNewsletters: Bool = false
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "InboxListView")
+
     @State private var statusToastMessage: String?
+    @State private var statusToastActionTitle: String?
+    @State private var statusToastAction: (() -> Void)?
 
     private var hasBottomInsetContent: Bool {
         statusToastMessage != nil || store.undoSnapshot != nil || isBulkSelecting
@@ -45,6 +60,10 @@ public struct InboxListView: View {
 
     private var visibleItems: [LibraryItemViewModel] {
         store.filteredItems(for: .inbox, filter: store.inboxFilter, sort: .publishDate)
+    }
+
+    private var unreadInboxItems: [LibraryItemViewModel] {
+        visibleItems.filter { $0.progressRatio < 0.95 }
     }
 
     private var groupedBuckets: [DateBucket] {
@@ -103,20 +122,39 @@ public struct InboxListView: View {
             Group {
                 if visibleItems.isEmpty && !store.inboxFilter.isActive {
                     ScrollView(.vertical) {
-                        minimalEmptyState
-                            .containerRelativeFrame(.vertical)
+                        VStack(spacing: 0) {
+                            if gmailHealth == .sessionExpired {
+                                gmailSessionExpiredBanner
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 8)
+                            }
+                            minimalEmptyState
+                                .containerRelativeFrame(.vertical)
+                        }
                     }
                     .refreshable {
                         await handlePullToRefresh()
                     }
                 } else {
                     List(selection: $selectedIDs) {
+                        if gmailHealth == .sessionExpired && !isBulkSelecting {
+                            Section {
+                                gmailSessionExpiredBanner
+                                    .listRowBackground(surfaceBackground)
+                                    .listRowSeparator(.hidden)
+                                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                    .selectionDisabled(true)
+                            }
+                            .listSectionSeparator(.hidden)
+                        }
+
                         if store.inboxFilter.isActive && !isBulkSelecting {
                             Section {
                                 activeFilterChipsRow
                                     .listRowBackground(surfaceBackground)
                                     .listRowSeparator(.hidden)
                                     .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
+                                    .selectionDisabled(true)
                             }
                             .listSectionSeparator(.hidden)
                         }
@@ -127,6 +165,7 @@ public struct InboxListView: View {
                                     .frame(maxWidth: .infinity, minHeight: 320)
                                     .listRowBackground(surfaceBackground)
                                     .listRowSeparator(.hidden)
+                                    .selectionDisabled(true)
                             }
                             .listSectionSeparator(.hidden)
                         } else {
@@ -163,11 +202,13 @@ public struct InboxListView: View {
                                                 } label: {
                                                     Label("Archive", systemImage: "archivebox")
                                                 }
+                                                Divider()
                                                 Button(role: .destructive) {
                                                     store.deleteItem(item.id)
                                                 } label: {
                                                     Label("Delete", systemImage: "trash")
                                                 }
+                                                .tint(DesignTokens.Colors.destructive)
                                             }
                                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                                 Button {
@@ -190,6 +231,7 @@ public struct InboxListView: View {
                                                 } label: {
                                                     Label("Delete", systemImage: "trash")
                                                 }
+                                                .tint(DesignTokens.Colors.destructive)
                                             }
                                     }
                                 }
@@ -211,8 +253,10 @@ public struct InboxListView: View {
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
             } else {
                 ArticleReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -225,17 +269,23 @@ public struct InboxListView: View {
                             onDismiss: { store.dismissUndo() }
                         )
                     } else if let statusToastMessage {
-                        HStack(spacing: 8) {
-                            Text(statusToastMessage)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                            Spacer(minLength: 0)
+                        if let actionTitle = statusToastActionTitle, let action = statusToastAction {
+                            DiscoverDarkToastBar(
+                                systemImage: "exclamationmark.triangle.fill",
+                                message: statusToastMessage,
+                                undoTitle: actionTitle,
+                                onUndo: {
+                                    self.statusToastMessage = nil
+                                    self.statusToastActionTitle = nil
+                                    self.statusToastAction = nil
+                                    action()
+                                }
+                            )
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            DarkStatusToast(message: statusToastMessage)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                        .readerPodGlassCapsule(prominent: false, interactive: false)
-                        .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
                     if isBulkSelecting {
@@ -263,27 +313,12 @@ public struct InboxListView: View {
                 .padding(.bottom, 12)
             }
         }
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(inboxHeaderTitle)
+        .toolbarTitleDisplayMode(isBulkSelecting ? .inline : .inlineLarge)
+        .toolbarVisibility(isBulkSelecting ? .hidden : .automatic, for: .tabBar)
         .toolbar {
-            if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(inboxHeaderTitle)
-                        .font(.system(size: isBulkSelecting ? 24 : 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(inboxHeaderTitle)
-                        .font(.system(size: isBulkSelecting ? 24 : 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-            }
             if isBulkSelecting {
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
                     let allSelected = !visibleItems.isEmpty && selectedIDs.count == visibleItems.count
                     Button {
                         if allSelected {
@@ -292,71 +327,49 @@ public struct InboxListView: View {
                             selectedIDs = Set(visibleItems.map(\.id))
                         }
                     } label: {
-                        Text(allSelected ? "Deselect" : "All")
+                        Text(allSelected ? "Deselect All" : "Select All")
                             .font(.subheadline.weight(.semibold))
                     }
                     .disabled(visibleItems.isEmpty)
+                }
 
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
                         exitBulkSelect()
                     }
-                    .fontWeight(.semibold)
                 }
             } else {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
                         Menu {
                             Button {
-                                isShowingGmailComingSoonAlert = true
+                                activeSheet = gmailHealth == .disconnected ? .gmailSync : .manageGmailSync
                             } label: {
-                                Label {
-                                    Text("Connect Gmail")
-                                } icon: {
-                                    Image("BrandGmail")
-                                }
+                                Label(gmailMenuLabel, systemImage: gmailMenuSystemImage)
                             }
 
                             Button {
-                                isShowingForwardNewsletters = true
+                                activeSheet = .forwardNewsletters
                             } label: {
-                                Label("Via Forwarding", systemImage: "arrowshape.turn.up.right")
+                                Label("Forward via Email", systemImage: "arrowshape.turn.up.right")
                             }
                         } label: {
-                            Label("Add Newsletters", systemImage: "list.bullet.rectangle")
+                            Label("Add Newsletters", systemImage: "envelope.badge.plus")
                         }
 
                         Button {
                             store.isPresentingSubscriptions = true
                         } label: {
-                            Label("Add Feeds", systemImage: "dot.radiowaves.up.forward")
+                            Label("Following & Feeds", systemImage: "dot.radiowaves.up.forward")
                         }
                     } label: {
                         Label("Add Sources", systemImage: "plus")
                     }
-                    .accessibilityLabel("Add newsletters or feeds")
-                }
+                    .accessibilityLabel("Add newsletters or manage feeds")
 
-                if #available(iOS 26.0, *) {
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        store.isPresentingSubscriptions = true
-                    } label: {
-                        Label("Following", systemImage: "square.grid.2x2")
-                    }
-                    .accessibilityLabel("Following and feeds")
-                }
-
-                if #available(iOS 26.0, *) {
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
                     Menu {
                         Button {
-                            isShowingFilterPopover = true
+                            activeSheet = .filterPopover
                         } label: {
                             Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
                         }
@@ -375,6 +388,13 @@ public struct InboxListView: View {
                             Label("Select Items", systemImage: "checkmark.circle")
                         }
                         .disabled(visibleItems.isEmpty)
+
+                        Button {
+                            isConfirmingMarkAllRead = true
+                        } label: {
+                            Label("Mark All as Read", systemImage: "envelope.open")
+                        }
+                        .disabled(unreadInboxItems.isEmpty)
                     } label: {
                         Label("More", systemImage: "ellipsis")
                     }
@@ -395,23 +415,31 @@ public struct InboxListView: View {
                 }
             }
         }
-        .sheet(isPresented: $isShowingFilterPopover) {
-            LibraryFilterPopover(
-                sort: .constant(.publishDate),
-                previewStyle: $store.previewStyle,
-                filter: $store.inboxFilter,
-                availableTags: store.allTags,
-                showSortOptions: false
-            )
-            .presentationDetents([.medium, .large])
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .filterPopover:
+                LibraryFilterPopover(
+                    sort: .constant(.publishDate),
+                    previewStyle: $store.previewStyle,
+                    filter: $store.inboxFilter,
+                    availableTags: store.allTags,
+                    showSortOptions: false
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            case .forwardNewsletters:
+                ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress, store: store)
+            case .gmailSync:
+                SyncNewslettersView(store: store)
+            case .manageGmailSync:
+                ManageGmailSyncView(store: store)
+            }
         }
-        .sheet(isPresented: $isShowingForwardNewsletters) {
-            ForwardNewslettersView(forwardingAddress: store.newsletterForwardingAddress)
+        .onAppear {
+            gmailHealth = IntegrationsService.gmailConnectionHealth
         }
-        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailComingSoonAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Direct Gmail OAuth newsletter sync is rolling out soon. In the meantime, you can subscribe to newsletters via RSS/Feed URL or email forwarding today.")
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
+            gmailHealth = IntegrationsService.gmailConnectionHealth
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
@@ -442,6 +470,18 @@ public struct InboxListView: View {
         } message: {
             Text("Selected items will be removed from your library. You can still undo immediately afterward.")
         }
+        .alert("Mark All as Read?", isPresented: $isConfirmingMarkAllRead) {
+            Button("Mark All as Read") {
+                markAllVisibleUnreadAsRead(archiveAfter: false)
+            }
+            Button("Mark Read & Archive") {
+                markAllVisibleUnreadAsRead(archiveAfter: true)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let count = unreadInboxItems.count
+            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Inbox as read?")
+        }
     }
 
     // MARK: - Active Filter Chips
@@ -460,7 +500,7 @@ public struct InboxListView: View {
                     }
                 }
                 if store.inboxFilter.oldieOnly {
-                    removableFilterChip("Oldie") {
+                    removableFilterChip("Older") {
                         store.inboxFilter.oldieOnly = false
                     }
                 }
@@ -514,16 +554,26 @@ public struct InboxListView: View {
     // MARK: - Minimal Empty State (Figma 32:4120)
 
     private var minimalEmptyState: some View {
-        VStack(spacing: 16) {
-            Text(store.inboxFilter.isActive ? "No matching items" : "Your inbox is empty")
-                .font(.system(size: 18, weight: .regular))
-                .foregroundStyle(.secondary)
+        VStack(spacing: DesignTokens.Spacing.lg) {
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                Text(store.inboxFilter.isActive ? "No Matching Items" : "Inbox is Empty")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                if !store.inboxFilter.isActive {
+                    Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, DesignTokens.Spacing.xxl)
+                }
+            }
 
             if store.inboxFilter.isActive {
                 Button {
                     store.inboxFilter.reset()
                 } label: {
-                    Text("Clear filters")
+                    Text("Clear Filters")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color(uiColor: .systemBackground))
                         .padding(.horizontal, 20)
@@ -533,18 +583,33 @@ public struct InboxListView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Button {
-                    store.isPresentingSubscriptions = true
-                } label: {
-                    Text("Add sources")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .padding(.horizontal, 20)
-                        .frame(height: 44)
-                        .background(Color.primary, in: Capsule())
-                        .contentShape(Capsule())
+                VStack(spacing: DesignTokens.Spacing.sm) {
+                    Button {
+                        store.isPresentingSubscriptions = true
+                    } label: {
+                        Text("Add Feeds & Writers")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .padding(.horizontal, 20)
+                            .frame(minWidth: 210, minHeight: 44)
+                            .background(Color.primary, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        activeSheet = gmailHealth == .disconnected ? .gmailSync : .manageGmailSync
+                    } label: {
+                        Text(gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Connect Newsletters")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 20)
+                            .frame(minWidth: 210, minHeight: 44)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -585,25 +650,11 @@ public struct InboxListView: View {
                     } label: {
                         Label("Archive All", systemImage: "archivebox")
                     }
-
-                    Divider()
-
-                    Button {
-                        isShowingFilterPopover = true
-                    } label: {
-                        Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
-                    }
-
-                    Button {
-                        editMode = .active
-                    } label: {
-                        Label("Select Items", systemImage: "checkmark.circle")
-                    }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
+                        .frame(width: 44, height: 44, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("\(bucket.title) options")
@@ -643,6 +694,59 @@ public struct InboxListView: View {
         }
     }
 
+    private var gmailMenuLabel: String {
+        switch gmailHealth {
+        case .disconnected: return "Connect Gmail"
+        case .connected: return "Manage Gmail Sync"
+        case .sessionExpired: return "Reconnect Gmail"
+        }
+    }
+
+    private var gmailMenuSystemImage: String {
+        switch gmailHealth {
+        case .disconnected: return "envelope.fill"
+        case .connected: return "envelope.badge.fill"
+        case .sessionExpired: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    private var gmailSessionExpiredBanner: some View {
+        HStack(spacing: DesignTokens.Spacing.md) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(DesignTokens.Typography.subheadlineSemibold)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Gmail Session Expired")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                Text("Reconnect Gmail to keep syncing your newsletters.")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            Button {
+                activeSheet = .manageGmailSync
+            } label: {
+                Text("Reconnect")
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 32)
+                    .background(Color.primary, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
     private var inboxHeaderTitle: String {
         if isBulkSelecting {
             return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
@@ -661,30 +765,157 @@ public struct InboxListView: View {
         }
     }
 
-    @MainActor
-    private func handlePullToRefresh() async {
-        let activeSubs = store.subscriptions.filter { $0.status != .paused }
-        guard !activeSubs.isEmpty else {
-            showStatusToast("Add a feed to receive articles")
-            return
-        }
-        let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
-        let added = await store.refreshAllRSSFeeds()
-        let newlyFailed = store.subscriptions.filter { sub in
-            sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
-        }
-        if added > 0 && !newlyFailed.isEmpty {
-            showStatusToast("Fetched \(added) new · \(newlyFailed.count) \(newlyFailed.count == 1 ? "feed" : "feeds") failed")
-        } else if added > 0 {
-            showStatusToast("Fetched \(added) new \(added == 1 ? "article" : "articles")")
-        } else if let firstFailed = newlyFailed.first {
-            if newlyFailed.count == 1 {
-                showStatusToast("Couldn't refresh \(firstFailed.title)")
-            } else {
-                showStatusToast("Couldn't refresh \(newlyFailed.count) feeds")
+    private func markAllVisibleUnreadAsRead(archiveAfter: Bool) {
+        let unread = unreadInboxItems
+        guard !unread.isEmpty else { return }
+        let count = unread.count
+        let ids = Set(unread.map(\.id))
+
+        if archiveAfter {
+            // Record bulk undo snapshot BEFORE mutating read progress so Undo restores unread items to Inbox.
+            store.bulkArchive(ids)
+            for item in unread {
+                store.updateReadingProgress(
+                    itemID: item.id,
+                    locatorID: item.blocks.last?.locatorID ?? "",
+                    ratio: 1.0
+                )
             }
         } else {
-            showStatusToast("Inbox is up to date")
+            for item in unread {
+                store.updateReadingProgress(
+                    itemID: item.id,
+                    locatorID: item.blocks.last?.locatorID ?? "",
+                    ratio: 1.0
+                )
+            }
+            showStatusToast("Marked \(count) \(count == 1 ? "item" : "items") as read")
+        }
+    }
+
+    @MainActor
+    private func handlePullToRefresh() async {
+        guard !isRefreshingInbox && !store.isRefreshingFeeds else { return }
+        isRefreshingInbox = true
+        defer { isRefreshingInbox = false }
+
+        let activeSubs = store.subscriptions.filter { $0.status != .paused }
+        let hasRSS = !activeSubs.isEmpty
+        let hasGmail = IntegrationsService.hasGmailCredentials()
+        let followedSenders = hasGmail ? Array(GmailFollowedSendersStore.loadCurrent()) : []
+        let forwardingAddress = store.newsletterForwardingAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasForwarding = !forwardingAddress.isEmpty
+
+        guard hasRSS || hasGmail || hasForwarding else {
+            showStatusToast("Add a feed or connect newsletters to receive articles")
+            return
+        }
+
+        let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
+        let gmailAccessToken = hasGmail ? (IntegrationCredentialStore.load(.gmailAccessToken) ?? "") : ""
+        let gmailRefreshToken = hasGmail ? IntegrationCredentialStore.load(.gmailRefreshToken) : nil
+
+        async let gmailResult: Result<[GmailNewsletterDTO], Error>? = {
+            guard hasGmail, !followedSenders.isEmpty else { return nil }
+            do {
+                let synced = try await IntegrationsService.shared.syncGmailNewsletters(
+                    accessToken: gmailAccessToken,
+                    refreshToken: gmailRefreshToken,
+                    followedSenders: followedSenders,
+                    maxResults: 25
+                )
+                return .success(synced)
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        async let forwardingResult: Result<[GmailNewsletterDTO], Error>? = {
+            guard hasForwarding else { return nil }
+            do {
+                let forwarded = try await IntegrationsService.shared.fetchForwardedNewsletters(
+                    forwardingAddress: forwardingAddress
+                )
+                return .success(forwarded)
+            } catch {
+                return .failure(error)
+            }
+        }()
+
+        let rssAdded = hasRSS ? await store.refreshAllRSSFeeds() : 0
+        let newlyFailedRSS = store.subscriptions.filter { sub in
+            sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+        }
+
+        var gmailAdded = 0
+        var gmailFailed = false
+        var gmailSessionExpired = false
+        if let outcome = await gmailResult {
+            switch outcome {
+            case .success(let newsletters):
+                gmailAdded = store.ingestGmailNewsletters(newsletters)
+            case .failure(let error):
+                if case IntegrationsError.serverError(let statusCode, _) = error, statusCode == 401 {
+                    IntegrationsService.setGmailSessionExpired(true)
+                    gmailSessionExpired = true
+                } else if IntegrationsService.gmailConnectionHealth == .sessionExpired {
+                    gmailSessionExpired = true
+                } else {
+                    gmailFailed = true
+                }
+                Self.logger.error("Inbox Gmail pull-to-refresh failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        gmailHealth = IntegrationsService.gmailConnectionHealth
+        if gmailHealth == .sessionExpired {
+            gmailSessionExpired = true
+        }
+
+        var forwardingAdded = 0
+        var forwardingFailed = false
+        if let outcome = await forwardingResult {
+            switch outcome {
+            case .success(let forwarded):
+                forwardingAdded = store.ingestGmailNewsletters(forwarded)
+            case .failure(let error):
+                forwardingFailed = true
+                Self.logger.error("Inbox forwarding pull-to-refresh failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        let totalAdded = rssAdded + gmailAdded + forwardingAdded
+        var failureNotes: [String] = []
+        if !newlyFailedRSS.isEmpty {
+            if newlyFailedRSS.count == 1, let firstFailed = newlyFailedRSS.first {
+                failureNotes.append("couldn't refresh \(firstFailed.title)")
+            } else {
+                failureNotes.append("\(newlyFailedRSS.count) feeds failed")
+            }
+        }
+        if gmailFailed {
+            failureNotes.append("Gmail sync failed")
+        }
+        if forwardingFailed && !hasRSS && (!hasGmail || followedSenders.isEmpty) {
+            failureNotes.append("couldn't check forwarded newsletters")
+        }
+
+        if gmailSessionExpired {
+            showStatusToast(
+                totalAdded > 0 ? "\(totalAdded) new added · Gmail session expired" : "Gmail session expired",
+                actionTitle: "Reconnect",
+                action: { activeSheet = .manageGmailSync }
+            )
+        } else if totalAdded > 0 && !failureNotes.isEmpty {
+            showStatusToast("\(totalAdded) new \(totalAdded == 1 ? "article" : "articles") added · \(failureNotes.joined(separator: ", "))")
+        } else if totalAdded > 0 {
+            showStatusToast("\(totalAdded) new \(totalAdded == 1 ? "article" : "articles") added")
+        } else if !failureNotes.isEmpty {
+            let summary = failureNotes.joined(separator: " · ")
+            showStatusToast(summary.prefix(1).uppercased() + summary.dropFirst())
+        } else if hasGmail && followedSenders.isEmpty && !hasRSS {
+            showStatusToast("Up to date · Follow senders in Gmail Sync")
+        } else {
+            showStatusToast("Up to date")
         }
     }
 
@@ -693,15 +924,24 @@ public struct InboxListView: View {
         editMode = .inactive
     }
 
-    private func showStatusToast(_ message: String) {
+    private func showStatusToast(
+        _ message: String,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
         withAnimation(.easeInOut(duration: 0.2)) {
             statusToastMessage = message
+            statusToastActionTitle = actionTitle
+            statusToastAction = action
         }
+        let duration: Duration = actionTitle != nil ? .seconds(4.5) : .seconds(2.4)
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.4))
+            try? await Task.sleep(for: duration)
             withAnimation(.easeInOut(duration: 0.2)) {
                 if statusToastMessage == message {
                     statusToastMessage = nil
+                    statusToastActionTitle = nil
+                    statusToastAction = nil
                 }
             }
         }
@@ -747,7 +987,7 @@ private struct InboxArticleRowView: View {
                 artworkURL: artwork.url,
                 size: 40,
                 cornerRadius: 8,
-                isCircular: false
+                isCircular: artwork.isCircular
             )
             .padding(.top, 2)
 
@@ -827,11 +1067,41 @@ private struct InboxArticleRowView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .padding(.top, 1)
+
+                if !item.tags.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(item.tags.prefix(3), id: \.self) { tag in
+                            ColoredTagPill(tag: tag)
+                        }
+
+                        if item.tags.count > 3 {
+                            TagOverflowBadge(count: item.tags.count - 3)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.vertical, 2)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - Tag Overflow Badge
+
+struct TagOverflowBadge: View {
+    let count: Int
+
+    var body: some View {
+        Text("+\(count)")
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .accessibilityLabel("\(count) more tags")
     }
 }
 
@@ -851,7 +1121,7 @@ struct GmailSyncCompleteBanner: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                Text("Gmail sync complete")
+                Text("Newsletters synced")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
@@ -892,7 +1162,8 @@ struct GmailSyncCompleteBanner: View {
                         .padding(.horizontal, 16)
                         .frame(height: 36)
                         .background(Color.primary, in: Capsule())
-                        .contentShape(Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }

@@ -2,15 +2,14 @@ import ReaderPodCore
 import SwiftUI
 
 /// Matter-style Search Home (Figma 05 · `28:308`):
-/// 2x2 shortcut cards with counts, Content Types & Tags with counts/chevrons,
-/// `Queue Only | Full Library` scoped Search Results, and Recents/collection drill-down.
+/// 2x2 shortcut cards with counts, Formats & Tags with counts/chevrons,
+/// `Queue | All Saved` scoped Search Results, and collection drill-down.
 public struct LibrarySearchView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var searchScopeNamespace
     @State private var tagSortOrder: TagSortOrder = .mostRecent
     @State private var searchScope: SearchScope = .fullLibrary
     @State private var activeReaderItem: LibraryItemViewModel? = nil
@@ -21,8 +20,8 @@ public struct LibrarySearchView: View {
     }
 
     private enum SearchScope: String, CaseIterable, Identifiable {
-        case queueOnly = "Queue Only"
-        case fullLibrary = "Full Library"
+        case queueOnly = "Queue"
+        case fullLibrary = "All Library"
 
         var id: String { rawValue }
     }
@@ -36,14 +35,15 @@ public struct LibrarySearchView: View {
 
         var label: String {
             switch self {
-            case .mostRecent: return "Most recent"
-            case .mostArticles: return "Most articles"
-            case .aToZ: return "A to Z"
+            case .mostRecent: return "Recently Used"
+            case .mostArticles: return "Most Saved"
+            case .aToZ: return "A–Z"
             }
         }
     }
 
     fileprivate enum ContentTypeBucket: String, CaseIterable, Identifiable, Hashable {
+        case articles
         case pdfs
         case newsletters
         case youtube
@@ -53,6 +53,7 @@ public struct LibrarySearchView: View {
 
         var title: String {
             switch self {
+            case .articles: return "Articles"
             case .pdfs: return "PDFs"
             case .newsletters: return "Newsletters"
             case .youtube: return "YouTube"
@@ -63,6 +64,7 @@ public struct LibrarySearchView: View {
         /// Monochrome outline SF symbols matching Figma 33:2854
         var systemImage: String {
             switch self {
+            case .articles: return "doc.plaintext"
             case .pdfs: return "doc.text"
             case .newsletters: return "envelope"
             case .youtube: return "play.rectangle"
@@ -72,18 +74,11 @@ public struct LibrarySearchView: View {
 
         func matches(_ item: LibraryItemViewModel) -> Bool {
             switch self {
-            case .pdfs:
-                return item.canonicalURL.lowercased().hasSuffix(".pdf")
-                    || item.tags.contains { $0.lowercased() == "pdf" }
-            case .newsletters:
-                return item.sourceDomain.lowercased().contains("substack")
-                    || item.sourceDomain.lowercased().contains("beehiiv")
-                    || item.sourceDomain.lowercased().contains("buttondown")
-                    || item.tags.contains { $0.lowercased().contains("newsletter") }
-            case .youtube:
-                return item.sourceType == .youtube
-            case .podcasts:
-                return item.sourceType == .podcast
+            case .articles: return ContentCategoryFilter.articles.matches(item)
+            case .pdfs: return ContentCategoryFilter.pdfs.matches(item)
+            case .newsletters: return ContentCategoryFilter.newsletters.matches(item)
+            case .youtube: return ContentCategoryFilter.youtube.matches(item)
+            case .podcasts: return ContentCategoryFilter.podcasts.matches(item)
             }
         }
     }
@@ -179,8 +174,10 @@ public struct LibrarySearchView: View {
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
             } else {
                 ArticleReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -195,23 +192,17 @@ public struct LibrarySearchView: View {
                 .padding(.bottom, 12)
             }
         }
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Search")
+        .toolbarTitleDisplayMode(usesSplitDetailSelection ? .inline : .inlineLarge)
         .toolbar {
-            if #available(iOS 26.0, *) {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Search")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("Search")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize()
+            if !usesSplitDetailSelection {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person")
+                    }
+                    .accessibilityLabel("Profile and settings")
                 }
             }
         }
@@ -230,77 +221,43 @@ public struct LibrarySearchView: View {
             .padding(.top, 10)
             .padding(.bottom, 24)
         }
+        .scrollDismissesKeyboard(.interactively)
         .readerPodSoftScrollEdges()
     }
 
     private var quickCollectionsGrid: some View {
-        let columns = [
-            GridItem(.flexible(), spacing: 12),
-            GridItem(.flexible(), spacing: 12)
-        ]
+        let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
 
         return LazyVGrid(columns: columns, spacing: 12) {
             NavigationLink {
-                SearchCollectionListView(
-                    title: "Recents",
-                    kind: .recents,
-                    store: store,
-                    usesSplitDetailSelection: usesSplitDetailSelection
-                )
+                SearchCollectionListView(title: "All Library", kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(
-                    title: "Recents",
-                    systemImage: "clock.fill",
-                    iconColor: Color(red: 0.42, green: 0.42, blue: 0.85),
-                    count: store.items.count
-                )
+                quickCollectionCard(title: "All Library", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count)
             }
             .buttonStyle(.plain)
 
             NavigationLink {
-                SearchCollectionListView(
-                    title: "Favorites",
-                    kind: .favorites,
-                    store: store,
-                    usesSplitDetailSelection: usesSplitDetailSelection
-                )
+                SearchCollectionListView(title: "Favorites", kind: .favorites, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(
-                    title: "Favorites",
-                    systemImage: "star.fill",
-                    iconColor: Color(red: 0.78, green: 0.56, blue: 0.04),
-                    count: store.items.filter(\.isFavorite).count
-                )
+                quickCollectionCard(title: "Favorites", systemImage: "star.fill", iconColor: Color(red: 0.78, green: 0.56, blue: 0.04), count: store.items.filter(\.isFavorite).count)
             }
             .buttonStyle(.plain)
 
             NavigationLink {
-                NotebookView(
-                    store: store,
-                    usesSplitDetailSelection: usesSplitDetailSelection
-                )
+                NotebookView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(
-                    title: "Highlights",
-                    systemImage: "quote.opening",
-                    iconColor: Color(red: 0.91, green: 0.56, blue: 0.22),
-                    count: store.annotations.count
-                )
+                let noteOnlyCount = store.items.filter { item in
+                    !item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && store.annotations(for: item.id).isEmpty
+                }.count
+                quickCollectionCard(title: "Highlights", systemImage: "quote.opening", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount)
             }
             .buttonStyle(.plain)
 
             NavigationLink {
-                ArchiveListView(
-                    store: store,
-                    usesSplitDetailSelection: usesSplitDetailSelection
-                )
+                ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                quickCollectionCard(
-                    title: "Archive",
-                    systemImage: "archivebox.fill",
-                    iconColor: Color(.systemGray),
-                    count: store.items.filter { $0.state == .archive }.count
-                )
+                quickCollectionCard(title: "Archive", systemImage: "archivebox.fill", iconColor: Color(.systemGray), count: store.items.filter { $0.state == .archive }.count)
             }
             .buttonStyle(.plain)
         }
@@ -343,8 +300,8 @@ public struct LibrarySearchView: View {
 
     private var contentTypesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Content Types")
-                .font(.system(size: 16, weight: .semibold))
+            Text("Formats")
+                .font(.headline)
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 4)
 
@@ -401,8 +358,8 @@ public struct LibrarySearchView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Tags")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
 
                 Spacer()
 
@@ -476,34 +433,12 @@ public struct LibrarySearchView: View {
 
     private var searchResultsContent: some View {
         VStack(spacing: 0) {
-            // Queue Only | Full Library segmented Liquid Glass pill control
-            HStack(spacing: 4) {
+            Picker("Search Scope", selection: $searchScope) {
                 ForEach(SearchScope.allCases) { scope in
-                    let isSelected = searchScope == scope
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                            searchScope = scope
-                        }
-                    } label: {
-                        Text(scope.rawValue)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isSelected ? Color(uiColor: .systemBackground) : .primary)
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 44)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(Color.primary)
-                                        .matchedGeometryEffect(id: "searchScopePill", in: searchScopeNamespace)
-                                }
-                            }
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
+                    Text(scope.rawValue).tag(scope)
                 }
             }
-            .padding(3)
-            .readerPodGlassCapsule(prominent: false, interactive: false)
+            .pickerStyle(.segmented)
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 12)
@@ -527,7 +462,7 @@ public struct LibrarySearchView: View {
                             store.searchQuery = ""
                         }
                     } label: {
-                        Text(searchScope == .queueOnly ? "Search Full Library" : "Clear Search")
+                        Text(searchScope == .queueOnly ? "Search All Saved" : "Clear Search")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(uiColor: .systemBackground))
                             .padding(.horizontal, 20)
@@ -549,6 +484,7 @@ public struct LibrarySearchView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
                 .background(surfaceBackground)
                 .readerPodSoftScrollEdges()
             }
@@ -557,22 +493,17 @@ public struct LibrarySearchView: View {
 
     @ViewBuilder
     private func searchResultRowContainer(for item: LibraryItemViewModel) -> some View {
-        if usesSplitDetailSelection {
-            Button {
+        Button {
+            if usesSplitDetailSelection {
                 store.selectedArticleID = item.id
-            } label: {
-                SearchResultRowView(item: item, query: trimmedQuery)
-            }
-            .buttonStyle(.plain)
-        } else {
-            Button {
+            } else {
                 activeReaderItem = item
-            } label: {
-                SearchResultRowView(item: item, query: trimmedQuery)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+        } label: {
+            SearchResultRowView(item: item, query: trimmedQuery)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 }
 
@@ -603,6 +534,7 @@ private struct LibraryItemActionsModifier: ViewModifier {
                 Button(role: .destructive) { store.deleteItem(item.id) } label: {
                     Label("Delete", systemImage: "trash")
                 }
+                .tint(DesignTokens.Colors.destructive)
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 if item.state != .queue {
@@ -627,6 +559,7 @@ private struct LibraryItemActionsModifier: ViewModifier {
                 Button(role: .destructive) { store.deleteItem(item.id) } label: {
                     Label("Delete", systemImage: "trash")
                 }
+                .tint(DesignTokens.Colors.destructive)
             }
     }
 }
@@ -741,6 +674,10 @@ private struct SearchResultRowView: View {
                         ForEach(item.tags.prefix(3), id: \.self) { tag in
                             ColoredTagPill(tag: tag)
                         }
+                        if item.tags.count > 3 {
+                            TagOverflowBadge(count: item.tags.count - 3)
+                                .lineLimit(1)
+                        }
                     }
                     .padding(.top, 2)
                 }
@@ -792,7 +729,7 @@ private struct SearchResultRowView: View {
 
 // MARK: - Colored Tag Pill (Figma 33:2929 / 33:3074)
 
-private struct ColoredTagPill: View {
+struct ColoredTagPill: View {
     let tag: String
 
     private static let tagPalette: [Color] = [
@@ -813,11 +750,12 @@ private struct ColoredTagPill: View {
 
     var body: some View {
         Text(tag)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.caption2.weight(.semibold))
             .foregroundStyle(.white)
+            .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(pillColor, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .background(pillColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 }
 
@@ -842,9 +780,9 @@ private struct SearchCollectionListView: View {
     @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     private enum CollectionSortMode: String, CaseIterable, Identifiable {
-        case mostRecent = "Most recent"
-        case titleAZ = "Title (A to Z)"
-        case readingTime = "Shortest first"
+        case mostRecent = "Newest"
+        case titleAZ = "Title (A–Z)"
+        case readingTime = "Shortest"
 
         var id: String { rawValue }
     }
@@ -862,8 +800,12 @@ private struct SearchCollectionListView: View {
         case .contentType(let bucket):
             return store.items.filter { bucket.matches($0) }
         case .tag(let tag):
+            let cleanTarget = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             return store.items.filter { item in
-                item.tags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+                item.tags.contains {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .caseInsensitiveCompare(cleanTarget) == .orderedSame
+                }
             }
         }
     }
@@ -883,19 +825,44 @@ private struct SearchCollectionListView: View {
         }
     }
 
+    private var emptyStateTitle: String {
+        switch kind {
+        case .recents: return "Nothing Saved Yet"
+        case .favorites: return "No Favorites Yet"
+        case .contentType: return "No \(title) Yet"
+        case .tag(let tag): return "No Items Tagged \"\(tag)\""
+        }
+    }
+
+    private var emptyStateSymbol: String {
+        switch kind {
+        case .favorites: return "star"
+        case .recents: return "tray"
+        case .contentType(let bucket): return bucket.systemImage
+        case .tag: return "tag"
+        }
+    }
+
+    private var emptyStateDescription: String {
+        switch kind {
+        case .favorites: return "Star articles while reading to find them here."
+        case .recents: return "Articles you save will appear here."
+        case .contentType: return "Saved items in \(title) will appear here."
+        case .tag(let tag): return "Articles tagged \(tag) will appear here."
+        }
+    }
+
     var body: some View {
         ZStack {
             surfaceBackground.ignoresSafeArea()
 
             if displayedItems.isEmpty {
                 if favoritesOnly {
-                    VStack(spacing: 14) {
-                        Text("No favorite items in \(title).")
-                            .font(.system(size: 17))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-
+                    ContentUnavailableView {
+                        Label("No Favorites in \(title)", systemImage: "star")
+                    } description: {
+                        Text("Star articles in \(title) to see them here.")
+                    } actions: {
                         Button {
                             favoritesOnly = false
                         } label: {
@@ -903,16 +870,17 @@ private struct SearchCollectionListView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBackground))
                                 .padding(.horizontal, 20)
-                                .frame(height: 44)
+                                .frame(minHeight: 44)
                                 .readerPodGlassCapsule(prominent: true)
                         }
                         .buttonStyle(.plain)
                     }
                 } else {
-                    // Minimal empty state matching Figma 33:3051
-                    Text("Nothing here yet.")
-                        .font(.system(size: 17))
-                        .foregroundStyle(.secondary)
+                    ContentUnavailableView(
+                        emptyStateTitle,
+                        systemImage: emptyStateSymbol,
+                        description: Text(emptyStateDescription)
+                    )
                 }
             } else {
                 List {
@@ -930,7 +898,7 @@ private struct SearchCollectionListView: View {
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 14)
                                 .frame(height: 36)
-                                .readerPodGlassCapsule(prominent: false)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
                                 .frame(minHeight: 44)
                                 .contentShape(Rectangle())
                             }
@@ -946,32 +914,21 @@ private struct SearchCollectionListView: View {
 
                     ForEach(displayedItems) { item in
                         let highlightCount = store.annotations(for: item.id).count
-                        Group {
+                        Button {
                             if usesSplitDetailSelection {
-                                Button {
-                                    store.selectedArticleID = item.id
-                                } label: {
-                                    CollectionArticleRowView(
-                                        item: item,
-                                        highlightCount: highlightCount,
-                                        previewStyle: store.previewStyle
-                                    )
-                                }
-                                .buttonStyle(.plain)
+                                store.selectedArticleID = item.id
                             } else {
-                                Button {
-                                    activeReaderItem = item
-                                } label: {
-                                    CollectionArticleRowView(
-                                        item: item,
-                                        highlightCount: highlightCount,
-                                        previewStyle: store.previewStyle
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+                                activeReaderItem = item
                             }
+                        } label: {
+                            CollectionArticleRowView(
+                                item: item,
+                                highlightCount: highlightCount,
+                                previewStyle: store.previewStyle
+                            )
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
@@ -980,6 +937,7 @@ private struct SearchCollectionListView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
+                .scrollDismissesKeyboard(.interactively)
                 .background(surfaceBackground)
                 .readerPodSoftScrollEdges()
             }
@@ -1001,29 +959,33 @@ private struct SearchCollectionListView: View {
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
             } else {
                 ArticleReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Picker("Sort", selection: $sortMode) {
-                        ForEach(CollectionSortMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+            if !displayedItems.isEmpty || favoritesOnly {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker("Sort", selection: $sortMode) {
+                            ForEach(CollectionSortMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
                         }
-                    }
 
-                    if kind != .favorites {
-                        Divider()
+                        if kind != .favorites {
+                            Divider()
 
-                        Toggle("Favorites Only", isOn: $favoritesOnly)
+                            Toggle("Favorites Only", isOn: $favoritesOnly)
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.body.weight(.semibold))
                     }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.body.weight(.semibold))
+                    .accessibilityLabel("\(title) options")
                 }
-                .accessibilityLabel("\(title) options")
             }
         }
     }
@@ -1159,6 +1121,10 @@ private struct CollectionArticleRowView: View {
 
                         ForEach(item.tags.prefix(3), id: \.self) { tag in
                             ColoredTagPill(tag: tag)
+                        }
+                        if item.tags.count > 3 {
+                            TagOverflowBadge(count: item.tags.count - 3)
+                                .lineLimit(1)
                         }
                     }
                     .padding(.top, 3)

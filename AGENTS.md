@@ -4,7 +4,7 @@ This file is the primary runtime instruction manual for coding agents working in
 
 ## 1. Product Positioning & Non-Negotiable Boundaries
 
-- **Matter-First**: ReaderPod is a Matter-first global content discovery, cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture), AI TTS, and AI Co-Reader product ([Issue #1](https://github.com/alexj11324/readerPod/issues/1)). EPUB is a P1 supplement and MUST NOT block the article-first MVP.
+- **Matter-First & Canonical Naming**: ReaderPod is a Matter-first global content discovery, cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture), AI TTS, and **Folio** (our built-in AI reading assistant — ALWAYS name files, symbols, prompts, and user-facing copy `Folio*` / `Folio`, NEVER legacy `Co-Reader` / `CoReader`) product ([Issue #1](https://github.com/alexj11324/readerPod/issues/1)). EPUB is a P1 supplement and MUST NOT block the article-first MVP.
 - **Platform Scope (Decided)**: Native **iOS & iPadOS** in a single shared Swift project (`SwiftUI` default + selective `UIKit`/`WebKit`/`TextKit`, restrained Liquid Glass). **macOS** is post-MVP; **Android, Windows, Linux, and standalone Web reader clients** are non-goals. NEVER introduce Flutter, React Native, or KMP.
 - **Backend & Cloud (Decided)**: Python + Django REST API, PostgreSQL primary DB, **Cloudflare-first** infrastructure (CF Containers + Workers entrypoint, R2, Queues, Workflows, Cron Triggers, Cache/KV). **Zero AWS services** (no EC2, ECS, Lambda, S3, RDS, ElastiCache). Do NOT force Django ORM onto D1/SQLite (`django-cf`) or disable Django async safety/transactions.
 - **Unverified Candidates**: Local-only Realm Swift vs. SwiftData/GRDB, non-AWS managed PostgreSQL host, Readability vs. Defuddle, Google Agent Search/Ranking/Media Recommendations, and STT/TTS/translation/LLM providers are **candidates**, NOT final decisions. Never hardcode or assume credits cover them without an ADR + verification spike.
@@ -95,7 +95,7 @@ Pure documentation edits, typo fixes, dependency bumps without behavior changes,
 
 ## 7. Permanent Big-Tech Anti-Regression & UI Craft Engineering Standards (Binding)
 
-Every coding agent, subagent, and contributor MUST follow these 8-domain standards (full audit and roadmap in [docs/architecture/big-tech-qa-and-anti-regression-audit.md](docs/architecture/big-tech-qa-and-anti-regression-audit.md)):
+Every coding agent, subagent, and contributor MUST follow these 9-domain standards (full audit and roadmap in [docs/architecture/big-tech-qa-and-anti-regression-audit.md](docs/architecture/big-tech-qa-and-anti-regression-audit.md)):
 
 1. **D1 — iOS Runtime Stability, Concurrency & Performance**: Maintain Swift 6 strict concurrency (`complete`, warnings-as-errors) with zero `nonisolated(unsafe)` data races. Run Thread Sanitizer (`--sanitize=thread`) on `ReaderPodCore` tests, preserve `MetricKit` crash/hang/OOM telemetry, keep launch/scroll-hitch/retain-cycle budgets green, and verify zero `.ips` crash deltas on physical devices when modifying runtime/UI code.
 2. **D2 — UI, Visual, Accessibility & Multi-Form-Factor Regression**: All UI tests MUST be deterministic (zero `sleep()`, stable `accessibilityIdentifier`s decoupled from localized copy) and invoke `XCUIApplication.performAccessibilityAudit()`. Verify Light/Dark, Dynamic Type (`Default` + `AX3`), `iPhone` + `iPad`, and `en` + `zh-Hans` without breaking layout or truncation.
@@ -104,6 +104,7 @@ Every coding agent, subagent, and contributor MUST follow these 8-domain standar
 5. **D5 — AI / LLM Evals, Prompt Regression & Rendering**: Externalize and version prompts; gate prompt, model, or AI-handler changes with the offline Golden Prompt Eval suite (schema validity, locator grounding, non-refusal, latency/token ceilings) and CJK/Markdown normalization tests.
 6. **D6 — Client–Server API Contracts & Failure Resilience**: Never introduce breaking field renames across Django Ninja or Cloudflare Workers `/v1/*` routes; keep OpenAPI/Edge schemas and Swift DTOs locked via contract checks. Route all iOS HTTP traffic through `ResilientHTTPClient` / `ReaderPodAPIClient` (never bare `URLSession.shared` bypasses) with timeouts, jittered `5xx`/`429` retries, circuit breaking, and Edge rate limiting (`429 Retry-After`) + fail-closed auth.
 7. **D7 — Release Engineering, Feature Flags, CI/CD & Post-Incident Guard Loop**:
+   - **CI-Only Production Deployment (Zero Local Laptop Prod Deploys)**: NEVER run `wrangler deploy` directly from a local developer workstation to push uncommitted or unverified changes to production. All Cloudflare Edge Worker and Django Container production rollouts MUST be committed, pushed to GitHub, and executed exclusively via `.github/workflows/deploy-cloudflare.yml` after passing BOTH pre-deploy gates (`edge-pre-deploy-gate`: `tsc`, Worker security/anti-pattern guard, full Worker tests, L1 Golden Extraction + Edge SSOT + D9 gate, AI eval gate, ADR check; `django-pre-deploy-gate`: `ruff`, `manage.py check/migrate --check`, Postgres 16 `pytest`, OpenAPI/Edge contract check) and the post-deploy L3 live synthetic canary (`scripts/synthetic-canary.sh`). Local `wrangler dev` or `wrangler deploy --dry-run` is permitted strictly for local verification.
    - **Enterprise CI & Docs-Only Fast-Skip Discipline**: Pure documentation PRs (`**/*.md`, `docs/**`, `specs/**`, `.github/**/*.md`, `LICENSE*`) MUST skip heavy code builds, `macos-26` runners, SwiftLint, Postgres/Django tests, `npm ci`, and deploys via the **Always-Reporting Path-Filter Gate** pattern (never add top-level `on.pull_request.paths` or `paths-ignore` to workflows that own Required Status Checks, or GitHub Ruleset/Mergify checks will hang in Pending). Every workflow MUST declare least-privilege top-level `permissions: contents: read`, explicit `timeout-minutes` per job, PR `concurrency.cancel-in-progress`, Node 24 native actions, and zero non-`main` branches in production deploy triggers. Guard all CI changes with `bash scripts/ci-governance-guard.sh`.
    - Keep `ios/Config/{Debug,Staging,Release}.xcconfig` strictly isolated — NEVER leak `pk_test_*` keys or `preview.workers.dev` URLs into `Release`.
    - Wrap risky AI, extraction, and UI capabilities behind **PostHog Feature Flags** kill-switches with fail-safe local defaults so production regressions can be mitigated in < 60s without an App Store hotfix.
@@ -112,6 +113,14 @@ Every coding agent, subagent, and contributor MUST follow these 8-domain standar
    - Use canonical `DesignTokens` for colors, typography, spacing (4pt/8pt grid), and radii — zero new raw `Color(red:/#)` literals or unscaled `.font(.system(size:))` outside tokens.
    - Enforce strict iOS 26 Liquid Glass layer segregation: `.readerPodGlass*` is reserved for **floating navigation & control chrome only** — NEVER on content-layer cards, list rows, or document bodies — and MUST honor `accessibilityReduceTransparency`.
    - Zero AI slop (no redundant inline `Copy`/`Retry` pill clusters, clunky inline status banners, or nested cards-in-cards). UI changes require an **independent visual critique** against Figma (`JS5EViwJvH8J0uUVNWff23`) — never self-approved.
+9. **D9 — Zero Hardcoded Site/Publisher Whitelists (Signal-Driven, Fail-Closed & SSOT Discipline)**:
+   - **Never fix web-scale bugs by growing hardcoded publication lists or CSS-class whitelists** (e.g. `MULTI_AUTHOR_HOSTS`, `HERO_CONTAINER_RE`, `SOCIAL_ONLY_CARD_DOMAINS`, per-publisher aspect ratios, or single-site CDN hacks). Anything that breaks on the 47th newspaper or a React/Tailwind site with hashed class names is an architectural bug, not a missing entry in a list.
+   - **Mandatory 3-Step Engineering Hierarchy**:
+     1. **Signal-Driven Inference First**: Classify sites and media using real web signals (DOM presence & noise-ancestor exclusion, `<picture><source srcset>` descriptors, Schema.org `NewsMediaOrganization`/`Person` JSON-LD, RSS/Atom author cardinality, HTTP byte-header dimension probing, opaque media-hash matching).
+     2. **Fail-Closed Defaults Always**: When ownership or metadata is unknown/loading, fail safe — NEVER guess `https://<domain>/feed` on the client, NEVER match articles by `sourceDomain` when explicit bylines conflict, and NEVER fall back to a publication's favicon for an unverified individual writer.
+     3. **Explicit Boundary Between Sanctioned Registries vs. Banned Logic Heuristics**:
+        - *Sanctioned Registries (must remain Single Source of Truth + parity-tested)*: legal/copyright paywall compliance (`KNOWN_PAYWALLED_DOMAINS` / `PAYWALL_ALLOWLIST_DOMAINS`), compiled `.xcassets` brand icon manifests (`SourceFaviconView.bundledBrandMap`), editorial seed catalogs, and third-party API/protocol adapters (`x.com`, `youtube.com`, `podcasts.apple.com`, `mp.weixin.qq.com`).
+        - *Banned Heuristics (blocked in CI by Rule 53 in `scripts/ios-architecture-guard.sh` and `infra/workers/__tests__/architecture-guard.test.mjs`)*: hardcoded newspaper/magazine multi-author lists, CSS-class hero whitelists, social-card domain blacklists, per-publisher geometry guesses, and duplicate copies of any sanctioned registry.
 
 ### Mandatory Verification Commands Before Declaring Done
 
@@ -121,7 +130,7 @@ Run every command applicable to the domains you touched (all non-interactive) an
 # Enterprise CI workflow, Ruleset & Mergify governance guard
 bash scripts/ci-governance-guard.sh
 
-# iOS static architecture, HIG & Anti-AI-Slop guard (43 rules)
+# iOS static architecture, HIG & Anti-AI-Slop guard (53 rules)
 bash scripts/ios-architecture-guard.sh
 
 # Swift 6 concurrency & data-race verification (Thread Sanitizer)

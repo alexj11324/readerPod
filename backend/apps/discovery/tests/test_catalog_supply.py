@@ -1,0 +1,329 @@
+"""Tests for Issue #11 Phase B: Curated 120+ Catalog Directory & Automated Feed Supply Ingestion."""
+
+from __future__ import annotations
+
+from io import StringIO
+from unittest.mock import patch
+
+import pytest
+from django.core.management import call_command
+
+from apps.discovery.catalog_seed import (
+    CURATED_CATEGORIES,
+    CURATED_SOURCES,
+    CURATED_SOURCES_BY_DOMAIN,
+    CURATED_SOURCES_BY_SLUG,
+)
+from apps.discovery.management.commands.sync_discovery_supply import (
+    MAX_FEED_TIMEOUT_SECONDS,
+    sync_discovery_supply,
+)
+from apps.discovery.models import (
+    AuthorProfile,
+    CatalogItem,
+    DiscoverySource,
+    PublisherProfile,
+)
+from apps.extraction.policy import evaluate_extraction_policy
+from apps.library.models import CanonicalArticle
+
+pytestmark = pytest.mark.django_db
+
+REQUIRED_FLAGSHIP_SLUGS = (
+    "aeon",
+    "psyche",
+    "the-new-yorker",
+    "the-atlantic",
+    "mit-technology-review",
+    "quanta-magazine",
+    "noema",
+    "stratechery",
+    "the-guardian",
+    "paul-graham",
+    "oliver-burkeman",
+    "simon-willison",
+    "works-in-progress",
+    "asimov-press",
+    "farnam-street",
+    "astral-codex-ten",
+    "marginal-revolution",
+    "wait-but-why",
+    "interconnected",
+    "benedict-evans",
+    "pragmatic-engineer",
+)
+
+SAMPLE_AEON_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Aeon</title>
+    <link>https://aeon.co</link>
+    <description>Essays on philosophy and culture</description>
+    <item>
+      <title>How Deep Reading Shapes Attention</title>
+      <link>https://aeon.co/essays/deep-reading-attention?utm_source=rss&amp;utm_medium=feed</link>
+      <author>Jane Doe</author>
+      <pubDate>Mon, 01 Dec 2026 12:00:00 GMT</pubDate>
+      <description>&lt;p&gt;A long-form inquiry into &lt;b&gt;attention&lt;/b&gt; and contemplative reading.&lt;/p&gt;</description>
+      <media:thumbnail url="https://aeon.co/images/deep-reading.jpg" />
+    </item>
+    <item>
+      <title>How Deep Reading Shapes Attention (Duplicate Tracking URL)</title>
+      <link>https://aeon.co/essays/deep-reading-attention</link>
+      <author>Jane Doe</author>
+      <pubDate>Mon, 01 Dec 2026 12:00:00 GMT</pubDate>
+      <description>Duplicate canonical URL should be deduplicated.</description>
+    </item>
+    <item>
+      <title>External Paywalled Link Should Be Skipped</title>
+      <link>https://www.wsj.com/articles/paywalled-story-123</link>
+      <author>WSJ Staff</author>
+      <pubDate>Mon, 01 Dec 2026 13:00:00 GMT</pubDate>
+      <description>Paywalled publisher link inside an open feed.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+SAMPLE_SIMON_ATOM = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Simon Willison's Weblog</title>
+  <link href="https://simonwillison.net/"/>
+  <updated>2026-12-02T10:00:00Z</updated>
+  <entry>
+    <title>Building Local-First AI Tools</title>
+    <link href="https://simonwillison.net/2026/Dec/2/local-first-ai/"/>
+    <id>tag:simonwillison.net,2026:local-first-ai</id>
+    <updated>2026-12-02T10:00:00Z</updated>
+    <author><name>Simon Willison</name></author>
+    <summary type="html">&lt;p&gt;Practical notes on fast, offline-capable LLM workflows.&lt;/p&gt;</summary>
+  </entry>
+</feed>
+"""
+
+SAMPLE_NYTIMES_RSS = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>The New York Times</title>
+    <link>https://www.nytimes.com</link>
+    <item>
+      <title>The Future of Digital Libraries</title>
+      <link>https://www.nytimes.com/2026/12/03/technology/digital-libraries.html</link>
+      <author>NYT Reporter</author>
+      <pubDate>Wed, 03 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Allowlisted publisher entry should pass policy check.</description>
+    </item>
+  </channel>
+</rss>
+"""
+
+
+def test_curated_directory_size_uniqueness_and_schema():
+    assert len(CURATED_SOURCES) >= 120
+
+    slugs = [s.slug for s in CURATED_SOURCES]
+    domains = [s.domain for s in CURATED_SOURCES]
+    feed_urls = [s.feed_url for s in CURATED_SOURCES]
+
+    assert len(slugs) == len(set(slugs)), "Duplicate slugs found in CURATED_SOURCES"
+    assert len(domains) == len(set(domains)), "Duplicate domains found in CURATED_SOURCES"
+    assert len(feed_urls) == len(set(feed_urls)), "Duplicate feed_urls found in CURATED_SOURCES"
+
+    covered_categories: set[str] = set()
+    for src in CURATED_SOURCES:
+        assert src.slug == src.slug.strip().lower() and src.slug
+        assert src.name.strip()
+        assert src.domain == src.domain.strip().lower()
+        assert not src.domain.startswith(("http://", "https://", "www."))
+        assert src.feed_url.startswith(("http://", "https://"))
+        assert src.kind in ("publisher", "author", "newsletter")
+        assert src.paywall_tier in ("open", "allowlisted_paywall", "handoff_paywall")
+        assert 0.0 < src.quality_weight <= 1.0
+        assert src.language
+        assert len(src.topics) >= 1
+        covered_categories.update(src.topics)
+
+    assert set(CURATED_CATEGORIES).issubset(covered_categories)
+
+
+def test_required_issue_11_flagship_sources_present():
+    missing = [slug for slug in REQUIRED_FLAGSHIP_SLUGS if slug not in CURATED_SOURCES_BY_SLUG]
+    assert missing == [], f"Missing required flagship sources: {missing}"
+
+
+def test_curated_paywall_tiers_match_extraction_policy():
+    for src in CURATED_SOURCES:
+        decision = evaluate_extraction_policy(src.domain)
+        if decision.decision == "paywall_handoff":
+            expected = "handoff_paywall"
+        elif decision.decision == "allowlisted_paywall":
+            expected = "allowlisted_paywall"
+        else:
+            expected = "open"
+        assert src.paywall_tier == expected, (
+            f"{src.slug} ({src.domain}) has paywall_tier={src.paywall_tier}, expected={expected}"
+        )
+
+    assert CURATED_SOURCES_BY_DOMAIN["nytimes.com"].paywall_tier == "allowlisted_paywall"
+    assert CURATED_SOURCES_BY_DOMAIN["stratechery.com"].paywall_tier == "handoff_paywall"
+    assert CURATED_SOURCES_BY_DOMAIN["newyorker.com"].paywall_tier == "handoff_paywall"
+    assert CURATED_SOURCES_BY_DOMAIN["theatlantic.com"].paywall_tier == "handoff_paywall"
+    assert CURATED_SOURCES_BY_DOMAIN["aeon.co"].paywall_tier == "open"
+
+
+def test_seed_only_command_is_idempotent():
+    out_first = StringIO()
+    call_command("sync_discovery_supply", "--seed-only", stdout=out_first)
+
+    expected_sources = len(CURATED_SOURCES)
+    expected_authors = sum(
+        1 for s in CURATED_SOURCES if s.author_name.strip() or s.kind == "author"
+    )
+
+    assert DiscoverySource.objects.count() == expected_sources
+    assert PublisherProfile.objects.count() == expected_sources
+    assert AuthorProfile.objects.count() == expected_authors
+    assert CatalogItem.objects.count() == 0
+
+    # Verify spot checks on seeded records
+    aeon_pub = PublisherProfile.objects.get(domain="aeon.co")
+    assert aeon_pub.display_name == "Aeon"
+    assert aeon_pub.feed_url == "https://aeon.co/feed.rss"
+
+    pg_author = AuthorProfile.objects.get(primary_domain="paulgraham.com")
+    assert pg_author.display_name == "Paul Graham"
+    assert pg_author.normalized_name == "paul graham"
+
+    # Run a second time: must remain 100% idempotent with zero duplicates
+    out_second = StringIO()
+    call_command("sync_discovery_supply", "--seed-only", stdout=out_second)
+    assert DiscoverySource.objects.count() == expected_sources
+    assert PublisherProfile.objects.count() == expected_sources
+    assert AuthorProfile.objects.count() == expected_authors
+    assert "created=0" in out_second.getvalue()
+
+
+def test_seed_only_respects_limit():
+    out = StringIO()
+    call_command("sync_discovery_supply", "--seed-only", "--limit", "5", stdout=out)
+    assert DiscoverySource.objects.count() == 5
+    assert PublisherProfile.objects.count() == 5
+
+
+def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
+    selected_sources = [
+        CURATED_SOURCES_BY_SLUG["aeon"],
+        CURATED_SOURCES_BY_SLUG["simon-willison"],
+        CURATED_SOURCES_BY_SLUG["stratechery"],  # handoff_paywall -> must skip
+        CURATED_SOURCES_BY_SLUG["the-new-york-times"],  # allowlisted_paywall -> allowed
+    ]
+    feed_map = {
+        CURATED_SOURCES_BY_SLUG["aeon"].feed_url: SAMPLE_AEON_RSS,
+        CURATED_SOURCES_BY_SLUG["simon-willison"].feed_url: SAMPLE_SIMON_ATOM,
+        CURATED_SOURCES_BY_SLUG["the-new-york-times"].feed_url: SAMPLE_NYTIMES_RSS,
+    }
+    recorded_calls: list[tuple[str, float]] = []
+
+    def fake_fetch(url: str, timeout: float) -> str:
+        recorded_calls.append((url, timeout))
+        if url not in feed_map:
+            raise AssertionError(f"Unexpected live fetch attempt for {url}")
+        return feed_map[url]
+
+    # Deliberately pass a large timeout to verify clamping to <= MAX_FEED_TIMEOUT_SECONDS (8.0s)
+    summary = sync_discovery_supply(
+        sources=selected_sources,
+        seed_only=False,
+        timeout=30.0,
+        http_get=fake_fetch,
+    )
+
+    # Stratechery must never be fetched (handoff_paywall)
+    fetched_urls = [url for url, _ in recorded_calls]
+    assert CURATED_SOURCES_BY_SLUG["stratechery"].feed_url not in fetched_urls
+    assert len(recorded_calls) == 3
+    assert all(timeout <= MAX_FEED_TIMEOUT_SECONDS for _, timeout in recorded_calls)
+
+    assert summary.sources_seeded == 4
+    assert summary.feeds_fetched == 3
+    assert summary.feeds_skipped_policy == 1
+    assert summary.feeds_failed == 0
+    # 1 from Aeon (1 dup deduped, 1 WSJ link skipped by policy) + 1 from Simon + 1 from NYT
+    assert summary.items_ingested == 3
+    assert summary.items_created == 3
+    assert summary.items_deduplicated == 1
+    assert summary.items_skipped_policy == 1
+    assert CatalogItem.objects.count() == 3
+    assert CanonicalArticle.objects.filter(
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    ).count() == 3
+
+    aeon_item = CatalogItem.objects.get(source_domain="aeon.co")
+    assert aeon_item.title == "How Deep Reading Shapes Attention"
+    assert "utm_source" not in aeon_item.canonical_url
+    assert aeon_item.summary == "A long-form inquiry into attention and contemplative reading."
+    assert aeon_item.cover_image_url == "https://aeon.co/images/deep-reading.jpg"
+    assert aeon_item.authors == [{"name": "Jane Doe", "slug": "jane-doe"}]
+    assert aeon_item.is_timeless_classic is True
+    # Discover V2 (2026-12-09): quality_score remains None until Jev assesses it; source prior is preserved separately
+    assert aeon_item.quality_score is None
+    assert aeon_item.ranking_features["source_prior"] == pytest.approx(0.96)
+
+    simon_item = CatalogItem.objects.get(source_domain="simonwillison.net")
+    assert simon_item.title == "Building Local-First AI Tools"
+    assert simon_item.authors == [{"name": "Simon Willison", "slug": "simon-willison"}]
+
+    # Re-running ingestion must be idempotent (updates, zero duplicate CatalogItems)
+    second_summary = sync_discovery_supply(
+        sources=selected_sources,
+        seed_only=False,
+        http_get=fake_fetch,
+    )
+    assert second_summary.items_created == 0
+    assert second_summary.items_updated == 3
+    assert CatalogItem.objects.count() == 3
+
+
+def test_feed_fetch_failure_is_isolated_and_increments_failures():
+    selected_sources = [
+        CURATED_SOURCES_BY_SLUG["aeon"],
+        CURATED_SOURCES_BY_SLUG["simon-willison"],
+    ]
+
+    def flaky_fetch(url: str, timeout: float) -> str:
+        if "aeon.co" in url:
+            raise RuntimeError("simulated timeout")
+        return SAMPLE_SIMON_ATOM
+
+    summary = sync_discovery_supply(
+        sources=selected_sources,
+        seed_only=False,
+        http_get=flaky_fetch,
+    )
+
+    assert summary.feeds_failed == 1
+    assert summary.feeds_fetched == 1
+    assert summary.items_created == 1
+
+    aeon_source = DiscoverySource.objects.get(feed_url=CURATED_SOURCES_BY_SLUG["aeon"].feed_url)
+    simon_source = DiscoverySource.objects.get(
+        feed_url=CURATED_SOURCES_BY_SLUG["simon-willison"].feed_url
+    )
+    assert aeon_source.consecutive_failures == 1
+    assert aeon_source.last_polled_at is not None
+    assert simon_source.consecutive_failures == 0
+    assert simon_source.last_polled_at is not None
+
+
+def test_management_command_live_mode_with_mocked_fetcher():
+    out = StringIO()
+    with patch(
+        "apps.discovery.management.commands.sync_discovery_supply.default_fetch_feed",
+        return_value=SAMPLE_AEON_RSS,
+    ) as mock_fetch:
+        call_command("sync_discovery_supply", "--limit", "1", stdout=out)
+
+    assert mock_fetch.call_count == 1
+    assert CatalogItem.objects.count() == 1
+    assert "items_ingested=1" in out.getvalue()

@@ -1,0 +1,3485 @@
+import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import { isBlocklistedDomain } from "./extract";
+import {
+  DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+  DEFAULT_JEV_BATCH_CONCURRENCY,
+  JEV_ARTICLE_INTEL_VERSION,
+  classifyDiscoverArticleBatchWithJev,
+  isJevConfigured,
+  readJevBudgetLedger,
+  recordJevUsageBatch,
+  rerankCandidatesWithJev,
+  resolveJevTransport,
+  type JevContentFormat,
+  type JevEnv,
+  type JevRouteMode,
+  type JevTriageAction,
+} from "./jev";
+
+export interface DiscoverEnv extends PostHogEnv, JevEnv {
+  CONTENT_BUCKET?: R2Bucket;
+  EXTRACTION_DOMAIN_BLOCKLIST?: string;
+  EXTRACTION_BLOCKLIST_EXTRA?: string;
+  CF_VERTEX_PROJECT_ID?: string;
+  GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
+  GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN?: string;
+  GOOGLE_RANKING_API_KEY?: string;
+}
+
+export type DiscoverSectionSlug =
+  | "top_picks"
+  | "for_you"
+  | "deep_reads"
+  | "five_min_reads"
+  | "rising"
+  | "topics";
+
+export type DiscoverSignalType =
+  | "open"
+  | "save"
+  | "thumbs_up"
+  | "thumbs_down"
+  | "dismiss";
+
+export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
+
+export type DiscoverSourceAdapter =
+  | "rss"
+  | "hn_api"
+  | "apple_podcasts_episodes"
+  | "xworkmind_ranking";
+
+export type DiscoverSourceLicenseStatus =
+  | "verified_public_feed"
+  | "verified_free_api"
+  | "verified_commercial"
+  | "restricted_pending_license";
+
+export type DiscoverContentKind =
+  | "article"
+  | "x_article"
+  | "x_post"
+  | "podcast_episode"
+  | "video";
+
+export interface DiscoverSourceDef {
+  slug: string;
+  name: string;
+  domain: string;
+  feedUrl: string;
+  topics: string[];
+  defaultAuthor?: string;
+  kind: "publisher" | "author" | "newsletter" | "podcast" | "curator";
+  qualityWeight: number;
+  typicalReadMinutes: number;
+  adapter?: DiscoverSourceAdapter;
+  sourceCategory?:
+    | "x_articles"
+    | "substack"
+    | "medium"
+    | "cross_media_curated"
+    | "traditional_media"
+    | "independent_blog"
+    | "tech_community"
+    | "podcast_episodes";
+  licenseStatus?: DiscoverSourceLicenseStatus;
+  isActive?: boolean;
+  isLinkAggregator?: boolean;
+  termsUrl?: string;
+  blockerNote?: string;
+}
+
+export interface DiscoverCatalogArticle {
+  id: string;
+  canonical_url: string;
+  title: string;
+  summary: string;
+  author_name: string;
+  author_slug: string;
+  source_slug: string;
+  source_name: string;
+  source_domain: string;
+  cover_image_url: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
+  cover_image_probed?: boolean;
+  detected_language: string;
+  topics: string[];
+  reading_time_minutes: number;
+  word_count: number;
+  published_at: string | null;
+  discovered_at?: string;
+  quality_weight: number;
+  content_kind?: DiscoverContentKind;
+  rights_state?: "metadata_only" | "public_or_licensed_full";
+  external_guid?: string | null;
+  audio_enclosure_url?: string | null;
+  duration_seconds?: number | null;
+  external_bookmarks?: number | null;
+  jev_assessed?: boolean;
+  jev_intel_version?: string;
+  jev_content_format?: JevContentFormat;
+  jev_standalone_prob?: number | null;
+  jev_composite_score?: number | null;
+  jev_triage_action?: JevTriageAction;
+}
+
+export interface DiscoverCatalogSnapshot {
+  version: 1;
+  generated_at: string;
+  daily_run_date?: string;
+  cadence_hours?: 24;
+  source_count: number;
+  synced_sources: number;
+  skipped_unlicensed_sources?: string[];
+  failed_sources: string[];
+  item_count: number;
+  xworkmind_item_count?: number;
+  podcast_item_count?: number;
+  jev_route_mode?: JevRouteMode;
+  jev_enriched_count?: number;
+  jev_total_assessed_count?: number;
+  jev_batch_request_count?: number;
+  jev_last_error?: string | null;
+  items: DiscoverCatalogArticle[];
+}
+
+export interface DiscoverCard {
+  id: string;
+  article_id: string;
+  catalog_item_id: string;
+  canonical_url: string;
+  url: string;
+  title: string;
+  summary: string;
+  authors: Array<{ name: string; slug: string }>;
+  author_name: string;
+  source_name: string;
+  source_domain: string;
+  cover_image_url: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
+  detected_language: string;
+  topics: string[];
+  reading_time_minutes: number;
+  published_at: string | null;
+  content_kind?: DiscoverContentKind;
+  audio_enclosure_url?: string | null;
+  duration_seconds?: number | null;
+  score: number;
+  reason: {
+    reason_type: string;
+    label: string;
+    is_external_signal: boolean;
+  };
+  is_saved: boolean;
+}
+
+export interface DiscoverSectionPayload {
+  section_key: DiscoverSectionSlug;
+  slug: DiscoverSectionSlug;
+  title: string;
+  subtitle: string;
+  layout: "carousel_hero" | "carousel_standard" | "carousel_compact";
+  has_more: boolean;
+  cards: DiscoverCard[];
+}
+
+export interface UserSignalRecord {
+  item_url: string;
+  signal: DiscoverSignalType;
+  section?: string;
+  topics?: string[];
+  source_domain?: string;
+  recorded_at: string;
+}
+
+export interface UserSignalProfile {
+  user_id: string;
+  updated_at: string;
+  saved_urls: string[];
+  dismissed_urls: string[];
+  topic_weights: Record<string, number>;
+  source_weights: Record<string, number>;
+  recent_signals: UserSignalRecord[];
+}
+
+const CATALOG_R2_KEY = "discover/catalog_v1.json";
+const SOURCE_STATE_R2_KEY = "discover/source-state/v1.json";
+export const DISCOVER_CADENCE_HOURS = 24 as const;
+const CATALOG_TTL_MS = DISCOVER_CADENCE_HOURS * 60 * 60 * 1000; // 24 hours (Issue #11)
+const FEED_FETCH_TIMEOUT_MS = 6_000;
+const MAX_ITEMS_PER_SOURCE = 35;
+const MAX_CATALOG_ITEMS = 2_500; // Retain full qualified metadata catalog (never truncate to 20-30)
+const PUBLISHER_DIVERSITY_CAP = 2;
+const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
+
+export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
+  "top_picks",
+  "for_you",
+  "deep_reads",
+  "five_min_reads",
+  "rising",
+  "topics",
+] as const;
+
+export const VALID_SIGNAL_TYPES: readonly DiscoverSignalType[] = [
+  "open",
+  "save",
+  "thumbs_up",
+  "thumbs_down",
+  "dismiss",
+] as const;
+
+export const SECTION_METADATA: Record<
+  DiscoverSectionSlug,
+  {
+    title: string;
+    subtitle: string;
+    layout: "carousel_hero" | "carousel_standard" | "carousel_compact";
+  }
+> = {
+  top_picks: {
+    title: "Top Picks",
+    subtitle: "Editorial standouts across flagship publications",
+    layout: "carousel_hero",
+  },
+  for_you: {
+    title: "For You",
+    subtitle: "Personalized from your topics and reading signals",
+    layout: "carousel_standard",
+  },
+  deep_reads: {
+    title: "Deep Reads",
+    subtitle: "Long-form essays and investigations worth lingering over",
+    layout: "carousel_standard",
+  },
+  five_min_reads: {
+    title: "5-Min Reads",
+    subtitle: "Sharp, high-signal pieces you can finish in minutes",
+    layout: "carousel_compact",
+  },
+  rising: {
+    title: "Rising",
+    subtitle: "Freshly published across independent writers and magazines",
+    layout: "carousel_standard",
+  },
+  topics: {
+    title: "Topics",
+    subtitle: "Explore AI, Engineering, Science, Philosophy, Economics & Culture",
+    layout: "carousel_standard",
+  },
+};
+
+export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
+  {
+    slug: "aeon",
+    name: "Aeon",
+    domain: "aeon.co",
+    feedUrl: "https://aeon.co/feed.rss",
+    topics: ["philosophy", "culture", "science"],
+    kind: "publisher",
+    qualityWeight: 0.98,
+    typicalReadMinutes: 14,
+  },
+  {
+    slug: "psyche",
+    name: "Psyche",
+    domain: "psyche.co",
+    feedUrl: "https://psyche.co/feed",
+    topics: ["psychology", "philosophy", "culture"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 7,
+  },
+  {
+    slug: "quanta-magazine",
+    name: "Quanta Magazine",
+    domain: "quantamagazine.org",
+    feedUrl: "https://api.quantamagazine.org/feed/",
+    topics: ["science", "ai", "math"],
+    kind: "publisher",
+    qualityWeight: 0.99,
+    typicalReadMinutes: 11,
+  },
+  {
+    slug: "works-in-progress",
+    name: "Works in Progress",
+    domain: "worksinprogress.co",
+    feedUrl: "https://worksinprogress.co/rss.xml",
+    topics: ["economics", "science", "history"],
+    kind: "publisher",
+    qualityWeight: 0.97,
+    typicalReadMinutes: 16,
+  },
+  {
+    slug: "guardian-long-read",
+    name: "The Guardian Long Read",
+    domain: "theguardian.com",
+    feedUrl: "https://www.theguardian.com/news/series/the-long-read/rss",
+    topics: ["culture", "society", "economics"],
+    kind: "publisher",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 18,
+  },
+  {
+    slug: "simon-willison",
+    name: "Simon Willison's Weblog",
+    domain: "simonwillison.net",
+    feedUrl: "https://simonwillison.net/atom/everything/",
+    topics: ["ai", "engineering", "tech"],
+    defaultAuthor: "Simon Willison",
+    kind: "author",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 4,
+  },
+  {
+    slug: "stratechery",
+    name: "Stratechery",
+    domain: "stratechery.com",
+    feedUrl: "https://stratechery.com/feed/",
+    topics: ["tech", "business", "ai"],
+    defaultAuthor: "Ben Thompson",
+    kind: "newsletter",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 10,
+  },
+  {
+    slug: "farnam-street",
+    name: "Farnam Street",
+    domain: "fs.blog",
+    feedUrl: "https://fs.blog/feed/",
+    topics: ["psychology", "philosophy", "business"],
+    defaultAuthor: "Shane Parrish",
+    kind: "newsletter",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 6,
+  },
+  {
+    slug: "noema",
+    name: "Noema Magazine",
+    domain: "noemamag.com",
+    feedUrl: "https://www.noemamag.com/feed/",
+    topics: ["philosophy", "society", "ai"],
+    kind: "publisher",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 13,
+  },
+  {
+    slug: "mit-tech-review",
+    name: "MIT Technology Review",
+    domain: "technologyreview.com",
+    feedUrl: "https://www.technologyreview.com/feed/",
+    topics: ["ai", "tech", "science"],
+    kind: "publisher",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 6,
+  },
+  {
+    slug: "paul-graham",
+    name: "Paul Graham",
+    domain: "paulgraham.com",
+    feedUrl: "http://www.aaronsw.com/2002/feeds/pgessays.rss",
+    topics: ["startups", "tech", "philosophy"],
+    defaultAuthor: "Paul Graham",
+    kind: "author",
+    qualityWeight: 0.97,
+    typicalReadMinutes: 12,
+  },
+  {
+    slug: "asimov-press",
+    name: "Asimov Press",
+    domain: "asimov.press",
+    feedUrl: "https://www.asimov.press/feed",
+    topics: ["science", "engineering", "history"],
+    kind: "publisher",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 15,
+  },
+  {
+    slug: "astral-codex-ten",
+    name: "Astral Codex Ten",
+    domain: "astralcodexten.com",
+    feedUrl: "https://www.astralcodexten.com/feed",
+    topics: ["science", "psychology", "economics"],
+    defaultAuthor: "Scott Alexander",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 14,
+  },
+  {
+    slug: "marginal-revolution",
+    name: "Marginal Revolution",
+    domain: "marginalrevolution.com",
+    feedUrl: "https://marginalrevolution.com/feed",
+    topics: ["economics", "society", "tech"],
+    defaultAuthor: "Tyler Cowen",
+    kind: "author",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 3,
+  },
+  {
+    slug: "benedict-evans",
+    name: "Benedict Evans",
+    domain: "ben-evans.com",
+    feedUrl: "https://www.ben-evans.com/benedictevans?format=rss",
+    topics: ["tech", "ai", "business"],
+    defaultAuthor: "Benedict Evans",
+    kind: "newsletter",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 8,
+  },
+  {
+    slug: "pragmatic-engineer",
+    name: "The Pragmatic Engineer",
+    domain: "newsletter.pragmaticengineer.com",
+    feedUrl: "https://newsletter.pragmaticengineer.com/feed",
+    topics: ["engineering", "tech", "business"],
+    defaultAuthor: "Gergely Orosz",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 11,
+  },
+  {
+    slug: "interconnected",
+    name: "Interconnected",
+    domain: "interconnected.org",
+    feedUrl: "https://interconnected.org/home/feed",
+    topics: ["tech", "ai", "culture"],
+    defaultAuthor: "Matt Webb",
+    kind: "author",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 4,
+  },
+  {
+    slug: "lilian-weng",
+    name: "Lil'Log",
+    domain: "lilianweng.github.io",
+    feedUrl: "https://lilianweng.github.io/index.xml",
+    topics: ["ai", "engineering", "science"],
+    defaultAuthor: "Lilian Weng",
+    kind: "author",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 16,
+  },
+  {
+    slug: "julia-evans",
+    name: "Julia Evans",
+    domain: "jvns.ca",
+    feedUrl: "https://jvns.ca/atom.xml",
+    topics: ["engineering", "tech"],
+    defaultAuthor: "Julia Evans",
+    kind: "author",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 5,
+  },
+  {
+    slug: "martin-fowler",
+    name: "Martin Fowler",
+    domain: "martinfowler.com",
+    feedUrl: "https://martinfowler.com/feed.atom",
+    topics: ["engineering", "tech", "ai"],
+    defaultAuthor: "Martin Fowler",
+    kind: "author",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 9,
+  },
+  {
+    slug: "construction-physics",
+    name: "Construction Physics",
+    domain: "construction-physics.com",
+    feedUrl: "https://www.construction-physics.com/feed",
+    topics: ["engineering", "economics", "history"],
+    defaultAuthor: "Brian Potter",
+    kind: "newsletter",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 14,
+  },
+  {
+    slug: "nautilus",
+    name: "Nautilus",
+    domain: "nautil.us",
+    feedUrl: "https://nautil.us/feed/",
+    topics: ["science", "philosophy", "culture"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 10,
+  },
+  {
+    slug: "asterisk",
+    name: "Asterisk Magazine",
+    domain: "asteriskmag.com",
+    feedUrl: "https://asteriskmag.com/feed",
+    topics: ["science", "economics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 13,
+  },
+  {
+    slug: "dan-luu",
+    name: "Dan Luu",
+    domain: "danluu.com",
+    feedUrl: "https://danluu.com/atom.xml",
+    topics: ["engineering", "tech"],
+    defaultAuthor: "Dan Luu",
+    kind: "author",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 12,
+    sourceCategory: "independent_blog",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  // --- Discover V2 Free-First Multi-Category Supply (Issue #11, 2026-12-09) ---
+  {
+    slug: "kagi-small-web",
+    name: "Kagi Small Web",
+    domain: "kagi.com",
+    feedUrl: "https://kagi.com/api/v1/smallweb/feed/",
+    topics: ["tech", "culture", "science"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "longreads",
+    name: "Longreads",
+    domain: "longreads.com",
+    feedUrl: "https://longreads.com/feed/",
+    topics: ["culture", "history", "society"],
+    kind: "curator",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 16,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  {
+    slug: "arts-and-letters-daily",
+    name: "Arts & Letters Daily",
+    domain: "aldaily.com",
+    feedUrl: "https://www.aldaily.com/feed/",
+    topics: ["philosophy", "culture", "history"],
+    kind: "curator",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "techmeme",
+    name: "Techmeme",
+    domain: "techmeme.com",
+    feedUrl: "https://www.techmeme.com/feed.xml",
+    topics: ["tech", "ai", "business"],
+    kind: "curator",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 4,
+    adapter: "rss",
+    sourceCategory: "tech_community",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "lobsters",
+    name: "Lobsters",
+    domain: "lobste.rs",
+    feedUrl: "https://lobste.rs/rss",
+    topics: ["engineering", "tech"],
+    kind: "curator",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "tech_community",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "hacker-news-top",
+    name: "Hacker News",
+    domain: "news.ycombinator.com",
+    feedUrl: "https://hacker-news.firebaseio.com/v0/topstories.json",
+    topics: ["tech", "engineering", "ai"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 6,
+    adapter: "hn_api",
+    sourceCategory: "tech_community",
+    licenseStatus: "verified_free_api",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "apple-podcasts-top-episodes",
+    name: "Apple Podcasts Top Episodes",
+    domain: "podcasts.apple.com",
+    feedUrl: "https://rss.marketingtools.apple.com/api/v2/us/podcasts/top/25/podcast-episodes.json",
+    topics: ["culture", "tech", "science"],
+    kind: "podcast",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 30,
+    adapter: "apple_podcasts_episodes",
+    sourceCategory: "podcast_episodes",
+    licenseStatus: "verified_free_api",
+    isActive: true,
+  },
+  {
+    slug: "xworkmind-overseas",
+    name: "XWorkMind Overseas Bookmarks",
+    domain: "xworkmind.com",
+    feedUrl: "https://xworkmind.com/en/rankings/articles?sort=bookmarks&zone=overseas",
+    topics: ["ai", "tech", "business"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "xworkmind_ranking",
+    sourceCategory: "x_articles",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+];
+
+const TRACKING_QUERY_PARAMS = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "ref",
+  "source",
+  "fbclid",
+  "gclid",
+  "mc_cid",
+  "mc_eid",
+]);
+
+const STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "that",
+  "with",
+  "from",
+  "this",
+  "into",
+  "about",
+  "what",
+  "when",
+  "where",
+  "which",
+  "while",
+  "their",
+  "there",
+  "these",
+  "those",
+  "have",
+  "has",
+  "had",
+  "will",
+  "would",
+  "could",
+  "should",
+  "your",
+  "our",
+  "they",
+  "them",
+  "been",
+  "being",
+  "more",
+  "most",
+  "very",
+  "just",
+  "than",
+  "then",
+  "also",
+  "only",
+  "over",
+  "under",
+  "after",
+  "before",
+  "how",
+  "why",
+  "who",
+  "are",
+  "was",
+  "were",
+  "not",
+  "but",
+  "you",
+  "all",
+  "can",
+  "new",
+  "one",
+  "two",
+  "out",
+  "now",
+]);
+
+const TOPIC_SYNONYMS: Record<string, string> = {
+  ai: "ai",
+  "artificial intelligence": "ai",
+  "machine learning": "ai",
+  llm: "ai",
+  llms: "ai",
+  tech: "tech",
+  technology: "tech",
+  computing: "tech",
+  software: "engineering",
+  engineering: "engineering",
+  programming: "engineering",
+  systems: "engineering",
+  science: "science",
+  physics: "science",
+  biology: "science",
+  math: "science",
+  mathematics: "science",
+  philosophy: "philosophy",
+  ethics: "philosophy",
+  economics: "economics",
+  economy: "economics",
+  finance: "economics",
+  business: "business",
+  startups: "business",
+  startup: "business",
+  culture: "culture",
+  arts: "culture",
+  literature: "culture",
+  psychology: "psychology",
+  mind: "psychology",
+  society: "society",
+  politics: "society",
+  history: "history",
+};
+
+// In-memory isolate cache for sub-5ms warm reads (plain data only — NEVER store Promises at module scope in CF Workers)
+let inMemoryCatalog: { snapshot: DiscoverCatalogSnapshot; loadedAt: number } | null = null;
+
+export function resetDiscoverCacheForTests(): void {
+  inMemoryCatalog = null;
+}
+
+export function canonicalizeUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    parsed.hash = "";
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (TRACKING_QUERY_PARAMS.has(key.toLowerCase())) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    const normalized = parsed.toString();
+    return normalized.endsWith("/") && parsed.pathname !== "/" ? normalized.slice(0, -1) : normalized;
+  } catch {
+    return null;
+  }
+}
+
+export function slugify(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "unknown"
+  );
+}
+
+export function stableArticleId(canonicalUrl: string): string {
+  // Deterministic 32-bit FNV-1a hex pairs -> UUID-shaped stable ID for client/Django compatibility
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < canonicalUrl.length; i++) {
+    const c = canonicalUrl.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, "0");
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, "0");
+  const hex3 = ((h1 ^ h2) >>> 0).toString(16).padStart(8, "0");
+  const hex4 = ((Math.imul(h1, 31) ^ h2) >>> 0).toString(16).padStart(8, "0");
+  const full = `${hex1}${hex2}${hex3}${hex4}`;
+  return `${full.slice(0, 8)}-${full.slice(8, 12)}-4${full.slice(13, 16)}-8${full.slice(17, 20)}-${full.slice(20, 32)}`;
+}
+
+export function decodeHtmlEntities(input: string): string {
+  if (!input) return "";
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&hellip;/gi, "…")
+    .replace(/&rsquo;|&lsquo;/gi, "'")
+    .replace(/&rdquo;|&ldquo;/gi, '"');
+}
+
+function stripHtmlTags(raw: string): string {
+  const decoded = decodeHtmlEntities(raw);
+  return decoded
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractTagContent(block: string, tagNames: string[]): string {
+  for (const tag of tagNames) {
+    const escaped = tag.replace(/:/g, "\\:");
+    const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "i");
+    const match = regex.exec(block);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+  return "";
+}
+
+function extractAllTagContents(block: string, tagName: string): string[] {
+  const escaped = tagName.replace(/:/g, "\\:");
+  const regex = new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${escaped}>`, "gi");
+  const out: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(block)) !== null) {
+    const val = stripHtmlTags(match[1] || "");
+    if (val) out.push(val);
+  }
+  return out;
+}
+
+function extractAtomLink(block: string): string {
+  const linkTags = block.match(/<link\b[^>]*>/gi) || [];
+  let fallback = "";
+  for (const tag of linkTags) {
+    const hrefMatch = /\bhref\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (!hrefMatch) continue;
+    const href = decodeHtmlEntities(hrefMatch[1]).trim();
+    if (!href) continue;
+    const relMatch = /\brel\s*=\s*["']([^"']+)["']/i.exec(tag);
+    const rel = relMatch ? relMatch[1].toLowerCase() : "alternate";
+    if (rel === "alternate") return href;
+    if (!fallback && rel !== "self" && rel !== "enclosure") {
+      fallback = href;
+    }
+  }
+  if (fallback) return fallback;
+  const plainLink = extractTagContent(block, ["link"]);
+  return decodeHtmlEntities(plainLink).trim();
+}
+
+const MIN_DISCOVER_COVER_WIDTH = 320;
+const MIN_DISCOVER_COVER_HEIGHT = 180;
+const TECHMEME_TINY_THUMB_RE = /^https?:\/\/(?:www\.)?techmeme\.com\/\d{6}\/i\d+\.(?:jpg|jpeg|png|gif)(?:[?#].*)?$/i;
+
+function parseUrlDimensionHints(urlStr: string): { width: number | null; height: number | null } {
+  try {
+    const parsed = new URL(urlStr);
+    let width: number | null = null;
+    let height: number | null = null;
+    const wParam = parsed.searchParams.get("cropWidth") || parsed.searchParams.get("width") || parsed.searchParams.get("w");
+    const hParam = parsed.searchParams.get("cropHeight") || parsed.searchParams.get("height") || parsed.searchParams.get("h");
+    if (wParam && /^\d+$/.test(wParam)) width = Number.parseInt(wParam, 10);
+    if (hParam && /^\d+$/.test(hParam)) height = Number.parseInt(hParam, 10);
+
+    // Guardian crop path encodes exact natural aspect dimensions: `/94_0_4018_3214/master/4018.jpg`
+    const guimCropMatch = /\/\d+_\d+_(\d{3,5})_(\d{3,5})\/master\//i.exec(parsed.pathname);
+    if (guimCropMatch) {
+      const cw = Number.parseInt(guimCropMatch[1], 10);
+      const ch = Number.parseInt(guimCropMatch[2], 10);
+      if (cw > 0 && ch > 0) {
+        if (width && !height) {
+          height = Math.round((width * ch) / cw);
+        } else {
+          width = width ?? cw;
+          height = height ?? ch;
+        }
+      }
+    }
+
+    const resizeOrFit = parsed.searchParams.get("resize") || parsed.searchParams.get("fit");
+    if (resizeOrFit) {
+      const m = /^(\d+)[,x](\d+)$/i.exec(resizeOrFit.trim());
+      if (m) {
+        width = width ?? Number.parseInt(m[1], 10);
+        height = height ?? Number.parseInt(m[2], 10);
+      }
+    }
+
+    // Match filename hints such as `_2000x1260.jpeg`, `-1024x632.png`, `/600x600bb.png`
+    const pathMatch = /(?:[_/-])(\d{2,4})x(\d{2,4})(?:[a-z]*)\.(?:jpe?g|png|webp|gif)$/i.exec(parsed.pathname);
+    if (pathMatch) {
+      width = width ?? Number.parseInt(pathMatch[1], 10);
+      height = height ?? Number.parseInt(pathMatch[2], 10);
+    }
+
+    return { width, height };
+  } catch {
+    return { width: null, height: null };
+  }
+}
+
+export function normalizeCoverImageUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  let candidate = decodeHtmlEntities(rawUrl).trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("//")) {
+    candidate = `https:${candidate}`;
+  }
+  if (candidate.startsWith("http://")) {
+    candidate = `https://${candidate.slice("http://".length)}`;
+  }
+  if (!candidate.startsWith("https://")) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+
+    // The Guardian RSS serves signed 140px thumbnails first (`?width=140...&s=...`).
+    // Guardian's i.guim.co.uk master image CDN serves crisp 1200px clean artwork with `width=1200&dpr=1&s=none&crop=none`.
+    if (host === "i.guim.co.uk" && parsed.pathname.includes("/img/media/")) {
+      const clean = new URL(`${parsed.origin}${parsed.pathname}`);
+      clean.searchParams.set("width", "1200");
+      clean.searchParams.set("dpr", "1");
+      clean.searchParams.set("s", "none");
+      clean.searchParams.set("crop", "none");
+      return clean.toString();
+    }
+
+    // Generic WordPress Jetpack Photon CDN proxy (`i[0-2].wp.com/<origin-domain>/<path>`) — unwrap to
+    // the canonical origin asset for ANY publisher (zero single-site hardcoding) unless query params
+    // already indicate a tiny low-res badge/logo that should remain rejectable.
+    if (/^i[0-2]\.wp\.com$/i.test(host)) {
+      const hints = parseUrlDimensionHints(parsed.toString());
+      const isTinyHint =
+        (hints.width !== null && hints.width < MIN_DISCOVER_COVER_WIDTH) ||
+        (hints.height !== null && hints.height < MIN_DISCOVER_COVER_HEIGHT);
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      const originHost = segments[0] || "";
+      if (!isTinyHint && segments.length >= 2 && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(originHost)) {
+        return `https://${segments.join("/")}`;
+      }
+    }
+
+    // X / Twitter media: ensure crisp large format rather than `:thumb` or `name=small`
+    if (host === "pbs.twimg.com" && parsed.pathname.startsWith("/media/")) {
+      parsed.pathname = parsed.pathname.replace(/:(thumb|small|medium)$/i, "");
+      if (!parsed.searchParams.get("name") || /^(thumb|small)$/i.test(parsed.searchParams.get("name") || "")) {
+        parsed.searchParams.set("name", "large");
+      }
+      return parsed.toString();
+    }
+
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function isLowResOrRejectedCoverUrl(
+  rawUrl: string | null | undefined,
+  declaredWidth?: number | null,
+  declaredHeight?: number | null
+): boolean {
+  if (!rawUrl) return true;
+  const candidate = rawUrl.trim();
+  if (!candidate.startsWith("http://") && !candidate.startsWith("https://")) return true;
+  const lower = candidate.toLowerCase();
+  if (
+    lower.includes("pixel") ||
+    lower.includes("tracker") ||
+    lower.includes("1x1") ||
+    lower.includes("favicon") ||
+    lower.includes("doubleclick") ||
+    lower.includes("/img/pml") ||
+    lower.endsWith("pml.png") ||
+    lower.endsWith(".ico") ||
+    lower.endsWith(".svg") ||
+    lower.includes("gravatar.com/avatar") ||
+    TECHMEME_TINY_THUMB_RE.test(candidate)
+  ) {
+    return true;
+  }
+
+  const hinted = parseUrlDimensionHints(candidate);
+  const effectiveW = declaredWidth ?? hinted.width;
+  const effectiveH = declaredHeight ?? hinted.height;
+  if (effectiveW !== null && effectiveW > 0 && effectiveW < MIN_DISCOVER_COVER_WIDTH) {
+    return true;
+  }
+  if (effectiveH !== null && effectiveH > 0 && effectiveH < MIN_DISCOVER_COVER_HEIGHT) {
+    return true;
+  }
+  return false;
+}
+
+export function parseImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
+  if (!bytes || bytes.length < 24) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at bytes 16..24
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    const width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+    const height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+    if (width > 0 && height > 0 && width < 20000 && height < 20000) {
+      return { width, height };
+    }
+    return null;
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    const width = bytes[6] | (bytes[7] << 8);
+    const height = bytes[8] | (bytes[9] << 8);
+    if (width > 0 && height > 0) return { width, height };
+    return null;
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === "VP8X" && bytes.length >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8 " && bytes.length >= 30) {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8L" && bytes.length >= 25) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return null;
+  }
+
+  // JPEG: FF D8 ... SOF0/SOF1/SOF2
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] !== 0xff) break;
+      while (i < bytes.length && bytes[i] === 0xff) i += 1;
+      if (i >= bytes.length) break;
+      const marker = bytes[i];
+      i += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (i + 1 >= bytes.length) break;
+      const segLen = (bytes[i] << 8) | bytes[i + 1];
+      if (segLen < 2 || i + segLen > bytes.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (i + 7 < bytes.length) {
+          const height = (bytes[i + 3] << 8) | bytes[i + 4];
+          const width = (bytes[i + 5] << 8) | bytes[i + 6];
+          if (width > 0 && height > 0) return { width, height };
+        }
+        break;
+      }
+      i += segLen;
+    }
+  }
+
+  return null;
+}
+
+export function extractImageUrl(block: string, htmlBodies: string[]): string | null {
+  interface ImageCandidate {
+    url: string;
+    score: number;
+    declaredWidth: number | null;
+    declaredHeight: number | null;
+  }
+  const candidates: ImageCandidate[] = [];
+
+  const pushTag = (rawTag: string, rawUrl: string | undefined, priorityBonus: number) => {
+    if (!rawUrl) return;
+    const normalized = normalizeCoverImageUrl(rawUrl);
+    if (!normalized) return;
+    const wAttr = /\bwidth\s*=\s*["']?(\d{1,5})["']?/i.exec(rawTag);
+    const hAttr = /\bheight\s*=\s*["']?(\d{1,5})["']?/i.exec(rawTag);
+    const declaredWidth = wAttr ? Number.parseInt(wAttr[1], 10) : null;
+    const declaredHeight = hAttr ? Number.parseInt(hAttr[1], 10) : null;
+    // Guardian i.guim.co.uk URLs are normalized to width=1200 even when the RSS attribute says width="140"
+    const isUpgradedGuardian = /^https:\/\/i\.guim\.co\.uk\/img\/media\//i.test(normalized);
+    const effectiveW = isUpgradedGuardian ? 1200 : declaredWidth;
+    const effectiveH = isUpgradedGuardian ? null : declaredHeight;
+
+    if (isLowResOrRejectedCoverUrl(normalized, effectiveW, effectiveH)) {
+      return;
+    }
+    const urlHints = parseUrlDimensionHints(normalized);
+    const widthRank = Math.min(2400, effectiveW ?? urlHints.width ?? 640);
+    candidates.push({
+      url: normalized,
+      score: widthRank + priorityBonus,
+      declaredWidth: effectiveW,
+      declaredHeight: effectiveH,
+    });
+  };
+
+  const mediaTagRegex = /<(?:media:content|media:thumbnail|enclosure)\b[^>]*>/gi;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = mediaTagRegex.exec(block)) !== null) {
+    const tag = tagMatch[0];
+    if (/^<enclosure\b/i.test(tag) && !/\btype\s*=\s*["']image\//i.test(tag)) {
+      continue;
+    }
+    const urlMatch = /\burl\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (urlMatch?.[1]) {
+      const bonus = /^<media:content\b/i.test(tag) ? 200 : 120;
+      pushTag(tag, urlMatch[1], bonus);
+    }
+  }
+
+  for (const rawHtml of htmlBodies) {
+    if (!rawHtml) continue;
+    const decoded = decodeHtmlEntities(rawHtml);
+    const imgTagRegex = /<img\b[^>]*>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = imgTagRegex.exec(decoded)) !== null) {
+      const tag = m[0];
+      const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(tag);
+      if (srcMatch?.[1]) {
+        pushTag(tag, srcMatch[1], 0);
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].url;
+}
+
+export function hasQualifiedDiscoverCover(item: DiscoverCatalogArticle): boolean {
+  const normalized = normalizeCoverImageUrl(item.cover_image_url);
+  if (!normalized) return false;
+  if (isLowResOrRejectedCoverUrl(normalized, item.cover_image_width, item.cover_image_height)) {
+    return false;
+  }
+  return true;
+}
+
+async function fetchOgImageFromArticlePage(
+  articleUrl: string
+): Promise<{ url: string; width: number | null; height: number | null } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const resp = await fetch(articleUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": BROWSER_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct && !ct.includes("text/html") && !ct.includes("application/xhtml")) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    const reader = resp.body?.getReader();
+    let html = "";
+    if (reader) {
+      const decoder = new TextDecoder();
+      let total = 0;
+      while (total < 65_536) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        total += value.byteLength;
+        html += decoder.decode(value, { stream: true });
+        if (html.includes("</head>")) break;
+      }
+      await reader.cancel().catch(() => {});
+    } else {
+      html = (await resp.text()).slice(0, 65_536);
+    }
+
+    const extractMeta = (names: string[]): string | null => {
+      const metaRegex = /<meta\b[^>]*>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = metaRegex.exec(html)) !== null) {
+        const tag = m[0];
+        const keyMatch = /\b(?:property|name)\s*=\s*["']([^"']+)["']/i.exec(tag);
+        if (!keyMatch?.[1]) continue;
+        const key = keyMatch[1].toLowerCase().trim();
+        if (!names.includes(key)) continue;
+        const contentMatch = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(tag);
+        if (contentMatch?.[1]) return decodeHtmlEntities(contentMatch[1]).trim();
+      }
+      return null;
+    };
+
+    const rawImg = extractMeta(["og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"]);
+    if (!rawImg) return null;
+    let absUrl: string;
+    try {
+      absUrl = new URL(rawImg, resp.url || articleUrl).toString();
+    } catch {
+      return null;
+    }
+    const normalized = normalizeCoverImageUrl(absUrl);
+    if (!normalized) return null;
+    const rawW = extractMeta(["og:image:width"]);
+    const rawH = extractMeta(["og:image:height"]);
+    const width = rawW && /^\d+$/.test(rawW) ? Number.parseInt(rawW, 10) : null;
+    const height = rawH && /^\d+$/.test(rawH) ? Number.parseInt(rawH, 10) : null;
+    if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
+    return { url: normalized, width, height };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeCoverImageDimensions(
+  imageUrl: string
+): Promise<{ ok: boolean; width: number | null; height: number | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2_500);
+  try {
+    const resp = await fetch(imageUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": BROWSER_USER_AGENT,
+        Accept: "image/*,*/*;q=0.8",
+        Range: "bytes=0-65535",
+      },
+    });
+    if (!resp.ok && resp.status !== 206) {
+      await resp.body?.cancel().catch(() => {});
+      return { ok: false, width: null, height: null };
+    }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct && !ct.startsWith("image/")) {
+      await resp.body?.cancel().catch(() => {});
+      return { ok: false, width: null, height: null };
+    }
+    const reader = resp.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    if (reader) {
+      while (total < 65_536) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      await reader.cancel().catch(() => {});
+    } else {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      chunks.push(buf.slice(0, 65_536));
+      total = chunks[0].byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    const dims = parseImageDimensionsFromBytes(merged);
+    if (dims && (dims.width < MIN_DISCOVER_COVER_WIDTH || dims.height < MIN_DISCOVER_COVER_HEIGHT)) {
+      return { ok: false, width: dims.width, height: dims.height };
+    }
+    return { ok: true, width: dims?.width ?? null, height: dims?.height ?? null };
+  } catch {
+    return { ok: true, width: null, height: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractTechmemeTargetFromHtml(rawDesc: string): {
+  targetUrl: string | null;
+  publisherName: string | null;
+  cleanSummary: string | null;
+} {
+  if (!rawDesc) return { targetUrl: null, publisherName: null, cleanSummary: null };
+  const decoded = decodeHtmlEntities(rawDesc);
+
+  // 1. Techmeme's canonical headline anchor: <SPAN ...><B><A HREF="https://...">Headline</A></B></SPAN>
+  const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/i.exec(decoded);
+  let targetUrl: string | null = null;
+  if (headlineMatch?.[1]) {
+    const candidate = decodeHtmlEntities(headlineMatch[1]).trim();
+    if (/^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
+      targetUrl = candidate;
+    }
+  }
+
+  // 2. Fallback: first external non-techmeme link with a real article path (skip publisher homepage root links)
+  if (!targetUrl) {
+    const anchorRegex = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    let m: RegExpExecArray | null;
+    let rootFallback: string | null = null;
+    while ((m = anchorRegex.exec(decoded)) !== null) {
+      const candidate = decodeHtmlEntities(m[1]).trim();
+      if (!/^https?:\/\//i.test(candidate)) continue;
+      if (/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.pathname && parsed.pathname !== "/" && parsed.pathname.length > 2) {
+          targetUrl = candidate;
+          break;
+        }
+        if (!rootFallback) rootFallback = candidate;
+      } catch {
+        continue;
+      }
+    }
+    if (!targetUrl) targetUrl = rootFallback;
+  }
+
+  // 3. Extract clean excerpt after the em-dash separator (omitting the duplicated "Author / Publisher: Headline —" prefix)
+  let cleanSummary: string | null = null;
+  const plainDesc = stripHtmlTags(rawDesc);
+  const dashIdx = plainDesc.indexOf("—");
+  if (dashIdx >= 0 && dashIdx < plainDesc.length - 20) {
+    const afterDash = plainDesc.slice(dashIdx + 1).trim();
+    if (afterDash.length >= 20) {
+      cleanSummary = afterDash;
+    }
+  }
+
+  // 4. Optional publisher name before the first colon in Techmeme's lead line (e.g. "Alexander Martin / The Record:")
+  let publisherName: string | null = null;
+  const leadMatch = /^([^:]{2,90}):/.exec(plainDesc);
+  if (leadMatch?.[1]) {
+    const parts = leadMatch[1].split("/").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      publisherName = parts[parts.length - 1];
+    } else if (parts.length === 1) {
+      publisherName = parts[0];
+    }
+  }
+
+  return { targetUrl, publisherName, cleanSummary };
+}
+
+function parseTechmemeTitleAttribution(rawTitle: string): {
+  cleanTitle: string;
+  authorName: string | null;
+  publisherName: string | null;
+} {
+  // Techmeme titles end with "(Author/Publisher)" or "(Publisher)"
+  const m = /^(.*?)\s*\(([^()]{2,80})\)\s*$/.exec(rawTitle.trim());
+  if (!m) return { cleanTitle: rawTitle.trim(), authorName: null, publisherName: null };
+  const cleanTitle = m[1].trim();
+  const paren = m[2].trim();
+  if (cleanTitle.length < 12) {
+    return { cleanTitle: rawTitle.trim(), authorName: null, publisherName: null };
+  }
+  const slashParts = paren.split("/").map((p) => p.trim()).filter(Boolean);
+  if (slashParts.length >= 2) {
+    return {
+      cleanTitle,
+      authorName: slashParts[0],
+      publisherName: slashParts[slashParts.length - 1],
+    };
+  }
+  return { cleanTitle, authorName: null, publisherName: paren };
+}
+
+function normalizeTopics(sourceTopics: string[], rawCategories: string[]): string[] {
+  const set = new Set<string>();
+  for (const t of sourceTopics) {
+    const mapped = TOPIC_SYNONYMS[t.toLowerCase()] || t.toLowerCase();
+    if (mapped) set.add(mapped);
+  }
+  for (const cat of rawCategories) {
+    const clean = cat.toLowerCase().trim();
+    if (!clean || clean.length > 40) continue;
+    const mapped = TOPIC_SYNONYMS[clean];
+    if (mapped) {
+      set.add(mapped);
+    }
+  }
+  return Array.from(set).slice(0, 5);
+}
+
+function parseIsoDate(raw: string): string | null {
+  const cleaned = stripHtmlTags(raw);
+  if (!cleaned) return null;
+  const parsed = new Date(cleaned);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const year = parsed.getUTCFullYear();
+  if (year < 1995 || year > 2100) return null;
+  return parsed.toISOString();
+}
+
+export function isDiscoverSourcePermitted(source: DiscoverSourceDef): boolean {
+  if (source.isActive === false) return false;
+  if (source.licenseStatus === "restricted_pending_license") return false;
+  return true;
+}
+
+export function parseApplePodcastsTopEpisodesJson(
+  payload: unknown,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString()
+): DiscoverCatalogArticle[] {
+  const root = payload as {
+    feed?: {
+      results?: Array<{
+        id?: string;
+        name?: string;
+        artistName?: string;
+        kind?: string;
+        url?: string;
+        artworkUrl100?: string;
+        releaseDate?: string;
+        genres?: Array<{ name?: string }>;
+      }>;
+    };
+  };
+  const results = Array.isArray(root?.feed?.results) ? root.feed.results : [];
+  const items: DiscoverCatalogArticle[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const ep of results.slice(0, MAX_ITEMS_PER_SOURCE)) {
+    // Strictly episode-level entries only (never confuse Top Shows with Top Episodes)
+    if (ep.kind && ep.kind !== "podcast-episodes") continue;
+    const title = stripHtmlTags(ep.name || "");
+    const canonicalUrl = canonicalizeUrl(ep.url || "");
+    if (!title || !canonicalUrl) continue;
+    const guid = ep.id ? `apple-episode:${ep.id}` : canonicalUrl;
+    if (seenKeys.has(guid)) continue;
+    seenKeys.add(guid);
+
+    const authorName = stripHtmlTags(ep.artistName || "") || source.name;
+    const genreNames = (ep.genres || []).map((g) => g.name || "").filter(Boolean);
+    const topics = normalizeTopics(source.topics, genreNames);
+    const artwork = ep.artworkUrl100 ? ep.artworkUrl100.replace("100x100bb", "600x600bb") : null;
+
+    items.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary: "", // Original episode description fetched only when legally available; never LLM-generated
+      author_name: authorName,
+      author_slug: slugify(authorName),
+      source_slug: source.slug,
+      source_name: authorName,
+      source_domain: "podcasts.apple.com",
+      cover_image_url: artwork,
+      detected_language: "en",
+      topics,
+      reading_time_minutes: source.typicalReadMinutes,
+      word_count: 0,
+      published_at: parseIsoDate(ep.releaseDate || ""),
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "podcast_episode",
+      rights_state: "metadata_only",
+      external_guid: guid,
+      audio_enclosure_url: null,
+      duration_seconds: null,
+    });
+  }
+  return items;
+}
+
+/**
+ * Detect meaningless RSS `<description>` placeholders (such as Substack's `"..."` or Lobsters' `"Comments"`)
+ * so ingestion falls back to `<content:encoded>` instead of masking body prose from both readers and Jev.
+ */
+export function isPlaceholderRssDescription(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return true;
+  if (/^[\s.…·•\-–—_]+$/.test(trimmed)) return true;
+  const alnumCount = (trimmed.match(/[a-z0-9\u4e00-\u9fff]/gi) || []).length;
+  if (alnumCount < 3) return true;
+  if (
+    trimmed.length <= 24 &&
+    /^(?:comments?|read\s+more|continue\s+reading|view\s+(?:post|article|comments)|subscribe|link|permalink)$/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type NonEssayDiscoverReason =
+  | "community_open_thread"
+  | "classifieds_or_job_board"
+  | "housekeeping_or_meta_notice"
+  | "link_roundup_or_stub";
+
+const NON_ESSAY_COMMUNITY_TITLE_PATTERNS: readonly RegExp[] = [
+  // Open Threads / Hidden Open Threads / Subscriber Open Threads (never matches "Open-Source" or "Pulling the Thread")
+  /\b(?:(?:hidden|subscriber(?:-only)?|paid|weekly|monthly|daily|weekend|visible|general|casual|friday|sunday|monday|saturday|midweek)\s+)*open\s+thread\b/i,
+  // Recurring community discussion / chat / mailbag / check-in threads
+  /^(?:weekly|monthly|daily|weekend|friday|sunday|saturday|subscriber(?:-only)?|reader|community|general)\s+(?:discussion(?:\s+thread)?|thread|chat(?:\s+thread)?|check-?in|hangout|q&a|qa|mailbag|roundtable)(?:\s*(?:#?\d+|[:–—-].*))?$/i,
+  /\bdiscussion\s+thread\b/i,
+  /^(?:thread\s*#\d+|weekly\s+thread|monthly\s+thread|reader\s+thread|subscriber\s+chat|office\s+hours(?:\s*(?:#?\d+|[:–—-].*))?)$/i,
+  // AMAs (avoids false positives like "The AMA's Role in Medical Licensing")
+  /\b(?:ask\s+me\s+anything|subscriber\s+ama|ama\s+thread|monthly\s+ama|weekly\s+ama|live\s+ama|reader\s+ama)\b/i,
+  /^ama(?:\s*[:–—#]|\s+with\b|\s+thread\b)/i,
+  /\bama\s+#?\d+\b/i,
+  // Hacker News / Lobsters pure discussion self-posts
+  /^(?:ask\s+hn|tell\s+hn|ask\s+lobsters)\s*:/i,
+];
+
+const NON_ESSAY_COMMUNITY_URL_PATTERNS: readonly RegExp[] = [
+  /\/(?:p\/)?(?:hidden-)?(?:subscriber-)?open-thread(?:-\d+)?(?:\/|$)/i,
+  /\/(?:weekly-discussion|monthly-discussion|subscriber-chat|ama-thread)(?:[-/]\d+)?(?:\/|$)/i,
+];
+
+const NON_ESSAY_COMMUNITY_BODY_PATTERNS: readonly RegExp[] = [
+  /\bthis\s+is\s+the\s+(?:(?:weekly|monthly|daily|subscriber|hidden|visible)\s+)*open\s+thread\b/i,
+  /\bpost\s+about\s+anything\s+you\s+want\b/i,
+  /\bask\s+random\s+questions\b/i,
+  /\b(?:drop|leave|post|put|share)\s+your\s+(?:questions|thoughts|links|recommendations)\s+in\s+the\s+comments\b/i,
+  /\buse\s+the\s+comments\s+(?:below\s+)?to\s+(?:discuss|chat|ask|post)\b/i,
+  /\bwelcome\s+to\s+(?:this\s+week'?s|our\s+weekly|our\s+monthly|the)\s+(?:open\s+thread|discussion\s+thread|subscriber\s+chat|ama)\b/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:acx\s+|weekly\s+|monthly\s+|subscriber\s+|community\s+)?classifieds(?:\s*(?:#?\d+|[:–—-].*))?$/i,
+  /\bclassifieds\s+(?:thread|board|post)\b/i,
+  /^(?:job\s+board|jobs?\s+thread|who\s+is\s+hiring|who'?s\s+hiring|we'?re\s+hiring|hiring\s+thread)\b/i,
+  /\b(?:assistant|associate|full)?\s*professor\s+of\s+[\w\s]{2,40}\s+advertisement\b/i,
+  /\b(?:job|hiring|position)\s+(?:advertisement|posting|opening|announcement)\s*$/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_URL_PATTERNS: readonly RegExp[] = [
+  /\/(?:p\/)?(?:classifieds|job-board|who-is-hiring)(?:[-/]\d+)?(?:\/|$)/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS: readonly RegExp[] = [
+  /^(?:one|two|three|several|\d+)\s+tenure-track\s+slots?,\s+here\s+is\s+the\s+ad\b/i,
+];
+
+const NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:housekeeping|site\s+housekeeping|newsletter\s+housekeeping|meta\s*:|admin\s+note|subscriber\s+(?:announcement|update|notice|housekeeping|survey|poll))\b/i,
+  /^(?:vote\s+in\s+the\s+\d{4}\b|suggest\s+questions\s+for\s+the\s+\d{4}\b|call\s+for\s+(?:submissions|entries|questions|proposals)\b|meetup\s+announcement\b|\d{4}\s+(?:spring|fall|summer|winter)\s+meetups?\s+everywhere\b)/i,
+  /^(?:highlights\s+from\s+the\s+comments|best\s+comments\s+of\s+the\s+week)\b/i,
+];
+
+const NON_ESSAY_STUB_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekly|monthly|daily|weekend|morning|evening)\s+)?(?:assorted\s+links|interesting\s+links|weekly\s+links|sunday\s+links|friday\s+links|link\s*post|link\s+roundup|links\s+for\s+[a-z]+\s+\d{4}|links\s+#?\d+)\b/i,
+  /^reading\s+list\s+\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?$/i,
+  /^links\s+(?:for|of)\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b/i,
+  // Bare package semver release tags (e.g. "datasette-llm 0.3a0", "datasette 1.0a48")
+  /^[a-z0-9][a-z0-9._-]{1,40}\s+v?\d+\.\d+(?:\.\d+)?(?:[ab]|rc|alpha|beta|dev)?\d*$/i,
+];
+
+const NON_ESSAY_PAYWALL_TEASER_PATTERNS: readonly RegExp[] = [
+  /^(?:this\s+post\s+is\s+(?:for\s+)?paid\s+subscribers\s+only|to\s+read\s+the\s+rest\s+of\s+this\s+post,\s+subscribe)\b/i,
+];
+
+/**
+ * Layer 1 deterministic pre-filter for comment-dependent threads, classifieds, housekeeping notices,
+ * link roundups, bare release stubs, and article-typed audio stubs.
+ * Designed for high precision: never rejects legitimate essays containing words like "open-source",
+ * "thread", "classified", or "AMA" in normal prose.
+ */
+export function classifyNonEssayDiscoverReason(candidate: {
+  title: string;
+  summary?: string | null;
+  canonical_url?: string | null;
+  body_text?: string | null;
+  content_kind?: string | null;
+}): NonEssayDiscoverReason | null {
+  const title = (candidate.title || "").trim();
+  const url = (candidate.canonical_url || "").trim();
+  const summary = (candidate.summary || "").trim();
+  const bodyLead = (candidate.body_text || "").trim().slice(0, 800);
+  const textSample = bodyLead.length >= summary.length ? bodyLead : summary;
+
+  if (
+    NON_ESSAY_COMMUNITY_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (url && NON_ESSAY_COMMUNITY_URL_PATTERNS.some((re) => re.test(url))) ||
+    (textSample && NON_ESSAY_COMMUNITY_BODY_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "community_open_thread";
+  }
+
+  if (
+    NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (url && NON_ESSAY_CLASSIFIEDS_URL_PATTERNS.some((re) => re.test(url))) ||
+    (textSample && NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "classifieds_or_job_board";
+  }
+
+  if (NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS.some((re) => re.test(title))) {
+    return "housekeeping_or_meta_notice";
+  }
+
+  if (
+    NON_ESSAY_STUB_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (textSample && NON_ESSAY_PAYWALL_TEASER_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "link_roundup_or_stub";
+  }
+
+  // Guardian Long Read publishes duplicate audio-only stubs (`/news/audio/...` titled "... – podcast")
+  // alongside the real text long-read essay; drop those article-typed audio stubs while keeping real podcast_episode entries.
+  if (
+    candidate.content_kind !== "podcast_episode" &&
+    ((url && /\/news\/audio\//i.test(url)) || /\s+[–—-]\s+podcast\s*$/i.test(title))
+  ) {
+    return "link_roundup_or_stub";
+  }
+
+  return null;
+}
+
+export function isNonEssayDiscoverCandidate(candidate: {
+  title: string;
+  summary?: string | null;
+  canonical_url?: string | null;
+  body_text?: string | null;
+  content_kind?: string | null;
+}): boolean {
+  return classifyNonEssayDiscoverReason(candidate) !== null;
+}
+
+export function parseRssOrAtomFeed(
+  xml: string,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString()
+): DiscoverCatalogArticle[] {
+  if (!xml || xml.length < 40) return [];
+
+  const isAtom = /<feed[\s>]/i.test(xml) && /<entry[\s>]/i.test(xml);
+  const blockRegex = isAtom ? /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi : /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  const results: DiscoverCatalogArticle[] = [];
+  const seenUrls = new Set<string>();
+
+  let match: RegExpExecArray | null;
+  while ((match = blockRegex.exec(xml)) !== null) {
+    if (results.length >= MAX_ITEMS_PER_SOURCE) break;
+    const block = match[1] || "";
+
+    const rawTitle = extractTagContent(block, ["title"]);
+    let title = stripHtmlTags(rawTitle);
+    if (!title || title.length < 4) continue;
+
+    const rawContent = extractTagContent(block, ["content:encoded", "content"]);
+    const rawDesc = extractTagContent(block, ["description", "summary"]);
+
+    let rawLink = isAtom ? extractAtomLink(block) : decodeHtmlEntities(extractTagContent(block, ["link"]));
+    if (!rawLink) {
+      const guid = decodeHtmlEntities(extractTagContent(block, ["guid", "id"]));
+      if (guid.startsWith("http://") || guid.startsWith("https://")) {
+        rawLink = guid;
+      }
+    }
+
+    // Aggregator unwrapping: Techmeme RSS `<link>` points to Techmeme's homepage permalink
+    // (`techmeme.com/YYMMDD/pN`), NOT the actual article. Unwrap the real destination URL from `<description>`.
+    let resolvedSourceName = source.name;
+    let techmemeAuthor: string | null = null;
+    let techmemeCleanSummary: string | null = null;
+    if (source.slug === "techmeme" || /\/\/(?:www\.)?techmeme\.com\/\d{6}\/p\d+/i.test(rawLink)) {
+      const unwrapped = extractTechmemeTargetFromHtml(rawDesc);
+      if (!unwrapped.targetUrl) {
+        // Never emit a Techmeme homepage anchor into Discover if target URL cannot be unwrapped
+        continue;
+      }
+      rawLink = unwrapped.targetUrl;
+      techmemeCleanSummary = unwrapped.cleanSummary;
+      const attr = parseTechmemeTitleAttribution(title);
+      title = attr.cleanTitle;
+      techmemeAuthor = attr.authorName;
+      resolvedSourceName = attr.publisherName || unwrapped.publisherName || source.name;
+    }
+
+    const canonicalUrl = canonicalizeUrl(rawLink);
+    if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
+    seenUrls.add(canonicalUrl);
+
+    const contentText = stripHtmlTags(rawContent);
+    const descText = stripHtmlTags(rawDesc);
+    const usableDesc = isPlaceholderRssDescription(descText) ? "" : descText;
+    const primaryText = contentText.length >= usableDesc.length ? contentText : usableDesc;
+
+    let summary = techmemeCleanSummary || usableDesc || contentText;
+    if (summary.length > 260) {
+      summary = `${summary.slice(0, 257).replace(/\s+\S*$/, "").trimEnd()}...`;
+    }
+    // Honest metadata rule (Issue #11 §3B): omit summary when publisher provided none — never fabricate filler or call Gemini.
+
+    // Layer 1 deterministic pre-filter: drop comment-dependent open threads, AMAs, classifieds,
+    // housekeeping notices, pure link roundups, and release/audio stubs before they enter R2 or consume Jev budget.
+    if (
+      isNonEssayDiscoverCandidate({
+        title,
+        summary,
+        canonical_url: canonicalUrl,
+        body_text: primaryText,
+        content_kind: "article",
+      })
+    ) {
+      continue;
+    }
+
+    const wordsInFeed = primaryText ? primaryText.split(/\s+/).filter(Boolean).length : 0;
+    const hasFullContentBody = contentText.length >= 120 && contentText.length > usableDesc.length;
+    const readingTimeMinutes =
+      wordsInFeed >= 220
+        ? Math.max(2, Math.min(45, Math.round(wordsInFeed / 225)))
+        : hasFullContentBody && wordsInFeed >= 20
+          ? Math.max(1, Math.round(wordsInFeed / 225))
+          : source.typicalReadMinutes;
+    const wordCount =
+      wordsInFeed >= 220 || (hasFullContentBody && wordsInFeed >= 20)
+        ? wordsInFeed
+        : readingTimeMinutes * 225;
+
+    let rawAuthor = extractTagContent(block, ["dc:creator"]);
+    if (!rawAuthor) {
+      const authorBlock = extractTagContent(block, ["author"]);
+      rawAuthor = extractTagContent(authorBlock, ["name"]) || authorBlock;
+    }
+    const authorName =
+      techmemeAuthor ||
+      stripHtmlTags(rawAuthor).replace(/^by\s+/i, "").trim() ||
+      (resolvedSourceName !== source.name ? resolvedSourceName : "") ||
+      source.defaultAuthor ||
+      source.name;
+
+    const rawDate = extractTagContent(block, ["pubDate", "published", "updated", "dc:date"]);
+    const publishedAt = parseIsoDate(rawDate);
+
+    const categories = extractAllTagContents(block, "category");
+    const catAttrRegex = /<category\b[^>]*\bterm\s*=\s*["']([^"']+)["'][^>]*\/?>/gi;
+    let catMatch: RegExpExecArray | null;
+    while ((catMatch = catAttrRegex.exec(block)) !== null) {
+      if (catMatch[1]) categories.push(decodeHtmlEntities(catMatch[1]));
+    }
+    const topics = normalizeTopics(source.topics, categories);
+    const coverImageUrl = extractImageUrl(block, [rawContent, rawDesc]);
+
+    // For link aggregators (declared via `source.isLinkAggregator`), store the REAL article's
+    // host as `source_domain` so favicons, diversity caps, and publisher provenance match the actual article.
+    let resolvedDomain = source.domain;
+    if (source.isLinkAggregator) {
+      try {
+        const host = new URL(canonicalUrl).hostname.replace(/^www\./, "").toLowerCase();
+        if (host) resolvedDomain = host;
+      } catch {
+        // Keep fallback source.domain
+      }
+    }
+
+    results.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary,
+      author_name: authorName,
+      author_slug: slugify(authorName),
+      source_slug: source.slug,
+      source_name: resolvedSourceName,
+      source_domain: resolvedDomain,
+      cover_image_url: coverImageUrl,
+      detected_language: "en",
+      topics,
+      reading_time_minutes: readingTimeMinutes,
+      word_count: wordCount,
+      published_at: publishedAt,
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "article",
+      rights_state: "metadata_only",
+    });
+  }
+
+  return results;
+}
+
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/**
+ * Parse XWorkMind overseas bookmarks ranking page (Next.js SSR + RSC payload) into up to 100
+ * X Article catalog candidates. Uses honest `published_at: null` and empty `summary: ""`.
+ * Full text extraction on read uses free FxTwitter (`api.fxtwitter.com`).
+ */
+export function parseXWorkMindRankingsHtml(
+  rawHtml: string,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString(),
+  maxItems: number = 100
+): DiscoverCatalogArticle[] {
+  if (!rawHtml || rawHtml.length < 200) return [];
+  const unescaped = rawHtml.replace(/\\"/g, '"');
+
+  const pairs: Array<{ handle: string; statusId: string }> = [];
+  const seenStatusIds = new Set<string>();
+  const urlRe = /https:\/\/x\.com\/([A-Za-z0-9_]{1,40})\/status\/(\d{10,25})/g;
+  let m: RegExpExecArray | null;
+  while ((m = urlRe.exec(unescaped)) !== null) {
+    const handle = m[1];
+    const statusId = m[2];
+    if (seenStatusIds.has(statusId)) continue;
+    seenStatusIds.add(statusId);
+    pairs.push({ handle, statusId });
+    if (pairs.length >= maxItems) break;
+  }
+  if (pairs.length === 0) return [];
+
+  const titleById = new Map<string, string>();
+  // Pass 1: SSR HTML cards (top 12)
+  const htmlTitleRe =
+    /<a[^>]*title="([^"]{3,300})"[^>]*href="\/en\/rankings\/articles\/[^/]+\/(\d{10,25})"/g;
+  while ((m = htmlTitleRe.exec(rawHtml)) !== null) {
+    const title = decodeHtmlEntities(m[1]).trim();
+    const sid = m[2];
+    if (!titleById.has(sid) && !/^(View summary|Open this|Rank )/i.test(title)) {
+      titleById.set(sid, title);
+    }
+  }
+  // Pass 2: Next.js RSC chunks (all 100 entries)
+  const rscTitleRe =
+    /"href":"\/en\/rankings\/articles\/[^/]+\/(\d{10,25})"[^}]{0,240}?"title":"([^"]{3,300})"/g;
+  while ((m = rscTitleRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    const title = decodeHtmlEntities(m[2]).replace(/\$\$/g, "$").trim();
+    if (!titleById.has(sid) && !/^(View summary|Open this|Rank )/i.test(title)) {
+      titleById.set(sid, title);
+    }
+  }
+
+  const bookmarksById = new Map<string, number>();
+  const bmRe = /\/en\/rankings\/articles\/[^/]+\/(\d{10,25})[\s\S]{0,900}?Bookmarks ([0-9,]+)/g;
+  while ((m = bmRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    if (!bookmarksById.has(sid)) {
+      const parsed = Number.parseInt(m[2].replace(/,/g, ""), 10);
+      if (Number.isFinite(parsed)) bookmarksById.set(sid, parsed);
+    }
+  }
+
+  const coverById = new Map<string, string>();
+  const coverRe =
+    /\/en\/rankings\/articles\/[^/]+\/(\d{10,25})[\s\S]{0,800}?(https:\/\/pbs\.twimg\.com\/media\/[^"&\\\s]+)/g;
+  while ((m = coverRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    if (!coverById.has(sid)) {
+      coverById.set(sid, m[2]);
+    }
+  }
+
+  const results: DiscoverCatalogArticle[] = [];
+  for (const { handle, statusId } of pairs) {
+    const canonicalUrl = `https://x.com/${handle}/status/${statusId}`;
+    const title = titleById.get(statusId) || `X Article by @${handle}`;
+    const bookmarks = bookmarksById.get(statusId) ?? null;
+    const coverImageUrl = normalizeCoverImageUrl(coverById.get(statusId) ?? null);
+
+    results.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary: "",
+      author_name: `@${handle}`,
+      author_slug: slugify(handle),
+      source_slug: source.slug,
+      source_name: source.name,
+      source_domain: "x.com",
+      cover_image_url: coverImageUrl,
+      detected_language: "en",
+      topics: [...source.topics],
+      reading_time_minutes: source.typicalReadMinutes,
+      word_count: source.typicalReadMinutes * 225,
+      published_at: null,
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "x_article",
+      rights_state: "metadata_only",
+      external_guid: `x:${statusId}`,
+      external_bookmarks: bookmarks,
+    });
+  }
+  return results;
+}
+
+interface SourceConditionalState {
+  etag?: string;
+  lastModified?: string;
+  lastRunDate?: string;
+}
+
+function dailyRunMarkerKey(runDateUtc: string): string {
+  return `discover/daily-run/v1/${runDateUtc}.json`;
+}
+
+export async function isDailyDiscoverRunDue(
+  env: DiscoverEnv,
+  runDateUtc: string = new Date().toISOString().slice(0, 10)
+): Promise<boolean> {
+  if (!env.CONTENT_BUCKET) return true;
+  try {
+    const existing = await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc));
+    return existing === null;
+  } catch {
+    return true;
+  }
+}
+
+async function fetchHackerNewsTopSource(
+  source: DiscoverSourceDef,
+  nowIso: string
+): Promise<{ source: DiscoverSourceDef; items: DiscoverCatalogArticle[]; ok: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(source.feedUrl, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false };
+    }
+    const ids = (await resp.json()) as number[];
+    if (!Array.isArray(ids) || ids.length === 0) return { source, items: [], ok: false };
+    const topIds = ids.slice(0, 20);
+    const stories = await Promise.all(
+      topIds.map(async (id) => {
+        try {
+          const itemResp = await fetch(
+            `https://hacker-news.firebaseio.com/v0/item/${id}.json`,
+            { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": USER_AGENT } }
+          );
+          if (!itemResp.ok) return null;
+          return (await itemResp.json()) as {
+            id?: number;
+            title?: string;
+            url?: string;
+            by?: string;
+            score?: number;
+            time?: number;
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+    const items: DiscoverCatalogArticle[] = [];
+    for (const st of stories) {
+      if (!st?.url || !st.title) continue;
+      const canonical = canonicalizeUrl(st.url);
+      if (!canonical) continue;
+      let domain = source.domain;
+      try {
+        domain = new URL(canonical).hostname.replace(/^www\./, "").toLowerCase();
+      } catch {
+        // fallback to source domain
+      }
+      const cleanTitle = stripHtmlTags(st.title);
+      if (
+        isNonEssayDiscoverCandidate({
+          title: cleanTitle,
+          canonical_url: canonical,
+          content_kind: "article",
+        })
+      ) {
+        continue;
+      }
+      items.push({
+        id: stableArticleId(canonical),
+        canonical_url: canonical,
+        title: cleanTitle,
+        summary: "",
+        author_name: st.by || "Hacker News",
+        author_slug: slugify(st.by || "hacker-news"),
+        source_slug: source.slug,
+        source_name: source.name,
+        source_domain: domain,
+        cover_image_url: null,
+        detected_language: "en",
+        topics: [...source.topics],
+        reading_time_minutes: source.typicalReadMinutes,
+        word_count: source.typicalReadMinutes * 225,
+        published_at:
+          typeof st.time === "number" ? new Date(st.time * 1000).toISOString() : null,
+        discovered_at: nowIso,
+        quality_weight: source.qualityWeight,
+        content_kind: "article",
+        rights_state: "metadata_only",
+        external_guid: st.id ? `hn:${st.id}` : null,
+      });
+    }
+    return { source, items, ok: items.length > 0 };
+  } catch {
+    return { source, items: [], ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSingleFeed(
+  source: DiscoverSourceDef,
+  nowIso: string,
+  prevState?: SourceConditionalState
+): Promise<{
+  source: DiscoverSourceDef;
+  items: DiscoverCatalogArticle[];
+  ok: boolean;
+  notModified?: boolean;
+  etag?: string;
+  lastModified?: string;
+}> {
+  if (!isDiscoverSourcePermitted(source)) {
+    return { source, items: [], ok: false };
+  }
+  if (source.adapter === "hn_api") {
+    return fetchHackerNewsTopSource(source, nowIso);
+  }
+
+  const controller = new AbortController();
+  const timeoutMs =
+    source.adapter === "xworkmind_ranking" ? 10_000 : FEED_FETCH_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers: Record<string, string> = {
+      "User-Agent": source.adapter === "xworkmind_ranking" ? BROWSER_USER_AGENT : USER_AGENT,
+      Accept:
+        source.adapter === "apple_podcasts_episodes"
+          ? "application/json"
+          : source.adapter === "xworkmind_ranking"
+            ? "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            : "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+    };
+    if (prevState?.etag && source.adapter !== "xworkmind_ranking") {
+      headers["If-None-Match"] = prevState.etag;
+    }
+    if (prevState?.lastModified && source.adapter !== "xworkmind_ranking") {
+      headers["If-Modified-Since"] = prevState.lastModified;
+    }
+
+    const resp = await fetch(source.feedUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers,
+    });
+    if (resp.status === 304) {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        source,
+        items: [],
+        ok: true,
+        notModified: true,
+        etag: resp.headers.get("etag") || prevState?.etag,
+        lastModified: resp.headers.get("last-modified") || prevState?.lastModified,
+      };
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false };
+    }
+    const etag = resp.headers.get("etag") || undefined;
+    const lastModified = resp.headers.get("last-modified") || undefined;
+
+    if (source.adapter === "apple_podcasts_episodes") {
+      const json = await resp.json();
+      const items = parseApplePodcastsTopEpisodesJson(json, source, nowIso);
+      return { source, items, ok: items.length > 0, etag, lastModified };
+    }
+
+    if (source.adapter === "xworkmind_ranking") {
+      const html = await resp.text();
+      const items = parseXWorkMindRankingsHtml(html, source, nowIso, 100);
+      return { source, items, ok: items.length > 0, etag, lastModified };
+    }
+
+    const xml = await resp.text();
+    const items = parseRssOrAtomFeed(xml, source, nowIso);
+    return { source, items, ok: items.length > 0, etag, lastModified };
+  } catch {
+    return { source, items: [], ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function refreshDiscoverCatalog(
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean }
+): Promise<DiscoverCatalogSnapshot> {
+  const startedAt = Date.now();
+    const nowIso = new Date().toISOString();
+    const runDateUtc = options?.dailyRunDate || nowIso.slice(0, 10);
+
+    // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
+    // retain previous valid metadata instead of dropping items or escalating to paid providers.
+    let priorItems: DiscoverCatalogArticle[] = [];
+    let sourceStates: Record<string, SourceConditionalState> = {};
+    if (env.CONTENT_BUCKET) {
+      try {
+        const prevObj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
+        if (prevObj) {
+          const prevSnap = (await prevObj.json()) as DiscoverCatalogSnapshot;
+          if (Array.isArray(prevSnap?.items)) {
+            priorItems = prevSnap.items;
+          }
+        }
+      } catch {
+        // Ignore prior catalog read error
+      }
+      try {
+        const stObj = await env.CONTENT_BUCKET.get(SOURCE_STATE_R2_KEY);
+        if (stObj) {
+          sourceStates = (await stObj.json()) as Record<string, SourceConditionalState>;
+        }
+      } catch {
+        sourceStates = {};
+      }
+    }
+
+    const permittedSources: DiscoverSourceDef[] = [];
+    const skippedUnlicensedSources: string[] = [];
+    for (const src of sources) {
+      if (isDiscoverSourcePermitted(src)) {
+        permittedSources.push(src);
+      } else {
+        skippedUnlicensedSources.push(src.slug);
+      }
+    }
+
+    const settled = await Promise.all(
+      permittedSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
+    );
+
+    const byUrl = new Map<string, DiscoverCatalogArticle>();
+    // Seed with prior legitimate items from sources that returned 304 or failed transiently
+    const refreshedSourceSlugs = new Set<string>();
+    for (const res of settled) {
+      if (res.ok && !res.notModified && res.items.length > 0) {
+        refreshedSourceSlugs.add(res.source.slug);
+      }
+    }
+    const priorByUrl = new Map<string, DiscoverCatalogArticle>();
+    for (const oldItem of priorItems) {
+      if (isNonEssayDiscoverCandidate(oldItem)) {
+        continue;
+      }
+      priorByUrl.set(oldItem.canonical_url, oldItem);
+      if (!refreshedSourceSlugs.has(oldItem.source_slug)) {
+        byUrl.set(oldItem.canonical_url, oldItem);
+      }
+    }
+
+    let syncedSources = 0;
+    const failedSources: string[] = [];
+    const nextSourceStates: Record<string, SourceConditionalState> = { ...sourceStates };
+
+    for (const res of settled) {
+      if (res.ok) {
+        syncedSources += 1;
+        nextSourceStates[res.source.slug] = {
+          etag: res.etag ?? nextSourceStates[res.source.slug]?.etag,
+          lastModified: res.lastModified ?? nextSourceStates[res.source.slug]?.lastModified,
+          lastRunDate: runDateUtc,
+        };
+      } else {
+        failedSources.push(res.source.slug);
+      }
+      for (const item of res.items) {
+        if (
+          isBlocklistedDomain(
+            item.canonical_url,
+            env.EXTRACTION_DOMAIN_BLOCKLIST,
+            env.EXTRACTION_BLOCKLIST_EXTRA
+          ) ||
+          isNonEssayDiscoverCandidate(item)
+        ) {
+          continue;
+        }
+        // Preserve previously persisted Jev assessment ONLY when assessed under the current question-set version
+        // (`JEV_ARTICLE_INTEL_VERSION`), so schema upgrades cleanly re-audit cached items once and never re-score duplicates.
+        const priorAssessed = priorByUrl.get(item.canonical_url);
+        const canReusePriorJev =
+          priorAssessed?.jev_assessed === true &&
+          priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
+          priorAssessed.jev_triage_action !== "unassessed";
+        const normalizedIncomingCover = normalizeCoverImageUrl(item.cover_image_url);
+        const priorCover = normalizeCoverImageUrl(priorAssessed?.cover_image_url);
+        const retainedCover =
+          normalizedIncomingCover ??
+          (priorCover && !isLowResOrRejectedCoverUrl(priorCover, priorAssessed?.cover_image_width, priorAssessed?.cover_image_height)
+            ? priorCover
+            : null);
+        const sameCoverAsPrior = Boolean(retainedCover && priorCover && retainedCover === priorCover);
+        const coverDimensions = sameCoverAsPrior
+          ? {
+              cover_image_width: priorAssessed?.cover_image_width ?? null,
+              cover_image_height: priorAssessed?.cover_image_height ?? null,
+              cover_image_aspect_ratio: priorAssessed?.cover_image_aspect_ratio ?? null,
+              cover_image_probed: priorAssessed?.cover_image_probed ?? false,
+            }
+          : {};
+        const mergedItem: DiscoverCatalogArticle = canReusePriorJev && priorAssessed
+          ? {
+              ...item,
+              cover_image_url: retainedCover,
+              ...coverDimensions,
+              topics: priorAssessed.topics.length > 0 ? priorAssessed.topics : item.topics,
+              jev_assessed: true,
+              jev_intel_version: priorAssessed.jev_intel_version,
+              jev_content_format: priorAssessed.jev_content_format,
+              jev_standalone_prob: priorAssessed.jev_standalone_prob ?? null,
+              jev_composite_score: priorAssessed.jev_composite_score,
+              jev_triage_action: priorAssessed.jev_triage_action,
+            }
+          : {
+              ...item,
+              cover_image_url: retainedCover,
+              ...coverDimensions,
+            };
+        const existing = byUrl.get(item.canonical_url);
+        if (!existing || mergedItem.quality_weight > existing.quality_weight) {
+          byUrl.set(item.canonical_url, mergedItem);
+        }
+      }
+    }
+
+    const sortTimestamp = (item: DiscoverCatalogArticle): number =>
+      Date.parse(item.published_at || item.discovered_at || "") || 0;
+
+    const items = Array.from(byUrl.values())
+      .sort((a, b) => sortTimestamp(b) - sortTimestamp(a))
+      .slice(0, MAX_CATALOG_ITEMS);
+
+    // Bounded cover enrichment & dimension probing on full catalog refreshes (skipped for small synthetic test subsets)
+    const shouldEnrichCovers =
+      options?.enrichCovers === true ||
+      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && permittedSources.length >= 4);
+    if (shouldEnrichCovers && items.length > 0) {
+      // Phase A: Rescue missing high-res og:image for up to 18 recent items (e.g. unwrapped Techmeme / HN / Longreads)
+      const missingCoverPool = items
+        .filter((it) => !it.cover_image_url && !it.cover_image_probed && it.content_kind !== "podcast_episode")
+        .slice(0, 18);
+      for (let i = 0; i < missingCoverPool.length; i += 6) {
+        const batch = missingCoverPool.slice(i, i + 6);
+        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url)));
+        for (let j = 0; j < batch.length; j += 1) {
+          const og = ogResults[j];
+          if (og?.url) {
+            batch[j].cover_image_url = og.url;
+            if (og.width && og.height) {
+              batch[j].cover_image_width = og.width;
+              batch[j].cover_image_height = og.height;
+              batch[j].cover_image_aspect_ratio = Number((og.width / og.height).toFixed(3));
+            }
+          } else {
+            batch[j].cover_image_probed = true;
+          }
+        }
+      }
+
+      // Phase B: Verify reachability & natural pixel dimensions for up to 150 unprobed covers lacking exact dimensions
+      const probePool = items
+        .filter((it) => Boolean(it.cover_image_url) && !it.cover_image_probed)
+        .slice(0, 150);
+      for (let i = 0; i < probePool.length; i += 10) {
+        const batch = probePool.slice(i, i + 10);
+        const probeResults = await Promise.all(
+          batch.map((it) => probeCoverImageDimensions(it.cover_image_url!))
+        );
+        for (let j = 0; j < batch.length; j += 1) {
+          const probed = probeResults[j];
+          batch[j].cover_image_probed = true;
+          if (!probed.ok) {
+            batch[j].cover_image_url = null;
+            batch[j].cover_image_width = null;
+            batch[j].cover_image_height = null;
+            batch[j].cover_image_aspect_ratio = null;
+          } else if (probed.width && probed.height) {
+            batch[j].cover_image_width = probed.width;
+            batch[j].cover_image_height = probed.height;
+            batch[j].cover_image_aspect_ratio = Number((probed.width / probed.height).toFixed(3));
+          }
+        }
+      }
+    }
+
+    // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
+    // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
+    // (~75 requests in waves of 8 for a 750-item cold catalog, ~$0.026 total; daily incremental syncs only
+    // audit newly discovered URLs thanks to R2 `jev_assessed` + `jev_intel_version` persistence).
+    const jevRouteMode = resolveJevTransport(env).mode;
+    let jevEnrichedCount = 0;
+    let jevBatchRequestCount = 0;
+    let jevLastError: string | null = null;
+    if (isJevConfigured(env) && items.length > 0) {
+      const nowMsForPriority = Date.now();
+      const emptyTopics = new Set<string>();
+      const unassessedAll = items
+        .filter(
+          (it) =>
+            !it.jev_assessed ||
+            it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
+            it.jev_triage_action === "unassessed"
+        )
+        // Prioritize highest-visibility illustrated candidates in wave 1 so top Discover slots are
+        // always audited first even if an external outage or monthly budget cap stops a later wave.
+        .sort((a, b) => {
+          const coverDiff =
+            (hasQualifiedDiscoverCover(b) ? 1 : 0) - (hasQualifiedDiscoverCover(a) ? 1 : 0);
+          if (coverDiff !== 0) return coverDiff;
+          return (
+            scoreArticleHybrid(b, nowMsForPriority, emptyTopics, null, 14) -
+            scoreArticleHybrid(a, nowMsForPriority, emptyTopics, null, 14)
+          );
+        });
+
+      if (unassessedAll.length > 0) {
+        const preloadedLedger = await readJevBudgetLedger(env);
+        const batchResult = await classifyDiscoverArticleBatchWithJev(
+          env,
+          unassessedAll.map((item) => ({
+            title: item.title,
+            summary: item.summary,
+            source_name: item.source_name,
+            source_domain: item.source_domain,
+            content_kind: item.content_kind,
+          })),
+          {
+            batchSize: DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+            concurrency: DEFAULT_JEV_BATCH_CONCURRENCY,
+            preloadedLedger,
+            skipBudgetWrite: true,
+          }
+        );
+
+        jevBatchRequestCount = batchResult.requestCount;
+        jevLastError = batchResult.lastError;
+        for (let idx = 0; idx < unassessedAll.length; idx += 1) {
+          const item = unassessedAll[idx];
+          const decision = batchResult.decisions[idx];
+          if (!decision?.ok || decision.triageAction === "unassessed") {
+            continue;
+          }
+          jevEnrichedCount += 1;
+          item.jev_assessed = true;
+          item.jev_intel_version = decision.intelVersion;
+          item.jev_content_format = decision.contentFormat;
+          item.jev_standalone_prob = decision.standaloneProbability ?? null;
+          item.jev_composite_score = decision.compositeScore ?? null;
+          item.jev_triage_action = decision.triageAction;
+          if (decision.primaryTopic) {
+            const mergedTopics = [
+              decision.primaryTopic,
+              ...decision.secondaryTopics,
+              ...item.topics,
+            ];
+            item.topics = Array.from(new Set(mergedTopics)).slice(0, 5);
+          }
+        }
+
+        if (batchResult.batchUsages.length > 0) {
+          await recordJevUsageBatch(env, batchResult.batchUsages);
+        }
+      }
+    }
+
+    const jevTotalAssessedCount = items.filter(
+      (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+    ).length;
+    const xworkmindItemCount = items.filter((it) => it.source_slug === "xworkmind-overseas").length;
+    const podcastItemCount = items.filter((it) => it.content_kind === "podcast_episode").length;
+
+    const snapshot: DiscoverCatalogSnapshot = {
+      version: 1,
+      generated_at: nowIso,
+      daily_run_date: runDateUtc,
+      cadence_hours: DISCOVER_CADENCE_HOURS,
+      source_count: permittedSources.length,
+      synced_sources: syncedSources,
+      skipped_unlicensed_sources: skippedUnlicensedSources,
+      failed_sources: failedSources,
+      item_count: items.length,
+      xworkmind_item_count: xworkmindItemCount,
+      podcast_item_count: podcastItemCount,
+      jev_route_mode: jevRouteMode,
+      jev_enriched_count: jevEnrichedCount,
+      jev_total_assessed_count: jevTotalAssessedCount,
+      jev_batch_request_count: jevBatchRequestCount,
+      jev_last_error: jevLastError,
+      items,
+    };
+
+    if (items.length > 0) {
+      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
+      if (env.CONTENT_BUCKET) {
+        await Promise.all([
+          env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+          }).catch(() => {}),
+          env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+          }).catch(() => {}),
+          env.CONTENT_BUCKET.put(
+            dailyRunMarkerKey(runDateUtc),
+            JSON.stringify({
+              run_date: runDateUtc,
+              completed_at: nowIso,
+              synced_sources: syncedSources,
+              skipped_unlicensed_sources: skippedUnlicensedSources,
+              failed_sources: failedSources,
+              item_count: items.length,
+              xworkmind_item_count: xworkmindItemCount,
+              podcast_item_count: podcastItemCount,
+              jev_route_mode: jevRouteMode,
+              jev_enriched_count: jevEnrichedCount,
+              jev_total_assessed_count: jevTotalAssessedCount,
+              jev_batch_request_count: jevBatchRequestCount,
+              jev_last_error: jevLastError,
+              zero_background_ai: {
+                translation_calls: 0,
+                summary_calls: 0,
+                tts_calls: 0,
+                stt_calls: 0,
+                embedding_calls: 0,
+                google_ranking_calls: 0,
+                paid_search_calls: 0,
+                paid_x_api_calls: 0,
+              },
+            }),
+            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          ).catch(() => {}),
+        ]);
+      }
+    }
+
+    capturePostHogEvent(
+      env,
+      "discover_supply_synced",
+      {
+        distinct_id: "readerpod-discover-cron",
+        daily_run_date: runDateUtc,
+        cadence_hours: DISCOVER_CADENCE_HOURS,
+        source_count: snapshot.source_count,
+        synced_sources: snapshot.synced_sources,
+        skipped_unlicensed_count: skippedUnlicensedSources.length,
+        failed_count: snapshot.failed_sources.length,
+        item_count: snapshot.item_count,
+        duration_ms: Date.now() - startedAt,
+      },
+      ctx
+    );
+
+    return snapshot;
+}
+
+type CatalogLoadMode = "default" | "pull_refresh" | "force_sync";
+
+async function loadCatalogSnapshot(
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  mode: CatalogLoadMode = "default"
+): Promise<{ snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" }> {
+  const now = Date.now();
+
+  if (mode === "default" && inMemoryCatalog) {
+    const age = now - inMemoryCatalog.loadedAt;
+    if (age < CATALOG_TTL_MS && inMemoryCatalog.snapshot.items.length > 0) {
+      return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "HIT" };
+    }
+    if (inMemoryCatalog.snapshot.items.length > 0) {
+      ctx?.waitUntil(refreshDiscoverCatalog(env, ctx).catch(() => {}));
+      return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "STALE" };
+    }
+  }
+
+  // On user pull-to-refresh (`refresh=1`), bypass isolate memory and reload the latest R2 snapshot
+  // (~40ms) instead of blocking an interactive iOS pull-to-refresh on 31 upstream RSS scrapes (~15s).
+  // Full synchronous re-scrape is reserved for daily cron or explicit `?refresh=catalog` / `?force_sync=1`.
+  if (mode !== "force_sync" && env.CONTENT_BUCKET) {
+    try {
+      const obj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
+      if (obj) {
+        const parsed = (await obj.json()) as DiscoverCatalogSnapshot;
+        if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+          const generatedMs = Date.parse(parsed.generated_at) || 0;
+          inMemoryCatalog = { snapshot: parsed, loadedAt: generatedMs || now };
+          const isFresh = now - generatedMs < CATALOG_TTL_MS;
+          if (!isFresh) {
+            ctx?.waitUntil(refreshDiscoverCatalog(env, ctx).catch(() => {}));
+          }
+          return { snapshot: parsed, cacheStatus: isFresh ? "HIT" : "STALE" };
+        }
+      }
+    } catch {
+      // Fall through to live hydration
+    }
+  }
+
+  const fresh = await refreshDiscoverCatalog(env, ctx, CURATED_DISCOVER_SOURCES, {
+    force: mode === "force_sync",
+  });
+  return { snapshot: fresh, cacheStatus: "MISS" };
+}
+
+function sanitizeUserId(raw: string | null | undefined): string {
+  const cleaned = (raw || "").trim();
+  if (!cleaned) return "";
+  return cleaned.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+}
+
+function signalProfileKey(userId: string): string {
+  return `discover/signals/${userId}.json`;
+}
+
+async function loadUserSignalProfile(
+  env: DiscoverEnv,
+  userId: string
+): Promise<UserSignalProfile | null> {
+  if (!userId || !env.CONTENT_BUCKET) return null;
+  try {
+    const obj = await env.CONTENT_BUCKET.get(signalProfileKey(userId));
+    if (!obj) return null;
+    return (await obj.json()) as UserSignalProfile;
+  } catch {
+    return null;
+  }
+}
+
+export function applySignalToProfile(
+  existing: UserSignalProfile | null,
+  userId: string,
+  record: UserSignalRecord
+): UserSignalProfile {
+  const profile: UserSignalProfile = existing
+    ? {
+        ...existing,
+        saved_urls: [...(existing.saved_urls || [])],
+        dismissed_urls: [...(existing.dismissed_urls || [])],
+        topic_weights: { ...(existing.topic_weights || {}) },
+        source_weights: { ...(existing.source_weights || {}) },
+        recent_signals: [...(existing.recent_signals || [])],
+      }
+    : {
+        user_id: userId,
+        updated_at: record.recorded_at,
+        saved_urls: [],
+        dismissed_urls: [],
+        topic_weights: {},
+        source_weights: {},
+        recent_signals: [],
+      };
+
+  profile.updated_at = record.recorded_at;
+  profile.recent_signals = [record, ...profile.recent_signals].slice(0, 100);
+
+  const deltaBySignal: Record<DiscoverSignalType, number> = {
+    open: 0.4,
+    save: 1.2,
+    thumbs_up: 1.5,
+    thumbs_down: -1.4,
+    dismiss: -1.0,
+  };
+  const delta = deltaBySignal[record.signal] ?? 0;
+
+  if (record.signal === "save" && !profile.saved_urls.includes(record.item_url)) {
+    profile.saved_urls = [record.item_url, ...profile.saved_urls].slice(0, 200);
+  }
+  if (
+    (record.signal === "dismiss" || record.signal === "thumbs_down") &&
+    !profile.dismissed_urls.includes(record.item_url)
+  ) {
+    profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, 200);
+  }
+
+  for (const rawTopic of record.topics || []) {
+    const topic = rawTopic.trim().toLowerCase();
+    if (!topic) continue;
+    const prev = profile.topic_weights[topic] ?? 0;
+    profile.topic_weights[topic] = Math.max(-5, Math.min(8, Number((prev + delta).toFixed(2))));
+  }
+  if (record.source_domain) {
+    const dom = record.source_domain.trim().toLowerCase();
+    const prev = profile.source_weights[dom] ?? 0;
+    profile.source_weights[dom] = Math.max(-4, Math.min(6, Number((prev + delta * 0.6).toFixed(2))));
+  }
+
+  return profile;
+}
+
+export function applyPublisherDiversityCap<T extends { source_domain: string }>(
+  ranked: T[],
+  limit: number,
+  maxPerPublisher: number = PUBLISHER_DIVERSITY_CAP
+): T[] {
+  const counts = new Map<string, number>();
+  const selected: T[] = [];
+  for (const item of ranked) {
+    if (selected.length >= limit) break;
+    const domain = item.source_domain.toLowerCase();
+    const count = counts.get(domain) ?? 0;
+    if (count >= maxPerPublisher) continue;
+    counts.set(domain, count + 1);
+    selected.push(item);
+  }
+  return selected;
+}
+
+function scoreArticleHybrid(
+  item: DiscoverCatalogArticle,
+  nowMs: number,
+  preferredTopics: Set<string>,
+  profile: UserSignalProfile | null,
+  halfLifeDays: number = 10
+): number {
+  const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
+  const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
+  const rawFreshness = Math.exp(-ageDays / halfLifeDays);
+  // Items without an honest publisher `published_at` timestamp (e.g. ranking scrapes) cap at 0.75
+  // freshness so they cannot artificially outrank freshly published dated essays.
+  const freshness = item.published_at ? rawFreshness : Math.min(0.75, rawFreshness);
+
+  let topicBoost = 0;
+  for (const topic of item.topics) {
+    if (preferredTopics.has(topic)) {
+      topicBoost += 0.35;
+    }
+    if (profile?.topic_weights[topic]) {
+      topicBoost += profile.topic_weights[topic] * 0.12;
+    }
+  }
+  topicBoost = Math.max(-0.5, Math.min(1.0, topicBoost));
+
+  const sourceAffinity = profile?.source_weights[item.source_domain.toLowerCase()]
+    ? Math.max(-0.4, Math.min(0.4, profile.source_weights[item.source_domain.toLowerCase()] * 0.1))
+    : 0;
+
+  const mediaBonus = item.cover_image_url ? 0.08 : 0;
+  const isJevVerified =
+    item.jev_assessed === true &&
+    typeof item.jev_composite_score === "number" &&
+    item.jev_triage_action !== "unassessed";
+  // Fix unassessed score inversion: unassessed items get a conservative scaled prior (`quality_weight * 0.72`)
+  // so Jev-verified substantive articles reliably outrank unassessed candidates while preserving source order.
+  const effectiveQuality = isJevVerified
+    ? item.jev_composite_score! * 0.72 + item.quality_weight * 0.28
+    : item.quality_weight * 0.72;
+  const downrankFactor =
+    item.jev_triage_action === "downrank"
+      ? 0.45
+      : item.jev_triage_action === "uncertain"
+        ? 0.82
+        : 1.0;
+  const rawScore =
+    (effectiveQuality * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus) *
+    downrankFactor;
+  return Number(Math.max(0.01, rawScore).toFixed(4));
+}
+
+function toDiscoverCard(
+  item: DiscoverCatalogArticle,
+  score: number,
+  reasonType: string,
+  reasonLabel: string,
+  savedSet: Set<string>
+): DiscoverCard {
+  const normalizedCover = normalizeCoverImageUrl(item.cover_image_url);
+  const effectiveCover =
+    normalizedCover && !isLowResOrRejectedCoverUrl(normalizedCover, item.cover_image_width, item.cover_image_height)
+      ? normalizedCover
+      : null;
+  const inferredHints = effectiveCover ? parseUrlDimensionHints(effectiveCover) : { width: null, height: null };
+  const coverW = item.cover_image_width ?? inferredHints.width ?? null;
+  const coverH = item.cover_image_height ?? inferredHints.height ?? null;
+  const coverRatio =
+    item.cover_image_aspect_ratio ??
+    (coverW && coverH && coverH > 0 ? Number((coverW / coverH).toFixed(3)) : null);
+
+  return {
+    id: item.id,
+    article_id: item.id,
+    catalog_item_id: item.id,
+    canonical_url: item.canonical_url,
+    url: item.canonical_url,
+    title: item.title,
+    summary: item.summary,
+    authors: [{ name: item.author_name, slug: item.author_slug }],
+    author_name: item.author_name,
+    source_name: item.source_name,
+    source_domain: item.source_domain,
+    cover_image_url: effectiveCover,
+    ...(coverW ? { cover_image_width: coverW } : {}),
+    ...(coverH ? { cover_image_height: coverH } : {}),
+    ...(coverRatio ? { cover_image_aspect_ratio: coverRatio } : {}),
+    detected_language: item.detected_language,
+    topics: item.topics,
+    reading_time_minutes: item.reading_time_minutes,
+    published_at: item.published_at,
+    ...(item.content_kind ? { content_kind: item.content_kind } : {}),
+    ...(item.audio_enclosure_url ? { audio_enclosure_url: item.audio_enclosure_url } : {}),
+    ...(item.duration_seconds !== undefined ? { duration_seconds: item.duration_seconds } : {}),
+    score,
+    reason: {
+      reason_type: reasonType,
+      label: reasonLabel,
+      is_external_signal: false,
+    },
+    is_saved: savedSet.has(item.canonical_url),
+  };
+}
+
+const VIDEO_ONLY_URL_RE =
+  /(?:^https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/|vimeo\.com\/\d+|player\.vimeo\.com\/video\/))|(?:\/videos?\/[^/?#]+)/i;
+
+export function isVideoOnlyUrl(url: string): boolean {
+  if (!url) return false;
+  return VIDEO_ONLY_URL_RE.test(url.trim());
+}
+
+export function buildSectionItems(
+  section: DiscoverSectionSlug,
+  catalogItems: DiscoverCatalogArticle[],
+  options: {
+    nowMs: number;
+    preferredTopics: Set<string>;
+    profile: UserSignalProfile | null;
+    excludeUrls?: Set<string>;
+  }
+): Array<{ item: DiscoverCatalogArticle; score: number; reasonType: string; reasonLabel: string }> {
+  const dismissed = new Set(options.profile?.dismissed_urls || []);
+  const baseEligible = catalogItems.filter(
+    (item) =>
+      item.jev_triage_action !== "suppress_from_discover" &&
+      !isNonEssayDiscoverCandidate(item) &&
+      !dismissed.has(item.canonical_url) &&
+      !(options.excludeUrls?.has(item.canonical_url) ?? false)
+  );
+  // Fail-closed Discover Jev gate: once the catalog has sufficient Jev-audited items (>= 10),
+  // gate Discover sections to Jev-audited items so unaudited items never silently leak onto the feed.
+  // Falls back gracefully only when Jev is unconfigured or in small synthetic test snapshots.
+  const jevAuditedEligible = baseEligible.filter(
+    (item) => item.jev_assessed === true && item.jev_triage_action !== "unassessed"
+  );
+  const auditGated = jevAuditedEligible.length >= 10 ? jevAuditedEligible : baseEligible;
+
+  // Strict Discover visual-quality gate: exclude articles with missing, broken, or tiny (<320px) cover images
+  // whenever the catalog has sufficient illustrated editorial candidates.
+  const illustratedEligible = auditGated.filter((item) => hasQualifiedDiscoverCover(item));
+  const eligible = illustratedEligible.length >= 4 ? illustratedEligible : auditGated;
+
+  let filtered: DiscoverCatalogArticle[] = eligible;
+  let halfLifeDays = 10;
+  let reasonType = "editorial_pick";
+  let reasonLabel = "Editorial pick";
+
+  switch (section) {
+    case "top_picks": {
+      const cleanTop = eligible.filter((i) => i.jev_triage_action !== "downrank");
+      filtered = cleanTop.length >= 6 ? cleanTop : eligible;
+      halfLifeDays = 14;
+      reasonType = "editorial_pick";
+      reasonLabel = "Top editorial pick";
+      break;
+    }
+    case "for_you": {
+      if (options.preferredTopics.size > 0) {
+        const topicMatched = eligible.filter((i) =>
+          i.topics.some((t) => options.preferredTopics.has(t))
+        );
+        if (topicMatched.length >= 4) {
+          filtered = topicMatched;
+        }
+      }
+      halfLifeDays = 12;
+      reasonType = options.preferredTopics.size > 0 || options.profile ? "topic_match" : "editorial_pick";
+      reasonLabel =
+        options.preferredTopics.size > 0
+          ? `Matches ${Array.from(options.preferredTopics).slice(0, 2).join(" & ")}`
+          : "Curated for your reading list";
+      break;
+    }
+    case "deep_reads": {
+      const textEligible = eligible.filter(
+        (i) => !isVideoOnlyUrl(i.canonical_url) && i.content_kind !== "podcast_episode"
+      );
+      const pool = textEligible.length > 0 ? textEligible : eligible;
+      const longForm = pool.filter((i) => i.reading_time_minutes >= 10);
+      filtered = longForm.length >= 4 ? longForm : pool;
+      halfLifeDays = 30;
+      reasonType = "timeless_classic";
+      reasonLabel = "Deep long-form essay";
+      break;
+    }
+    case "five_min_reads": {
+      const textEligible = eligible.filter(
+        (i) => !isVideoOnlyUrl(i.canonical_url) && i.content_kind !== "podcast_episode"
+      );
+      const pool = textEligible.length > 0 ? textEligible : eligible;
+      const shortForm = pool.filter((i) => i.reading_time_minutes <= 6);
+      filtered =
+        shortForm.length >= 4
+          ? shortForm
+          : [...pool].sort((a, b) => a.reading_time_minutes - b.reading_time_minutes);
+      halfLifeDays = 7;
+      reasonType = "editorial_pick";
+      reasonLabel = "Quick 5-min read";
+      break;
+    }
+    case "rising":
+      halfLifeDays = 3;
+      reasonType = "external_trending";
+      reasonLabel = "Freshly published";
+      break;
+    case "topics": {
+      if (options.preferredTopics.size > 0) {
+        const matched = eligible.filter((i) => i.topics.some((t) => options.preferredTopics.has(t)));
+        filtered = matched.length >= 4 ? matched : eligible;
+      }
+      halfLifeDays = 14;
+      reasonType = "topic_match";
+      reasonLabel = "Topic spotlight";
+      break;
+    }
+  }
+
+  return filtered
+    .map((item) => {
+      let score = scoreArticleHybrid(item, options.nowMs, options.preferredTopics, options.profile, halfLifeDays);
+      if (section === "deep_reads" && item.reading_time_minutes >= 10) {
+        score += 0.15;
+      } else if (section === "five_min_reads" && item.reading_time_minutes <= 6) {
+        score += 0.15;
+      } else if (section === "rising") {
+        const ageHours = Math.max(
+          0,
+          (options.nowMs - (Date.parse(item.published_at || item.discovered_at || "") || options.nowMs)) /
+            3_600_000
+        );
+        score += Math.exp(-ageHours / 48) * 0.35;
+      }
+      const label =
+        section === "topics" && item.topics[0]
+          ? `In ${item.topics[0].toUpperCase()}`
+          : reasonLabel;
+      return {
+        item,
+        score: Number(score.toFixed(4)),
+        reasonType,
+        reasonLabel: label,
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+}
+
+const SHORT_SIGNAL_TOKENS = new Set([
+  "ai",
+  "ml",
+  "os",
+  "ui",
+  "ux",
+  "db",
+  "vr",
+  "ar",
+  "uk",
+  "us",
+  "eu",
+  "ev",
+]);
+
+export function tokenizeForSimilarity(text: string): Set<string> {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+    .split(/\s+/)
+    .filter((tok) => (tok.length >= 3 || SHORT_SIGNAL_TOKENS.has(tok)) && !STOPWORDS.has(tok));
+  return new Set(tokens);
+}
+
+export function rankRelatedArticles(
+  catalogItems: DiscoverCatalogArticle[],
+  query: { url?: string; title?: string; topics?: string[]; limit?: number }
+): DiscoverCard[] {
+  const limit = Math.min(Math.max(query.limit ?? 6, 1), 20);
+  const queryCanonical = query.url ? canonicalizeUrl(query.url) : null;
+  const queryTokens = tokenizeForSimilarity(`${query.title || ""} ${(query.topics || []).join(" ")}`);
+  const queryTopics = new Set((query.topics || []).map((t) => t.toLowerCase().trim()).filter(Boolean));
+
+  // If the queried URL is in our catalog, enrich query tokens & topics from it
+  if (queryCanonical) {
+    const anchor = catalogItems.find((i) => i.canonical_url === queryCanonical);
+    if (anchor) {
+      for (const tok of tokenizeForSimilarity(`${anchor.title} ${anchor.summary}`)) {
+        queryTokens.add(tok);
+      }
+      for (const t of anchor.topics) {
+        queryTopics.add(t);
+      }
+    }
+  }
+
+  // Infer topics from title keywords if no explicit topics passed
+  if (queryTopics.size === 0) {
+    for (const tok of queryTokens) {
+      const mapped = TOPIC_SYNONYMS[tok];
+      if (mapped) queryTopics.add(mapped);
+    }
+  }
+
+  const nowMs = Date.now();
+  const scored = catalogItems
+    .filter(
+      (item) =>
+        item.jev_triage_action !== "suppress_from_discover" &&
+        !isNonEssayDiscoverCandidate(item) &&
+        (!queryCanonical || item.canonical_url !== queryCanonical)
+    )
+    .map((item) => {
+      const itemTokens = tokenizeForSimilarity(`${item.title} ${item.summary} ${item.topics.join(" ")}`);
+      let overlap = 0;
+      for (const tok of queryTokens) {
+        if (itemTokens.has(tok)) overlap += 1;
+      }
+      const unionSize = Math.max(1, queryTokens.size + itemTokens.size - overlap);
+      const lexicalScore = queryTokens.size > 0 ? overlap / Math.sqrt(unionSize) : 0;
+
+      let topicOverlap = 0;
+      for (const t of item.topics) {
+        if (queryTopics.has(t)) topicOverlap += 1;
+      }
+      const topicScore = queryTopics.size > 0 ? topicOverlap / Math.max(1, queryTopics.size) : 0;
+
+      const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
+      const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
+      const freshness = Math.exp(-ageDays / 30);
+
+      const totalScore = Number(
+        (lexicalScore * 0.55 + topicScore * 0.3 + item.quality_weight * 0.1 + freshness * 0.05).toFixed(4)
+      );
+      const matchedTopic = item.topics.find((t) => queryTopics.has(t));
+      const reasonLabel =
+        overlap > 0
+          ? "Similar themes & concepts"
+          : matchedTopic
+            ? `Related in ${matchedTopic}`
+            : "Recommended next read";
+
+      return { item, score: totalScore, reasonLabel };
+    })
+    .sort((a, b) => b.score - a.score);
+
+  const diversified = applyPublisherDiversityCap(
+    scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
+    limit,
+    PUBLISHER_DIVERSITY_CAP
+  );
+
+  const emptySaved = new Set<string>();
+  return diversified.map((entry) =>
+    toDiscoverCard(entry.item, entry.score, "because_you_read", entry.reasonLabel, emptySaved)
+  );
+}
+
+function parseTopicsParam(raw: string | null): Set<string> {
+  const out = new Set<string>();
+  if (!raw) return out;
+  for (const part of raw.split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (!clean) continue;
+    out.add(TOPIC_SYNONYMS[clean] || clean);
+  }
+  return out;
+}
+
+function refreshExplorationBoost(canonicalUrl: string, seed: number): number {
+  let h = 2166136261 ^ (seed & 0xffffffff);
+  for (let i = 0; i < canonicalUrl.length; i += 1) {
+    h ^= canonicalUrl.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (((h >>> 0) % 1000) / 1000) * 0.45;
+}
+
+export async function handleDiscoverFeed(
+  request: Request,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const startedAt = Date.now();
+  const url = new URL(request.url);
+  const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
+  const userId = sanitizeUserId(url.searchParams.get("user_id"));
+  const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
+  const forceCatalogSync =
+    refreshParam === "catalog" ||
+    url.searchParams.get("force_sync") === "1" ||
+    url.searchParams.get("force_sync") === "true";
+  const userPullRefresh = refreshParam === "1" || refreshParam === "true";
+  const loadMode: CatalogLoadMode = forceCatalogSync
+    ? "force_sync"
+    : userPullRefresh
+      ? "pull_refresh"
+      : "default";
+  const limitPerSection = Math.min(
+    Math.max(Number.parseInt(url.searchParams.get("limit_per_section") || "8", 10) || 8, 4),
+    20
+  );
+
+  const [{ snapshot, cacheStatus }, profile] = await Promise.all([
+    loadCatalogSnapshot(env, ctx, loadMode),
+    loadUserSignalProfile(env, userId),
+  ]);
+
+  const savedSet = new Set(profile?.saved_urls || []);
+  const nowMs = Date.now();
+  const randomEntropy = crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff;
+  const refreshSeed = userPullRefresh ? (nowMs ^ randomEntropy) : null;
+  let rankingEngine: RankingEngineName = "sql_rules_hybrid";
+
+  // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.
+  // Optional selective personalized rerank via TypeSafe Jev runs ONLY when opted in,
+  // budgeted, and user has explicit topics — using a SINGLE batched System One request for the shortlist.
+  let jevScoreMap: Map<string, number> | null = null;
+  let jevRejectedUrls: Set<string> | null = null;
+  if (snapshot.items.length > 0 && preferredTopics.size > 0) {
+    const rawForYouPool = buildSectionItems("for_you", snapshot.items, {
+      nowMs,
+      preferredTopics,
+      profile,
+    });
+    const rerankInputPool =
+      refreshSeed !== null
+        ? rawForYouPool
+            .slice(0, 28)
+            .map((entry) => ({
+              ...entry,
+              score: entry.score + refreshExplorationBoost(entry.item.canonical_url, refreshSeed),
+            }))
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 12)
+            .map((entry) => entry.item)
+        : rawForYouPool.slice(0, 12).map((entry) => entry.item);
+    const rerankRes = await rerankCandidatesWithJev(
+      env,
+      Array.from(preferredTopics),
+      rerankInputPool,
+      8,
+      ctx
+    );
+    if (rerankRes.usedJev) {
+      rankingEngine = "jev_system_one";
+      jevScoreMap = rerankRes.scores ?? new Map<string, number>();
+      jevRejectedUrls = rerankRes.rejectedIds ?? new Set<string>();
+    }
+  }
+
+  const sections: DiscoverSectionPayload[] = [];
+  const usedInTopPicks = new Set<string>();
+
+  for (const slug of VALID_DISCOVER_SECTIONS) {
+    const meta = SECTION_METADATA[slug];
+    const scoredRaw = buildSectionItems(slug, snapshot.items, {
+      nowMs,
+      preferredTopics,
+      profile,
+      excludeUrls: slug === "for_you" || slug === "rising" ? usedInTopPicks : undefined,
+    });
+    const scoredWithExploration =
+      refreshSeed !== null
+        ? scoredRaw
+            .map((entry, idx) => {
+              // Apply gentle bounded exploration only within the top qualified pool so pull-to-refresh
+              // surfaces fresh high-quality picks without ever promoting low-quality tail items.
+              const boost =
+                idx < 32
+                  ? refreshExplorationBoost(entry.item.canonical_url, refreshSeed + slug.length * 31)
+                  : 0;
+              return { ...entry, score: Number((entry.score + boost).toFixed(4)) };
+            })
+            .sort((a, b) => b.score - a.score)
+        : scoredRaw;
+    const scored =
+      slug === "for_you" && jevScoreMap
+        ? scoredWithExploration
+            .filter((entry) => !jevRejectedUrls?.has(entry.item.canonical_url))
+            .map((entry) => {
+              const jevScore = jevScoreMap!.get(entry.item.canonical_url);
+              // Score-backed boost (never a blind positive floor for low-relevance items)
+              const jevBoost =
+                jevScore !== undefined && jevScore >= 0.45
+                  ? Number(((jevScore - 0.35) * 1.4).toFixed(4))
+                  : jevScore !== undefined
+                    ? -0.25
+                    : 0;
+              return { ...entry, score: Number(Math.max(0.01, entry.score + jevBoost).toFixed(4)) };
+            })
+            .sort((a, b) => b.score - a.score)
+        : scoredWithExploration;
+
+    const domainCap = slug === "top_picks" ? 1 : PUBLISHER_DIVERSITY_CAP;
+    const diversified = applyPublisherDiversityCap(
+      scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
+      limitPerSection,
+      domainCap
+    );
+
+    if (slug === "top_picks") {
+      for (const entry of diversified.slice(0, 4)) {
+        usedInTopPicks.add(entry.item.canonical_url);
+      }
+    }
+
+    sections.push({
+      section_key: slug,
+      slug,
+      title: meta.title,
+      subtitle: meta.subtitle,
+      layout: meta.layout,
+      has_more: scored.length > diversified.length,
+      cards: diversified.map((entry) =>
+        toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
+      ),
+    });
+  }
+
+  const availableTopics = Array.from(
+    new Set(snapshot.items.flatMap((item) => item.topics))
+  ).sort();
+
+  const personalizationState =
+    preferredTopics.size > 0 || (profile && profile.recent_signals.length > 0)
+      ? "personalized"
+      : "cold_start_anonymous";
+
+  capturePostHogEvent(
+    env,
+    "discover_feed_served",
+    {
+      distinct_id: userId || "discover-anonymous",
+      personalization_state: personalizationState,
+      ranking_engine: rankingEngine,
+      cache_status: cacheStatus,
+      topic_count: preferredTopics.size,
+      catalog_item_count: snapshot.item_count,
+      latency_ms: Date.now() - startedAt,
+    },
+    ctx
+  );
+
+  const cacheControl =
+    userPullRefresh || forceCatalogSync
+      ? "no-store"
+      : userId
+        ? "private, max-age=60"
+        : "public, max-age=300, stale-while-revalidate=1500";
+
+  return Response.json(
+    {
+      generated_at: new Date().toISOString(),
+      catalog_synced_at: snapshot.generated_at,
+      personalization_state: personalizationState,
+      ranking_engine: rankingEngine,
+      cache_status: cacheStatus,
+      source_count: snapshot.synced_sources,
+      item_count: snapshot.item_count,
+      xworkmind_item_count: snapshot.xworkmind_item_count ?? 0,
+      podcast_item_count: snapshot.podcast_item_count ?? 0,
+      jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
+      jev_enriched_count: snapshot.jev_enriched_count ?? 0,
+      jev_total_assessed_count:
+        snapshot.jev_total_assessed_count ??
+        snapshot.items.filter(
+          (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+        ).length,
+      ...(snapshot.jev_batch_request_count !== undefined
+        ? { jev_batch_request_count: snapshot.jev_batch_request_count }
+        : {}),
+      ...(snapshot.jev_last_error ? { jev_last_error: snapshot.jev_last_error } : {}),
+      available_topics: availableTopics,
+      sections,
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": cacheControl,
+        "X-Discover-Cache": cacheStatus,
+        "X-Discover-Ranking-Engine": rankingEngine,
+      },
+    }
+  );
+}
+
+export async function handleDiscoverSectionPage(
+  request: Request,
+  sectionSlug: string,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  if (!VALID_DISCOVER_SECTIONS.includes(sectionSlug as DiscoverSectionSlug)) {
+    return Response.json(
+      { code: "SECTION_NOT_FOUND", message: `Unknown Discover section: ${sectionSlug}` },
+      { status: 404 }
+    );
+  }
+
+  const slug = sectionSlug as DiscoverSectionSlug;
+  const url = new URL(request.url);
+  const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
+  const userId = sanitizeUserId(url.searchParams.get("user_id"));
+  const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") || "15", 10) || 15, 1), 40);
+  const cursorRaw = url.searchParams.get("cursor") || "0";
+  const offset = Math.max(0, Number.parseInt(cursorRaw, 10) || 0);
+
+  const [{ snapshot }, profile] = await Promise.all([
+    loadCatalogSnapshot(env, ctx, "default"),
+    loadUserSignalProfile(env, userId),
+  ]);
+
+  const savedSet = new Set(profile?.saved_urls || []);
+  const scored = buildSectionItems(slug, snapshot.items, {
+    nowMs: Date.now(),
+    preferredTopics,
+    profile,
+  });
+
+  const diversifiedAll = applyPublisherDiversityCap(
+    scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
+    offset + limit + 1,
+    slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP
+  );
+
+  const pageItems = diversifiedAll.slice(offset, offset + limit);
+  const hasMore = diversifiedAll.length > offset + limit;
+  const meta = SECTION_METADATA[slug];
+
+  return Response.json(
+    {
+      section_key: slug,
+      slug,
+      title: meta.title,
+      subtitle: meta.subtitle,
+      ranking_engine: "sql_rules_hybrid" as RankingEngineName,
+      total_count: scored.length,
+      next_cursor: hasMore ? String(offset + limit) : null,
+      cards: pageItems.map((entry) =>
+        toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
+      ),
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": userId ? "private, max-age=60" : "public, max-age=300",
+      },
+    }
+  );
+}
+
+export async function handleDiscoverSignals(
+  request: Request,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  try {
+    const body = (await request.json()) as {
+      user_id?: string;
+      item_url?: string;
+      url?: string;
+      signal?: string;
+      section?: string;
+      topics?: string[];
+      source_domain?: string;
+    };
+
+    const rawSignal = (body.signal || "").trim().toLowerCase();
+    if (!VALID_SIGNAL_TYPES.includes(rawSignal as DiscoverSignalType)) {
+      return Response.json(
+        {
+          code: "INVALID_SIGNAL",
+          message: `signal must be one of: ${VALID_SIGNAL_TYPES.join(", ")}`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const rawUrl = (body.item_url || body.url || "").trim();
+    const canonical = canonicalizeUrl(rawUrl);
+    if (!canonical) {
+      return Response.json(
+        { code: "INVALID_URL", message: "item_url (or url) must be a valid http/https URL" },
+        { status: 400 }
+      );
+    }
+
+    const userId = sanitizeUserId(body.user_id) || "anonymous";
+    const signal = rawSignal as DiscoverSignalType;
+    const recordedAt = new Date().toISOString();
+
+    let sourceDomain = (body.source_domain || "").trim().toLowerCase();
+    if (!sourceDomain) {
+      try {
+        sourceDomain = new URL(canonical).hostname.replace(/^www\./, "");
+      } catch {
+        sourceDomain = "";
+      }
+    }
+
+    const record: UserSignalRecord = {
+      item_url: canonical,
+      signal,
+      section: body.section?.trim() || undefined,
+      topics: Array.isArray(body.topics) ? body.topics.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : undefined,
+      source_domain: sourceDomain || undefined,
+      recorded_at: recordedAt,
+    };
+
+    if (env.CONTENT_BUCKET && userId !== "anonymous") {
+      const existing = await loadUserSignalProfile(env, userId);
+      const updated = applySignalToProfile(existing, userId, record);
+      await env.CONTENT_BUCKET.put(signalProfileKey(userId), JSON.stringify(updated), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      }).catch(() => {});
+    }
+
+    capturePostHogEvent(
+      env,
+      "discover_signal_recorded",
+      {
+        distinct_id: userId,
+        signal,
+        item_url: canonical,
+        section: record.section || null,
+        source_domain: record.source_domain || null,
+        topics: record.topics || [],
+      },
+      ctx
+    );
+
+    return Response.json(
+      {
+        ok: true,
+        accepted: true,
+        user_id: userId,
+        signal,
+        item_url: canonical,
+        recorded_at: recordedAt,
+      },
+      { status: 202, headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    return Response.json(
+      { code: "INVALID_JSON", message: err instanceof Error ? err.message : String(err) },
+      { status: 400 }
+    );
+  }
+}
+
+export async function handleDiscoverRelated(
+  request: Request,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext
+): Promise<Response> {
+  const url = new URL(request.url);
+  const articleUrl = (url.searchParams.get("url") || "").trim();
+  const title = (url.searchParams.get("title") || "").trim();
+  const topics = Array.from(parseTopicsParam(url.searchParams.get("topics")));
+  const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") || "6", 10) || 6, 1), 20);
+
+  if (!articleUrl && !title && topics.length === 0) {
+    return Response.json(
+      { code: "INVALID_REQUEST", message: "At least one of url, title, or topics is required" },
+      { status: 400 }
+    );
+  }
+
+  const { snapshot, cacheStatus } = await loadCatalogSnapshot(env, ctx, "default");
+  const relatedCards = rankRelatedArticles(snapshot.items, {
+    url: articleUrl || undefined,
+    title: title || undefined,
+    topics,
+    limit,
+  });
+
+  return Response.json(
+    {
+      query: {
+        url: articleUrl || null,
+        title: title || null,
+        topics,
+      },
+      ranking_engine: "sql_rules_hybrid" as RankingEngineName,
+      cache_status: cacheStatus,
+      count: relatedCards.length,
+      items: relatedCards,
+      cards: relatedCards,
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": "public, max-age=300",
+        "X-Discover-Cache": cacheStatus,
+      },
+    }
+  );
+}

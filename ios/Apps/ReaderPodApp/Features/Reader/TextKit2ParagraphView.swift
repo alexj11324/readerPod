@@ -1,62 +1,205 @@
+import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 
 extension ReaderFontFamily {
-    /// Returns the exact matching `UIFont` for TextKit 2 prose rendering, scaled for Dynamic Type.
-    public func bodyUIFont(size: CGFloat, italic: Bool = false) -> UIFont {
-        let base: UIFont
-        switch self {
-        case .newsreader:
-            base = UIFont(name: "Newsreader16pt-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .literata:
-            base = UIFont(name: "Literata-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .sourceSerif4:
-            base = UIFont(name: "SourceSerif4Roman-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .charter:
-            base = UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .newYork:
-            let sys = UIFont.systemFont(ofSize: size, weight: .regular)
-            if let desc = sys.fontDescriptor.withDesign(.serif) {
-                base = UIFont(descriptor: desc, size: size)
-            } else {
-                base = sys
-            }
-        case .inter:
-            base = UIFont(name: "Inter-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .sfPro:
-            base = UIFont.systemFont(ofSize: size, weight: .regular)
-        case .avenirNext:
-            base = UIFont(name: "AvenirNext-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .atkinson:
-            base = UIFont(name: "AtkinsonHyperlegible-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .mono:
-            base = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        case .lxgwWenKai:
-            base = UIFont(name: "LXGWWenKaiTC-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .notoSerifSC:
-            base = UIFont(name: "NotoSerifSC-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .zhuqueFangsong:
-            base = UIFont(name: "ZhuqueFangsong-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .pingFang:
-            base = UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .shipporiMincho:
-            base = UIFont(name: "ShipporiMincho-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .gowunBatang:
-            base = UIFont(name: "GowunBatang-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .ebGaramond:
-            base = UIFont(name: "EBGaramond-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        case .vollkorn:
-            base = UIFont(name: "Vollkorn-Regular", size: size) ?? UIFont(name: "Charter-Roman", size: size) ?? UIFont.systemFont(ofSize: size)
-        }
-
+    /// Returns the exact matching `UIFont` for TextKit 2 & SwiftUI prose rendering,
+    /// pairing the selected Latin typeface with an explicit `UIFontDescriptor` cascade list
+    /// so CJK glyphs and punctuation render in the user's chosen Chinese font (default: 思源宋体)
+    /// rather than falling back to mismatched system PingFang SC.
+    public func bodyUIFont(
+        size: CGFloat,
+        italic: Bool = false,
+        chineseFont: ReaderChineseFontFamily = .notoSerifSC,
+        cjkOpticalScale: CGFloat = 0.92
+    ) -> UIFont {
+        let base = resolvedBaseUIFont(size: size, bold: false)
         let styled: UIFont
         if italic, let italicDesc = base.fontDescriptor.withSymbolicTraits(.traitItalic) {
             styled = UIFont(descriptor: italicDesc, size: size)
         } else {
             styled = base
         }
-        return UIFontMetrics(forTextStyle: .body).scaledFont(for: styled)
+        let cascaded = applyCJKCascade(
+            to: styled,
+            latinSize: size,
+            bold: false,
+            chineseFont: chineseFont,
+            cjkOpticalScale: cjkOpticalScale
+        )
+        return UIFontMetrics(forTextStyle: .body).scaledFont(for: cascaded)
+    }
+
+    /// Returns a paired bold title/heading `UIFont` cascading Latin -> Chinese script font.
+    public func titleUIFont(
+        size: CGFloat,
+        chineseFont: ReaderChineseFontFamily = .notoSerifSC,
+        cjkOpticalScale: CGFloat = 0.94
+    ) -> UIFont {
+        let base = resolvedBaseUIFont(size: size, bold: true)
+        let cascaded = applyCJKCascade(
+            to: base,
+            latinSize: size,
+            bold: true,
+            chineseFont: chineseFont,
+            cjkOpticalScale: cjkOpticalScale
+        )
+        return UIFontMetrics(forTextStyle: .title2).scaledFont(for: cascaded)
+    }
+
+    private func resolvedBaseUIFont(size: CGFloat, bold: Bool) -> UIFont {
+        switch self {
+        case .newsreader:
+            let name = bold ? "NewsreaderRoman-Bold" : "Newsreader16pt-Regular"
+            return UIFont(name: name, size: size)
+                ?? UIFont(name: bold ? "Charter-Bold" : "Charter-Roman", size: size)
+                ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .literata:
+            let name = bold ? "Literata-Regular_Bold" : "Literata-Regular"
+            return UIFont(name: name, size: size)
+                ?? UIFont(name: bold ? "Charter-Bold" : "Charter-Roman", size: size)
+                ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .sourceSerif4:
+            let name = bold ? "SourceSerif4Roman-Bold" : "SourceSerif4Roman-Regular"
+            return UIFont(name: name, size: size)
+                ?? UIFont(name: bold ? "Charter-Bold" : "Charter-Roman", size: size)
+                ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .charter:
+            return UIFont(name: bold ? "Charter-Bold" : "Charter-Roman", size: size)
+                ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .newYork:
+            let sys = UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+            if let desc = sys.fontDescriptor.withDesign(.serif) {
+                return UIFont(descriptor: desc, size: size)
+            }
+            return sys
+        case .inter:
+            let name = bold ? "Inter-Regular_Bold" : "Inter-Regular"
+            return UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .sfPro:
+            return UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .avenirNext:
+            let name = bold ? "AvenirNext-DemiBold" : "AvenirNext-Regular"
+            return UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .atkinson:
+            let name = bold ? "AtkinsonHyperlegible-Bold" : "AtkinsonHyperlegible-Regular"
+            return UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .mono:
+            return UIFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+        case .lxgwWenKai:
+            return UIFont(name: "LXGWWenKaiTC-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .notoSerifSC:
+            let name = bold ? "NotoSerifSC-Bold" : "NotoSerifSC-Regular"
+            return UIFont(name: name, size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .zhuqueFangsong:
+            return UIFont(name: "ZhuqueFangsong-Regular", size: size) ?? UIFont(name: "PingFangSC-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .pingFang:
+            let name = bold ? "PingFangSC-Semibold" : "PingFangSC-Regular"
+            return UIFont(name: name, size: size) ?? UIFont.systemFont(ofSize: size)
+        case .shipporiMincho:
+            return UIFont(name: "ShipporiMincho-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .gowunBatang:
+            return UIFont(name: "GowunBatang-Regular", size: size) ?? UIFont.systemFont(ofSize: size)
+        case .ebGaramond:
+            let name = bold ? "EBGaramond-Bold" : "EBGaramond-Regular"
+            return UIFont(name: name, size: size)
+                ?? UIFont(name: bold ? "Charter-Bold" : "Charter-Roman", size: size)
+                ?? UIFont.systemFont(ofSize: size)
+        case .vollkorn:
+            let name = bold ? "VollkornRoman-Bold" : "Vollkorn-Regular"
+            return UIFont(name: name, size: size)
+                ?? UIFont(name: bold ? "Charter-Bold" : "Charter-Roman", size: size)
+                ?? UIFont.systemFont(ofSize: size)
+        }
+    }
+
+    private func applyCJKCascade(
+        to baseFont: UIFont,
+        latinSize: CGFloat,
+        bold: Bool,
+        chineseFont: ReaderChineseFontFamily,
+        cjkOpticalScale: CGFloat
+    ) -> UIFont {
+        guard isLatinScript else { return baseFont }
+        let cjkSize = max(12, (latinSize * cjkOpticalScale * 2).rounded() / 2)
+        let zhName = bold ? chineseFont.boldPostScriptName : chineseFont.regularPostScriptName
+        var cascadeDescriptors: [UIFontDescriptor] = [
+            UIFontDescriptor(name: zhName, size: cjkSize),
+            UIFontDescriptor(name: "ShipporiMincho-Regular", size: cjkSize),
+            UIFontDescriptor(name: "GowunBatang-Regular", size: cjkSize)
+        ]
+        if let existing = baseFont.fontDescriptor.object(forKey: .cascadeList) as? [UIFontDescriptor] {
+            cascadeDescriptors.append(contentsOf: existing)
+        }
+        let descriptor = baseFont.fontDescriptor.addingAttributes([
+            .cascadeList: cascadeDescriptors
+        ])
+        return UIFont(descriptor: descriptor, size: latinSize)
+    }
+}
+
+extension ReaderAppearanceSettings {
+    public func pairedBodyUIFont(size: CGFloat? = nil, italic: Bool = false) -> UIFont {
+        let resolvedSize = size ?? CGFloat(fontSize)
+        return fontFamily.bodyUIFont(
+            size: resolvedSize,
+            italic: italic,
+            chineseFont: chineseFontFamily,
+            cjkOpticalScale: 0.92
+        )
+    }
+
+    /// Explicit Chinese `UIFont` scaled for Dynamic Type & optical CJK balance so TextKit 2
+    /// renders CJK runs in the exact bundled typeface (`NotoSerifSC-Regular`, `LXGWWenKaiTC-Regular`, etc.).
+    public func chineseBodyUIFont(
+        size: CGFloat? = nil,
+        bold: Bool = false,
+        opticalScale: CGFloat = 0.92
+    ) -> UIFont {
+        let baseSize = size ?? CGFloat(fontSize)
+        let cjkSize = max(12.5, (baseSize * opticalScale * 2).rounded() / 2)
+        let psName = bold ? chineseFontFamily.boldPostScriptName : chineseFontFamily.regularPostScriptName
+        let raw = UIFont(name: psName, size: cjkSize)
+            ?? UIFont(name: chineseFontFamily.regularPostScriptName, size: cjkSize)
+            ?? UIFont.systemFont(ofSize: cjkSize, weight: bold ? .semibold : .regular)
+        return UIFontMetrics(forTextStyle: .body).scaledFont(for: raw)
+    }
+
+    /// Optically balanced mixed Latin+Chinese font for bilingual translation blocks
+    /// (Latin nouns stay in the chosen Latin font; Chinese prose & punctuation render in `chineseFontFamily`).
+    public func pairedTranslationUIFont(size: CGFloat? = nil) -> UIFont {
+        let baseSize = size ?? CGFloat(fontSize)
+        let latinTranslationSize = max(14, baseSize - 0.5)
+        let cjkRatio = opticalChineseBodySize / max(1, latinTranslationSize)
+        return fontFamily.bodyUIFont(
+            size: latinTranslationSize,
+            italic: false,
+            chineseFont: chineseFontFamily,
+            cjkOpticalScale: min(0.95, max(0.84, cjkRatio))
+        )
+    }
+
+    public func pairedBodyFont(size: CGFloat? = nil) -> Font {
+        Font(pairedBodyUIFont(size: size))
+    }
+
+    public func pairedTranslationFont(size: CGFloat? = nil) -> Font {
+        Font(pairedTranslationUIFont(size: size))
+    }
+
+    public func pairedTitleFont(size: CGFloat) -> Font {
+        Font(fontFamily.titleUIFont(size: size, chineseFont: chineseFontFamily))
+    }
+
+    public func pairedHeadingFont(level: Int, baseSize: CGFloat) -> Font {
+        let multiplier: CGFloat
+        switch level {
+        case 1: multiplier = 1.42
+        case 2: multiplier = 1.22
+        default: multiplier = 1.10
+        }
+        return pairedTitleFont(size: baseSize * multiplier)
     }
 }
 
@@ -70,11 +213,23 @@ extension ReaderFontFamily {
 ///    in `textStorage` without altering font metrics, line spacing, or geometry.
 /// 3. **Native iOS Text Selection**: Enables real iOS prose selection (Copy, Look Up, Translate)
 ///    inside `ScrollView` without conflicting with vertical scrolling (`isScrollEnabled = false`).
-/// 4. **Leaf-Only Observation**: Subscribes to `audioTickState?.activeSpokenRange` only when
+/// 4. **Multi-Highlight & 4-Color Palette**: Renders multiple independently colored highlights
+///    (`Yellow`, `Blue`, `Green`, `Pink`) within the same paragraph via per-range TextKit 2 geometry.
+/// 5. **Leaf-Only Observation**: Subscribes to `audioTickState?.activeSpokenRange` only when
 ///    this paragraph is actively being spoken.
 struct TextKit2ParagraphView: UIViewRepresentable {
+    struct ResolvedHighlight: Equatable {
+        let annotation: ReaderAnnotation?
+        let quote: String
+        let range: NSRange
+        let color: HighlightColor
+        let fillColor: UIColor?
+        let underlineColor: UIColor?
+    }
+
     let text: String
     let font: UIFont
+    var cjkFont: UIFont? = nil
     let lineSpacing: CGFloat
     let primaryColor: UIColor
     let dimmedColor: UIColor
@@ -87,27 +242,40 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     let audioTickState: AudioPlaybackTickState?
     var onHighlightSelection: ((String, HighlightColor) -> Void)? = nil
     var onNoteSelection: ((String) -> Void)? = nil
-    var onAskCoReaderSelection: ((String) -> Void)? = nil
+    var onAskFolioSelection: ((String) -> Void)? = nil
     var onCopyHighlight: (() -> Void)? = nil
     var onRemoveHighlight: (() -> Void)? = nil
     var onListenFromHere: (() -> Void)? = nil
     var onTap: (() -> Void)? = nil
+    var paragraphAnnotations: [ReaderAnnotation] = []
+    var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
+    var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)? = nil
 
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
+        struct HighlightHitRegion {
+            let annotation: ReaderAnnotation?
+            let quote: String
+            let path: CGPath
+        }
+
         var lastBaseSignature: Int = 0
         var lastSpokenRange: NSRange?
-        var lastHighlightRange: NSRange?
-        var lastHighlightColor: UIColor?
+        var lastResolvedHighlights: [ResolvedHighlight] = []
         var lastLineSpacing: CGFloat = 0
         var lastHighlightedQuote: String?
-        var highlightLayer: CAShapeLayer?
+        var highlightLayers: [CAShapeLayer] = []
+        var highlightHitRegions: [HighlightHitRegion] = []
+        var activeTappedAnnotation: ReaderAnnotation?
+        var activeTappedQuote: String?
         var editMenuInteraction: UIEditMenuInteraction?
         var onHighlightSelection: ((String, HighlightColor) -> Void)?
         var onNoteSelection: ((String) -> Void)?
-        var onAskCoReaderSelection: ((String) -> Void)?
+        var onAskFolioSelection: ((String) -> Void)?
         var onCopyHighlight: (() -> Void)?
         var onRemoveHighlight: (() -> Void)?
+        var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)?
+        var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)?
         var onListenFromHere: (() -> Void)?
         var onTap: (() -> Void)?
 
@@ -117,10 +285,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                   textView.selectedRange.length == 0 else {
                 return
             }
-            if lastHighlightRange != nil, let interaction = editMenuInteraction {
+            if !highlightHitRegions.isEmpty, let interaction = editMenuInteraction {
                 let point = recognizer.location(in: textView)
-                let hitHighlight = highlightLayer?.path?.contains(point) ?? true
-                if hitHighlight {
+                if let hit = highlightHitRegions.reversed().first(where: { $0.path.contains(point) }) {
+                    activeTappedAnnotation = hit.annotation
+                    activeTappedQuote = hit.quote
                     let config = UIEditMenuConfiguration(identifier: "readerpod.highlightMenu", sourcePoint: point)
                     interaction.presentEditMenu(with: config)
                     return
@@ -135,30 +304,74 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
             MainActor.assumeIsolated {
-                let quote = lastHighlightedQuote ?? ""
+                let tappedAnnotation = activeTappedAnnotation
+                let quote = activeTappedQuote ?? tappedAnnotation?.quotedText ?? lastHighlightedQuote ?? ""
                 var actions: [UIMenuElement] = []
+
                 if let onNote = onNoteSelection {
                     actions.append(UIAction(title: "Note", image: UIImage(systemName: "square.and.pencil")) { _ in
                         onNote(quote)
                     })
                 }
-                if let onCopy = onCopyHighlight {
+
+                if onChangeHighlightColor != nil || onHighlightSelection != nil {
+                    let colorActions = HighlightColor.allCases.map { color -> UIAction in
+                        let swatch = UIImage(systemName: "circle.fill")?
+                            .withTintColor(UIColor(color.tintColor), renderingMode: .alwaysOriginal)
+                        let isSelected = tappedAnnotation?.color == color
+                        return UIAction(
+                            title: color.label,
+                            image: swatch,
+                            state: isSelected ? .on : .off
+                        ) { _ in
+                            HighlightColorPreference.lastSelected = color
+                            if let tappedAnnotation, let onChange = self.onChangeHighlightColor {
+                                onChange(tappedAnnotation, color)
+                            } else if let onHighlight = self.onHighlightSelection, !quote.isEmpty {
+                                onHighlight(quote, color)
+                            }
+                        }
+                    }
+                    actions.append(
+                        UIMenu(
+                            title: "Color",
+                            image: UIImage(systemName: "paintpalette"),
+                            children: colorActions
+                        )
+                    )
+                }
+
+                if onCopyHighlight != nil || !quote.isEmpty {
                     actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
-                        onCopy()
+                        if !quote.isEmpty {
+                            UIPasteboard.general.string = quote
+                            ClipboardLinkPromptModifier.markInternalCopyHandled()
+                        } else {
+                            self.onCopyHighlight?()
+                        }
                     })
                 }
-                if let onAsk = onAskCoReaderSelection {
-                    actions.append(UIAction(title: "Folio", image: UIImage(systemName: "sparkles")) { _ in
+
+                if let onAsk = onAskFolioSelection {
+                    actions.append(UIAction(title: "Ask", image: UIImage(systemName: "sparkles")) { _ in
                         onAsk(quote)
                     })
                 }
-                if let onRemove = onRemoveHighlight {
+
+                if onRemoveSpecificHighlight != nil || onRemoveHighlight != nil {
                     actions.append(
                         UIAction(title: "Remove", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
-                            onRemove()
+                            if let tappedAnnotation, let onRemoveSpecific = self.onRemoveSpecificHighlight {
+                                onRemoveSpecific(tappedAnnotation)
+                            } else if let tappedAnnotation, let store = ReaderPodAppStore.current {
+                                store.deleteAnnotation(id: tappedAnnotation.id)
+                            } else {
+                                self.onRemoveHighlight?()
+                            }
                         }
                     )
                 }
+
                 return UIMenu(children: actions)
             }
         }
@@ -187,14 +400,36 @@ struct TextKit2ParagraphView: UIViewRepresentable {
 
             var customActions: [UIMenuElement] = []
             if let onHighlight = onHighlightSelection {
+                let defaultColor = HighlightColorPreference.lastSelected
                 let quickHighlight = UIAction(
                     title: "Highlight",
                     image: UIImage(systemName: "highlighter")
                 ) { [weak textView] _ in
-                    onHighlight(selected, .yellow)
+                    onHighlight(selected, defaultColor)
                     textView?.selectedTextRange = nil
                 }
                 customActions.append(quickHighlight)
+
+                let colorActions = HighlightColor.allCases.map { color -> UIAction in
+                    let swatch = UIImage(systemName: "circle.fill")?
+                        .withTintColor(UIColor(color.tintColor), renderingMode: .alwaysOriginal)
+                    return UIAction(
+                        title: color.label,
+                        image: swatch,
+                        state: color == defaultColor ? .on : .off
+                    ) { [weak textView] _ in
+                        HighlightColorPreference.lastSelected = color
+                        onHighlight(selected, color)
+                        textView?.selectedTextRange = nil
+                    }
+                }
+                customActions.append(
+                    UIMenu(
+                        title: "Highlight Color",
+                        image: UIImage(systemName: "paintpalette"),
+                        children: colorActions
+                    )
+                )
             }
             if let onNote = onNoteSelection {
                 customActions.append(
@@ -207,11 +442,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     }
                 )
             }
-            if let onAsk = onAskCoReaderSelection {
+            if let onAsk = onAskFolioSelection {
                 customActions.append(
                     UIAction(
-                        title: "Folio",
-                        image: UIImage(systemName: "sparkles")
+                        title: "Ask",
+                        image: UIImage(systemName: "bubble.left")
                     ) { [weak textView] _ in
                         onAsk(selected)
                         textView?.selectedTextRange = nil
@@ -229,7 +464,24 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     }
                 )
             }
-            return UIMenu(children: customActions + suggestedActions)
+
+            // Replace UIKit's 1-item `.standardEdit` horizontal strip (which renders as a weirdly centered
+            // tall "Copy" block in read-only UITextViews on iOS 26) with a clean vertical Copy row.
+            let copyAction = UIAction(
+                title: "Copy",
+                image: UIImage(systemName: "doc.on.doc")
+            ) { [weak textView] _ in
+                UIPasteboard.general.string = selected
+                ClipboardLinkPromptModifier.markInternalCopyHandled()
+                textView?.selectedTextRange = nil
+            }
+            let filteredSuggested = suggestedActions.filter { element in
+                guard let menu = element as? UIMenu else { return true }
+                return menu.identifier != .standardEdit
+            }
+            let primarySection = UIMenu(title: "", options: .displayInline, children: customActions)
+            let editSection = UIMenu(title: "", options: .displayInline, children: [copyAction])
+            return UIMenu(children: [primarySection, editSection] + filteredSuggested)
         }
     }
 
@@ -266,19 +518,24 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     func updateUIView(_ textView: UITextView, context: Context) {
         context.coordinator.onHighlightSelection = onHighlightSelection
         context.coordinator.onNoteSelection = onNoteSelection
-        context.coordinator.onAskCoReaderSelection = onAskCoReaderSelection
+        context.coordinator.onAskFolioSelection = onAskFolioSelection
         context.coordinator.onCopyHighlight = onCopyHighlight
         context.coordinator.onRemoveHighlight = onRemoveHighlight
+        context.coordinator.onChangeHighlightColor = onChangeHighlightColor
+        context.coordinator.onRemoveSpecificHighlight = onRemoveSpecificHighlight
         context.coordinator.onListenFromHere = onListenFromHere
         context.coordinator.onTap = onTap
         context.coordinator.lastHighlightedQuote = highlightedQuote
 
+        let effectiveAnnotations = resolvedAnnotationsForParagraph()
         let spokenRange: NSRange? = isAudioPlayingBlock ? audioTickState?.activeSpokenRange : nil
 
         var hasher = Hasher()
         hasher.combine(text)
         hasher.combine(font.fontName)
         hasher.combine(font.pointSize)
+        hasher.combine(cjkFont?.fontName)
+        hasher.combine(cjkFont?.pointSize)
         hasher.combine(lineSpacing)
         hasher.combine(primaryColor)
         hasher.combine(dimmedColor)
@@ -288,6 +545,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         hasher.combine(highlightedQuote)
         hasher.combine(highlightFillColor)
         hasher.combine(isAudioPlayingBlock)
+        for ann in effectiveAnnotations {
+            hasher.combine(ann.id)
+            hasher.combine(ann.quotedText)
+            hasher.combine(ann.noteBody)
+            hasher.combine(ann.color.rawValue)
+        }
         let baseSignature = hasher.finalize()
 
         if context.coordinator.lastBaseSignature != baseSignature {
@@ -306,7 +569,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             ]
 
             let attributed = NSMutableAttributedString(string: text, attributes: attributes)
-            let highlightRange = applyInlineHighlight(to: attributed)
+            if let cjkFont {
+                for range in ScriptFontRunDetector.cjkCharacterRanges(in: text) {
+                    attributed.addAttribute(.font, value: cjkFont, range: NSRange(range, in: text))
+                }
+            }
+            let resolvedHighlights = resolveHighlights(in: attributed.string, annotations: effectiveAnnotations)
+            applyInlineHighlights(to: attributed, highlights: resolvedHighlights)
             if isAudioPlayingBlock {
                 applySpokenColors(
                     to: attributed,
@@ -325,14 +594,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             }
             context.coordinator.lastBaseSignature = baseSignature
             context.coordinator.lastSpokenRange = spokenRange
-            context.coordinator.lastHighlightRange = highlightRange
-            context.coordinator.lastHighlightColor = highlightFillColor
+            context.coordinator.lastResolvedHighlights = resolvedHighlights
             context.coordinator.lastLineSpacing = lineSpacing
-            updateSeamlessHighlightLayer(
+            updateSeamlessHighlightLayers(
                 on: textView,
                 coordinator: context.coordinator,
-                range: highlightRange,
-                fillColor: highlightFillColor,
+                highlights: resolvedHighlights,
                 lineSpacing: lineSpacing
             )
             return
@@ -367,11 +634,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
         if let textLayoutManager = textView.textLayoutManager {
             textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
-            updateSeamlessHighlightLayer(
+            updateSeamlessHighlightLayers(
                 on: textView,
                 coordinator: context.coordinator,
-                range: context.coordinator.lastHighlightRange,
-                fillColor: context.coordinator.lastHighlightColor,
+                highlights: context.coordinator.lastResolvedHighlights,
                 lineSpacing: context.coordinator.lastLineSpacing
             )
             let bounds = textLayoutManager.usageBoundsForTextContainer
@@ -382,90 +648,204 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         return CGSize(width: targetWidth, height: ceil(fitted.height))
     }
 
-    /// Readwise-style highlight: seamless zero-gap fill drawn via TextKit 2 segment geometry + crisp underline.
-    private func applyInlineHighlight(to attributed: NSMutableAttributedString) -> NSRange? {
-        let fullText = attributed.string
-        let totalRange = NSRange(location: 0, length: attributed.length)
-        guard totalRange.length > 0 else { return nil }
+    /// Resolves all annotations belonging to this paragraph: prefers explicitly passed `paragraphAnnotations`,
+    /// and when callers pass only the legacy single `highlightedQuote`, falls back to matching sibling
+    /// annotations on the same `(itemID, locatorID)` in `ReaderPodAppStore.current` so multi-highlight
+    /// paragraphs and 4-color palettes render accurately even before callers adopt `paragraphAnnotations`.
+    @MainActor
+    private func resolvedAnnotationsForParagraph() -> [ReaderAnnotation] {
+        if !paragraphAnnotations.isEmpty {
+            return paragraphAnnotations.sorted { $0.createdAt < $1.createdAt }
+        }
+        guard let quote = highlightedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !quote.isEmpty,
+              let store = ReaderPodAppStore.current else {
+            return []
+        }
+        guard let seed = store.annotations.first(where: {
+            $0.quotedText.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(quote) == .orderedSame
+        }) else {
+            return []
+        }
+        return store.annotations
+            .filter { $0.itemID == seed.itemID && $0.locatorID == seed.locatorID }
+            .sorted { $0.createdAt < $1.createdAt }
+    }
 
+    /// Computes all highlighted text ranges and their respective 4-color tints for this paragraph.
+    private func resolveHighlights(
+        in fullText: String,
+        annotations: [ReaderAnnotation]
+    ) -> [ResolvedHighlight] {
+        let totalRange = NSRange(location: 0, length: fullText.utf16.count)
+        guard totalRange.length > 0 else { return [] }
+
+        if !annotations.isEmpty {
+            var results: [ResolvedHighlight] = []
+            for ann in annotations {
+                let trimmedQuote = ann.quotedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let range: NSRange
+                if !trimmedQuote.isEmpty,
+                   let swiftRange = fullText.range(of: trimmedQuote, options: [.caseInsensitive]) {
+                    range = NSRange(swiftRange, in: fullText)
+                } else if annotations.count == 1 {
+                    range = totalRange
+                } else {
+                    continue
+                }
+                let fill = UIColor(ann.color.fillColor)
+                let underlineAlpha: CGFloat = ann.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.72 : 0.95
+                let underline = UIColor(ann.color.tintColor).withAlphaComponent(underlineAlpha)
+                results.append(
+                    ResolvedHighlight(
+                        annotation: ann,
+                        quote: trimmedQuote.isEmpty ? fullText : trimmedQuote,
+                        range: range,
+                        color: ann.color,
+                        fillColor: fill,
+                        underlineColor: underline
+                    )
+                )
+            }
+            return results
+        }
+
+        // Backward-compatible single-highlight path when no `ReaderAnnotation` models were resolved.
         let targetRange: NSRange
+        let resolvedQuote: String
         if let quote = highlightedQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
            !quote.isEmpty,
            let swiftRange = fullText.range(of: quote, options: [.caseInsensitive]) {
             targetRange = NSRange(swiftRange, in: fullText)
+            resolvedQuote = quote
         } else if highlightFillColor != nil || noteUnderlineColor != nil {
             targetRange = totalRange
+            resolvedQuote = highlightedQuote ?? fullText
         } else {
-            return nil
+            return []
         }
 
-        if highlightFillColor != nil || noteUnderlineColor != nil {
-            let underlineTint = noteUnderlineColor ?? UIColor(red: 0.84, green: 0.64, blue: 0.08, alpha: 0.85)
+        let underline = noteUnderlineColor ?? (
+            highlightFillColor != nil
+                ? UIColor(HighlightColor.yellow.tintColor).withAlphaComponent(0.85)
+                : nil
+        )
+        return [
+            ResolvedHighlight(
+                annotation: nil,
+                quote: resolvedQuote,
+                range: targetRange,
+                color: .yellow,
+                fillColor: highlightFillColor,
+                underlineColor: underline
+            )
+        ]
+    }
+
+    /// Readwise-style crisp underline for each highlighted quote or note in this paragraph.
+    private func applyInlineHighlights(
+        to attributed: NSMutableAttributedString,
+        highlights: [ResolvedHighlight]
+    ) {
+        let maxLength = attributed.length
+        guard maxLength > 0 else { return }
+        for item in highlights {
+            guard item.range.location != NSNotFound,
+                  item.range.length > 0,
+                  NSMaxRange(item.range) <= maxLength,
+                  let underlineTint = item.underlineColor else {
+                continue
+            }
             attributed.addAttributes(
                 [
                     .underlineStyle: NSUnderlineStyle.single.rawValue,
                     .underlineColor: underlineTint
                 ],
-                range: targetRange
+                range: item.range
             )
         }
-        return highlightFillColor != nil ? targetRange : nil
     }
 
-    private func updateSeamlessHighlightLayer(
+    private func updateSeamlessHighlightLayers(
         on textView: UITextView,
         coordinator: Coordinator,
-        range: NSRange?,
-        fillColor: UIColor?,
+        highlights: [ResolvedHighlight],
         lineSpacing: CGFloat
     ) {
-        guard let range,
-              range.length > 0,
-              let fillColor,
-              let textLayoutManager = textView.textLayoutManager,
+        coordinator.highlightHitRegions.removeAll(keepingCapacity: true)
+
+        guard let textLayoutManager = textView.textLayoutManager,
               let contentManager = textLayoutManager.textContentManager else {
-            coordinator.highlightLayer?.path = nil
+            for layer in coordinator.highlightLayers {
+                layer.path = nil
+            }
+            return
+        }
+
+        let filledHighlights = highlights.filter { $0.range.length > 0 && $0.fillColor != nil }
+        guard !filledHighlights.isEmpty else {
+            for layer in coordinator.highlightLayers {
+                layer.path = nil
+            }
             return
         }
 
         let docStart = contentManager.documentRange.location
-        guard let startLoc = contentManager.location(docStart, offsetBy: range.location),
-              let endLoc = contentManager.location(startLoc, offsetBy: range.length),
-              let textRange = NSTextRange(location: startLoc, end: endLoc) else {
-            coordinator.highlightLayer?.path = nil
-            return
-        }
-
-        textLayoutManager.ensureLayout(for: textRange)
-        let path = UIBezierPath()
         let verticalPad = ceil(lineSpacing * 0.5) + 1.0
-        textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
-            guard segmentFrame.width > 0.5, segmentFrame.height > 0.5 else { return true }
-            let expanded = CGRect(
-                x: max(0, segmentFrame.minX - 2),
-                y: max(0, segmentFrame.minY - verticalPad),
-                width: segmentFrame.width + 4,
-                height: segmentFrame.height + verticalPad * 2
-            )
-            path.append(UIBezierPath(roundedRect: expanded, cornerRadius: 3))
-            return true
-        }
 
-        let layer: CAShapeLayer
-        if let existing = coordinator.highlightLayer {
-            layer = existing
-        } else {
-            let created = CAShapeLayer()
-            created.name = "readerpod.seamlessHighlight"
-            created.zPosition = -1
-            textView.layer.insertSublayer(created, at: 0)
-            coordinator.highlightLayer = created
-            layer = created
-        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        layer.fillColor = fillColor.cgColor
-        layer.path = path.cgPath
+
+        while coordinator.highlightLayers.count < filledHighlights.count {
+            let created = CAShapeLayer()
+            created.name = "readerpod.seamlessHighlight.\(coordinator.highlightLayers.count)"
+            created.zPosition = -1
+            textView.layer.insertSublayer(created, at: 0)
+            coordinator.highlightLayers.append(created)
+        }
+
+        for (index, item) in filledHighlights.enumerated() {
+            let layer = coordinator.highlightLayers[index]
+            guard let fillColor = item.fillColor,
+                  let startLoc = contentManager.location(docStart, offsetBy: item.range.location),
+                  let endLoc = contentManager.location(startLoc, offsetBy: item.range.length),
+                  let textRange = NSTextRange(location: startLoc, end: endLoc) else {
+                layer.path = nil
+                continue
+            }
+
+            textLayoutManager.ensureLayout(for: textRange)
+            let path = UIBezierPath()
+            textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
+                guard segmentFrame.width > 0.5, segmentFrame.height > 0.5 else { return true }
+                let expanded = CGRect(
+                    x: max(0, segmentFrame.minX - 2),
+                    y: max(0, segmentFrame.minY - verticalPad),
+                    width: segmentFrame.width + 4,
+                    height: segmentFrame.height + verticalPad * 2
+                )
+                path.append(UIBezierPath(roundedRect: expanded, cornerRadius: 3))
+                return true
+            }
+
+            let cgPath = path.cgPath
+            layer.fillColor = fillColor.cgColor
+            layer.path = cgPath
+            coordinator.highlightHitRegions.append(
+                Coordinator.HighlightHitRegion(
+                    annotation: item.annotation,
+                    quote: item.quote,
+                    path: cgPath
+                )
+            )
+        }
+
+        if coordinator.highlightLayers.count > filledHighlights.count {
+            for index in filledHighlights.count..<coordinator.highlightLayers.count {
+                coordinator.highlightLayers[index].path = nil
+            }
+        }
+
         CATransaction.commit()
     }
 

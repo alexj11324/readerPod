@@ -130,7 +130,7 @@ private struct EdgeBlockTranslationResponseDTO: Decodable, Equatable, Sendable {
     }
 }
 
-private struct EdgeCoReaderCitationDTO: Decodable, Equatable, Sendable {
+private struct EdgeFolioCitationDTO: Decodable, Equatable, Sendable {
     let locatorID: String
     let quotedText: String?
 
@@ -140,19 +140,19 @@ private struct EdgeCoReaderCitationDTO: Decodable, Equatable, Sendable {
     }
 }
 
-private struct EdgeCoReaderGroundingSourceDTO: Decodable, Equatable, Sendable {
+private struct EdgeFolioGroundingSourceDTO: Decodable, Equatable, Sendable {
     let title: String
     let url: String
 }
 
-private struct EdgeCoReaderAskResponseDTO: Decodable, Equatable, Sendable {
+private struct EdgeFolioAskResponseDTO: Decodable, Equatable, Sendable {
     let providerModel: String
     let mode: String
     let answerMarkdown: String
-    let citations: [EdgeCoReaderCitationDTO]
+    let citations: [EdgeFolioCitationDTO]
     let groundingUsed: Bool
     let groundingQueries: [String]?
-    let groundingSources: [EdgeCoReaderGroundingSourceDTO]
+    let groundingSources: [EdgeFolioGroundingSourceDTO]
 
     enum CodingKeys: String, CodingKey {
         case providerModel = "provider_model"
@@ -415,7 +415,7 @@ struct APIContractTests {
     // MARK: - POST /v1/co-reader/co-reader/ask
 
     @Test("Decodes golden /v1/co-reader/co-reader/ask payload with citations and grounding_sources")
-    func decodesCoReaderAskGoldenPayload() throws {
+    func decodesFolioAskGoldenPayload() throws {
         let edgeJSON = """
         {
           "provider_model": "google-vertex-ai/gemini-3.8-flash",
@@ -439,7 +439,7 @@ struct APIContractTests {
         """
 
         let decoded = try ReaderPodAPIClient.makeDecoder().decode(
-            EdgeCoReaderAskResponseDTO.self,
+            EdgeFolioAskResponseDTO.self,
             from: Data(edgeJSON.utf8)
         )
         #expect(decoded.mode == "qa")
@@ -449,7 +449,7 @@ struct APIContractTests {
         #expect(decoded.groundingSources.first?.url == "https://paulgraham.com/greatwork.html")
         #expect(decoded.citations.first?.locatorID == "blk_v1_0001_f91e3a20")
 
-        // Also validate ReaderPodCore CoReaderMessage + CitationGroundingValidator contract
+        // Also validate ReaderPodCore FolioMessage + CitationGroundingValidator contract
         let coreMessageJSON = """
         {
           "id": "msg-001",
@@ -502,7 +502,7 @@ struct APIContractTests {
         """
 
         let message = try ReaderPodAPIClient.makeDecoder().decode(
-            CoReaderMessage.self,
+            FolioMessage.self,
             from: Data(coreMessageJSON.utf8)
         )
         let validation = CitationGroundingValidator.validate(

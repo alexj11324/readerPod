@@ -17,11 +17,20 @@ struct OnboardingPostCarouselFlow: View {
     let onExplorePro: () -> Void
     let onImportEntries: (([ImportedLibraryEntry]) -> Void)?
 
+    private enum OnboardingAlertAction {
+        case none
+        case retrySendEmail
+        case sendNewCode
+        case retryOTPOrResend
+        case retryImport
+    }
+
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var email: String = ""
     @State private var otpCode: String = ""
     @State private var isLoading: Bool = false
+    @State private var alertAction: OnboardingAlertAction = .none
     @State private var alertTitle: String = ""
     @State private var alertMessage: String = ""
     @State private var isShowingAlert: Bool = false
@@ -67,7 +76,10 @@ struct OnboardingPostCarouselFlow: View {
         isValidEmailAddress(cleanEmail)
     }
 
-    private let onboardingForwardingAddress: String = "reader-a7f2@subs.getreaderpod.app"
+    private var onboardingForwardingAddress: String {
+        ReaderPodAppStore.current?.newsletterForwardingAddress
+            ?? ReaderPodAppStore.loadOrCreateForwardingAddress()
+    }
 
     private var sanitizedOTP: String {
         String(otpCode.filter(\.isNumber).prefix(6))
@@ -104,13 +116,45 @@ struct OnboardingPostCarouselFlow: View {
             resendSeconds = 60
             while resendSeconds > 0 && !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
                 if resendSeconds > 0 {
                     resendSeconds -= 1
                 }
             }
         }
         .alert(alertTitle, isPresented: $isShowingAlert) {
-            Button("OK", role: .cancel) {}
+            switch alertAction {
+            case .retrySendEmail:
+                Button("Try Again") {
+                    alertAction = .none
+                    submitEmail()
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .sendNewCode:
+                Button("Send New Code") {
+                    alertAction = .none
+                    submitEmail()
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .retryOTPOrResend:
+                Button("Try Again") {
+                    alertAction = .none
+                    isOTPFocused = true
+                }
+                Button("Send New Code") {
+                    alertAction = .none
+                    submitEmail()
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .retryImport:
+                Button("Try Again") {
+                    alertAction = .none
+                    isPresentingImportPicker = true
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .none:
+                Button("OK", role: .cancel) {}
+            }
         } message: {
             Text(alertMessage)
         }
@@ -125,79 +169,81 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: 05/06 · Email Entry (Figma 29:611 & 29:634)
 
     private var emailEntryScreen: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            circularBackButton {
-                onDismissToCarousel()
-            }
-
-            Text("What's your email?")
-                .font(.system(size: 24, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.top, 24)
-
-            TextField(
-                "",
-                text: $email,
-                prompt: Text("Your email").foregroundStyle(Color.white.opacity(0.68))
-            )
-                .textContentType(.emailAddress)
-                .keyboardType(.emailAddress)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.continue)
-                .onSubmit {
-                    if isEmailValid && !isLoading {
-                        submitEmail()
-                    }
+        onboardingScrollContainer {
+            VStack(alignment: .leading, spacing: 0) {
+                circularBackButton {
+                    onDismissToCarousel()
                 }
-                .focused($isEmailFocused)
-                .foregroundStyle(.white)
-                .tint(.white)
-                .padding(.horizontal, 16)
-                .frame(height: 52)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(
-                            isEmailFocused || !email.isEmpty ? Color.white.opacity(0.90) : Color.white.opacity(0.22),
-                            lineWidth: isEmailFocused || !email.isEmpty ? 1.5 : 1
-                        )
+
+                Text("What's your email?")
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.top, 24)
+
+                TextField(
+                    "",
+                    text: $email,
+                    prompt: Text("Your email").foregroundStyle(Color.white.opacity(0.68))
                 )
-                .padding(.top, 18)
-
-            Text("We'll send you a confirmation email.")
-                .font(.system(size: 13))
-                .foregroundStyle(Color.white.opacity(0.70))
-                .padding(.top, 12)
-
-            Spacer()
-
-            Button {
-                submitEmail()
-            } label: {
-                Group {
-                    if isLoading {
-                        ProgressView()
-                            .tint(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : .white)
-                    } else {
-                        Text("Continue")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.white.opacity(0.65))
+                    .textContentType(.emailAddress)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.continue)
+                    .onSubmit {
+                        if isEmailValid && !isLoading {
+                            submitEmail()
+                        }
                     }
+                    .focused($isEmailFocused)
+                    .foregroundStyle(.white)
+                    .tint(.white)
+                    .padding(.horizontal, 16)
+                    .frame(height: 52)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(
+                                isEmailFocused || !email.isEmpty ? Color.white.opacity(0.90) : Color.white.opacity(0.22),
+                                lineWidth: isEmailFocused || !email.isEmpty ? 1.5 : 1
+                            )
+                    )
+                    .padding(.top, 18)
+
+                Text("We'll send you a confirmation email.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.white.opacity(0.70))
+                    .padding(.top, 12)
+
+                Spacer(minLength: 24)
+
+                Button {
+                    submitEmail()
+                } label: {
+                    Group {
+                        if isLoading {
+                            ProgressView()
+                                .tint(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : .white)
+                        } else {
+                            Text("Continue")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(isEmailValid ? Color(red: 0.08, green: 0.08, blue: 0.09) : Color.white.opacity(0.65))
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .readerPodGlassCapsule(prominent: isEmailValid)
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .readerPodGlassCapsule(prominent: isEmailValid)
+                .buttonStyle(.plain)
+                .disabled(isLoading || !isEmailValid)
+                .padding(.bottom, 16)
             }
-            .buttonStyle(.plain)
-            .disabled(isLoading || !isEmailValid)
-            .padding(.bottom, 16)
+            .padding(.horizontal, 20)
         }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: 460)
         .task {
             // Let NavigationStack push finish smoothly before raising keyboard (Emil motion discipline)
             try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
             isEmailFocused = true
         }
     }
@@ -352,439 +398,463 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: 10/11 · Use Case Survey (Figma 29:872 & 31:1474)
 
     private var useCaseSurveyScreen: some View {
-        VStack(spacing: 0) {
-            HStack {
-                circularBackButton {
-                    if emailFlow != nil {
-                        step = .email
-                    } else {
-                        onDismissToCarousel()
-                    }
-                }
-                Spacer()
-            }
-
-            Spacer(minLength: 20)
-
-            Text("What will you use\nReaderPod for?")
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
-
-            Text("Select all that apply. This doesn't\nlimit your options in the app.")
-                .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.70))
-                .multilineTextAlignment(.center)
-                .lineSpacing(2)
-                .padding(.top, 10)
-
-            VStack(spacing: 12) {
-                ForEach(useCaseOptions, id: \.id) { option in
-                    let isSelected = selectedUseCases.contains(option.id)
-                    Button {
-                        if isSelected {
-                            selectedUseCases.remove(option.id)
+        onboardingScrollContainer {
+            VStack(spacing: 0) {
+                HStack {
+                    circularBackButton {
+                        if emailFlow != nil {
+                            step = .email
                         } else {
-                            selectedUseCases.insert(option.id)
+                            onDismissToCarousel()
                         }
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(option.title)
-                                    .font(.system(size: 16, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                Text(option.subtitle)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(Color.white.opacity(0.70))
-                            }
-                            Spacer()
-                            Image(systemName: isSelected ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 20))
-                                .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.35))
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 16)
-                        .background(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .fill(Color.white.opacity(isSelected ? 0.10 : 0.045))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(
-                                    isSelected ? Color.white.opacity(0.85) : Color.white.opacity(0.10),
-                                    lineWidth: isSelected ? 1.5 : 1
-                                )
-                        )
                     }
-                    .buttonStyle(.plain)
+                    Spacer()
                 }
-            }
-            .padding(.top, 28)
 
-            Spacer()
+                Spacer(minLength: 20)
 
-            Button {
-                UserDefaults.standard.set(Array(selectedUseCases), forKey: "readerpod.onboarding.useCases")
-                step = .importLibrary
-            } label: {
-                Text("Continue")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .readerPodGlassCapsule(prominent: true)
+                Text("What will you use\nReaderPod for?")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+
+                Text("Select all that apply. This doesn't\nlimit your options in the app.")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.white.opacity(0.70))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+                    .padding(.top, 10)
+
+                VStack(spacing: 12) {
+                    ForEach(useCaseOptions, id: \.id) { option in
+                        let isSelected = selectedUseCases.contains(option.id)
+                        Button {
+                            if isSelected {
+                                selectedUseCases.remove(option.id)
+                            } else {
+                                selectedUseCases.insert(option.id)
+                            }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(option.title)
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text(option.subtitle)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Color.white.opacity(0.70))
+                                }
+                                Spacer()
+                                Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                                    .font(.system(size: 20))
+                                    .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.35))
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 16)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.white.opacity(isSelected ? 0.10 : 0.045))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? Color.white.opacity(0.85) : Color.white.opacity(0.10),
+                                        lineWidth: isSelected ? 1.5 : 1
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 28)
+
+                Spacer(minLength: 24)
+
+                Button {
+                    UserDefaults.standard.set(Array(selectedUseCases), forKey: "readerpod.onboarding.useCases")
+                    step = .importLibrary
+                } label: {
+                    Text("Continue")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 52)
+                        .readerPodGlassCapsule(prominent: true)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 22)
             }
-            .buttonStyle(.plain)
-            .padding(.bottom, 22)
+            .padding(.horizontal, 20)
         }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: 460)
     }
 
     // MARK: 12/13 · Import a Library (Figma 31:1504 & 31:1564)
 
     private var importLibraryScreen: some View {
-        VStack(spacing: 0) {
-            HStack {
-                circularBackButton {
-                    step = .survey
+        onboardingScrollContainer {
+            VStack(spacing: 0) {
+                HStack {
+                    circularBackButton {
+                        step = .survey
+                    }
+                    Spacer()
                 }
-                Spacer()
-            }
 
-            // Tilted article preview hero with real bundled publication icons
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach([
-                    ("BrandAtlantic", "The Age of AI Reading", "The Atlantic · 14 min"),
-                    ("BrandNewYorker", "How We Read Now", "The New Yorker · 18 min"),
-                    ("BrandNYT", "The Future of Digital Essays", "The New York Times · 9 min"),
-                    ("BrandSubstack", "Notes on Building a Reading Habit", "Substack · 7 min")
-                ], id: \.1) { assetName, title, meta in
-                    HStack(spacing: 12) {
-                        Image(assetName)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 36, height: 36)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
-                            )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            Text(meta)
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.70))
-                                .lineLimit(1)
+                // Tilted article preview hero with real bundled publication icons
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach([
+                        ("BrandAtlantic", "The Age of AI Reading", "The Atlantic · 14 min"),
+                        ("BrandNewYorker", "How We Read Now", "The New Yorker · 18 min"),
+                        ("BrandNYT", "The Future of Digital Essays", "The New York Times · 9 min"),
+                        ("BrandSubstack", "Notes on Building a Reading Habit", "Substack · 7 min")
+                    ], id: \.1) { assetName, title, meta in
+                        HStack(spacing: 12) {
+                            Image(assetName)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 36, height: 36)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                                )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(meta)
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.70))
+                                    .lineLimit(1)
+                            }
+                            Spacer()
                         }
-                        Spacer()
+                        .padding(12)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
                     }
-                    .padding(12)
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
-                    )
                 }
-            }
-            .padding(20)
-            .rotationEffect(.degrees(-5))
-            .clipped()
-            .padding(.top, 20)
+                .padding(20)
+                .rotationEffect(.degrees(-5))
+                .clipped()
+                .padding(.top, 20)
 
-            Spacer()
+                Spacer(minLength: 20)
 
-            Text("Import a library?")
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(.white)
+                Text("Import a library?")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.white)
 
-            Text("Import from Pocket, Instapaper,\nReadwise, or another service")
-                .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.70))
-                .multilineTextAlignment(.center)
-                .padding(.top, 10)
+                Text("Import from Pocket, Instapaper,\nReadwise, or another service")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.white.opacity(0.70))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 10)
 
-            glassButtonRow {
-                Button {
-                    if importedFileCount > 0 {
-                        step = .linkSaving
-                    } else {
-                        isPresentingImportPicker = true
-                    }
-                } label: {
-                    Group {
+                glassButtonRow {
+                    Button {
                         if importedFileCount > 0 {
-                            Label("Continue (\(importedFileCount) Ready)", systemImage: "checkmark")
+                            step = .linkSaving
                         } else {
-                            Text("Import File")
+                            isPresentingImportPicker = true
                         }
-                    }
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .readerPodGlassCapsule(prominent: true)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    step = .linkSaving
-                } label: {
-                    Text(importedFileCount > 0 ? "Next" : "Skip")
+                    } label: {
+                        Group {
+                            if importedFileCount > 0 {
+                                Label("Continue (\(importedFileCount) Ready)", systemImage: "checkmark")
+                            } else {
+                                Text("Import File")
+                            }
+                        }
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 96)
+                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .padding(.horizontal, 14)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .readerPodGlassCapsule()
+                        .readerPodGlassCapsule(prominent: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        step = .linkSaving
+                    } label: {
+                        Text(importedFileCount > 0 ? "Next" : "Skip")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 96)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.top, 26)
+                .padding(.bottom, 22)
             }
-            .padding(.top, 26)
-            .padding(.bottom, 22)
+            .padding(.horizontal, 20)
         }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: 460)
     }
 
     // MARK: 14 · Set Up Link Saving (Figma 31:1626)
 
     private var linkSavingScreen: some View {
-        VStack(spacing: 0) {
-            HStack {
-                circularBackButton {
-                    step = .importLibrary
-                }
-                Spacer()
-            }
-
-            Spacer(minLength: 16)
-
-            // Clean iOS-styled grouped Share Sheet illustration card
-            VStack(alignment: .leading, spacing: 0) {
+        onboardingScrollContainer {
+            VStack(spacing: 0) {
                 HStack {
-                    Text("Apps")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.black.opacity(0.60))
-                    Spacer()
-                    Text("Edit")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(red: 0.0, green: 0.478, blue: 1.0))
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
-
-                Rectangle()
-                    .fill(Color.black.opacity(0.08))
-                    .frame(height: 0.5)
-
-                // AirDrop
-                HStack(spacing: 12) {
-                    Circle()
-                        .fill(Color(red: 0.0, green: 0.478, blue: 1.0))
-                        .frame(width: 28, height: 28)
-                        .overlay(
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.white)
-                        )
-                    Text("AirDrop")
-                        .font(.subheadline)
-                        .foregroundStyle(.black)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-
-                Rectangle()
-                    .fill(Color.black.opacity(0.08))
-                    .frame(height: 0.5)
-                    .padding(.leading, 56)
-
-                // Messages
-                HStack(spacing: 12) {
-                    Image("BrandMessages")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 28, height: 28)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    Text("Messages")
-                        .font(.subheadline)
-                        .foregroundStyle(.black)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-
-                Rectangle()
-                    .fill(Color.black.opacity(0.08))
-                    .frame(height: 0.5)
-                    .padding(.leading, 56)
-
-                // ReaderPod
-                HStack(spacing: 12) {
-                    Image("BrandAppIcon")
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 28, height: 28)
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    Text("ReaderPod")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.black)
-                    Spacer()
-                    Image(systemName: "plus.circle.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(Color(red: 0.20, green: 0.78, blue: 0.35))
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .padding(.bottom, 4)
-            }
-            .frame(width: 248)
-            .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
-            )
-            .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
-
-            Spacer()
-
-            Text("Set up link saving")
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(.white)
-
-            VStack(alignment: .leading, spacing: 12) {
-                numberedStep(1, "Open the share menu")
-                numberedStep(2, "Scroll to the right and tap \"More\"")
-                numberedStep(3, "Tap edit, find \"ReaderPod\", tap the + icon")
-            }
-            .padding(.top, 18)
-
-            glassButtonRow {
-                if let sampleShareURL = URL(string: "https://paulgraham.com/read.html") {
-                    ShareLink(item: sampleShareURL) {
-                        Label("Open Share Menu", systemImage: "square.and.arrow.up")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .readerPodGlassCapsule(prominent: true)
+                    circularBackButton {
+                        step = .importLibrary
                     }
-                    .simultaneousGesture(
-                        TapGesture().onEnded {
-                            hasOpenedShareMenu = true
-                        }
-                    )
+                    Spacer()
                 }
 
-                Button {
-                    step = .syncNewsletters
-                } label: {
-                    Text(hasOpenedShareMenu ? "Continue" : "Skip")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 96)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule()
+                Spacer(minLength: 16)
+
+                // Clean iOS-styled grouped Share Sheet illustration card
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack {
+                        Text("Apps")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.black.opacity(0.60))
+                        Spacer()
+                        Text("Edit")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.0, green: 0.478, blue: 1.0))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 10)
+
+                    Rectangle()
+                        .fill(Color.black.opacity(0.08))
+                        .frame(height: 0.5)
+
+                    // AirDrop
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(Color(red: 0.0, green: 0.478, blue: 1.0))
+                            .frame(width: 28, height: 28)
+                            .overlay(
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            )
+                        Text("AirDrop")
+                            .font(.subheadline)
+                            .foregroundStyle(.black)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+
+                    Rectangle()
+                        .fill(Color.black.opacity(0.08))
+                        .frame(height: 0.5)
+                        .padding(.leading, 56)
+
+                    // Messages
+                    HStack(spacing: 12) {
+                        Image("BrandMessages")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        Text("Messages")
+                            .font(.subheadline)
+                            .foregroundStyle(.black)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+
+                    Rectangle()
+                        .fill(Color.black.opacity(0.08))
+                        .frame(height: 0.5)
+                        .padding(.leading, 56)
+
+                    // ReaderPod
+                    HStack(spacing: 12) {
+                        Image("BrandAppIcon")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 28, height: 28)
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        Text("ReaderPod")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black)
+                        Spacer()
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(Color(red: 0.20, green: 0.78, blue: 0.35))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .padding(.bottom, 4)
                 }
-                .buttonStyle(.plain)
+                .frame(width: 248)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.35), radius: 20, y: 8)
+
+                Spacer(minLength: 20)
+
+                Text("Set up link saving")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.white)
+
+                VStack(alignment: .leading, spacing: 12) {
+                    numberedStep(1, "Open the share menu")
+                    numberedStep(2, "Scroll to the right and tap \"More\"")
+                    numberedStep(3, "Tap edit, find \"ReaderPod\", tap the + icon")
+                }
+                .padding(.top, 18)
+
+                glassButtonRow {
+                    if let sampleShareURL = URL(string: "https://paulgraham.com/read.html") {
+                        ShareLink(item: sampleShareURL) {
+                            Label("Open Share Menu", systemImage: "square.and.arrow.up")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                                .padding(.horizontal, 14)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 52)
+                                .readerPodGlassCapsule(prominent: true)
+                        }
+                        .simultaneousGesture(
+                            TapGesture().onEnded {
+                                hasOpenedShareMenu = true
+                            }
+                        )
+                    }
+
+                    Button {
+                        step = .syncNewsletters
+                    } label: {
+                        Text(hasOpenedShareMenu ? "Continue" : "Skip")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 96)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 26)
+                .padding(.bottom, 22)
             }
-            .padding(.top, 26)
-            .padding(.bottom, 22)
+            .padding(.horizontal, 20)
         }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: 460)
     }
 
     // MARK: 15 · Sync Your Newsletters (Figma 31:1707)
 
     private var syncNewslettersScreen: some View {
-        VStack(spacing: 0) {
-            HStack {
-                circularBackButton {
-                    step = .linkSaving
-                }
-                Spacer()
-            }
-
-            Spacer()
-
-            VStack(spacing: 14) {
-                HStack(spacing: 14) {
-                    brandNewsletterIcon("BrandWSJ")
-                    brandNewsletterIcon("BrandSubstack")
-                }
-                HStack(spacing: 14) {
-                    brandNewsletterIcon("BrandNYT")
-                    brandNewsletterIcon("BrandGmail", size: 72, cornerRadius: 18)
-                    brandNewsletterIcon("BrandAtlantic")
-                }
-                HStack(spacing: 14) {
-                    brandNewsletterIcon("BrandEconomist")
-                    brandNewsletterIcon("BrandNewYorker")
-                    brandNewsletterIcon("BrandBloomberg")
-                }
-            }
-
-            Spacer()
-
-            Text("Sync your newsletters")
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(.white)
-
-            Text("Forward newsletters to your ReaderPod\naddress to read them in your Inbox")
-                .font(.system(size: 14))
-                .foregroundStyle(Color.white.opacity(0.70))
-                .multilineTextAlignment(.center)
-                .padding(.top, 10)
-
-            glassButtonRow {
-                Button {
-                    if copiedForwardingAddress {
-                        step = .proIntro
-                    } else {
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = onboardingForwardingAddress
-                        #endif
-                        copiedForwardingAddress = true
+        onboardingScrollContainer {
+            VStack(spacing: 0) {
+                HStack {
+                    circularBackButton {
+                        step = .linkSaving
                     }
-                } label: {
-                    Group {
+                    Spacer()
+                }
+
+                Spacer(minLength: 20)
+
+                VStack(spacing: 14) {
+                    HStack(spacing: 14) {
+                        brandNewsletterIcon("BrandWSJ")
+                        brandNewsletterIcon("BrandSubstack")
+                    }
+                    HStack(spacing: 14) {
+                        brandNewsletterIcon("BrandNYT")
+                        brandNewsletterIcon("BrandGmail", size: 72, cornerRadius: 18)
+                        brandNewsletterIcon("BrandAtlantic")
+                    }
+                    HStack(spacing: 14) {
+                        brandNewsletterIcon("BrandEconomist")
+                        brandNewsletterIcon("BrandNewYorker")
+                        brandNewsletterIcon("BrandBloomberg")
+                    }
+                }
+
+                Spacer(minLength: 20)
+
+                Text("Sync your newsletters")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(.white)
+
+                Text("Forward newsletters to your ReaderPod\naddress to read them in your Inbox")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.white.opacity(0.70))
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 10)
+
+                Text(onboardingForwardingAddress)
+                    .font(DesignTokens.Typography.footnote.monospaced())
+                    .foregroundStyle(Color.white.opacity(0.72))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .padding(.top, 14)
+
+                glassButtonRow {
+                    Button {
                         if copiedForwardingAddress {
-                            Label("Copied · Continue", systemImage: "checkmark")
+                            step = .proIntro
                         } else {
-                            Label("Copy Forwarding Address", systemImage: "doc.on.doc")
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = onboardingForwardingAddress
+                            ClipboardLinkPromptModifier.markInternalCopyHandled()
+                            #endif
+                            copiedForwardingAddress = true
                         }
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .readerPodGlassCapsule(prominent: true)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    step = .proIntro
-                } label: {
-                    Text(copiedForwardingAddress ? "Next" : "Skip")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 96)
+                    } label: {
+                        Group {
+                            if copiedForwardingAddress {
+                                Label("Copied · Continue", systemImage: "checkmark")
+                            } else {
+                                Label("Copy Forwarding Address", systemImage: "doc.on.doc")
+                            }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                        .padding(.horizontal, 14)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
                         .frame(height: 52)
-                        .readerPodGlassCapsule()
+                        .readerPodGlassCapsule(prominent: true)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        step = .proIntro
+                    } label: {
+                        Text(copiedForwardingAddress ? "Next" : "Skip")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 96)
+                            .frame(height: 52)
+                            .readerPodGlassCapsule()
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.top, 26)
+                .padding(.bottom, 22)
             }
-            .padding(.top, 26)
-            .padding(.bottom, 22)
+            .padding(.horizontal, 20)
         }
-        .padding(.horizontal, 20)
-        .frame(maxWidth: 460)
     }
 
     // MARK: 16 · Pro Intro (Figma 31:1744)
@@ -793,67 +863,83 @@ struct OnboardingPostCarouselFlow: View {
         ZStack(alignment: .top) {
             proTopGlow
 
-            VStack(spacing: 16) {
-                HStack {
-                    circularBackButton {
-                        step = .syncNewsletters
+            onboardingScrollContainer {
+                VStack(spacing: 16) {
+                    HStack {
+                        circularBackButton {
+                            step = .syncNewsletters
+                        }
+                        Spacer()
                     }
-                    Spacer()
+
+                    Spacer(minLength: 20)
+
+                    Text("PRO")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                    Text("Basic ReaderPod is free to use")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.white.opacity(0.75))
+
+                    Text("But we'd love for you to\ntry ReaderPod Pro too")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+
+                    Spacer(minLength: 20)
+
+                    VStack(spacing: 12) {
+                        Button {
+                            onExplorePro()
+                        } label: {
+                            Text("Explore ReaderPod Pro")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 52)
+                                .readerPodGlassCapsule(prominent: true)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            onComplete()
+                        } label: {
+                            Text("Continue Free")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.72))
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.bottom, 16)
                 }
-
-                Spacer()
-
-                Text("PRO")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                Text("Basic ReaderPod is free to use")
-                    .font(.subheadline)
-                    .foregroundStyle(Color.white.opacity(0.75))
-
-                Text("But we'd love for you to\ntry ReaderPod Pro too")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
-
-                Spacer()
-
-                VStack(spacing: 12) {
-                    Button {
-                        onExplorePro()
-                    } label: {
-                        Text("Explore ReaderPod Pro")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .readerPodGlassCapsule(prominent: true)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onComplete()
-                    } label: {
-                        Text("Continue Free")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.72))
-                            .frame(maxWidth: .infinity)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.bottom, 16)
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 20)
-            .frame(maxWidth: 460)
         }
     }
 
     // MARK: - Helpers
+
+    private func onboardingScrollContainer<Content: View>(
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        GeometryReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                content()
+                    .frame(maxWidth: 460)
+                    .frame(minHeight: proxy.size.height)
+                    .frame(maxWidth: .infinity)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
 
     @ViewBuilder
     private func glassButtonRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -951,8 +1037,12 @@ struct OnboardingPostCarouselFlow: View {
                 resendTrigger += 1
                 step = .otp
             } catch {
-                alertTitle = "Unable to Send Code"
-                alertMessage = error.localizedDescription
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")
+                alertAction = .retrySendEmail
+                alertTitle = mapped.title == "Email Sign In Failed" ? "Unable to Send Code" : mapped.title
+                alertMessage = mapped.title == "Email Sign In Failed"
+                    ? "We couldn’t send a verification code right now. Check your email address and connection, then try again."
+                    : mapped.message
                 isShowingAlert = true
             }
             isLoading = false
@@ -962,8 +1052,9 @@ struct OnboardingPostCarouselFlow: View {
     private func verifyOTP(code: String) {
         guard !isLoading else { return }
         guard let flow = emailFlow else {
-            alertTitle = "Session Expired"
-            alertMessage = "Verification session expired. Please request a new code."
+            alertAction = .sendNewCode
+            alertTitle = "Code Expired"
+            alertMessage = "Your verification session expired. Request a new 6-digit code to continue."
             isShowingAlert = true
             return
         }
@@ -979,8 +1070,12 @@ struct OnboardingPostCarouselFlow: View {
                 }
             } catch {
                 otpCode = ""
-                alertTitle = "Verification Failed"
-                alertMessage = error.localizedDescription
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")
+                alertAction = mapped.isExpiredCode ? .sendNewCode : .retryOTPOrResend
+                alertTitle = mapped.title == "Email Sign In Failed" ? "Verification Failed" : mapped.title
+                alertMessage = mapped.title == "Email Sign In Failed"
+                    ? "We couldn’t verify that code. Check your email and try again, or send a new code."
+                    : mapped.message
                 isShowingAlert = true
                 step = .otp
             }
@@ -993,19 +1088,28 @@ struct OnboardingPostCarouselFlow: View {
         case .success(let url):
             do {
                 let entries = try FileImportService.importFile(at: url)
-                onImportEntries?(entries)
-                importedFileCount += entries.count
-                alertTitle = "Import Complete"
-                alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                if entries.isEmpty {
+                    alertAction = .retryImport
+                    alertTitle = "Nothing Imported"
+                    alertMessage = "No importable articles or highlights were found in \(url.lastPathComponent)."
+                } else {
+                    onImportEntries?(entries)
+                    importedFileCount += entries.count
+                    alertAction = .none
+                    alertTitle = "Import Complete"
+                    alertMessage = "Imported \(entries.count) \(entries.count == 1 ? "item" : "items") from \(url.lastPathComponent) into your Queue. Tap Continue to finish setup."
+                }
                 isShowingAlert = true
             } catch {
-                alertTitle = "Import Failed"
-                alertMessage = error.localizedDescription
+                alertAction = .retryImport
+                alertTitle = "Couldn’t Import File"
+                alertMessage = OnboardingErrorMapper.friendlyImportMessage(for: error)
                 isShowingAlert = true
             }
         case .failure(let error):
-            alertTitle = "Import Failed"
-            alertMessage = error.localizedDescription
+            alertAction = .retryImport
+            alertTitle = "Couldn’t Import File"
+            alertMessage = OnboardingErrorMapper.friendlyImportMessage(for: error)
             isShowingAlert = true
         }
     }

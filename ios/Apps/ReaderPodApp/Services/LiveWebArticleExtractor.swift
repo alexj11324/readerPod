@@ -19,6 +19,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let publishedAt: Date?
     public let accessState: AccessState
     public let paywallPolicy: String?
+    public let suggestedTags: [String]
 
     public init(
         title: String,
@@ -33,7 +34,8 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         authorAvatarURL: URL? = nil,
         publishedAt: Date? = nil,
         accessState: AccessState = .publicFull,
-        paywallPolicy: String? = nil
+        paywallPolicy: String? = nil,
+        suggestedTags: [String] = []
     ) {
         self.title = title
         self.authors = authors
@@ -48,6 +50,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.publishedAt = publishedAt
         self.accessState = accessState
         self.paywallPolicy = paywallPolicy
+        self.suggestedTags = suggestedTags
     }
 }
 
@@ -85,6 +88,17 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
 
 public enum LiveWebArticleExtractor {
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveWebArticleExtractor")
+    /// Dedicated non-retrying HTTP client for Edge `/v1/extract` so deterministic upstream publisher
+    /// blocks (HTTP 403/404 -> 502) fail over immediately to on-device extraction without amplifying
+    /// 3x retries or impacting `ResilientHTTPClient.shared`.
+    private static let edgeExtractHTTPClient = ResilientHTTPClient(
+        configuration: ResilientHTTPClientConfiguration(
+            defaultTimeout: 20,
+            maxRetries: 0,
+            circuitBreakerFailureThreshold: 10,
+            circuitBreakerCooldownSeconds: 15
+        )
+    )
     private static let directAudioExtensions: Set<String> = ["mp3", "m4a", "wav", "aac"]
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -202,14 +216,20 @@ public enum LiveWebArticleExtractor {
         }
 
         // 1e. Safari Share Extension DOM capture (NSExtensionJavaScriptPreprocessingFile) — if the user
-        // shared this webpage directly from Safari, try the Cloudflare Edge DOM extractor with the
-        // captured HTML first, then fall back to the local extractor.
-        if let capturedHTML = consumeCapturedSafariHTML(for: url) {
+        // shared this webpage directly from Safari, keep the capture intact until extraction finishes
+        // (only deleting in `defer`) so Edge `/v1/extract` and local fallback can both read it.
+        let capturedSafariHTML = readCapturedSafariHTML(for: url)
+        defer {
+            if capturedSafariHTML != nil {
+                deleteCapturedSafariHTML(for: url)
+            }
+        }
+        if let capturedHTML = capturedSafariHTML {
             if let edgeFromCapture = await extractViaEdgeWorker(url: url, html: capturedHTML) {
                 return .success(edgeFromCapture)
             }
             if let fromCapture = extractHTML(html: capturedHTML, baseURL: url),
-               fromCapture.blocks.count >= 2 {
+               fromCapture.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 {
                 return .success(fromCapture)
             }
         }
@@ -259,7 +279,7 @@ public enum LiveWebArticleExtractor {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await ResilientHTTPClient.shared.data(for: request)
         } catch {
             logger.warning("Failed to fetch \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return .failure(.networkFailure(error.localizedDescription))
@@ -309,29 +329,55 @@ public enum LiveWebArticleExtractor {
             let html: String?
         }
 
+        struct EdgeExtractBlock: Decodable {
+            let locator_id: String?
+            let position: Int?
+            let block_type: String?
+            let type: String?
+            let level: Int?
+            let plain_text: String?
+            let media_ref: String?
+            let video_url: String?
+            let embed_url: String?
+            let poster_url: String?
+            let poster: String?
+            let image_url: String?
+            let duration_seconds: Double?
+            let provider: String?
+        }
+
         struct EdgeExtractResponse: Decodable {
             let title: String?
             let authors: [String]?
             let author_avatar_url: String?
             let summary: String?
             let hero_image_url: String?
+            let hero_video_url: String?
+            let hero_video_embed_url: String?
+            let hero_video_poster_url: String?
+            let hero_video_duration_seconds: Double?
+            let hero_video_provider: String?
             let published_at: String?
             let estimated_reading_minutes: Int?
-            let blocks: [ContentBlock]?
+            let blocks: [EdgeExtractBlock]?
             let access_state: String?
             let paywall_policy: String?
+            let suggested_tags: [String]?
         }
 
         do {
-            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
+            if let bearerToken = try? await ClerkAuthTokenProvider().bearerToken(), !bearerToken.isEmpty {
+                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            }
             request.httpBody = try JSONEncoder().encode(
                 EdgeExtractRequest(url: url.absoluteString, html: html)
             )
 
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await edgeExtractHTTPClient.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -344,7 +390,94 @@ public enum LiveWebArticleExtractor {
                 || paywallPolicy == "allowlist_handoff"
                 || isNonAllowlistedPaywallURL(url)
 
-            let rawBlocks = decoded.blocks ?? []
+            let heroImageString = trimmedNonEmpty(decoded.hero_image_url)
+            let heroVideoPosterString = trimmedNonEmpty(decoded.hero_video_poster_url) ?? heroImageString
+            let heroVideoDirectURL = trimmedNonEmpty(decoded.hero_video_url)
+            let heroVideoEmbedURL = trimmedNonEmpty(decoded.hero_video_embed_url)
+            let heroVideoPrimaryURL = heroVideoDirectURL ?? heroVideoEmbedURL
+            let heroVideoDuration = decoded.hero_video_duration_seconds.map { max(0, Int($0.rounded())) }
+            let heroVideoProvider = trimmedNonEmpty(decoded.hero_video_provider)
+
+            var rawBlocks: [ContentBlock] = (decoded.blocks ?? []).enumerated().map { idx, block in
+                let resolvedType = trimmedNonEmpty(block.block_type) ?? trimmedNonEmpty(block.type) ?? "paragraph"
+                let pos = block.position ?? idx
+                if resolvedType == "video" {
+                    let directURL = trimmedNonEmpty(block.video_url)
+                    let embedURL = trimmedNonEmpty(block.embed_url)
+                    let fallbackRef = trimmedNonEmpty(block.media_ref)
+                    let primaryRef = directURL ?? embedURL ?? fallbackRef
+                    let rawPlain = trimmedNonEmpty(block.plain_text)
+                    let posterFromPlain = (rawPlain?.hasPrefix("http://") == true || rawPlain?.hasPrefix("https://") == true) ? rawPlain : nil
+                    let poster = trimmedNonEmpty(block.poster_url)
+                        ?? trimmedNonEmpty(block.poster)
+                        ?? trimmedNonEmpty(block.image_url)
+                        ?? posterFromPlain
+                        ?? heroVideoPosterString
+                    let duration = block.duration_seconds.map { max(0, Int($0.rounded())) } ?? block.level
+                    let provider = trimmedNonEmpty(block.provider)
+                    let plainText = encodeVideoBlockPlainText(
+                        posterURL: poster,
+                        embedURL: embedURL,
+                        provider: provider,
+                        durationSeconds: duration
+                    )
+                    let locator = trimmedNonEmpty(block.locator_id)
+                        ?? LocatorBuilder.blockLocator(position: pos, plainText: primaryRef ?? plainText)
+                    return ContentBlock(
+                        locatorID: locator,
+                        position: pos,
+                        blockType: "video",
+                        level: duration,
+                        plainText: plainText,
+                        mediaRef: primaryRef
+                    )
+                }
+                let plainText = block.plain_text ?? ""
+                let locator = trimmedNonEmpty(block.locator_id)
+                    ?? LocatorBuilder.blockLocator(position: pos, plainText: plainText)
+                return ContentBlock(
+                    locatorID: locator,
+                    position: pos,
+                    blockType: resolvedType,
+                    level: block.level,
+                    plainText: plainText,
+                    mediaRef: block.media_ref
+                )
+            }
+
+            if !isPaywallHandoff {
+                if let heroVideoPrimaryURL {
+                    rawBlocks.removeAll { $0.blockType == "video" && $0.mediaRef == heroVideoPrimaryURL }
+                    let heroPlainText = encodeVideoBlockPlainText(
+                        posterURL: heroVideoPosterString,
+                        embedURL: heroVideoEmbedURL,
+                        provider: heroVideoProvider,
+                        durationSeconds: heroVideoDuration
+                    )
+                    let heroVideoBlock = ContentBlock(
+                        locatorID: "hero-video",
+                        position: 0,
+                        blockType: "video",
+                        level: heroVideoDuration,
+                        plainText: heroPlainText,
+                        mediaRef: heroVideoPrimaryURL
+                    )
+                    rawBlocks.insert(heroVideoBlock, at: 0)
+                } else if ArticleHeroVideoDescriptor.isKnownVideoArticleURL(url.absoluteString),
+                          let firstVideoIndex = rawBlocks.firstIndex(where: { $0.blockType == "video" && trimmedNonEmpty($0.mediaRef) != nil }) {
+                    let existing = rawBlocks.remove(at: firstVideoIndex)
+                    let promoted = ContentBlock(
+                        locatorID: "hero-video",
+                        position: 0,
+                        blockType: "video",
+                        level: existing.level ?? heroVideoDuration,
+                        plainText: existing.plainText.isEmpty ? (heroVideoPosterString ?? "") : existing.plainText,
+                        mediaRef: existing.mediaRef
+                    )
+                    rawBlocks.insert(promoted, at: 0)
+                }
+            }
+
             let blocks: [ContentBlock]
             if isPaywallHandoff {
                 if rawAccessState == "paywall_direct" {
@@ -374,14 +507,18 @@ public enum LiveWebArticleExtractor {
                 ?? firstParagraphSummary(in: blocks)
                 ?? finalTitle
 
-            let heroImageURL = decoded.hero_image_url
-                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let heroImageURL = (heroImageString ?? heroVideoPosterString)
+                .flatMap { URL(string: $0) }
             let authorAvatarURL = decoded.author_avatar_url
                 .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .flatMap { $0.isEmpty ? nil : URL(string: $0) }
             let publishedAt = parseEdgeISO8601Date(decoded.published_at)
             let readingMinutes = max(1, decoded.estimated_reading_minutes ?? max(1, Int(ceil(Double(totalWordCount(in: blocks)) / 225.0))))
+
+            var seenSuggestedTags = Set<String>()
+            let suggestedTags = (decoded.suggested_tags ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && seenSuggestedTags.insert($0).inserted }
 
             return ExtractedWebArticle(
                 title: finalTitle,
@@ -396,12 +533,40 @@ public enum LiveWebArticleExtractor {
                 authorAvatarURL: authorAvatarURL,
                 publishedAt: publishedAt,
                 accessState: isPaywallHandoff ? .paywallPreview : .publicFull,
-                paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy
+                paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
+                suggestedTags: suggestedTags
             )
         } catch {
             logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
+    }
+
+    private static func trimmedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func encodeVideoBlockPlainText(
+        posterURL: String?,
+        embedURL: String?,
+        provider: String?,
+        durationSeconds: Int?
+    ) -> String {
+        if embedURL != nil || provider != nil || durationSeconds != nil {
+            let metadata = HeroVideoBlockMetadata(
+                posterURL: posterURL,
+                embedURL: embedURL,
+                provider: provider,
+                durationSeconds: durationSeconds
+            )
+            if let encoded = metadata.encodedJSONString() {
+                return encoded
+            }
+        }
+        return posterURL ?? ""
     }
 
     private static func parseEdgeISO8601Date(_ raw: String?) -> Date? {
@@ -560,11 +725,11 @@ public enum LiveWebArticleExtractor {
             let url: String?
         }
 
-        var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        var request = URLRequest(url: apiURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("ReaderPod/1.0", forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await ResilientHTTPClient.shared.data(for: request),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               let decoded = try? JSONDecoder().decode(FXResponse.self, from: data),
               let tweet = decoded.tweet else {
@@ -873,7 +1038,95 @@ public enum LiveWebArticleExtractor {
         )
     }
 
-    private static func fetchEmbeddedTweets(ids: [String]) async -> [String: EmbeddedTweetPayload] {
+    /// Returns `true` when `block` is an embedded X tweet block that fell back to the
+    /// `"View post on X"` placeholder copy instead of hydrated tweet content.
+    public static func isPlaceholderTweetBlock(_ block: ContentBlock) -> Bool {
+        guard block.blockType == "tweet" else { return false }
+        if block.plainText.trimmingCharacters(in: .whitespacesAndNewlines) == "View post on X" {
+            return true
+        }
+        if let payload = EmbeddedTweetPayload.decode(from: block.mediaRef),
+           payload.text.trimmingCharacters(in: .whitespacesAndNewlines) == "View post on X" {
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` if any block in `blocks` is an unhydrated `"View post on X"` tweet placeholder.
+    public static func hasPlaceholderTweetBlocks(_ blocks: [ContentBlock]) -> Bool {
+        blocks.contains(where: isPlaceholderTweetBlock)
+    }
+
+    /// Self-healing re-hydration for already-saved articles: detects any `"tweet"` blocks
+    /// stuck on the `"View post on X"` placeholder, fetches their real payloads with bounded
+    /// concurrency + fallback, and returns updated blocks preserving original `locatorID` and `position`.
+    public static func rehydratePlaceholderTweetBlocks(_ blocks: [ContentBlock]) async -> [ContentBlock] {
+        var placeholderIDs: [String] = []
+        var seen = Set<String>()
+        for block in blocks where isPlaceholderTweetBlock(block) {
+            if let tid = placeholderTweetID(for: block), seen.insert(tid).inserted {
+                placeholderIDs.append(tid)
+            }
+        }
+        guard !placeholderIDs.isEmpty else { return blocks }
+
+        let resolved = await fetchEmbeddedTweets(ids: placeholderIDs)
+        guard !resolved.isEmpty else { return blocks }
+
+        return blocks.map { block in
+            guard isPlaceholderTweetBlock(block),
+                  let tid = placeholderTweetID(for: block),
+                  let hydrated = resolved[tid] else {
+                return block
+            }
+            return ContentBlock(
+                locatorID: block.locatorID,
+                position: block.position,
+                blockType: "tweet",
+                level: block.level,
+                plainText: hydrated.text,
+                mediaRef: hydrated.encodedJSONString()
+            )
+        }
+    }
+
+    private static func placeholderTweetID(for block: ContentBlock) -> String? {
+        guard let payload = EmbeddedTweetPayload.decode(from: block.mediaRef) else { return nil }
+        let directID = payload.tweetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !directID.isEmpty, directID.allSatisfy(\.isNumber) {
+            return directID
+        }
+        if let parsed = URL(string: payload.tweetURL) {
+            let parts = parsed.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+            if let idx = parts.firstIndex(where: { $0.lowercased() == "status" || $0.lowercased() == "statuses" }),
+               idx + 1 < parts.count,
+               parts[idx + 1].allSatisfy(\.isNumber) {
+                return parts[idx + 1]
+            }
+        }
+        return directID.isEmpty ? nil : directID
+    }
+
+    private static func hasUsableTweetContent(_ payload: EmbeddedTweetPayload) -> Bool {
+        let trimmedText = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedText.isEmpty && trimmedText != "View post on X" {
+            return true
+        }
+        return !payload.imageURLs.isEmpty || payload.videoURL != nil || payload.quotedTweet != nil
+    }
+
+    private static func fetchEmbeddedTweetData(
+        from url: URL,
+        cachePolicy: URLRequest.CachePolicy,
+        timeout: TimeInterval = 15
+    ) async throws -> (Data, URLResponse) {
+        var req = URLRequest(url: url, cachePolicy: cachePolicy, timeoutInterval: timeout)
+        req.setValue("ReaderPod/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        return try await ResilientHTTPClient.shared.data(for: req)
+    }
+
+    private static func fetchSingleEmbeddedTweetViaFX(tid: String) async -> EmbeddedTweetPayload? {
         struct MiniFXResponse: Decodable {
             let tweet: MiniFXTweet?
         }
@@ -923,85 +1176,215 @@ public enum LiveWebArticleExtractor {
             let thumbnail_url: String?
         }
 
-        return await withTaskGroup(of: (String, EmbeddedTweetPayload?).self) { group in
-            for tid in ids.prefix(24) {
-                group.addTask {
-                    guard let apiURL = URL(string: "https://api.fxtwitter.com/i/status/\(tid)") else {
-                        return (tid, nil)
+        guard let apiURL = URL(string: "https://api.fxtwitter.com/i/status/\(tid)") else {
+            return nil
+        }
+
+        for attempt in 0..<2 {
+            let cachePolicy: URLRequest.CachePolicy = attempt == 0 ? .returnCacheDataElseLoad : .reloadIgnoringLocalCacheData
+            do {
+                let (data, resp) = try await fetchEmbeddedTweetData(from: apiURL, cachePolicy: cachePolicy)
+                guard let http = resp as? HTTPURLResponse else {
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        continue
                     }
-                    var req = URLRequest(url: apiURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
-                    req.setValue("ReaderPod/1.0", forHTTPHeaderField: "User-Agent")
-                    req.setValue("application/json", forHTTPHeaderField: "Accept")
-                    guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                          let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                          let decoded = try? JSONDecoder().decode(MiniFXResponse.self, from: data),
-                          let tw = decoded.tweet else {
-                        return (tid, nil)
+                    return nil
+                }
+                if http.statusCode == 429 || (500...599).contains(http.statusCode) {
+                    if attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(350))
+                        continue
                     }
-                    let handle = tw.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
-                    let name = tw.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let displayName = (name?.isEmpty == false) ? name! : "@\(handle)"
-                    let text = tw.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    let photos = (tw.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
-                    let firstVideo = tw.media?.videos?.first
-                    let nestedQuote: EmbeddedQuotedTweet? = tw.quote.flatMap { q in
-                        let qHandle = q.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
-                        let qNameRaw = q.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let qName = (qNameRaw?.isEmpty == false) ? qNameRaw! : "@\(qHandle)"
-                        let rawQText = q.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                        let qArticleTitle = q.article?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let qArticlePreview = q.article?.preview_text?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let qArticleCover = q.article?.cover_media?.media_info?.original_img_url
-                        let qText: String = {
-                            if qArticleTitle?.isEmpty == false,
-                               rawQText.contains("x.com/i/article/") {
-                                return ""
-                            }
-                            return rawQText
-                        }()
-                        let qPhotos = (q.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
-                        let qVideo = q.media?.videos?.first
-                        guard !qText.isEmpty || !qPhotos.isEmpty || qVideo?.url != nil || qArticleTitle?.isEmpty == false else {
-                            return nil
+                    return nil
+                }
+                guard (200...299).contains(http.statusCode),
+                      let decoded = try? JSONDecoder().decode(MiniFXResponse.self, from: data),
+                      let tw = decoded.tweet else {
+                    return nil
+                }
+                let handle = tw.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
+                let name = tw.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayName = (name?.isEmpty == false) ? name! : "@\(handle)"
+                let text = tw.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let photos = (tw.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
+                let firstVideo = tw.media?.videos?.first
+                let nestedQuote: EmbeddedQuotedTweet? = tw.quote.flatMap { q in
+                    let qHandle = q.author?.screen_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "x"
+                    let qNameRaw = q.author?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qName = (qNameRaw?.isEmpty == false) ? qNameRaw! : "@\(qHandle)"
+                    let rawQText = q.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let qArticleTitle = q.article?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qArticlePreview = q.article?.preview_text?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let qArticleCover = q.article?.cover_media?.media_info?.original_img_url
+                    let qText: String = {
+                        if qArticleTitle?.isEmpty == false,
+                           rawQText.contains("x.com/i/article/") {
+                            return ""
                         }
-                        let qID = q.id ?? "\(tid)-quote"
-                        return EmbeddedQuotedTweet(
-                            tweetID: qID,
-                            authorName: qName,
-                            screenName: qHandle,
-                            avatarURL: q.author?.avatar_url,
-                            text: qText,
-                            createdTimestamp: q.created_timestamp,
-                            imageURLs: qPhotos,
-                            videoURL: qVideo?.url,
-                            videoPosterURL: qVideo?.thumbnail_url,
-                            tweetURL: q.url ?? "https://x.com/\(qHandle)/status/\(qID)",
-                            articleTitle: qArticleTitle,
-                            articlePreview: qArticlePreview,
-                            articleCoverURL: qArticleCover
-                        )
+                        return rawQText
+                    }()
+                    let qPhotos = (q.media?.photos ?? []).compactMap(\.url).filter { !$0.isEmpty }
+                    let qVideo = q.media?.videos?.first
+                    guard !qText.isEmpty || !qPhotos.isEmpty || qVideo?.url != nil || qArticleTitle?.isEmpty == false else {
+                        return nil
                     }
-                    let payload = EmbeddedTweetPayload(
-                        tweetID: tw.id ?? tid,
-                        authorName: displayName,
-                        screenName: handle,
-                        avatarURL: tw.author?.avatar_url,
-                        text: text,
-                        createdTimestamp: tw.created_timestamp,
-                        imageURLs: photos,
-                        videoURL: firstVideo?.url,
-                        videoPosterURL: firstVideo?.thumbnail_url,
-                        tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)",
-                        quotedTweet: nestedQuote,
-                        schemaVersion: 3
+                    let qID = q.id ?? "\(tid)-quote"
+                    return EmbeddedQuotedTweet(
+                        tweetID: qID,
+                        authorName: qName,
+                        screenName: qHandle,
+                        avatarURL: q.author?.avatar_url,
+                        text: qText,
+                        createdTimestamp: q.created_timestamp,
+                        imageURLs: qPhotos,
+                        videoURL: qVideo?.url,
+                        videoPosterURL: qVideo?.thumbnail_url,
+                        tweetURL: q.url ?? "https://x.com/\(qHandle)/status/\(qID)",
+                        articleTitle: qArticleTitle,
+                        articlePreview: qArticlePreview,
+                        articleCoverURL: qArticleCover
                     )
-                    return (tid, payload)
+                }
+                let payload = EmbeddedTweetPayload(
+                    tweetID: tw.id ?? tid,
+                    authorName: displayName,
+                    screenName: handle,
+                    avatarURL: tw.author?.avatar_url,
+                    text: text,
+                    createdTimestamp: tw.created_timestamp,
+                    imageURLs: photos,
+                    videoURL: firstVideo?.url,
+                    videoPosterURL: firstVideo?.thumbnail_url,
+                    tweetURL: tw.url ?? "https://x.com/\(handle)/status/\(tid)",
+                    quotedTweet: nestedQuote,
+                    schemaVersion: 3
+                )
+                return hasUsableTweetContent(payload) ? payload : nil
+            } catch {
+                if attempt == 0 {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    continue
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    private static func fetchSingleEmbeddedTweetViaVX(tid: String) async -> EmbeddedTweetPayload? {
+        struct MiniVXMediaItem: Decodable {
+            let type: String?
+            let url: String?
+            let thumbnail_url: String?
+        }
+        struct MiniVXResponse: Decodable {
+            let tweetID: String?
+            let text: String?
+            let user_name: String?
+            let user_screen_name: String?
+            let user_profile_image_url: String?
+            let mediaURLs: [String]?
+            let media_extended: [MiniVXMediaItem]?
+            let tweetURL: String?
+            let date_epoch: Double?
+        }
+
+        guard let apiURL = URL(string: "https://api.vxtwitter.com/i/status/\(tid)") else {
+            return nil
+        }
+        guard let (data, resp) = try? await fetchEmbeddedTweetData(from: apiURL, cachePolicy: .returnCacheDataElseLoad),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let decoded = try? JSONDecoder().decode(MiniVXResponse.self, from: data) else {
+            return nil
+        }
+
+        let handleRaw = decoded.user_screen_name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handle = (handleRaw?.isEmpty == false) ? handleRaw! : "x"
+        let nameRaw = decoded.user_name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (nameRaw?.isEmpty == false) ? nameRaw! : "@\(handle)"
+        let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let extended = decoded.media_extended ?? []
+        let videoItem = extended.first {
+            let kind = $0.type?.lowercased()
+            return (kind == "video" || kind == "gif") && ($0.url?.isEmpty == false)
+        }
+        var imageURLs = extended
+            .filter { ($0.type?.lowercased() ?? "image") == "image" }
+            .compactMap(\.url)
+            .filter { !$0.isEmpty }
+        var videoURL = videoItem?.url
+        let videoPosterURL = videoItem?.thumbnail_url
+
+        if imageURLs.isEmpty && videoURL == nil {
+            for mediaURL in decoded.mediaURLs ?? [] where !mediaURL.isEmpty {
+                if mediaURL.lowercased().contains(".mp4") {
+                    if videoURL == nil {
+                        videoURL = mediaURL
+                    }
+                } else {
+                    imageURLs.append(mediaURL)
                 }
             }
+        }
+
+        let resolvedTweetID = decoded.tweetID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTweetID = (resolvedTweetID?.isEmpty == false) ? resolvedTweetID! : tid
+        let resolvedURL = decoded.tweetURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTweetURL = (resolvedURL?.isEmpty == false) ? resolvedURL! : "https://x.com/\(handle)/status/\(finalTweetID)"
+
+        let payload = EmbeddedTweetPayload(
+            tweetID: finalTweetID,
+            authorName: displayName,
+            screenName: handle,
+            avatarURL: decoded.user_profile_image_url,
+            text: text,
+            createdTimestamp: decoded.date_epoch,
+            imageURLs: imageURLs,
+            videoURL: videoURL,
+            videoPosterURL: videoPosterURL,
+            tweetURL: finalTweetURL,
+            quotedTweet: nil,
+            schemaVersion: 3
+        )
+        return hasUsableTweetContent(payload) ? payload : nil
+    }
+
+    private static func fetchSingleEmbeddedTweet(tid: String) async -> EmbeddedTweetPayload? {
+        if let fxPayload = await fetchSingleEmbeddedTweetViaFX(tid: tid) {
+            return fxPayload
+        }
+        return await fetchSingleEmbeddedTweetViaVX(tid: tid)
+    }
+
+    private static func fetchEmbeddedTweets(ids: [String]) async -> [String: EmbeddedTweetPayload] {
+        let cappedIDs = Array(ids.prefix(40))
+        guard !cappedIDs.isEmpty else { return [:] }
+        let maxConcurrency = 3
+
+        return await withTaskGroup(of: (String, EmbeddedTweetPayload?).self) { group in
+            var nextIndex = 0
+            let initialCount = min(maxConcurrency, cappedIDs.count)
+            while nextIndex < initialCount {
+                let tid = cappedIDs[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    (tid, await fetchSingleEmbeddedTweet(tid: tid))
+                }
+            }
+
             var result: [String: EmbeddedTweetPayload] = [:]
-            for await (tid, payload) in group {
+            while let (tid, payload) = await group.next() {
                 if let payload {
                     result[tid] = payload
+                }
+                if nextIndex < cappedIDs.count {
+                    let nextID = cappedIDs[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        (nextID, await fetchSingleEmbeddedTweet(tid: nextID))
+                    }
                 }
             }
             return result
@@ -1046,9 +1429,9 @@ public enum LiveWebArticleExtractor {
         }
 
         do {
-            var request = URLRequest(url: lookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            var request = URLRequest(url: lookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             request.httpMethod = "GET"
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -1060,9 +1443,9 @@ public enum LiveWebArticleExtractor {
                 if let exact = episodes.first(where: { $0.trackId == reqID }) {
                     targetEpisode = exact
                 } else if let directLookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(reqID)") {
-                    var epReq = URLRequest(url: directLookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+                    var epReq = URLRequest(url: directLookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
                     epReq.httpMethod = "GET"
-                    if let (epData, epResp) = try? await URLSession.shared.data(for: epReq),
+                    if let (epData, epResp) = try? await ResilientHTTPClient.shared.data(for: epReq),
                        let epHTTP = epResp as? HTTPURLResponse,
                        (200...299).contains(epHTTP.statusCode),
                        let epDecoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: epData) {
@@ -1181,9 +1564,9 @@ public enum LiveWebArticleExtractor {
         if let match = canonicalURL.firstMatch(of: /id(\d{6,})/) {
             let collectionID = String(match.output.1)
             if let lookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(collectionID)&entity=podcast") {
-                var request = URLRequest(url: lookupURL)
-                request.timeoutInterval = 8
-                if let (data, response) = try? await URLSession.shared.data(for: request),
+                var request = URLRequest(url: lookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                request.httpMethod = "GET"
+                if let (data, response) = try? await ResilientHTTPClient.shared.data(for: request),
                    let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                    let decoded = try? JSONDecoder().decode(LookupResponse.self, from: data),
                    let raw = decoded.results.first?.artworkUrl600 ?? decoded.results.first?.artworkUrl100,
@@ -1200,9 +1583,9 @@ public enum LiveWebArticleExtractor {
             .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         if !episodeQuery.isEmpty,
            let searchURL = URL(string: "https://itunes.apple.com/search?term=\(episodeQuery)&entity=podcastEpisode&limit=5") {
-            var request = URLRequest(url: searchURL)
-            request.timeoutInterval = 8
-            if let (data, response) = try? await URLSession.shared.data(for: request),
+            var request = URLRequest(url: searchURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            request.httpMethod = "GET"
+            if let (data, response) = try? await ResilientHTTPClient.shared.data(for: request),
                let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let decoded = try? JSONDecoder().decode(LookupResponse.self, from: data) {
                 let lowerTitle = title.lowercased()
@@ -1221,9 +1604,9 @@ public enum LiveWebArticleExtractor {
             .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
         if !showTerm.isEmpty,
            let showURL = URL(string: "https://itunes.apple.com/search?term=\(showTerm)&entity=podcast&limit=3") {
-            var request = URLRequest(url: showURL)
-            request.timeoutInterval = 8
-            if let (data, response) = try? await URLSession.shared.data(for: request),
+            var request = URLRequest(url: showURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            request.httpMethod = "GET"
+            if let (data, response) = try? await ResilientHTTPClient.shared.data(for: request),
                let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let decoded = try? JSONDecoder().decode(LookupResponse.self, from: data),
                let raw = decoded.results.first?.artworkUrl600 ?? decoded.results.first?.artworkUrl100,
@@ -1253,7 +1636,9 @@ public enum LiveWebArticleExtractor {
             let feedUrl: String?
         }
         do {
-            let (data, response) = try await URLSession.shared.data(from: searchURL)
+            var searchRequest = URLRequest(url: searchURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+            searchRequest.httpMethod = "GET"
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: searchRequest)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
             let decoded = try JSONDecoder().decode(SearchResp.self, from: data)
             for item in decoded.results {
@@ -1282,9 +1667,9 @@ public enum LiveWebArticleExtractor {
         episodeTitle: String
     ) async -> [ContentBlock] {
         do {
-            var req = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            var req = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             req.httpMethod = "GET"
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: req)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let xml = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
                 return []
@@ -1324,7 +1709,7 @@ public enum LiveWebArticleExtractor {
 
             var tReq = URLRequest(url: transcriptURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             tReq.httpMethod = "GET"
-            let (tData, tResp) = try await URLSession.shared.data(for: tReq)
+            let (tData, tResp) = try await ResilientHTTPClient.shared.data(for: tReq)
             guard let tHTTP = tResp as? HTTPURLResponse, (200...299).contains(tHTTP.statusCode),
                   let vttText = String(data: tData, encoding: .utf8) else {
                 return []
@@ -1449,46 +1834,45 @@ public enum LiveWebArticleExtractor {
     }
 
     /// Automatic Cloud AI STT fallback when a podcast RSS feed has no `<podcast:transcript>`:
-    /// sends the direct audio URL to ReaderPod Edge `/v1/reader-audio/audio/transcribe` and returns clean `[MM:SS]` blocks.
+    /// streams the direct audio URL through `CloudSTTClient` (`/v1/reader-audio/audio/transcribe` -> Fish Audio `transcribe-2-pro`)
+    /// and returns clean timestamped `[MM:SS]` / `[H:MM:SS]` blocks.
     public static func transcribeAudioViaCloudSTT(audioURL: URL, bearerToken: String?) async -> [ContentBlock] {
         let endpoint = LiveServicesManager.apiBaseURL
             .appendingPathComponent("reader-audio/audio/transcribe")
-        struct STTReq: Encodable {
-            let audio_url: String
-            let verbatim: Bool
-        }
-        struct STTSeg: Decodable {
-            let start_ms: Int
-            let text: String
-        }
-        struct STTResp: Decodable {
-            let text: String?
-            let segments: [STTSeg]?
-        }
-        do {
-            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let bearerToken, !bearerToken.isEmpty {
-                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            }
-            request.httpBody = try JSONEncoder().encode(STTReq(audio_url: audioURL.absoluteString, verbatim: false))
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
-            let decoded = try JSONDecoder().decode(STTResp.self, from: data)
-            if let segs = decoded.segments, !segs.isEmpty {
+        let result = await CloudSTTClient.transcribeStream(
+            endpointURL: endpoint,
+            audioURL: audioURL,
+            verbatim: false,
+            bearerToken: bearerToken
+        )
+
+        switch result {
+        case .failure(let error):
+            logger.error("Auto Cloud STT fallback failed: \(String(describing: error), privacy: .public)")
+            return []
+
+        case .success(let decoded):
+            if !decoded.segments.isEmpty {
                 var blocks: [ContentBlock] = []
-                var groupStartMS = segs[0].start_ms
+                var groupStartMS = decoded.segments[0].startMS
+                var groupSpeaker = decoded.segments[0].speaker
                 var groupTexts: [String] = []
                 var groupChars = 0
+
+                func formatTimestampMS(_ ms: Int) -> String {
+                    let totalSec = max(0, ms / 1000)
+                    if totalSec >= 3600 {
+                        return String(format: "%d:%02d:%02d", totalSec / 3600, (totalSec % 3600) / 60, totalSec % 60)
+                    }
+                    return String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
+                }
 
                 func emit() {
                     let body = groupTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !body.isEmpty else { return }
-                    let totalSec = max(0, groupStartMS / 1000)
-                    let ts = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
-                    let formatted = "[\(ts)]  \(body)"
+                    let ts = formatTimestampMS(groupStartMS)
+                    let speakerPrefix = groupSpeaker.flatMap { $0.isEmpty ? nil : "\($0): " } ?? ""
+                    let formatted = "[\(ts)]  \(speakerPrefix)\(body)"
                     let idx = blocks.count
                     blocks.append(
                         ContentBlock(
@@ -1502,10 +1886,16 @@ public enum LiveWebArticleExtractor {
                     groupChars = 0
                 }
 
-                for seg in segs {
+                for seg in decoded.segments {
                     let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !t.isEmpty else { continue }
-                    if groupTexts.isEmpty { groupStartMS = seg.start_ms }
+                    if !groupTexts.isEmpty && seg.speaker != groupSpeaker {
+                        emit()
+                    }
+                    if groupTexts.isEmpty {
+                        groupStartMS = seg.startMS
+                        groupSpeaker = seg.speaker
+                    }
                     groupTexts.append(t)
                     groupChars += t.count
                     if groupTexts.count >= 4 || groupChars >= 420 { emit() }
@@ -1513,8 +1903,10 @@ public enum LiveWebArticleExtractor {
                 emit()
                 if !blocks.isEmpty { return blocks }
             }
-            if let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                return text
+
+            let trimmedText = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedText.isEmpty {
+                return trimmedText
                     .components(separatedBy: CharacterSet.newlines)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -1528,10 +1920,8 @@ public enum LiveWebArticleExtractor {
                         )
                     }
             }
-        } catch {
-            logger.error("Auto Cloud STT fallback failed: \(error.localizedDescription, privacy: .public)")
+            return []
         }
-        return []
     }
 
     public static func isDirectAudioURL(_ url: URL) -> Bool {
@@ -1544,17 +1934,16 @@ public enum LiveWebArticleExtractor {
         let videoID = extractYouTubeVideoID(from: url)
         let watchURL = videoID.flatMap { URL(string: "https://www.youtube.com/watch?v=\($0)") } ?? url
 
+        let desktopUserAgent =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
         var request = URLRequest(url: watchURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.httpMethod = "GET"
-        request.setValue(
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-            forHTTPHeaderField: "User-Agent"
-        )
+        request.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let html: String
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -1564,7 +1953,9 @@ public enum LiveWebArticleExtractor {
             return nil
         }
 
-        guard let playerJSON = extractBalancedJSONObject(in: html, afterMarker: "ytInitialPlayerResponse"),
+        guard let playerJSON = extractBalancedJSONObject(in: html, afterMarker: "ytInitialPlayerResponse =")
+                ?? extractBalancedJSONObject(in: html, afterMarker: "var ytInitialPlayerResponse =")
+                ?? extractBalancedJSONObject(in: html, afterMarker: "ytInitialPlayerResponse="),
               let jsonData = playerJSON.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any] else {
             return nil
@@ -1592,15 +1983,22 @@ public enum LiveWebArticleExtractor {
         var blocks: [ContentBlock] = []
         if let captions = root["captions"] as? [String: Any],
            let renderer = captions["playerCaptionsTracklistRenderer"] as? [String: Any],
-           let tracks = renderer["captionTracks"] as? [[String: Any]],
-           let preferredTrackURL = selectPreferredYouTubeCaptionURL(from: tracks) {
-            var capReq = URLRequest(url: preferredTrackURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-            capReq.httpMethod = "GET"
-            if let (capData, capResp) = try? await URLSession.shared.data(for: capReq),
-               let capHTTP = capResp as? HTTPURLResponse,
-               (200...299).contains(capHTTP.statusCode) {
-                let captionBody = decodeText(from: capData)
-                blocks = parseYouTubeCaptionXMLToBlocks(captionBody)
+           let tracks = renderer["captionTracks"] as? [[String: Any]] {
+            for candidateURL in orderedYouTubeCaptionURLs(from: tracks) {
+                var capReq = URLRequest(url: candidateURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+                capReq.httpMethod = "GET"
+                capReq.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+                capReq.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+                if let (capData, capResp) = try? await ResilientHTTPClient.shared.data(for: capReq),
+                   let capHTTP = capResp as? HTTPURLResponse,
+                   (200...299).contains(capHTTP.statusCode) {
+                    let captionBody = decodeText(from: capData)
+                    let parsed = parseYouTubeCaptionXMLToBlocks(captionBody)
+                    if !parsed.isEmpty {
+                        blocks = parsed
+                        break
+                    }
+                }
             }
         }
 
@@ -1621,7 +2019,30 @@ public enum LiveWebArticleExtractor {
             }
         }
 
-        guard !blocks.isEmpty else { return nil }
+        // Return a clean metadata stub instead of nil when valid videoDetails exist without captions/description,
+        // so YouTube pages never fall through to raw HTML scraping.
+        if blocks.isEmpty {
+            guard videoDetails != nil else { return nil }
+            let resolvedVideoID = videoID ?? (videoDetails?["videoId"] as? String)
+            let embedURL = resolvedVideoID.map { "https://www.youtube.com/embed/\($0)" }
+            let durationVal = lengthSeconds > 0 ? lengthSeconds : nil
+            let plainText = encodeVideoBlockPlainText(
+                posterURL: thumbnailURL?.absoluteString,
+                embedURL: embedURL,
+                provider: "YouTube",
+                durationSeconds: durationVal
+            )
+            blocks.append(
+                ContentBlock(
+                    locatorID: "hero-video",
+                    position: 0,
+                    blockType: "video",
+                    level: durationVal,
+                    plainText: plainText,
+                    mediaRef: watchURL.absoluteString
+                )
+            )
+        }
 
         let estimatedMinutes: Int = {
             if lengthSeconds > 0 {
@@ -1712,6 +2133,45 @@ public enum LiveWebArticleExtractor {
         return nil
     }
 
+    private static func orderedYouTubeCaptionURLs(from tracks: [[String: Any]]) -> [URL] {
+        func trackURL(_ track: [String: Any]) -> URL? {
+            guard let raw = track["baseUrl"] as? String else { return nil }
+            let unescaped = raw
+                .replacingOccurrences(of: "\\u0026", with: "&")
+                .replacingOccurrences(of: "&amp;", with: "&")
+            return URL(string: unescaped)
+        }
+        func isASR(_ track: [String: Any]) -> Bool {
+            (track["kind"] as? String)?.lowercased() == "asr"
+        }
+        func lang(_ track: [String: Any]) -> String {
+            (track["languageCode"] as? String)?.lowercased() ?? ""
+        }
+
+        var ordered: [URL] = []
+        var seen = Set<String>()
+        func appendUnique(_ url: URL?) {
+            guard let url else { return }
+            if seen.insert(url.absoluteString).inserted {
+                ordered.append(url)
+            }
+        }
+
+        // Priority: preferred track (manual en -> manual zh -> any manual -> asr en -> first),
+        // then remaining English tracks, then any remaining available tracks.
+        appendUnique(selectPreferredYouTubeCaptionURL(from: tracks))
+        for track in tracks where !isASR(track) && lang(track).hasPrefix("en") {
+            appendUnique(trackURL(track))
+        }
+        for track in tracks where isASR(track) && lang(track).hasPrefix("en") {
+            appendUnique(trackURL(track))
+        }
+        for track in tracks {
+            appendUnique(trackURL(track))
+        }
+        return ordered
+    }
+
     private static func selectPreferredYouTubeCaptionURL(from tracks: [[String: Any]]) -> URL? {
         func trackURL(_ track: [String: Any]) -> URL? {
             guard let raw = track["baseUrl"] as? String else { return nil }
@@ -1742,17 +2202,52 @@ public enum LiveWebArticleExtractor {
         return tracks.first.flatMap(trackURL)
     }
 
+    private static func parseYouTubeJSON3Cues(from raw: String) -> [(startSec: Int, text: String)] {
+        guard let braceIdx = raw.firstIndex(of: "{"),
+              let jsonData = String(raw[braceIdx...]).data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
+              let events = root["events"] as? [[String: Any]] else {
+            return []
+        }
+        var cues: [(startSec: Int, text: String)] = []
+        for event in events {
+            guard let segs = event["segs"] as? [[String: Any]], !segs.isEmpty else { continue }
+            let startMS: Int = {
+                if let ms = event["tStartMs"] as? Int { return ms }
+                if let ms = event["tStartMs"] as? Double { return Int(ms) }
+                if let msStr = event["tStartMs"] as? String, let ms = Int(msStr) { return ms }
+                return 0
+            }()
+            let rawJoined = segs.compactMap { $0["utf8"] as? String }.joined()
+            let cleaned = normalizeWhitespace(
+                decodeHTMLEntities(rawJoined.replacingOccurrences(of: "\n", with: " "))
+            )
+            if !cleaned.isEmpty {
+                cues.append((max(0, startMS / 1000), cleaned))
+            }
+        }
+        return cues
+    }
+
     private static func parseYouTubeCaptionXMLToBlocks(_ xml: String) -> [ContentBlock] {
         var cues: [(startSec: Int, text: String)] = []
+        let trimmedInput = xml.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // YouTube `json3` caption payload: {"events":[{"tStartMs":12340,"segs":[{"utf8":"..."}]}]}
+        if trimmedInput.hasPrefix("{") {
+            cues = parseYouTubeJSON3Cues(from: trimmedInput)
+        }
 
         // Standard YouTube timedtext XML: <text start="12.34" dur="3.5">...</text>
-        let textRegex = #/<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>/#.ignoresCase()
-        for match in xml.matches(of: textRegex) {
-            let startSec = max(0, Int((Double(match.output.1) ?? 0).rounded(.down)))
-            let rawBody = String(match.output.2)
-            let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
-            if !cleaned.isEmpty {
-                cues.append((startSec, cleaned))
+        if cues.isEmpty {
+            let textRegex = #/<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>/#.ignoresCase()
+            for match in xml.matches(of: textRegex) {
+                let startSec = max(0, Int((Double(match.output.1) ?? 0).rounded(.down)))
+                let rawBody = String(match.output.2)
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
+                if !cleaned.isEmpty {
+                    cues.append((startSec, cleaned))
+                }
             }
         }
 
@@ -1767,6 +2262,11 @@ public enum LiveWebArticleExtractor {
                     cues.append((startSec, cleaned))
                 }
             }
+        }
+
+        // Fallback json3 when response had leading BOM/prefix before `{`
+        if cues.isEmpty && trimmedInput.contains("\"events\"") {
+            cues = parseYouTubeJSON3Cues(from: trimmedInput)
         }
 
         guard !cues.isEmpty else { return [] }
@@ -1962,29 +2462,29 @@ public enum LiveWebArticleExtractor {
         safariCaptureFileURLs(for: url).contains { FileManager.default.fileExists(atPath: $0.path) }
     }
 
-    private static func consumeCapturedSafariHTML(for url: URL) -> String? {
-        let candidates = safariCaptureFileURLs(for: url)
-        var matchedHTML: String?
-        for fileURL in candidates {
-            if matchedHTML == nil,
-               let html = try? String(contentsOf: fileURL, encoding: .utf8),
-               !html.isEmpty {
-                matchedHTML = html
-            }
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                try? FileManager.default.removeItem(at: fileURL)
+    private static func readCapturedSafariHTML(for url: URL) -> String? {
+        for fileURL in safariCaptureFileURLs(for: url) {
+            if let html = try? String(contentsOf: fileURL, encoding: .utf8), !html.isEmpty {
+                return html
             }
         }
-        return matchedHTML
+        return nil
     }
 
-    /// Consumes and extracts a Safari Share Extension DOM capture for the given URL if present.
+    private static func deleteCapturedSafariHTML(for url: URL) {
+        for fileURL in safariCaptureFileURLs(for: url) where FileManager.default.fileExists(atPath: fileURL.path) {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    /// Extracts a Safari Share Extension DOM capture for the given URL if present, deleting it only on success.
     public static func consumeAndExtractCapturedSafariHTML(for url: URL) -> ExtractedWebArticle? {
-        guard let html = consumeCapturedSafariHTML(for: url),
+        guard let html = readCapturedSafariHTML(for: url),
               let extracted = extractHTML(html: html, baseURL: url),
-              extracted.blocks.filter({ $0.blockType != "image" }).count >= 2 else {
+              extracted.blocks.filter({ $0.blockType != "image" && $0.blockType != "cover" }).count >= 2 else {
             return nil
         }
+        deleteCapturedSafariHTML(for: url)
         return extracted
     }
 
@@ -2164,7 +2664,7 @@ public enum LiveWebArticleExtractor {
             rawBlocks.append(item)
         }
 
-        if rawBlocks.filter({ $0.type != "image" }).isEmpty {
+        if rawBlocks.filter({ $0.type != "image" && $0.type != "cover" }).isEmpty {
             if let metaDescription, !metaDescription.isEmpty {
                 rawBlocks.append(("paragraph", nil, metaDescription, nil))
             } else {

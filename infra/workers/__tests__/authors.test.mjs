@@ -1,0 +1,388 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  handleAuthorResolve,
+  isArticleStrictlyForXAuthor,
+  isXHost,
+  parsePublicXArticlesHtml,
+} from "../authors.ts";
+
+describe("X Author Resolution & Shared-Hosting Isolation", () => {
+  it("isArticleStrictlyForXAuthor rejects foreign X authors (Thariq, OpenAI Developers) for dominik kundel", () => {
+    assert.equal(isXHost("x.com"), true);
+    assert.equal(isXHost("twitter.com"), true);
+    assert.equal(isXHost("dkundel.com"), false);
+
+    // Foreign X users MUST be rejected
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://x.com/trq212/status/1900000000000000001",
+        "Making Playgrounds using Claude Code",
+        "Thariq",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com"
+      ),
+      false
+    );
+
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://x.com/OpenAIDevs/status/1900000000000000002",
+        "November for OpenAI developers",
+        "OpenAI Developers",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com"
+      ),
+      false
+    );
+
+    // Dominik Kundel's own X post and personal blog post MUST be accepted
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://x.com/dkundel/status/1900000000000000003",
+        "Building Developer Experience at OpenAI",
+        "Dominik Kundel",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com"
+      ),
+      true
+    );
+
+    assert.equal(
+      isArticleStrictlyForXAuthor(
+        "https://dkundel.com/blog/codex-app-server",
+        "The Codex App Server",
+        "Dominik Kundel",
+        "dkundel",
+        "Dominik Kundel",
+        "dkundel.com"
+      ),
+      true
+    );
+  });
+
+  it("handleAuthorResolve resolves X author via fxtwitter + personal site + strictly scoped Exa search", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (url === "https://api.fxtwitter.com/dkundel") {
+          return Response.json({
+            code: 200,
+            message: "OK",
+            user: {
+              screen_name: "dkundel",
+              name: "Dominik Kundel",
+              description: "Developer Experience & SDKs at OpenAI",
+              avatar_url: "https://pbs.twimg.com/profile_images/12345/dkundel_normal.jpg",
+              website: { url: "https://dkundel.com", display_url: "dkundel.com" },
+            },
+          });
+        }
+
+        if (url === "https://dkundel.com/" || url === "https://dkundel.com") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Dominik Kundel</title>
+              <link rel="alternate" type="application/rss+xml" href="https://dkundel.com/rss.xml" />
+            </head><body>
+              <a href="/blog/agent-sdks">Designing Agent SDKs</a>
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+
+        if (url === "https://api.exa.ai/search") {
+          return Response.json({
+            results: [
+              {
+                title: "Making Playgrounds using Claude Code",
+                url: "https://x.com/trq212/status/1900000000000000001",
+                author: "Thariq",
+              },
+              {
+                title: "November for OpenAI developers",
+                url: "https://x.com/OpenAIDevs/status/1900000000000000002",
+                author: "OpenAI Developers",
+              },
+              {
+                title: "Codex SDK Deep Dive",
+                url: "https://x.com/dkundel/status/1900000000000000009",
+                author: "Dominik Kundel",
+                publishedDate: "2026-11-15T12:00:00.000Z",
+              },
+            ],
+          });
+        }
+
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=dominik%20kundel&handle=dkundel&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { EXA_API_KEY: "test-key" });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(data.display_name, "Dominik Kundel");
+      assert.equal(data.domain, "dkundel.com");
+      assert.equal(data.bio, "Developer Experience & SDKs at OpenAI");
+      assert.equal(data.avatar_url, "https://pbs.twimg.com/profile_images/12345/dkundel_400x400.jpg");
+      assert.equal(data.feed_url, "https://dkundel.com/rss.xml");
+
+      const urls = data.articles.map((a) => a.url);
+      assert.ok(urls.includes("https://x.com/dkundel/status/1900000000000000009"));
+      assert.ok(!urls.includes("https://x.com/trq212/status/1900000000000000001"));
+      assert.ok(!urls.includes("https://x.com/OpenAIDevs/status/1900000000000000002"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("parsePublicXArticlesHtml extracts X Articles with covers and rejects foreign accounts", () => {
+    const sampleHtml = `
+      <div class="timeline-item author-ryangrowthh" data-username="ryangrowthh">
+        <a class="tweet-link" href="/ryangrowthh/status/2129954818718576973#m"></a>
+        <span class="tweet-date"><a href="/ryangrowthh/status/2129954818718576973#m" title="Dec 7, 2026 · 3:02 PM UTC">Dec 7</a></span>
+        <div class="card large"><a class="card-container" href="/ryangrowthh/article/2129954818718576973">
+          <div class="card-image"><img src="https://pbs.twimg.com/media/HY49e_cbkAAvokj.jpg" /></div>
+          <h2 class="card-title">X Marketing 101: Winning the Timeline</h2>
+          <p class="card-description">The ultimate guide to organic reach.</p>
+        </a></div>
+      </div>
+      <div class="timeline-item author-otheruser" data-username="otheruser">
+        <a class="tweet-link" href="/otheruser/status/2129954818718579999#m"></a>
+        <div class="card large"><a class="card-container" href="/otheruser/article/2129954818718579999">
+          <h2 class="card-title">Unrelated Foreign Article</h2>
+        </a></div>
+      </div>
+    `;
+    const parsed = parsePublicXArticlesHtml(sampleHtml, "ryangrowthh", "Ryan");
+    assert.equal(parsed.articles.length, 1);
+    assert.equal(parsed.articles[0].url, "https://x.com/ryangrowthh/status/2129954818718576973");
+    assert.equal(parsed.articles[0].title, "X Marketing 101: Winning the Timeline");
+    assert.equal(parsed.articles[0].summary, "The ultimate guide to organic reach.");
+    assert.equal(parsed.articles[0].cover_image_url, "https://pbs.twimg.com/media/HY49e_cbkAAvokj.jpg");
+    assert.equal(parsed.articles[0].published_at, "2026-12-07T15:02:00.000Z");
+  });
+
+  it("handleAuthorResolve resolves X author articles WITHOUT EXA_API_KEY via public articles tab", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://api.fxtwitter.com/ryangrowthh") {
+          return Response.json({
+            code: 200,
+            user: {
+              screen_name: "ryangrowthh",
+              name: "Ryan",
+              description: "marketing guy",
+              avatar_url: "https://pbs.twimg.com/profile_images/1/ryan_normal.jpg",
+              website: null,
+            },
+          });
+        }
+        if (url === "https://teapawt.org/ryangrowthh/articles") {
+          return new Response(
+            `<div class="timeline-item author-ryangrowthh" data-username="ryangrowthh">
+              <a class="tweet-link" href="/ryangrowthh/status/2128880064855204219#m"></a>
+              <span class="tweet-date"><a href="/ryangrowthh/status/2128880064855204219#m" title="Dec 4, 2026 · 3:52 PM UTC">Dec 4</a></span>
+              <div class="card large"><a class="card-container" href="/ryangrowthh/article/2128880064855204219">
+                <div class="card-image"><img src="https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg" /></div>
+                <h2 class="card-title">Practical Guide to Radically Changing Your Life</h2>
+                <p class="card-description">A practical step-by-step guide.</p>
+              </a></div>
+            </div>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=x.com&author=Ryan&handle=ryangrowthh&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {});
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.display_name, "Ryan");
+      assert.equal(data.avatar_url, "https://pbs.twimg.com/profile_images/1/ryan_400x400.jpg");
+      assert.equal(data.articles.length, 1);
+      assert.equal(data.articles[0].url, "https://x.com/ryangrowthh/status/2128880064855204219");
+      assert.equal(data.articles[0].cover_image_url, "https://pbs.twimg.com/media/HYfjaqAbIAA075_.jpg");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleAuthorResolve resolves multi-author publication writer portrait (Hannah Wohl on theguardian.com) without returning publication logo or homepage RSS", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://hannahwohl.com/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>HANNAH WOHL</title>
+              <meta property="og:description" content="Hannah Wohl (PhD, Northwestern University), sociologist." />
+            </head><body>
+              <img data-src="https://images.squarespace-cdn.com/content/v1/123/Bio+pic+casual+crop.jpg" />
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const mockBucket = {
+        async get(key) {
+          if (key === "discover/catalog_v1.json") {
+            return {
+              async json() {
+                return {
+                  items: [
+                    {
+                      canonical_url: "https://www.theguardian.com/news/2026/dec/08/what-are-onlyfans-creators-really-selling",
+                      title: "What are OnlyFans creators really selling?",
+                      summary: "Sociological portrait of the platform economy.",
+                      author_name: "Hannah Wohl",
+                      source_name: "The Guardian Long Read",
+                      source_domain: "theguardian.com",
+                      cover_image_url: "https://i.guim.co.uk/img/media/abc/master/4018.jpg?width=1200&dpr=1&s=none&crop=none",
+                      published_at: "2026-12-08T05:00:00Z",
+                    },
+                    {
+                      canonical_url: "https://www.theguardian.com/us-news/2026/dec/09/other-journalist",
+                      title: "Unrelated Guardian Front Page Article",
+                      summary: "Written by someone else.",
+                      author_name: "Lauren Almeida",
+                      source_name: "The Guardian",
+                      source_domain: "theguardian.com",
+                      published_at: "2026-12-09T05:00:00Z",
+                    },
+                  ],
+                };
+              },
+            };
+          }
+          return null;
+        },
+        async put() {},
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=theguardian.com&author=Hannah%20Wohl&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, { CONTENT_BUCKET: mockBucket });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(data.display_name, "Hannah Wohl");
+      assert.equal(data.avatar_url, "https://images.squarespace-cdn.com/content/v1/123/Bio+pic+casual+crop.jpg");
+      assert.equal(data.feed_url, null, "Must never return Guardian homepage RSS for an individual contributor");
+      assert.equal(data.articles.length, 1);
+      assert.equal(data.articles[0].title, "What are OnlyFans creators really selling?");
+      assert.ok(!data.articles.some((a) => a.title.includes("Unrelated Guardian")));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("classifies a brand-new unknown publication as multi-author dynamically via RSS author cardinality (ZERO hardcoded domain list)", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://daily-chronicle-2030.org/" || url === "https://www.daily-chronicle-2030.org/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Daily Chronicle</title>
+              <meta property="og:site_name" content="Daily Chronicle" />
+              <link rel="alternate" type="application/rss+xml" href="https://daily-chronicle-2030.org/rss.xml" />
+              <script type="application/ld+json">{"@type":"NewsMediaOrganization","name":"Daily Chronicle","logo":"https://daily-chronicle-2030.org/logo.png"}</script>
+            </head><body><p>Latest news</p></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://daily-chronicle-2030.org/rss.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <item><title>Story 1</title><dc:creator>Alice Chen</dc:creator></item>
+              <item><title>Story 2</title><dc:creator>Bob Smith</dc:creator></item>
+              <item><title>Story 3</title><dc:creator>Carol Jones</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=daily-chronicle-2030.org&author=Alice%20Chen&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {});
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(data.is_personal_site, false, "Unknown multi-author publication must be classified dynamically");
+      assert.equal(data.feed_url, null, "Must never return publication homepage RSS for an individual writer");
+      assert.notEqual(
+        data.avatar_url,
+        "https://daily-chronicle-2030.org/logo.png",
+        "Must never leak publication logo as writer portrait"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("classifies a solo branded newsletter as a personal site when RSS confirms sole authorship", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://solo-dispatch-2030.org/" || url === "https://www.solo-dispatch-2030.org/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Solo Dispatch</title>
+              <meta property="og:site_name" content="Solo Dispatch" />
+              <link rel="alternate" type="application/rss+xml" href="https://solo-dispatch-2030.org/feed.xml" />
+            </head><body>
+              <img src="https://solo-dispatch-2030.org/avatar.jpg" alt="Maya Lin" class="author-photo" />
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://solo-dispatch-2030.org/feed.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <item><title>Essay 1</title><dc:creator>Maya Lin</dc:creator></item>
+              <item><title>Essay 2</title><dc:creator>Maya Lin</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const req = new Request(
+        "https://api.readerpod.internal/v1/authors/resolve?domain=solo-dispatch-2030.org&author=Maya%20Lin&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {});
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.equal(data.is_personal_site, true, "Solo branded newsletter verified by 1-author RSS must resolve as personal site");
+      assert.equal(data.feed_url, "https://solo-dispatch-2030.org/feed.xml");
+      assert.equal(data.avatar_url, "https://solo-dispatch-2030.org/avatar.jpg");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

@@ -755,15 +755,27 @@ class TranscribeRequestSchema(Schema):
     audio_url: str
     language: str | None = None
     verbatim: bool = False
+    keyterms: list[str] | None = None
 
 
 @router.post("/audio/transcribe")
 def transcribe_missing_transcript(
     request: Any,
     payload: TranscribeRequestSchema,
-) -> tuple[int, dict[str, Any]]:
-    """Fallback STT via Fish Audio `transcribe-2-pro` routed through Cloudflare AI Gateway."""
-    from apps.audio.tts_providers import FishAudioSTTService
+) -> Any:
+    """Fallback STT via Fish Audio `transcribe-2-pro` routed through Cloudflare AI Gateway.
+
+    Supports both synchronous JSON responses and Server-Sent Events (`Accept: text/event-stream`)
+    with live stage status, 5-second keepalive heartbeats, progressive segment emission, and
+    structured `FishSTTError` reporting.
+    """
+    import concurrent.futures
+    import json
+    import time
+
+    from django.http import StreamingHttpResponse
+
+    from apps.audio.tts_providers import FishAudioSTTService, FishSTTError
 
     stt = FishAudioSTTService()
     if not stt.is_configured:
@@ -771,15 +783,113 @@ def transcribe_missing_transcript(
             "code": "STT_GATEWAY_NOT_CONFIGURED",
             "message": "Cloudflare AI Gateway credentials are not configured for Fish Audio transcribe-2-pro.",
         }
-    try:
-        result = stt.transcribe_audio_url(
-            payload.audio_url,
-            language=payload.language,
-            verbatim=payload.verbatim,
+
+    accept_header = str(request.headers.get("Accept", "") or "").lower()
+    wants_sse = "text/event-stream" in accept_header
+
+    if not wants_sse:
+        try:
+            result = stt.transcribe_audio_url(
+                payload.audio_url,
+                language=payload.language,
+                verbatim=payload.verbatim,
+                keyterms=payload.keyterms,
+            )
+            return 200, result
+        except FishSTTError as exc:
+            http_status = (
+                exc.status_code
+                if exc.status_code in {400, 413, 415, 429, 502, 503, 504}
+                else 502
+            )
+            return http_status, {
+                "code": exc.error_code,
+                "message": exc.message,
+            }
+        except Exception as exc:
+            return 502, {
+                "code": "STT_UPSTREAM_ERROR",
+                "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
+            }
+
+    def _sse_frame(event_payload: dict[str, Any]) -> str:
+        return f"data: {json.dumps(event_payload, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+    def _stream_events():
+        yield _sse_frame(
+            {
+                "type": "status",
+                "stage": "downloading",
+                "message": "Fetching episode audio…",
+            }
         )
-        return 200, result
-    except Exception as exc:
-        return 502, {
-            "code": "STT_UPSTREAM_ERROR",
-            "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
-        }
+        try:
+            audio_bytes, content_type, filename = stt.download_audio_url(payload.audio_url)
+            yield _sse_frame(
+                {
+                    "type": "status",
+                    "stage": "transcribing",
+                    "message": "Transcribing with Fish Audio…",
+                    "audio_bytes": len(audio_bytes),
+                }
+            )
+
+            started_at = time.monotonic()
+            heartbeat_interval = max(0.01, float(getattr(stt, "HEARTBEAT_INTERVAL_SECONDS", 5.0)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    stt.transcribe_bytes,
+                    audio_bytes,
+                    filename=filename,
+                    content_type=content_type,
+                    language=payload.language,
+                    verbatim=payload.verbatim,
+                    keyterms=payload.keyterms,
+                )
+                while True:
+                    try:
+                        result = future.result(timeout=heartbeat_interval)
+                        break
+                    except concurrent.futures.TimeoutError:
+                        elapsed = round(time.monotonic() - started_at, 1)
+                        yield _sse_frame(
+                            {
+                                "type": "heartbeat",
+                                "stage": "transcribing",
+                                "elapsed_seconds": elapsed,
+                            }
+                        )
+
+            segments = result.get("segments") or []
+            total = len(segments)
+            for idx, seg in enumerate(segments):
+                yield _sse_frame(
+                    {
+                        "type": "segment",
+                        "index": idx,
+                        "total": total,
+                        "segment": seg,
+                    }
+                )
+            yield _sse_frame({"type": "done", **result})
+        except FishSTTError as exc:
+            yield _sse_frame(
+                {
+                    "type": "error",
+                    "code": exc.error_code,
+                    "message": exc.message,
+                }
+            )
+        except Exception as exc:
+            yield _sse_frame(
+                {
+                    "type": "error",
+                    "code": "STT_UPSTREAM_ERROR",
+                    "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
+                }
+            )
+
+    response = StreamingHttpResponse(_stream_events(), content_type="text/event-stream")
+    response["Cache-Control"] = "no-cache"
+    response["X-Accel-Buffering"] = "no"
+    return response

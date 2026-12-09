@@ -9,16 +9,50 @@ from apps.library.models import CanonicalArticle
 
 
 class DiscoverySource(models.Model):
-    """Zone A compliant public discovery source (RSS/Atom, HN API, or Editorial Seed)."""
+    """Zone A compliant public discovery source (RSS/Atom, HN API, Curated, Podcast Charts)."""
 
     class SourceKind(models.TextChoices):
         RSS = "rss", "RSS / Atom Feed"
         HN_API = "hn_api", "Hacker News Public API"
         EDITORIAL_SEED = "editorial_seed", "Editorial Seed"
+        KAGI_SMALLWEB = "kagi_smallweb", "Kagi Small Web Atom"
+        LOBSTERS_RSS = "lobsters_rss", "Lobsters RSS"
+        CURATED_LIST = "curated_list", "Cross-Media Curated Feed"
+        PODCAST_CHART = "podcast_chart", "Podcast Episodes Chart"
+        X_RANKING_FEED = "x_ranking_feed", "X Articles Ranking Feed"
+        SUBSTACK_CURATED = "substack_curated", "Substack Curated / Top Posts"
+        MEDIUM_CURATED = "medium_curated", "Medium Topic Picks / RSS"
+
+    class SourceCategory(models.TextChoices):
+        X_ARTICLES = "x_articles", "X Articles"
+        SUBSTACK = "substack", "Substack"
+        MEDIUM = "medium", "Medium"
+        CROSS_MEDIA_CURATED = "cross_media_curated", "Cross-Media Curated"
+        TRADITIONAL_MEDIA = "traditional_media", "Traditional Media"
+        INDEPENDENT_BLOG = "independent_blog", "Independent Blog"
+        TECH_COMMUNITY = "tech_community", "Tech Community"
+        PODCAST_EPISODES = "podcast_episodes", "Podcast Episodes"
+
+    class LicenseStatus(models.TextChoices):
+        VERIFIED_COMMERCIAL = "verified_commercial", "Verified Commercial License"
+        VERIFIED_PUBLIC_FEED = "verified_public_feed", "Verified Public Feed / Free API"
+        UNVERIFIED = "unverified", "Unverified (Disabled)"
+        RESTRICTED = "restricted", "Restricted / Prohibited by Terms (Disabled)"
+
+    class DisplayScope(models.TextChoices):
+        METADATA_ONLY = "metadata_only", "Metadata & Link Only"
+        METADATA_AND_EXCERPT = "metadata_and_excerpt", "Metadata & Publisher Excerpt"
+        PUBLIC_FULL_AUTHORIZED = "public_full_authorized", "Public / Licensed Full Text"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     source_kind = models.CharField(
         max_length=24, choices=SourceKind.choices, default=SourceKind.RSS
+    )
+    source_category = models.CharField(
+        max_length=32,
+        choices=SourceCategory.choices,
+        default=SourceCategory.INDEPENDENT_BLOG,
+        db_index=True,
     )
     name = models.CharField(max_length=255)
     feed_url = models.TextField(unique=True)
@@ -26,13 +60,42 @@ class DiscoverySource(models.Model):
     default_topics = models.JSONField(default=list)
     language_hint = models.CharField(max_length=16, default="en")
     is_active = models.BooleanField(default=True, db_index=True)
-    poll_interval_minutes = models.PositiveIntegerField(default=60)
+    license_status = models.CharField(
+        max_length=32,
+        choices=LicenseStatus.choices,
+        default=LicenseStatus.VERIFIED_PUBLIC_FEED,
+        db_index=True,
+    )
+    license_evidence_url = models.URLField(max_length=1000, blank=True, default="")
+    display_scope = models.CharField(
+        max_length=32,
+        choices=DisplayScope.choices,
+        default=DisplayScope.METADATA_AND_EXCERPT,
+    )
+    discovery_method = models.CharField(max_length=64, blank=True, default="curated_directory")
+    feed_verified_at = models.DateTimeField(null=True, blank=True)
+    daily_candidate_budget = models.PositiveIntegerField(default=35)
+    is_withdrawn = models.BooleanField(default=False, db_index=True)
+    poll_interval_minutes = models.PositiveIntegerField(default=1440)
     etag = models.CharField(max_length=255, null=True, blank=True)
     last_modified = models.CharField(max_length=255, null=True, blank=True)
     consecutive_failures = models.PositiveIntegerField(default=0)
     last_polled_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def is_collection_permitted(self) -> bool:
+        """Fail-closed source gate: unknown/restricted/withdrawn sources NEVER collect."""
+        return (
+            self.is_active
+            and not self.is_withdrawn
+            and self.license_status
+            in {
+                self.LicenseStatus.VERIFIED_COMMERCIAL,
+                self.LicenseStatus.VERIFIED_PUBLIC_FEED,
+            }
+        )
 
     class Meta:
         app_label = "discovery"
@@ -43,7 +106,29 @@ class DiscoverySource(models.Model):
 
 
 class CatalogItem(models.Model):
-    """Zone A public catalog item eligible for Discover sections."""
+    """Zone A public catalog item eligible for Discover sections (Discover V2)."""
+
+    class ContentKind(models.TextChoices):
+        ARTICLE = "article", "Web Article"
+        X_ARTICLE = "x_article", "X Long Article"
+        X_POST = "x_post", "X Post / Thread"
+        PODCAST_EPISODE = "podcast_episode", "Podcast Episode"
+        VIDEO = "video", "Video"
+
+    class RightsState(models.TextChoices):
+        METADATA_ONLY = "metadata_only", "Metadata Only"
+        PUBLIC_OR_LICENSED_FULL = "public_or_licensed_full", "Public or Licensed Full Text"
+        AUTHORIZED_PRIVATE_FULL = "authorized_private_full", "Authorized Private Full Text"
+        PARTIAL_PREVIEW = "partial_preview", "Partial Preview"
+        ACCESS_RESTRICTED = "access_restricted", "Access Restricted"
+        TRANSIENT_ERROR = "transient_error", "Transient Error"
+        WITHDRAWN = "withdrawn", "Withdrawn"
+
+    class TriageAction(models.TextChoices):
+        PASS = "pass", "Pass"
+        DOWNRANK = "downrank", "Downrank"
+        SUPPRESS_FROM_DISCOVER = "suppress_from_discover", "Suppress From Discover"
+        UNCERTAIN = "uncertain", "Uncertain / Review"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     article = models.OneToOneField(
@@ -67,29 +152,85 @@ class CatalogItem(models.Model):
     detected_language = models.CharField(max_length=16, default="en", db_index=True)
     topics = models.JSONField(default=list)
     reading_time_minutes = models.PositiveIntegerField(default=5)
-    published_at = models.DateTimeField(default=timezone.now, db_index=True)
-    quality_score = models.FloatField(default=0.75, db_index=True)
+    # Honest publish date (Issue #11 §3B): NULL when unknown; NEVER fabricate with ingestion time.
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    discovered_at = models.DateTimeField(default=timezone.now, db_index=True)
+    # Honest quality score (Issue #11 §3B/4B): NULL when unassessed; never fabricate 0.92.
+    quality_score = models.FloatField(null=True, blank=True, db_index=True)
+    quality_score_source = models.CharField(max_length=64, blank=True, default="")
+    content_kind = models.CharField(
+        max_length=24, choices=ContentKind.choices, default=ContentKind.ARTICLE, db_index=True
+    )
+    rights_state = models.CharField(
+        max_length=32,
+        choices=RightsState.choices,
+        default=RightsState.METADATA_ONLY,
+        db_index=True,
+    )
+    license_basis = models.CharField(max_length=128, blank=True, default="")
+    content_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    content_version = models.PositiveIntegerField(default=1)
+    external_guid = models.CharField(max_length=255, blank=True, default="", db_index=True)
+    audio_enclosure_url = models.URLField(max_length=1000, blank=True, default="")
+    duration_seconds = models.PositiveIntegerField(null=True, blank=True)
+    triage_action = models.CharField(
+        max_length=32, choices=TriageAction.choices, default=TriageAction.PASS, db_index=True
+    )
+    canonical_duplicate_of = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="semantic_duplicates",
+    )
+    event_cluster_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
     is_timeless_classic = models.BooleanField(default=False, db_index=True)
     is_dead_link = models.BooleanField(default=False, db_index=True)
     is_suppressed = models.BooleanField(default=False, db_index=True)
     last_checked_at = models.DateTimeField(null=True, blank=True)
-    # Stored as float list for SQLite test parity & PlanetScale Postgres pgvector migration path
+    # Legacy nullable columns kept for safe backward compatibility / rollback only (unused in Discover V2).
     embedding = models.JSONField(null=True, blank=True)
+    embedding_model = models.CharField(max_length=128, blank=True, default="")
+    embedding_updated_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    ranking_features = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         app_label = "discovery"
         db_table = "discovery_catalog_item"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["is_dead_link", "is_suppressed", "triage_action", "-published_at"],
+                name="idx_catalog_active_pub",
+            ),
+            models.Index(
+                fields=["detected_language", "content_kind", "-discovered_at"],
+                name="idx_catalog_lang_kind_disc",
+            ),
+        ]
 
     def clean(self) -> None:
-        if self.article_id and (
-            self.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
-            or self.article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL
-        ):
-            raise ValueError(
-                "Zone A integrity violation: CatalogItem requires a public_full Zone A article."
-            )
+        if self.article_id:
+            if self.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC:
+                raise ValueError(
+                    "Zone A integrity violation: CatalogItem requires a Zone A public article."
+                )
+            allowed_access = {
+                CanonicalArticle.AccessState.PUBLIC_FULL,
+                CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            }
+            if self.article.access_state not in allowed_access:
+                raise ValueError(
+                    "Zone A integrity violation: CatalogItem requires public_full or metadata-only paywall_preview."
+                )
+            if (
+                self.article.access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW
+                and self.rights_state == self.RightsState.PUBLIC_OR_LICENSED_FULL
+            ):
+                raise ValueError(
+                    "Zone A integrity violation: paywall_preview article cannot be marked public_or_licensed_full."
+                )
 
     def save(self, *args, **kwargs) -> None:
         self.clean()
@@ -338,3 +479,275 @@ class PublisherProfile(models.Model):
 
     def __str__(self) -> str:
         return f"{self.display_name} ({self.domain})"
+
+
+class CuratorProfile(models.Model):
+    """Zone A public curator / recommender directory with verifiable provenance URL."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    slug = models.CharField(max_length=128, unique=True, db_index=True)
+    display_name = models.CharField(max_length=255)
+    homepage_url = models.URLField(max_length=1000, blank=True, default="")
+    evidence_url = models.URLField(max_length=1000, blank=True, default="")
+    topics = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_curator_profile"
+
+    def __str__(self) -> str:
+        return f"{self.display_name} ({self.slug})"
+
+
+class ArticleDiscoveryEvidence(models.Model):
+    """Zone A provenance linking a CatalogItem to each source/curator/daily run that surfaced it."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    catalog_item = models.ForeignKey(
+        CatalogItem, on_delete=models.CASCADE, related_name="discovery_evidence"
+    )
+    source = models.ForeignKey(
+        DiscoverySource,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="discovery_evidence",
+    )
+    curator = models.ForeignKey(
+        CuratorProfile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="discovery_evidence",
+    )
+    daily_run_date = models.CharField(max_length=16, db_index=True)
+    source_rank = models.PositiveIntegerField(null=True, blank=True)
+    external_score = models.IntegerField(null=True, blank=True)
+    evidence_url = models.TextField(blank=True, default="")
+    captured_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_article_evidence"
+        constraints: ClassVar[list[models.BaseConstraint]] = [
+            models.UniqueConstraint(
+                fields=["catalog_item", "source", "daily_run_date"],
+                name="uniq_article_source_daily_evidence",
+            )
+        ]
+
+
+class ArticleDecision(models.Model):
+    """Persisted TypeSafe Jev structured decision per (article version, evidence level, question set)."""
+
+    class EvidenceLevel(models.TextChoices):
+        METADATA_ONLY = "metadata_only", "Metadata Only"
+        EXCERPT = "excerpt", "Excerpt / Description"
+        FULL_TEXT = "full_text", "Full Authorized Text"
+
+    class DecisionStatus(models.TextChoices):
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+        SKIPPED_BUDGET = "skipped_budget", "Skipped (Budget Cap)"
+        UNCONFIGURED = "unconfigured", "Skipped (Unconfigured)"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    catalog_item = models.ForeignKey(
+        CatalogItem, on_delete=models.CASCADE, related_name="jev_decisions"
+    )
+    idempotency_key = models.CharField(max_length=160, unique=True)
+    content_hash = models.CharField(max_length=64, db_index=True)
+    content_version = models.PositiveIntegerField(default=1)
+    visibility_scope = models.CharField(max_length=32, default="zone_a_public", db_index=True)
+    evidence_level = models.CharField(
+        max_length=24, choices=EvidenceLevel.choices, default=EvidenceLevel.EXCERPT
+    )
+    evidence_hash = models.CharField(max_length=64, db_index=True)
+    model_id = models.CharField(max_length=64, default="jev-1.14.0")
+    question_set_version = models.CharField(max_length=64, default="article_intel_v1")
+    answers_json = models.JSONField(default=dict)
+    composite_score = models.FloatField(null=True, blank=True, db_index=True)
+    triage_action = models.CharField(
+        max_length=32,
+        choices=CatalogItem.TriageAction.choices,
+        default=CatalogItem.TriageAction.PASS,
+        db_index=True,
+    )
+    primary_topic = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    secondary_topics = models.JSONField(default=list)
+    content_type = models.CharField(max_length=64, blank=True, default="")
+    audience_depth = models.CharField(max_length=32, blank=True, default="")
+    timeliness_type = models.CharField(max_length=32, blank=True, default="")
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.FloatField(default=0.0)
+    status = models.CharField(
+        max_length=24, choices=DecisionStatus.choices, default=DecisionStatus.COMPLETED
+    )
+    request_correlation_id = models.CharField(max_length=64, blank=True, default="")
+    manually_overridden = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_article_decision"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["catalog_item", "content_version", "question_set_version"],
+                name="idx_decision_item_ver_qset",
+            )
+        ]
+
+
+class ArticlePairRelation(models.Model):
+    """Persisted TypeSafe Jev pair judgement for semantic dedup (undirected) and related value (directed)."""
+
+    class DirectionMode(models.TextChoices):
+        UNDIRECTED_DEDUP = "undirected_dedup", "Undirected Semantic Dedup"
+        DIRECTED_RELATED = "directed_related", "Directed Related / Complementary"
+
+    class RelationChoice(models.TextChoices):
+        DUPLICATE = "duplicate", "Substantive Duplicate"
+        SAME_EVENT = "same_event", "Same Event, Distinct Coverage"
+        COMPLEMENTARY = "complementary", "Complementary / Adds New Info"
+        SAME_TOPIC = "same_topic", "Same Topic, Different Story"
+        UNRELATED = "unrelated", "Unrelated"
+        UNKNOWN = "unknown", "Unknown / Insufficient Evidence"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    source_item = models.ForeignKey(
+        CatalogItem, on_delete=models.CASCADE, related_name="outgoing_pair_relations"
+    )
+    target_item = models.ForeignKey(
+        CatalogItem, on_delete=models.CASCADE, related_name="incoming_pair_relations"
+    )
+    direction_mode = models.CharField(
+        max_length=24, choices=DirectionMode.choices, default=DirectionMode.UNDIRECTED_DEDUP
+    )
+    pair_key = models.CharField(max_length=180, unique=True)
+    relation_choice = models.CharField(
+        max_length=24, choices=RelationChoice.choices, default=RelationChoice.UNKNOWN, db_index=True
+    )
+    same_event_prob = models.FloatField(default=0.0)
+    adds_new_info_prob = models.FloatField(default=0.0)
+    insufficient_evidence_prob = models.FloatField(default=0.0)
+    relation_confidence = models.FloatField(default=0.0)
+    validated_duplicate = models.BooleanField(default=False, db_index=True)
+    related_score = models.FloatField(default=0.0, db_index=True)
+    model_id = models.CharField(max_length=64, default="jev-1.14.0")
+    question_set_version = models.CharField(max_length=64, default="pair_dedup_v1")
+    input_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.FloatField(default=0.0)
+    answers_json = models.JSONField(default=dict)
+    manually_overridden = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_article_pair_relation"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["source_item", "direction_mode", "-related_score"],
+                name="idx_pair_src_dir_score",
+            )
+        ]
+
+
+class DiscoverRecommendationSnapshot(models.Model):
+    """Persisted per-user/anonymous recommendation feed snapshot invalidated on preference/feedback changes."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        UserProfile,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="discover_snapshots",
+    )
+    snapshot_scope_key = models.CharField(max_length=160, unique=True)
+    interest_version = models.CharField(max_length=64, default="v1")
+    policy_version = models.CharField(max_length=64, default="discover_v2")
+    catalog_version = models.CharField(max_length=64, default="v1")
+    ranking_engine = models.CharField(max_length=64, default="sql_rules_hybrid")
+    payload_json = models.JSONField(default=dict)
+    is_invalidated = models.BooleanField(default=False, db_index=True)
+    generated_at = models.DateTimeField(default=timezone.now, db_index=True)
+    expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_recommendation_snapshot"
+
+
+class DiscoverDailyRunLedger(models.Model):
+    """Audit ledger for each 24h Discover daily run — proves zero background generative AI & tracks spend."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    run_date = models.CharField(max_length=16, unique=True, db_index=True)
+    status = models.CharField(max_length=24, default="completed")
+    sources_eligible = models.PositiveIntegerField(default=0)
+    sources_synced = models.PositiveIntegerField(default=0)
+    sources_skipped_license = models.PositiveIntegerField(default=0)
+    sources_not_modified = models.PositiveIntegerField(default=0)
+    sources_failed = models.PositiveIntegerField(default=0)
+    raw_candidates = models.PositiveIntegerField(default=0)
+    items_created = models.PositiveIntegerField(default=0)
+    items_deduplicated_exact = models.PositiveIntegerField(default=0)
+    items_deduplicated_semantic = models.PositiveIntegerField(default=0)
+    jev_calls = models.PositiveIntegerField(default=0)
+    jev_skipped_duplicate = models.PositiveIntegerField(default=0)
+    jev_input_tokens = models.PositiveIntegerField(default=0)
+    jev_estimated_cost_usd = models.FloatField(default=0.0)
+    # Explicit Zero-Background-AI Release Gate Counters (MUST remain 0 across 7-day gate!)
+    translation_calls = models.PositiveIntegerField(default=0)
+    summary_calls = models.PositiveIntegerField(default=0)
+    tts_calls = models.PositiveIntegerField(default=0)
+    stt_calls = models.PositiveIntegerField(default=0)
+    embedding_calls = models.PositiveIntegerField(default=0)
+    google_ranking_calls = models.PositiveIntegerField(default=0)
+    paid_search_calls = models.PositiveIntegerField(default=0)
+    paid_x_api_calls = models.PositiveIntegerField(default=0)
+    per_source_metrics = models.JSONField(default=dict, blank=True)
+    started_at = models.DateTimeField(default=timezone.now)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_daily_run_ledger"
+
+
+class ProviderCallLedger(models.Model):
+    """Unified billing & request-trace ledger for Discover V2 provider calls and $5/mo Jev hard cap."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    provider = models.CharField(max_length=64, db_index=True)
+    model_id = models.CharField(max_length=128, blank=True, default="")
+    task_kind = models.CharField(max_length=64, db_index=True)
+    budget_bucket = models.CharField(max_length=32, default="discover_shared", db_index=True)
+    billing_month = models.CharField(max_length=7, db_index=True)
+    input_tokens = models.PositiveIntegerField(default=0)
+    output_tokens = models.PositiveIntegerField(default=0)
+    estimated_cost_usd = models.FloatField(default=0.0)
+    latency_ms = models.PositiveIntegerField(default=0)
+    http_status = models.PositiveIntegerField(default=200)
+    succeeded = models.BooleanField(default=True)
+    error_code = models.CharField(max_length=64, blank=True, default="")
+    request_correlation_id = models.CharField(max_length=64, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        app_label = "discovery"
+        db_table = "discovery_provider_call_ledger"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(
+                fields=["provider", "budget_bucket", "billing_month"],
+                name="idx_ledger_prov_bucket_mo",
+            )
+        ]

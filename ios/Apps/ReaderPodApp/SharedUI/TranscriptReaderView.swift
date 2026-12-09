@@ -9,53 +9,84 @@ public struct TranscriptReaderView: View {
     public let item: LibraryItemViewModel
     @Bindable var store: ReaderPodAppStore
 
+    @Environment(\.dismiss) private var dismiss
+
     @State private var activeLocatorID: String?
-    @State private var safariSheetTarget: TranscriptSafariTarget? = nil
+    @State private var activeSheet: TranscriptActiveSheet? = nil
+    @State private var activeAlert: TranscriptActiveAlert? = nil
     @State private var transcribedSegments: [TranscriptSegment] = []
     @State private var transcribedMetadata: TranscriptMetadata? = nil
     @State private var isTranscribing: Bool = false
+    @State private var transcribingStatusMessage: String? = nil
+    @State private var hasReceivedStreamedSegment: Bool = false
+    @State private var isSourceUntranscribable: Bool = false
+    @State private var untranscribableReason: String? = nil
     @State private var transcriptionTask: Task<Void, Never>? = nil
     @State private var isConfirmingRetranscribe: Bool = false
-    @State private var transcriptionErrorMessage: String? = nil
-    @State private var invalidURLAlertMessage: String? = nil
-    @State private var isPresentingAudioSheet: Bool = false
+    @State private var isConfirmingDelete: Bool = false
+    @State private var toastState: TranscriptToastState? = nil
+
+    private struct TranscriptToastState: Equatable {
+        let id = UUID()
+        let icon: String
+        let message: String
+        let undoTitle: String?
+        let restoresState: Bool
+    }
 
     private static var transcribeEndpointURL: URL {
         LiveServicesManager.apiBaseURL.appendingPathComponent("reader-audio/audio/transcribe")
     }
 
-    private struct TranscriptSafariTarget: Identifiable {
-        let id = UUID()
-        let url: URL
+    private enum TranscriptActiveSheet: Identifiable {
+        case safari(URL)
+        case audioPlayer
+        case folio
+        case editTags
+
+        var id: String {
+            switch self {
+            case .safari(let url): return "safari-\(url.absoluteString)"
+            case .audioPlayer: return "audioPlayer"
+            case .folio: return "folio"
+            case .editTags: return "editTags"
+            }
+        }
     }
 
-    private struct STTTranscribeRequestPayload: Encodable {
-        let audio_url: String
-        let language: String?
-        let verbatim: Bool
-    }
+    private enum TranscriptActiveAlert: Identifiable {
+        case authRequired(String)
+        case sttFailed(String)
+        case untranscribable(String)
+        case unableToOpenPage(String)
 
-    private struct STTTranscribeSegmentDTO: Decodable {
-        let start_ms: Int
-        let end_ms: Int
-        let text: String
-        let speaker: String?
-    }
+        var id: String {
+            switch self {
+            case .authRequired(let message): return "auth-\(message)"
+            case .sttFailed(let message): return "stt-\(message)"
+            case .untranscribable(let message): return "untranscribable-\(message)"
+            case .unableToOpenPage(let message): return "invalidURL-\(message)"
+            }
+        }
 
-    private struct STTTranscribeResponsePayload: Decodable {
-        let provider: String?
-        let model: String?
-        let routed_via: String?
-        let text: String?
-        let language: String?
-        let duration_seconds: Double?
-        let segments: [STTTranscribeSegmentDTO]?
-    }
+        var title: String {
+            switch self {
+            case .authRequired: return "Sign In Required"
+            case .sttFailed: return "Transcription Failed"
+            case .untranscribable: return "Transcript Unavailable"
+            case .unableToOpenPage: return "Unable to Open Page"
+            }
+        }
 
-    private struct STTErrorResponsePayload: Decodable {
-        let code: String?
-        let message: String?
-        let detail: String?
+        var message: String {
+            switch self {
+            case .authRequired(let message),
+                 .sttFailed(let message),
+                 .untranscribable(let message),
+                 .unableToOpenPage(let message):
+                return message
+            }
+        }
     }
 
     private var liveItem: LibraryItemViewModel {
@@ -75,6 +106,14 @@ public struct TranscriptReaderView: View {
 
     private var hasDirectAudioStream: Bool {
         AudioPlayerController.directAudioStreamURL(for: liveItem) != nil
+    }
+
+    private var hasValidCanonicalURL: Bool {
+        guard let url = URL(string: liveItem.canonicalURL),
+              let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        return scheme == "http" || scheme == "https"
     }
 
     private var isPlayingThisAudioItem: Bool {
@@ -126,21 +165,25 @@ public struct TranscriptReaderView: View {
                             Divider()
                         }
 
-                        ContentUnavailableView {
-                            Label("Transcript Not Generated Yet", systemImage: "captions.bubble")
-                        } description: {
-                            Text("Generate a timestamped transcript for this episode using Cloud AI Speech-to-Text.")
-                        } actions: {
-                            VStack(spacing: 12) {
-                                transcribeButton(title: "Transcribe with AI", prominent: true)
+                        if isSourceUntranscribable {
+                            untranscribableStatusCard
+                        } else {
+                            ContentUnavailableView {
+                                Label("No Transcript Yet", systemImage: "captions.bubble")
+                            } description: {
+                                Text("Create a searchable transcript to read along or jump to any moment.")
+                            } actions: {
+                                VStack(spacing: 12) {
+                                    transcribeButton(title: "Transcribe", prominent: true)
 
-                                Button("Open Original in Safari") {
-                                    openOriginalInSafari()
+                                    Button("Open in Safari") {
+                                        openOriginalInSafari()
+                                    }
+                                    .buttonStyle(.bordered)
                                 }
-                                .buttonStyle(.bordered)
                             }
+                            .padding(.vertical, 16)
                         }
-                        .padding(.vertical, 16)
                     } else {
                         ForEach(displayedSegments) { segment in
                             TranscriptSegmentRow(
@@ -174,6 +217,8 @@ public struct TranscriptReaderView: View {
                 cancelTranscription()
             }
             .task(id: liveItem.id) {
+                isSourceUntranscribable = false
+                untranscribableReason = nil
                 await store.ensureExtractedIfPlaceholder(for: liveItem.id)
             }
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newLocator in
@@ -185,15 +230,57 @@ public struct TranscriptReaderView: View {
                     }
                 }
             }
+            .sheet(item: $activeSheet) { sheet in
+                switch sheet {
+                case .safari(let url):
+                    SafariFallbackView(url: url)
+                        .ignoresSafeArea()
+                case .audioPlayer:
+                    FullAudioPlayerSheet(
+                        controller: store.audioPlayer,
+                        onSelectLocator: { locatorID in
+                            activeLocatorID = locatorID
+                            withAnimation(.easeInOut(duration: 0.3)) {
+                                proxy.scrollTo(locatorID, anchor: .center)
+                            }
+                        }
+                    )
+                case .folio:
+                    FolioSheetView(
+                        item: liveItem,
+                        store: store,
+                        selectedBlock: nil,
+                        initialPrompt: nil,
+                        onJumpToLocator: { locatorID in
+                            activeLocatorID = locatorID
+                            withAnimation(.easeInOut(duration: 0.3)) {
+                                proxy.scrollTo(locatorID, anchor: .center)
+                            }
+                        }
+                    )
+                case .editTags:
+                    AddTagsSheetView(
+                        itemTitle: liveItem.title,
+                        existingTags: liveItem.tags,
+                        suggestedTags: store.allTags,
+                        onSave: { store.setTags($0, for: liveItem.id) }
+                    )
+                }
+            }
         }
         .background(Color(.systemBackground))
         .navigationTitle(liveItem.sourceType == .podcast ? "Podcast Transcript" : "Video Transcript")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .toolbarVisibility(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    let willFavorite = !liveItem.isFavorite
                     store.toggleFavorite(liveItem.id)
+                    showToast(
+                        icon: willFavorite ? "star.fill" : "star.slash",
+                        message: willFavorite ? "Favorited" : "Removed from Favorites"
+                    )
                 } label: {
                     Label(
                         liveItem.isFavorite ? "Remove Favorite" : "Favorite",
@@ -202,79 +289,235 @@ public struct TranscriptReaderView: View {
                 }
 
                 Button {
-                    openOriginalInSafari()
-                } label: {
-                    Label("Open Original", systemImage: "safari")
-                }
-
-                Button {
-                    store.moveItem(liveItem.id, to: liveItem.state == .archive ? .queue : .archive)
+                    archiveCurrentItem()
                 } label: {
                     Label(
                         liveItem.state == .archive ? "Move to Queue" : "Archive",
                         systemImage: liveItem.state == .archive ? "books.vertical" : "archivebox"
                     )
                 }
+
+                Menu {
+                    Button {
+                        activeSheet = .folio
+                    } label: {
+                        Label("Ask Folio", systemImage: "sparkles")
+                    }
+
+                    Button {
+                        openOriginalInSafari()
+                    } label: {
+                        Label("Open Original", systemImage: "safari")
+                    }
+
+                    if store.items.contains(where: { $0.id == liveItem.id }) {
+                        Divider()
+
+                        Button {
+                            activeSheet = .editTags
+                        } label: {
+                            Label("Edit Tags", systemImage: "tag")
+                        }
+
+                        Button(role: .destructive) {
+                            isConfirmingDelete = true
+                        } label: {
+                            Label("Delete", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.subheadline.weight(.medium))
+                }
+                .accessibilityLabel("More transcript options")
             }
-        }
-        .sheet(item: $safariSheetTarget) { target in
-            SafariFallbackView(url: target.url)
-                .ignoresSafeArea()
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.audioPlayer.hasActiveSession {
-                AudioMiniPlayerView(controller: store.audioPlayer) {
-                    isPresentingAudioSheet = true
+            VStack(spacing: 8) {
+                if let toast = toastState {
+                    DiscoverDarkToastBar(
+                        systemImage: toast.icon,
+                        message: toast.message,
+                        undoTitle: toast.undoTitle,
+                        onUndo: toast.restoresState ? {
+                            store.performUndo()
+                            withAnimation(.snappy) {
+                                toastState = nil
+                            }
+                        } : nil
+                    )
+                    .padding(.horizontal, 16)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+
+                if store.audioPlayer.hasActiveSession {
+                    AudioMiniPlayerView(controller: store.audioPlayer) {
+                        activeSheet = .audioPlayer
+                    }
+                    .padding(.horizontal, 14)
+                }
             }
-        }
-        .sheet(isPresented: $isPresentingAudioSheet) {
-            FullAudioPlayerSheet(
-                controller: store.audioPlayer,
-                onSelectLocator: { locatorID in
-                    activeLocatorID = locatorID
-                }
-            )
+            .padding(.vertical, (toastState != nil || store.audioPlayer.hasActiveSession) ? 8 : 0)
         }
         .alert(
-            "Transcription Unavailable",
+            activeAlert?.title ?? "",
             isPresented: Binding(
-                get: { transcriptionErrorMessage != nil },
-                set: { if !$0 { transcriptionErrorMessage = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                transcriptionErrorMessage = nil
+                get: { activeAlert != nil },
+                set: { if !$0 { activeAlert = nil } }
+            ),
+            presenting: activeAlert
+        ) { alert in
+            switch alert {
+            case .authRequired:
+                Button("Sign In") {
+                    activeAlert = nil
+                    activeSheet = nil
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    activeAlert = nil
+                }
+            case .sttFailed:
+                Button("Retry") {
+                    activeAlert = nil
+                    startTranscription()
+                }
+                if hasValidCanonicalURL {
+                    Button("Open Original") {
+                        activeAlert = nil
+                        openOriginalInSafari()
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    activeAlert = nil
+                }
+            case .untranscribable:
+                if hasValidCanonicalURL {
+                    Button("Open Original") {
+                        activeAlert = nil
+                        openOriginalInSafari()
+                    }
+                }
+                Button("OK", role: .cancel) {
+                    activeAlert = nil
+                }
+            case .unableToOpenPage:
+                Button("OK", role: .cancel) {
+                    activeAlert = nil
+                }
             }
-        } message: {
-            Text(transcriptionErrorMessage ?? "Unable to transcribe this audio stream.")
-        }
-        .alert(
-            "Unable to Open Page",
-            isPresented: Binding(
-                get: { invalidURLAlertMessage != nil },
-                set: { if !$0 { invalidURLAlertMessage = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                invalidURLAlertMessage = nil
-            }
-        } message: {
-            Text(invalidURLAlertMessage ?? "This item does not have a valid web URL.")
+        } message: { alert in
+            Text(alert.message)
         }
         .confirmationDialog(
-            "Re-transcribe with AI?",
+            "Replace transcript?",
             isPresented: $isConfirmingRetranscribe,
             titleVisibility: .visible
         ) {
-            Button("Re-transcribe") {
+            Button("Transcribe Again", role: .destructive) {
                 startTranscription()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This replaces the current transcript segments with a new AI speech-to-text transcription.")
+            Text("This replaces the current transcript with a new transcription.")
+        }
+        .confirmationDialog(
+            "Delete item?",
+            isPresented: $isConfirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete", role: .destructive) {
+                store.deleteItem(liveItem.id)
+                dismiss()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This permanently removes this item from your library.")
+        }
+    }
+
+    private var untranscribableStatusCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "captions.bubble")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Transcript unavailable for this source")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    Text(
+                        untranscribableReason
+                            ?? "This source doesn't provide captions or a direct audio stream."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if hasValidCanonicalURL {
+                Button {
+                    openOriginalInSafari()
+                } label: {
+                    Label("Open Original", systemImage: "safari")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.systemBackground)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(DesignTokens.Colors.textPrimary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.vertical, 8)
+        .accessibilityIdentifier("transcript.untranscribableCard")
+    }
+
+    private func archiveCurrentItem() {
+        let targetState: LibraryState = liveItem.state == .archive ? .queue : .archive
+        store.moveItem(liveItem.id, to: targetState)
+        showToast(
+            icon: "archivebox.fill",
+            message: targetState == .archive ? "Archived" : "Moved to Queue",
+            undoTitle: "Undo",
+            restoresState: true
+        )
+    }
+
+    private func showToast(
+        icon: String,
+        message: String,
+        undoTitle: String? = nil,
+        restoresState: Bool = false
+    ) {
+        let next = TranscriptToastState(
+            icon: icon,
+            message: message,
+            undoTitle: undoTitle,
+            restoresState: restoresState
+        )
+        withAnimation(.snappy) {
+            toastState = next
+        }
+        let dwellSeconds: Double = undoTitle != nil ? 5.0 : 2.4
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(dwellSeconds))
+            if toastState == next {
+                withAnimation(.snappy) {
+                    toastState = nil
+                }
+            }
         }
     }
 
@@ -282,10 +525,10 @@ public struct TranscriptReaderView: View {
         guard let url = URL(string: liveItem.canonicalURL),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
-            invalidURLAlertMessage = "This item does not have a valid HTTP(S) URL to open in Safari."
+            activeAlert = .unableToOpenPage("Original link unavailable.")
             return
         }
-        safariSheetTarget = TranscriptSafariTarget(url: url)
+        activeSheet = .safari(url)
     }
 
     private var transcriptHeader: some View {
@@ -306,23 +549,15 @@ public struct TranscriptReaderView: View {
             .foregroundStyle(.secondary)
 
             if let metadata = displayedMetadata {
-                HStack(spacing: 8) {
-                    Label(metadata.sourceKind.badgeLabel, systemImage: "captions.bubble")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color(.secondarySystemBackground), in: Capsule())
-
-                    Text("Audio: \(metadata.audioLanguage.uppercased())")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-
-                    Text("Track: \(metadata.transcriptLanguage.uppercased())")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Transcript source: \(metadata.sourceKind.badgeLabel), audio language \(metadata.audioLanguage), transcript language \(metadata.transcriptLanguage)")
+                let audioLangName = LanguagePreferences.displayName(for: metadata.audioLanguage)
+                let transcriptLangName = LanguagePreferences.displayName(for: metadata.transcriptLanguage)
+                let captionText = metadata.isTranslatedTrack
+                    ? "\(metadata.sourceKind.badgeLabel) · \(transcriptLangName) (from \(audioLangName))"
+                    : "\(metadata.sourceKind.badgeLabel) · \(transcriptLangName)"
+                Label(captionText, systemImage: "captions.bubble")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(captionText)
             }
 
             if hasDirectAudioStream || !displayedSegments.isEmpty {
@@ -331,21 +566,22 @@ public struct TranscriptReaderView: View {
                         Button {
                             toggleAudioPlayback()
                         } label: {
-                            Label(
-                                isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
-                                systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
-                            )
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
+                            contentCapsuleStyle(prominent: isPlayingThisAudioItem) {
+                                Label(
+                                    isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
+                                    systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                            }
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .readerPodGlassCapsule(prominent: isPlayingThisAudioItem)
                     }
 
                     if !displayedSegments.isEmpty {
-                        transcribeButton(title: "Re-transcribe", prominent: false, requiresConfirmation: true)
+                        transcribeButton(title: "Transcribe Again", prominent: false, requiresConfirmation: true)
                     }
                 }
                 .padding(.top, 4)
@@ -366,20 +602,24 @@ public struct TranscriptReaderView: View {
                     startTranscription()
                 }
             } label: {
-                HStack(spacing: 8) {
-                    if isTranscribing {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "waveform.and.magnifyingglass")
+                contentCapsuleStyle(prominent: prominent) {
+                    HStack(spacing: 8) {
+                        if isTranscribing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(prominent ? Color(uiColor: .systemBackground) : Color.primary)
+                        } else {
+                            Image(systemName: "waveform.and.magnifyingglass")
+                        }
+                        Text(isTranscribing ? (transcribingStatusMessage ?? "Transcribing…") : title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    Text(isTranscribing ? "Transcribing..." : title)
-                        .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
                 }
-                .foregroundStyle(prominent ? Color(uiColor: .systemBackground) : Color.primary)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 44)
-                .readerPodGlassCapsule(prominent: prominent)
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isTranscribing)
@@ -402,6 +642,22 @@ public struct TranscriptReaderView: View {
         }
     }
 
+    @ViewBuilder
+    private func contentCapsuleStyle<Content: View>(
+        prominent: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if prominent {
+            content()
+                .foregroundStyle(DesignTokens.Colors.systemBackground)
+                .background(DesignTokens.Colors.textPrimary, in: Capsule())
+        } else {
+            content()
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .readerPodGroupedCapsule()
+        }
+    }
+
     private func startTranscription() {
         guard !isTranscribing else { return }
         transcriptionTask?.cancel()
@@ -415,6 +671,8 @@ public struct TranscriptReaderView: View {
         transcriptionTask?.cancel()
         transcriptionTask = nil
         isTranscribing = false
+        transcribingStatusMessage = nil
+        hasReceivedStreamedSegment = false
     }
 
     private func toggleAudioPlayback() {
@@ -425,153 +683,279 @@ public struct TranscriptReaderView: View {
         }
     }
 
+    static func isYouTubeURL(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? ""
+        return host == "youtube.com"
+            || host.hasSuffix(".youtube.com")
+            || host == "youtube-nocookie.com"
+            || host.hasSuffix(".youtube-nocookie.com")
+            || host == "youtu.be"
+            || host.hasSuffix(".youtu.be")
+    }
+
+    static func parseCaptionBlocksToSegments(_ blocks: [ContentBlock]) -> [TranscriptSegment] {
+        var entries: [(startMS: Int, text: String)] = []
+        let timestampRegex = /^\[(?:(\d+):)?(\d{1,2}):(\d{2})\]\s*([\s\S]+)$/
+        for block in blocks {
+            let trimmed = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let match = trimmed.firstMatch(of: timestampRegex) else { continue }
+            let hours = match.output.1.flatMap { Int($0) } ?? 0
+            let minutes = Int(match.output.2) ?? 0
+            let seconds = Int(match.output.3) ?? 0
+            let text = String(match.output.4).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let startMS = max(0, (hours * 3600 + minutes * 60 + seconds) * 1000)
+            entries.append((startMS: startMS, text: text))
+        }
+        return entries.enumerated().map { idx, entry in
+            let nextStartMS = (idx + 1 < entries.count) ? entries[idx + 1].startMS : (entry.startMS + 15_000)
+            let endMS = max(entry.startMS, nextStartMS)
+            return TranscriptSegment(
+                locatorID: "trn_v1_yt_\(idx + 1)",
+                startMS: entry.startMS,
+                endMS: endMS,
+                speaker: nil,
+                text: entry.text
+            )
+        }
+    }
+
+    @MainActor
+    private func applyTranscribedSegments(_ segments: [TranscriptSegment], metadata: TranscriptMetadata) {
+        isSourceUntranscribable = false
+        untranscribableReason = nil
+        transcribedSegments = segments
+        transcribedMetadata = metadata
+        if let idx = store.items.firstIndex(where: { $0.id == liveItem.id }) {
+            store.items[idx].transcriptSegments = segments
+            store.items[idx].transcriptMetadata = metadata
+            let updated = store.items[idx]
+            store.persist(updated, includeContent: true)
+            if store.audioPlayer.activeItem?.id == liveItem.id {
+                store.audioPlayer.activeItem = updated
+            }
+        }
+    }
+
     @MainActor
     private func transcribeWithCloudSTT() async {
         guard !isTranscribing else { return }
-        let audioURLString = liveItem.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsedAudioURL = URL(string: audioURLString),
-              let scheme = parsedAudioURL.scheme?.lowercased(),
+        let rawURLString = liveItem.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedURL = URL(string: rawURLString),
+              let scheme = parsedURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
-            transcriptionErrorMessage = "This media item does not have a valid HTTP(S) audio URL to transcribe."
+            isSourceUntranscribable = true
+            untranscribableReason = "This source doesn't have a playable audio URL."
+            activeAlert = .untranscribable("This source doesn't have a valid audio URL for transcription.")
             return
         }
 
         isTranscribing = true
-        defer { isTranscribing = false }
+        transcribingStatusMessage = "Fetching episode audio…"
+        hasReceivedStreamedSegment = false
+        defer {
+            isTranscribing = false
+            transcribingStatusMessage = nil
+            hasReceivedStreamedSegment = false
+        }
+
+        // Never send a YouTube HTML watch page to Fish Audio ASR; fetch captions instead.
+        if Self.isYouTubeURL(parsedURL) || (liveItem.sourceType == .youtube && !LiveWebArticleExtractor.isDirectAudioURL(parsedURL)) {
+            transcribingStatusMessage = "Loading YouTube captions…"
+            var captionSegments: [TranscriptSegment] = []
+            if case .success(let extracted) = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsedURL) {
+                if Task.isCancelled { return }
+                captionSegments = Self.parseCaptionBlocksToSegments(extracted.blocks)
+            }
+            if Task.isCancelled { return }
+            if captionSegments.isEmpty {
+                captionSegments = Self.parseCaptionBlocksToSegments(liveItem.blocks)
+            }
+            guard !captionSegments.isEmpty else {
+                let reason = "Captions aren't available for this YouTube video. Cloud audio transcription requires a direct audio stream (such as a podcast MP3 or M4A) rather than a YouTube webpage."
+                isSourceUntranscribable = true
+                untranscribableReason = reason
+                activeAlert = .untranscribable(reason)
+                return
+            }
+            let detectedLang = LanguagePreferences.detectArticleLanguage(
+                title: liveItem.title,
+                blocks: captionSegments.prefix(5).enumerated().map { idx, seg in
+                    ContentBlock(locatorID: seg.locatorID, position: idx, blockType: "paragraph", plainText: seg.text)
+                }
+            )
+            let metadata = TranscriptMetadata(
+                audioLanguage: detectedLang,
+                transcriptLanguage: detectedLang,
+                sourceKind: .manualCaption,
+                isTranslatedTrack: false
+            )
+            applyTranscribedSegments(captionSegments, metadata: metadata)
+            return
+        }
+
+        var resolvedAudioURL = AudioPlayerController.directAudioStreamURL(for: liveItem)
+        if resolvedAudioURL == nil,
+           let host = parsedURL.host?.lowercased(),
+           host.contains("podcasts.apple.com"),
+           case .success(let extracted) = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsedURL) {
+            if Task.isCancelled { return }
+            resolvedAudioURL = extracted.audioStreamURL
+        }
+        guard let directAudioURL = resolvedAudioURL else {
+            let reason = "This link isn't a direct audio file. Cloud audio transcription requires a direct podcast or audio stream URL (such as MP3 or M4A)."
+            isSourceUntranscribable = true
+            untranscribableReason = reason
+            activeAlert = .untranscribable(reason)
+            return
+        }
 
         let bearerToken: String
         do {
             guard let token = try await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
-                transcriptionErrorMessage = "Please sign in with your ReaderPod account before running AI transcription."
+                activeAlert = .authRequired("Please sign in to transcribe audio.")
                 return
             }
             bearerToken = token
         } catch {
-            transcriptionErrorMessage = "Authentication failed: \(error.localizedDescription)"
+            activeAlert = .authRequired("Please sign in to transcribe audio.")
             return
         }
 
-        var request = URLRequest(url: Self.transcribeEndpointURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 90
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        let previousSegments = transcribedSegments
 
-        let payload = STTTranscribeRequestPayload(
-            audio_url: audioURLString,
+        let sttResult = await CloudSTTClient.transcribeStream(
+            endpointURL: Self.transcribeEndpointURL,
+            audioURL: directAudioURL,
             language: displayedMetadata?.audioLanguage,
-            verbatim: false
-        )
-        do {
-            request.httpBody = try JSONEncoder().encode(payload)
-        } catch {
-            transcriptionErrorMessage = "Failed to encode transcription request: \(error.localizedDescription)"
-            return
-        }
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await URLSession.shared.data(for: request)
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                return
-            }
-            transcriptionErrorMessage = "Transcription request failed: \(error.localizedDescription)"
-            return
-        }
-        if Task.isCancelled { return }
-
-        guard let http = response as? HTTPURLResponse else {
-            transcriptionErrorMessage = "Received an invalid response from the transcription service."
-            return
-        }
-
-        guard (200...299).contains(http.statusCode) else {
-            if let apiError = try? JSONDecoder().decode(STTErrorResponsePayload.self, from: data) {
-                let serverMessage = apiError.message ?? apiError.detail
-                if let serverMessage, !serverMessage.isEmpty {
-                    transcriptionErrorMessage = serverMessage
-                    return
+            verbatim: false,
+            bearerToken: bearerToken,
+            onStatus: { update in
+                if let elapsed = update.elapsedSeconds, elapsed >= 5 {
+                    transcribingStatusMessage = "\(update.message) (\(Int(elapsed))s)"
+                } else {
+                    transcribingStatusMessage = update.message
+                }
+            },
+            onSegment: { segment in
+                let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let nextIndex = hasReceivedStreamedSegment ? transcribedSegments.count + 1 : 1
+                let converted = TranscriptSegment(
+                    locatorID: "trn_v1_stt_\(nextIndex)",
+                    startMS: segment.startMS,
+                    endMS: segment.endMS,
+                    speaker: segment.speaker,
+                    text: trimmed
+                )
+                if !hasReceivedStreamedSegment {
+                    hasReceivedStreamedSegment = true
+                    transcribedSegments = [converted]
+                } else {
+                    transcribedSegments.append(converted)
                 }
             }
-            transcriptionErrorMessage = "Cloud AI STT failed with HTTP \(http.statusCode)."
+        )
+
+        if Task.isCancelled {
+            transcribedSegments = previousSegments
             return
         }
 
-        let decoded: STTTranscribeResponsePayload
-        do {
-            decoded = try JSONDecoder().decode(STTTranscribeResponsePayload.self, from: data)
-        } catch {
-            transcriptionErrorMessage = "Could not parse transcription response: \(error.localizedDescription)"
+        switch sttResult {
+        case .failure(let error):
+            transcribedSegments = previousSegments
+            switch error {
+            case .cancelled:
+                return
+            case .authRequired:
+                activeAlert = .authRequired("Your session expired. Please sign in to transcribe audio.")
+            case .audioTooLong:
+                activeAlert = .untranscribable(
+                    "This recording exceeds Fish Audio's 60-minute single-file limit."
+                )
+            case .requestTooLarge:
+                activeAlert = .untranscribable(
+                    "This audio file exceeds Fish Audio's 60 MB single-file limit."
+                )
+            case .invalidAudio:
+                activeAlert = .sttFailed(
+                    "This audio stream couldn't be decoded for transcription. Please open the original source."
+                )
+            case .emptyTranscript:
+                activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
+            case .networkFailed:
+                activeAlert = .sttFailed("Couldn't transcribe this audio. Check your connection and try again.")
+            case .serverError(_, let message):
+                let detail = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedMessage = detail.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "Couldn't transcribe this audio. Please try again."
+                activeAlert = .sttFailed(resolvedMessage)
+            }
             return
-        }
 
-        var parsedSegments: [TranscriptSegment] = []
-        if let rawSegments = decoded.segments {
-            for (index, seg) in rawSegments.enumerated() {
+        case .success(let decoded):
+            var parsedSegments: [TranscriptSegment] = []
+            for (index, seg) in decoded.segments.enumerated() {
                 let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                let safeStart = max(0, seg.start_ms)
-                let safeEnd = max(safeStart, seg.end_ms)
                 parsedSegments.append(
                     TranscriptSegment(
                         locatorID: "trn_v1_stt_\(index + 1)",
-                        startMS: safeStart,
-                        endMS: safeEnd,
+                        startMS: seg.startMS,
+                        endMS: seg.endMS,
                         speaker: seg.speaker,
                         text: trimmed
                     )
                 )
             }
-        }
 
-        if parsedSegments.isEmpty,
-           let fullText = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !fullText.isEmpty {
-            let durationMS = max(0, Int((decoded.duration_seconds ?? 0) * 1000))
-            parsedSegments = [
-                TranscriptSegment(
-                    locatorID: "trn_v1_stt_1",
-                    startMS: 0,
-                    endMS: durationMS,
-                    speaker: nil,
-                    text: fullText
-                )
-            ]
-        }
-
-        guard !parsedSegments.isEmpty else {
-            transcriptionErrorMessage = "The transcription service returned no speech segments for this audio stream."
-            return
-        }
-
-        let resolvedLang = (decoded.language?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "en"
-        let metadata = TranscriptMetadata(
-            audioLanguage: resolvedLang,
-            transcriptLanguage: resolvedLang,
-            sourceKind: .stt,
-            isTranslatedTrack: false
-        )
-
-        transcribedSegments = parsedSegments
-        transcribedMetadata = metadata
-        if let idx = store.items.firstIndex(where: { $0.id == liveItem.id }) {
-            store.items[idx].transcriptSegments = parsedSegments
-            store.items[idx].transcriptMetadata = metadata
-            if store.audioPlayer.activeItem?.id == liveItem.id {
-                store.audioPlayer.activeItem = store.items[idx]
+            if parsedSegments.isEmpty {
+                let fullText = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fullText.isEmpty {
+                    let durationMS = max(0, Int((decoded.durationSeconds ?? 0) * 1000))
+                    parsedSegments = [
+                        TranscriptSegment(
+                            locatorID: "trn_v1_stt_1",
+                            startMS: 0,
+                            endMS: durationMS,
+                            speaker: nil,
+                            text: fullText
+                        )
+                    ]
+                }
             }
+
+            guard !parsedSegments.isEmpty else {
+                transcribedSegments = previousSegments
+                activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
+                return
+            }
+
+            let resolvedLang = decoded.language?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
+                ? (decoded.language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "en")
+                : "en"
+            let metadata = TranscriptMetadata(
+                audioLanguage: resolvedLang,
+                transcriptLanguage: resolvedLang,
+                sourceKind: .stt,
+                isTranslatedTrack: false
+            )
+
+            applyTranscribedSegments(parsedSegments, metadata: metadata)
         }
     }
 
     private func translatedTrackNotice(metadata: TranscriptMetadata) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "globe.badge.chevron.backward")
-                .foregroundStyle(.orange)
+        let targetName = LanguagePreferences.displayName(for: metadata.transcriptLanguage)
+        let sourceName = LanguagePreferences.displayName(for: metadata.audioLanguage)
+        return HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "globe")
+                .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            Text("Translated caption track (\(metadata.transcriptLanguage.uppercased())) derived from \(metadata.audioLanguage.uppercased()) audio. Not an original-language transcript.")
+            Text("Translated into \(targetName) from \(sourceName) audio.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

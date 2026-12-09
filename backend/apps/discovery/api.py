@@ -14,6 +14,7 @@ from apps.discovery.service import (
     get_discover_section_page,
     get_dismissed_counts,
     get_or_create_preferences,
+    get_related_catalog_items,
     record_engagement_event,
     reset_personalization,
     submit_feedback,
@@ -117,7 +118,10 @@ class DiscoverCardSchema(Schema):
     detected_language: str
     topics: list[str]
     reading_time_minutes: int
-    published_at: datetime
+    published_at: datetime | None = None
+    content_kind: str = "article"
+    audio_enclosure_url: str | None = None
+    duration_seconds: int | None = None
     reason: RecommendationReasonSchema
     is_saved: bool
 
@@ -355,6 +359,41 @@ def reset_discover_personalization(
     user = _get_required_user(request)
     reset_personalization(user, payload.scope)
     return Status(200, _serialize_preferences(user))
+
+
+class DiscoverRelatedResponseSchema(Schema):
+    anchor_article_id: UUID | None = None
+    ranking_engine: str = "sql_rules_hybrid"
+    cards: list[DiscoverCardSchema]
+    items: list[DiscoverCardSchema]
+
+
+@router.get(
+    "/related",
+    auth=optional_clerk_auth,
+    response={200: DiscoverRelatedResponseSchema},
+    operation_id="getDiscoverRelated",
+)
+def get_discover_related(
+    request: Any,
+    article_id: UUID | None = Query(default=None),
+    limit: int = Query(default=6, ge=1, le=20),
+):
+    user = _get_optional_user(request)
+    cards = get_related_catalog_items(
+        article_id=article_id,
+        user=user,
+        limit=limit,
+    )
+    return Status(
+        200,
+        DiscoverRelatedResponseSchema(
+            anchor_article_id=article_id,
+            ranking_engine="sql_rules_hybrid",
+            cards=cards,
+            items=cards,
+        ),
+    )
 
 
 @router.post(

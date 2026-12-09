@@ -83,6 +83,48 @@ struct Specs002To007CoreTests {
         #expect(decoded.sections.first?.cards[2].reason.anchorArticleID == "art-2")
     }
 
+    @Test("DiscoverCard decodes Discover V2 nullable published_at, empty summary, and podcast_episode fields")
+    func discoverV2CardContractDecoding() throws {
+        let json = """
+        {
+          "catalog_item_id": "cat-pod-1",
+          "article_id": "art-pod-1",
+          "canonical_url": "https://podcasts.apple.com/us/podcast/id123?i=9001",
+          "title": "Inside Modern Compilers",
+          "summary": "",
+          "translated_title": null,
+          "translated_summary": null,
+          "translation_disclosure": null,
+          "authors": [{"name": "Systems Cast", "slug": "systems-cast"}],
+          "source_name": "Apple Podcasts Top Episodes",
+          "source_domain": "podcasts.apple.com",
+          "cover_image_url": null,
+          "detected_language": "en",
+          "topics": ["software-engineering"],
+          "reading_time_minutes": 42,
+          "published_at": null,
+          "content_kind": "podcast_episode",
+          "audio_enclosure_url": "https://cdn.example.org/episodes/9001.mp3",
+          "duration_seconds": 2520,
+          "reason": {
+            "reason_type": "topic_match",
+            "label": "Matches your interest in software-engineering",
+            "is_external_signal": false,
+            "anchor_article_id": null
+          },
+          "is_saved": false
+        }
+        """.data(using: .utf8)!
+
+        let decoded = try ReaderPodAPIClient.makeDecoder().decode(DiscoverCard.self, from: json)
+        #expect(decoded.publishedAt == nil)
+        #expect(decoded.summary == "")
+        #expect(decoded.translatedTitle == nil)
+        #expect(decoded.contentKind == "podcast_episode")
+        #expect(decoded.audioEnclosureURL == "https://cdn.example.org/episodes/9001.mp3")
+        #expect(decoded.durationSeconds == 2520)
+    }
+
     // MARK: - Spec 003: Translation Models
 
     @Test("TranslatedBlock preserves exact canonical locatorID and ReadingDisplayMode raw values")
@@ -184,7 +226,7 @@ struct Specs002To007CoreTests {
             )
         ]
 
-        let message = CoReaderMessage(
+        let message = FolioMessage(
             id: "msg-1",
             threadID: "thr-1",
             role: .assistant,
@@ -192,13 +234,13 @@ struct Specs002To007CoreTests {
             responseLanguage: "en",
             contentMarkdown: "The article argues memory bandwidth dominates [1] and claims quantum speedup [2]. For background [3].",
             answerSections: [
-                CoReaderAnswerSection(
+                FolioAnswerSection(
                     evidenceKind: .inArticle,
                     bodyMarkdown: "The article argues memory bandwidth dominates [1] and claims quantum speedup [2].",
                     citationIndices: [1, 2],
                     unverifiedFlag: false
                 ),
-                CoReaderAnswerSection(
+                FolioAnswerSection(
                     evidenceKind: .externalKnowledge,
                     bodyMarkdown: "For background [3], see the Memory Wall paper.",
                     citationIndices: [3],
@@ -206,19 +248,19 @@ struct Specs002To007CoreTests {
                 )
             ],
             citations: [
-                CoReaderCitation(
+                FolioCitation(
                     citationIndex: 1,
                     locatorID: validBlockLocator,
                     evidenceKind: .inArticle,
                     quotedSnippet: "Memory bandwidth is the primary bottleneck."
                 ),
-                CoReaderCitation(
+                FolioCitation(
                     citationIndex: 2,
                     locatorID: hallucinatedLocator,
                     evidenceKind: .inArticle,
                     quotedSnippet: "Hallucinated quote."
                 ),
-                CoReaderCitation(
+                FolioCitation(
                     citationIndex: 3,
                     locatorID: nil,
                     evidenceKind: .externalKnowledge,
@@ -259,12 +301,12 @@ struct Specs002To007CoreTests {
     @Test("CitationGroundingValidator returns allVerified when every inArticle locator exists")
     func citationGroundingValidatorAllVerified() {
         let validLocator = LocatorBuilder.blockLocator(position: 1, plainText: "Verified paragraph.")
-        let message = CoReaderMessage(
+        let message = FolioMessage(
             threadID: "thr-2",
             role: .assistant,
             contentMarkdown: "Grounded claim [1].",
             citations: [
-                CoReaderCitation(citationIndex: 1, locatorID: validLocator, evidenceKind: .inArticle, quotedSnippet: "Verified paragraph.")
+                FolioCitation(citationIndex: 1, locatorID: validLocator, evidenceKind: .inArticle, quotedSnippet: "Verified paragraph.")
             ]
         )
 

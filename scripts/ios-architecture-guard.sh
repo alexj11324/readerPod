@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (43 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (51 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -546,11 +546,366 @@ if os.path.exists(release_xcconfig):
                 i,
                 f"Release.xcconfig must never contain dev Clerk keys (pk_test_) or preview worker URLs: {s}"
             )
+
+# R44: iOS 26 Tab Bar Visibility Guard — MainTabView must never force .visible for .tabBar (overrides pushed Reader),
+# and ArticleReaderView must explicitly hide .tabBar.
+main_tab_view = os.path.join(root_dir, "ios", "Apps", "ReaderPodApp", "iPhone", "MainTabView.swift")
+# Rule 44: No .visible tabBar override anywhere in iOS views (leaks Tab Bar into pushed ArticleReaderView on iOS 26)
+visible_tabbar_re = re.compile(r'\.toolbar(?:Visibility)?\([^)]*\.visible[^)]*for:\s*\.tabBar\s*\)')
+for path in swift_files:
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if visible_tabbar_re.search(line):
+            emit(
+                "NO_TABBAR_VISIBLE_OVERRIDE",
+                path,
+                i,
+                "Never pass .visible to .toolbarVisibility(..., for: .tabBar); use .automatic instead so pushed ArticleReaderView's .hidden is never overridden on iOS 26."
+            )
+
+article_reader_view = os.path.join(root_dir, "ios", "Apps", "ReaderPodApp", "Features", "Reader", "ArticleReaderView.swift")
+if os.path.exists(article_reader_view):
+    reader_src = open(article_reader_view, encoding="utf-8").read()
+    tab_hidden_re = re.compile(r'\.toolbar(?:Visibility)?\(\s*\.hidden\s*,\s*for:\s*\.tabBar\s*\)')
+    if not tab_hidden_re.search(reader_src):
+        emit(
+            "NO_TABBAR_VISIBLE_OVERRIDE",
+            article_reader_view,
+            1,
+            "ArticleReaderView must declare .toolbarVisibility(.hidden, for: .tabBar) (or .toolbar(.hidden, for: .tabBar)) so the Tab Bar never leaks into the Reader."
+        )
+    # Rule 45: Reader scroll-anchor guard on translation toggle (prevent top-of-article & mid-article scroll jumps)
+    if "preserveReadingAnchor" not in reader_src or "disablesAnimations = true" not in reader_src:
+        emit(
+            "READER_SCROLL_ANCHOR_REQUIRED",
+            article_reader_view,
+            1,
+            "ArticleReaderView must preserve reading position via non-animated scroll anchoring on languageMode/targetLanguage toggle."
+        )
+
+reader_models = os.path.join(root_dir, "ios", "Apps", "ReaderPodApp", "Features", "Reader", "ReaderModels.swift")
+if os.path.exists(reader_models):
+    models_src = open(reader_models, encoding="utf-8").read()
+    if re.search(r'windowStart\s*=\s*max\(0,\s*anchorIdx\s*-\s*\d+\)', models_src):
+        emit(
+            "READER_NO_ABOVE_VIEWPORT_TRANSLATION_CLS",
+            reader_models,
+            1,
+            "Viewport translation must start at anchorIdx (never anchorIdx - N) so async translations above the viewport do not cause CLS scroll jumps."
+        )
+
+# Rule 46: Leading toolbar titles must declare .fixedSize() or .minimumScaleFactor(...) so iOS 26 toolbar layout never truncates titles like "Queue" -> "Q..."
+# Rule 47: Ban hand-written root tab titles inside ToolbarItem(placement: .topBarLeading); MUST use official .navigationTitle(...) + .navigationBarTitleDisplayMode(.large).
+top_leading_re = re.compile(r'ToolbarItem\(\s*placement:\s*\.topBarLeading\s*\)\s*\{')
+fake_root_title_re = re.compile(r'Text\(\s*"(Queue|Inbox|Discover|Search)"\s*\)')
+for path in swift_files:
+    src = open(path, encoding="utf-8").read()
+    for match in top_leading_re.finditer(src):
+        after = src[match.end():match.end() + 400]
+        next_item = after.find("ToolbarItem")
+        snippet = after[:next_item] if next_item != -1 else after
+        line_no = src[:match.start()].count("\n") + 1
+        if fake_root_title_re.search(snippet):
+            emit(
+                "BAN_FAKE_TOOLBAR_TITLE",
+                path,
+                line_no,
+                "Never hand-write root screen titles ('Queue'/'Inbox'/'Discover'/'Search') inside ToolbarItem(.topBarLeading). Use official .navigationTitle(...) + .navigationBarTitleDisplayMode(.large)."
+            )
+        elif "Text(" in snippet and ".fixedSize(" not in snippet and ".minimumScaleFactor(" not in snippet:
+            emit(
+                "NO_UNFIXED_TOOLBAR_TITLE",
+                path,
+                line_no,
+                "Text inside ToolbarItem(placement: .topBarLeading) must include .fixedSize() or .minimumScaleFactor(...) so iOS 26 never truncates titles to 'Q...'."
+            )
+
+# Rule 47b: Ban empty .navigationTitle("") in the 4 root tab views (prevents fake 28pt toolbar titles disguised in helper properties)
+for root_tab_name in ("DiscoverView.swift", "InboxListView.swift", "QueueListView.swift", "LibrarySearchView.swift"):
+    for path in swift_files:
+        if os.path.basename(path) != root_tab_name:
+            continue
+        for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+            if line.strip().startswith("//"):
+                continue
+            if re.search(r'\.navigationTitle\(\s*""\s*\)', line):
+                emit(
+                    "BAN_FAKE_TOOLBAR_TITLE",
+                    path,
+                    i,
+                    f"{root_tab_name} must use Apple's official .navigationTitle(\"...\") + .navigationBarTitleDisplayMode(.large), never empty .navigationTitle(\"\") with a fake toolbar label."
+                )
+
+# Rule 48: Ban hand-rolled fake segmented glass pills (Capsule().fill(Color.primary.opacity(...)) + matchedGeometryEffect); MUST use Apple native Picker(.segmented) or real GlassEffectContainer(.glassEffect).
+for path in swift_files:
+    src = open(path, encoding="utf-8").read()
+    if "matchedGeometryEffect" in src and re.search(r'Capsule\(\)\s*\.\s*fill\(\s*Color\.primary\.opacity', src):
+        emit(
+            "BAN_FAKE_GLASS_SEGMENT_PILL",
+            path,
+            1,
+            "Never hand-roll fake frosted segmented pills with Capsule().fill(Color.primary.opacity(...)) + matchedGeometryEffect. Use Apple native Picker(.segmented) or real iOS 26 .glassEffect(.regular.interactive())."
+        )
+
+# Rule 49: Full-screen media safe-area & Safari OpenURLAction guard
+# Full-screen media viewers (ArticleHeroVideoBannerView, FixedAspectImage) must use .safeAreaInset(edge: .top)
+# instead of .overlay(alignment: .top) over ignoresSafeArea content, and ArticleHeroVideoBannerView must open
+# external Safari URLs via UIApplication.shared.open(...) on iOS (never bare openURL(...) which Reader's
+# OpenURLAction can hijack).
+top_overlay_re = re.compile(r'\.overlay\s*\(\s*alignment:\s*\.top(?:Leading|Trailing)?\b')
+bare_open_url_re = re.compile(r'(?<![A-Za-z0-9_.])openURL\s*\(')
+media_viewer_paths = [
+    os.path.join(app_dir, "Features", "Reader", "ArticleHeroVideoBannerView.swift"),
+    os.path.join(app_dir, "DesignSystem", "FixedAspectImage.swift"),
+]
+for mv_path in media_viewer_paths:
+    if not os.path.exists(mv_path):
+        continue
+    mv_lines = open(mv_path, encoding="utf-8").readlines()
+    for i, line in enumerate(mv_lines, 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if top_overlay_re.search(line):
+            emit(
+                "NO_TOP_OVERLAY_ON_FULLSCREEN_MEDIA",
+                mv_path,
+                i,
+                "Use .safeAreaInset(edge: .top) instead of .overlay(alignment: .top) over ignoresSafeArea full-screen media viewers."
+            )
+
+video_banner_path = media_viewer_paths[0]
+if os.path.exists(video_banner_path):
+    vb_lines = open(video_banner_path, encoding="utf-8").readlines()
+    vb_src = "".join(vb_lines)
+    if "UIApplication.shared.open(" not in vb_src:
+        emit(
+            "REQUIRE_UIAPPLICATION_OPEN_IN_VIDEO_PLAYER",
+            video_banner_path,
+            1,
+            "ArticleHeroVideoBannerView full-screen video sheets must use UIApplication.shared.open(...) for 'Open in Safari' so Reader's OpenURLAction cannot hijack it."
+        )
+    if_stack = []
+    for i, line in enumerate(vb_lines, 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if s.startswith("#if "):
+            cond = s[4:].strip()
+            if cond == "!canImport(UIKit)":
+                if_stack.append("non_uikit")
+            elif cond == "canImport(UIKit)":
+                if_stack.append("uikit")
+            else:
+                if_stack.append("other")
+            continue
+        if s.startswith("#else"):
+            if if_stack:
+                if if_stack[-1] == "uikit":
+                    if_stack[-1] = "non_uikit"
+                elif if_stack[-1] == "non_uikit":
+                    if_stack[-1] = "uikit"
+            continue
+        if s.startswith("#endif"):
+            if if_stack:
+                if_stack.pop()
+            continue
+        if "non_uikit" not in if_stack and bare_open_url_re.search(line):
+            emit(
+                "NO_BARE_OPENURL_IN_VIDEO_PLAYER",
+                video_banner_path,
+                i,
+                "Do not call bare openURL(...) in ArticleHeroVideoBannerView on iOS — use UIApplication.shared.open(...) so Reader's OpenURLAction never hijacks 'Open in Safari'."
+            )
+
+# Rule 50: Never web-scrape Gmail or forwarded newsletter items (prevents accounts.google.com login-wall poisoning)
+app_store_path = os.path.join(app_dir, "Features", "Library", "ReaderPodAppStore.swift")
+if os.path.exists(app_store_path):
+    store_src = open(app_store_path, encoding="utf-8").read()
+    required_guard_tokens = ("gmail-", "fwd-", "mail.google.com", "accounts.google.com")
+    if "isEmailNewsletterItem" not in store_src or not all(tok in store_src for tok in required_guard_tokens):
+        emit(
+            "NO_WEB_SCRAPE_ON_GMAIL_ITEMS",
+            app_store_path,
+            1,
+            "ReaderPodAppStore must define isEmailNewsletterItem guarding gmail-, fwd-, mail.google.com, and accounts.google.com against LiveWebArticleExtractor."
+        )
+    for fn_name in ("healIncompleteQueueItems", "ensureExtractedIfPlaceholder"):
+        m = re.search(rf"func\s+{fn_name}\s*\([^)]*\)[^{{]*\{{", store_src)
+        if not m:
+            continue
+        fn_line = store_src[:m.start()].count("\n") + 1
+        fn_slice = store_src[m.start():m.start() + 2600]
+        if "isEmailNewsletterItem" not in fn_slice:
+            emit(
+                "NO_WEB_SCRAPE_ON_GMAIL_ITEMS",
+                app_store_path,
+                fn_line,
+                f"{fn_name} must guard Gmail/forwarded items with isEmailNewsletterItem so LiveWebArticleExtractor never scrapes mail.google.com."
+            )
+        if fn_name == "healIncompleteQueueItems" and "purgePoisonedGmailItems" not in fn_slice:
+            emit(
+                "NO_WEB_SCRAPE_ON_GMAIL_ITEMS",
+                app_store_path,
+                fn_line,
+                "healIncompleteQueueItems must call purgePoisonedGmailItems() to remove previously poisoned accounts.google.com Gmail login items."
+            )
+
+store_features_path = os.path.join(app_dir, "SharedUI", "ReaderPodAppStore+Features.swift")
+if os.path.exists(store_features_path):
+    feat_lines = open(store_features_path, encoding="utf-8").readlines()
+    feat_src = "".join(feat_lines)
+    if "readerpod-mail://" not in feat_src:
+        emit(
+            "NO_WEB_SCRAPE_ON_GMAIL_ITEMS",
+            store_features_path,
+            1,
+            "ingestGmailNewsletters must assign readerpod-mail:// canonicalURLs instead of https://mail.google.com/."
+        )
+    for i, line in enumerate(feat_lines, 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if re.search(r'\bcanonicalURL\s*=\s*"https://mail\.google\.com/', line):
+            emit(
+                "NO_WEB_SCRAPE_ON_GMAIL_ITEMS",
+                store_features_path,
+                i,
+                "Never assign https://mail.google.com/ as canonicalURL on ingested Gmail items; use readerpod-mail://gmail/<id>."
+            )
+
+# Rule 51: Canonical Folio Naming Guard — forbid legacy CoReader / coReader filenames or Swift symbols under ios/
+# (HTTP wire paths like /v1/co-reader/... and PostHog remote flag keys like "ai_coreader_enabled" stay intact.)
+folio_scan_roots = [
+    app_dir,
+    ext_dir,
+    os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources"),
+    os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Tests"),
+    os.path.join(root_dir, "ios", "Tests"),
+    os.path.join(root_dir, "ios", "UITests"),
+]
+legacy_coreader_symbol_re = re.compile(r"(?:CoReader|coReader)")
+legacy_coreader_filename_re = re.compile(r"co[-_]?reader", re.I)
+for scan_root in folio_scan_roots:
+    if not os.path.isdir(scan_root):
+        continue
+    for path in sorted(glob.glob(f"{scan_root}/**/*.swift", recursive=True)):
+        basename = os.path.basename(path)
+        if legacy_coreader_filename_re.search(basename):
+            emit(
+                "NO_LEGACY_COREADER_NAMING",
+                path,
+                1,
+                f"Legacy CoReader Swift filename '{basename}' is forbidden; use canonical 'Folio*' naming."
+            )
+        for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+            if legacy_coreader_symbol_re.search(line):
+                emit(
+                    "NO_LEGACY_COREADER_NAMING",
+                    path,
+                    i,
+                    f"Legacy CoReader/coReader symbol is forbidden under ios/; use canonical 'Folio' naming: {line.strip()}"
+                )
+
+# Rule 52: Viewport Translation Top-Anchor & Visible Spinner Guard
+# Prevents skipping opening/top-half paragraphs when centeredBlockLocatorID sits at 45% midline
+# and prevents prematurely hiding the toolbar spinner while visible paragraphs are still untranslated.
+if os.path.exists(article_reader_view):
+    reader_src = open(article_reader_view, encoding="utf-8").read()
+    if re.search(r'priorityLocatorID:\s*centeredBlockLocatorID', reader_src):
+        emit(
+            "READER_TRANSLATION_TOP_ANCHOR_REQUIRED",
+            article_reader_view,
+            1,
+            "Never pass centeredBlockLocatorID (45% midline) as priorityLocatorID to requestArticleTranslation; resolve the top-visible block via TranslationViewportPlanner.firstVisibleAnchorIndex so opening/top-half paragraphs are never skipped."
+        )
+    if "hasVisibleUntranslatedProse" not in reader_src:
+        emit(
+            "READER_TRANSLATION_VISIBLE_SPINNER_REQUIRED",
+            article_reader_view,
+            1,
+            "ArticleReaderView must drive ReaderTranslateToolbarButton.isTranslating from TranslationViewportPlanner.hasVisibleUntranslatedProse (never whole-article hasAnyTranslatedBlock)."
+        )
+
+# Rule 53: Zero Hardcoded Publisher/Editorial Domain Lists & Fail-Closed Author Feed Guard (AGENTS.md D9)
+# Prevents agents from sneaking back hardcoded newspaper/magazine domain lists, social-only card domain
+# blacklists, duplicate bundled icon sets, or fail-open client-side `https://<domain>/feed` guessing.
+domain_guard_roots = [
+    app_dir,
+    ext_dir,
+    os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources"),
+]
+sanctioned_editorial_domain_files = {
+    # Sanctioned registries (bundled .xcassets icons, offline paywall compliance fallback, editorial seed catalogs)
+    "SourceFaviconView.swift",
+    "LiveWebArticleExtractor.swift",
+    "AuthorDirectory.swift",
+    "LibrarySeedCatalog.swift",
+    "SubscriptionsView.swift",
+    "ProfileGmailConnectionView.swift",
+}
+banned_domain_list_symbols = re.compile(
+    r"\b(multiAuthorDomains|multiAuthorPublicationDomains|socialOnlyCardDomains|bundledDomains)\b"
+)
+editorial_publisher_literal_re = re.compile(
+    r'"(?:theguardian\.com|nytimes\.com|theatlantic\.com|newyorker\.com|economist\.com|aeon\.co|quantamagazine\.org|noemamag\.com|longreads\.com|wired\.com|bbc\.com|bbc\.co\.uk|theverge\.com|techcrunch\.com|washingtonpost\.com|ft\.com)"'
+)
+for scan_root in domain_guard_roots:
+    if not os.path.isdir(scan_root):
+        continue
+    for path in sorted(glob.glob(f"{scan_root}/**/*.swift", recursive=True)):
+        basename = os.path.basename(path)
+        src_lines = open(path, encoding="utf-8").readlines()
+        for i, line in enumerate(src_lines, 1):
+            s = line.strip()
+            if s.startswith("//"):
+                continue
+            m = banned_domain_list_symbols.search(line)
+            if m:
+                emit(
+                    "NO_HARDCODED_PUBLISHER_DOMAIN_LISTS",
+                    path,
+                    i,
+                    f"Banned hardcoded domain list symbol '{m.group(1)}'; use signal-driven + fail-closed logic (AGENTS.md D9)."
+                )
+        if basename not in sanctioned_editorial_domain_files:
+            matched_domains = set()
+            first_match_line = 1
+            for i, line in enumerate(src_lines, 1):
+                s = line.strip()
+                if s.startswith("//"):
+                    continue
+                for dm in editorial_publisher_literal_re.findall(line):
+                    if not matched_domains:
+                        first_match_line = i
+                    matched_domains.add(dm)
+            if len(matched_domains) >= 3:
+                emit(
+                    "NO_HARDCODED_PUBLISHER_DOMAIN_LISTS",
+                    path,
+                    first_match_line,
+                    f"Logic file hardcodes {len(matched_domains)} editorial publisher domains ({', '.join(sorted(matched_domains))}); use signal-driven + fail-closed design instead of publisher whitelists/blacklists (AGENTS.md D9)."
+                )
+
+author_detail_view_path = os.path.join(app_dir, "Features", "Reader", "AuthorDetailView.swift")
+if os.path.exists(author_detail_view_path):
+    for i, line in enumerate(open(author_detail_view_path, encoding="utf-8").readlines(), 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if re.search(r'"https://\\\([^)]+\)/feed"', line):
+            emit(
+                "NO_FAIL_OPEN_FEED_GUESSING",
+                author_detail_view_path,
+                i,
+                "Never fabricate guessed `https://<domain>/feed` URLs on the client; resolved feeds must come from verified discovery or Edge /v1/authors/resolve."
+            )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (43 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (53 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

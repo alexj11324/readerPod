@@ -102,6 +102,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let translatedSummary: String?
     public let readingTimeMinutes: Int
     public let coverImageURL: String?
+    public let coverImageWidth: Int?
+    public let coverImageHeight: Int?
+    public let coverImageAspectRatio: Double?
     public let editorialTone: EditorialCoverTone
     public let topics: [String]
     public let reasonKind: DiscoverReasonKind
@@ -109,8 +112,90 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let publishedAt: Date
     public let blocks: [ContentBlock]
 
+    public init(
+        id: String,
+        articleID: String,
+        canonicalURL: String,
+        sourceName: String,
+        sourceDomain: String,
+        authors: [String],
+        title: String,
+        summary: String,
+        detectedLanguage: String,
+        translatedTitle: String?,
+        translatedSummary: String?,
+        readingTimeMinutes: Int,
+        coverImageURL: String?,
+        coverImageWidth: Int? = nil,
+        coverImageHeight: Int? = nil,
+        coverImageAspectRatio: Double? = nil,
+        editorialTone: EditorialCoverTone,
+        topics: [String],
+        reasonKind: DiscoverReasonKind,
+        reasonLabel: String,
+        publishedAt: Date,
+        blocks: [ContentBlock]
+    ) {
+        self.id = id
+        self.articleID = articleID
+        self.canonicalURL = canonicalURL
+        self.sourceName = sourceName
+        self.sourceDomain = sourceDomain
+        self.authors = authors
+        self.title = title
+        self.summary = summary
+        self.detectedLanguage = detectedLanguage
+        self.translatedTitle = translatedTitle
+        self.translatedSummary = translatedSummary
+        self.readingTimeMinutes = readingTimeMinutes
+        self.coverImageURL = coverImageURL
+        self.coverImageWidth = coverImageWidth
+        self.coverImageHeight = coverImageHeight
+        self.coverImageAspectRatio = coverImageAspectRatio
+        self.editorialTone = editorialTone
+        self.topics = topics
+        self.reasonKind = reasonKind
+        self.reasonLabel = reasonLabel
+        self.publishedAt = publishedAt
+        self.blocks = blocks
+    }
+
     public var primaryAuthor: String {
         authors.first ?? sourceName
+    }
+
+    public var hasValidCoverImageURL: Bool {
+        guard let raw = coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return false
+        }
+        return true
+    }
+
+    /// Natural artwork aspect ratio (`width / height`) measured by the backend byte-probe
+    /// (zero hardcoded publisher domain guesses — falls back cleanly to neutral 4:3 framing).
+    public var preferredArtworkAspectRatio: Double {
+        if let ratio = coverImageAspectRatio, ratio > 0.3, ratio < 4.5 {
+            return ratio
+        }
+        if let w = coverImageWidth, let h = coverImageHeight, w > 0, h > 0 {
+            let computed = Double(w) / Double(h)
+            if computed > 0.3, computed < 4.5 {
+                return computed
+            }
+        }
+        let host = AuthorIdentityMatcher.normalizedDomain(from: sourceDomain)
+        if AuthorIdentityMatcher.isXHost(host) {
+            return 2.2
+        }
+        return 1.33
+    }
+
+    public var isWideBannerArtwork: Bool {
+        preferredArtworkAspectRatio >= 1.75
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -273,11 +358,11 @@ public enum SupportedLanguage: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct LanguageAudioPreferences: Equatable, Sendable {
-    public var preferredReadLanguage: SupportedLanguage = .zhHans
+    public var preferredReadLanguage: SupportedLanguage = LanguagePreferences.defaultPreferredLanguage()
     public var autoTranslateArticles: Bool = false
     public var translateDiscoverCards: Bool = false
     public var ttsFollowsReadingLanguage: Bool = true
-    public var preferredAudioLanguage: SupportedLanguage = .zhHans
+    public var preferredAudioLanguage: SupportedLanguage = LanguagePreferences.defaultPreferredLanguage()
 }
 
 // MARK: - 004 Reader Appearance & Annotations
@@ -425,12 +510,30 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
     case ebGaramond = "eb_garamond"
     case vollkorn
 
-    public static let serifGroup: [ReaderFontFamily] = [.newsreader, .literata, .sourceSerif4, .charter, .newYork]
-    public static let sansGroup: [ReaderFontFamily] = [.inter, .sfPro, .avenirNext, .atkinson, .mono]
-    public static let globalGroup: [ReaderFontFamily] = [
-        .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang,
-        .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn
-    ]
+    public static let latinSerifGroup: [ReaderFontFamily] = [.newsreader, .literata, .sourceSerif4, .charter, .newYork]
+    public static let latinSansGroup: [ReaderFontFamily] = [.inter, .sfPro, .avenirNext, .atkinson]
+    public static let serifGroup: [ReaderFontFamily] = latinSerifGroup
+    public static let sansGroup: [ReaderFontFamily] = latinSansGroup
+
+    /// Migrates legacy single-picker CJK choices cleanly into the dedicated Chinese script slot.
+    public var migratedChineseFont: ReaderChineseFontFamily? {
+        switch self {
+        case .notoSerifSC: return .notoSerifSC
+        case .lxgwWenKai: return .lxgwWenKai
+        case .zhuqueFangsong: return .zhuqueFangsong
+        case .pingFang: return .pingFang
+        default: return nil
+        }
+    }
+
+    public var isLatinScript: Bool {
+        switch self {
+        case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang, .shipporiMincho, .gowunBatang:
+            return false
+        default:
+            return true
+        }
+    }
 
     public var id: String { rawValue }
 
@@ -462,8 +565,6 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
         case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang: return "中文"
         case .shipporiMincho: return "日本語"
         case .gowunBatang: return "한국어"
-        case .ebGaramond: return "Français"
-        case .vollkorn: return "Deutsch"
         default: return nil
         }
     }
@@ -597,13 +698,187 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum ReaderChineseFontFamily: String, CaseIterable, Identifiable, Sendable {
+    case notoSerifSC = "noto_serif_sc"
+    case lxgwWenKai = "lxgw_wenkai"
+    case zhuqueFangsong = "zhuque_fangsong"
+    case pingFang = "ping_fang"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .notoSerifSC: return "思源宋体"
+        case .lxgwWenKai: return "霞鹜文楷"
+        case .zhuqueFangsong: return "朱雀仿宋"
+        case .pingFang: return "苹方"
+        }
+    }
+
+    public var styleDescriptor: String {
+        switch self {
+        case .notoSerifSC: return "衬线 · 杂志长文"
+        case .lxgwWenKai: return "楷体 · 温和书卷"
+        case .zhuqueFangsong: return "仿宋 · 典雅清秀"
+        case .pingFang: return "无衬线 · 现代清晰"
+        }
+    }
+
+    public var regularPostScriptName: String {
+        switch self {
+        case .notoSerifSC: return "NotoSerifSC-Regular"
+        case .lxgwWenKai: return "LXGWWenKaiTC-Regular"
+        case .zhuqueFangsong: return "ZhuqueFangsong-Regular"
+        case .pingFang: return "PingFangSC-Regular"
+        }
+    }
+
+    public var boldPostScriptName: String {
+        switch self {
+        case .notoSerifSC: return "NotoSerifSC-Bold"
+        case .lxgwWenKai: return "LXGWWenKaiTC-Regular"
+        case .zhuqueFangsong: return "ZhuqueFangsong-Regular"
+        case .pingFang: return "PingFangSC-Semibold"
+        }
+    }
+
+    public func sampleFont(size: CGFloat) -> Font {
+        .custom(regularPostScriptName, size: size, relativeTo: .body)
+    }
+
+    public func bodyFont(size: CGFloat) -> Font {
+        .custom(regularPostScriptName, size: size, relativeTo: .body)
+    }
+
+    public func titleFont(size: CGFloat) -> Font {
+        .custom(boldPostScriptName, size: size, relativeTo: .title)
+    }
+}
+
 public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var theme: ReaderTheme = .matchSystem
     public var brightness: Double = 1.0
     public var fontFamily: ReaderFontFamily = .newsreader
+    public var chineseFontFamily: ReaderChineseFontFamily = .notoSerifSC
     public var fontSize: Double = 19
     public var lineSpacing: Double = 8
     public var marginWidth: ReaderMarginWidth = .standard
+
+    /// Optical size for Chinese/CJK blocks relative to Latin body size (square CJK glyphs appear ~10% larger at equal point size).
+    public var opticalChineseBodySize: CGFloat {
+        max(13.5, (CGFloat(fontSize) * 0.90 * 2).rounded() / 2)
+    }
+
+    /// Slightly airier line spacing for dense CJK paragraphs.
+    public var opticalChineseLineSpacing: CGFloat {
+        CGFloat(lineSpacing) + 2
+    }
+
+    public func fontPairingSummary(includeChinese: Bool = true) -> String {
+        includeChinese ? "\(fontFamily.label) · \(chineseFontFamily.label)" : fontFamily.label
+    }
+
+    /// Applies explicit per-script `Font` runs (`fontFamily` on Latin/ASCII, `chineseFontFamily` on CJK)
+    /// to an `AttributedString`, bypassing SwiftUI's `Font(uiFont)` cascade-list stripping so CJK glyphs
+    /// always render in the authentic bundled Chinese typeface (default: 思源宋体 / NotoSerifSC-Regular).
+    public func applyPairedFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        latinFont: Font,
+        chineseFont: Font
+    ) {
+        attr.font = latinFont
+        guard fontFamily.isLatinScript else { return }
+        let cjkRanges = ScriptFontRunDetector.cjkCharacterRanges(in: sourceText)
+        guard !cjkRanges.isEmpty else { return }
+        for range in cjkRanges {
+            if let attrStart = AttributedString.Index(range.lowerBound, within: attr),
+               let attrEnd = AttributedString.Index(range.upperBound, within: attr),
+               attrStart < attrEnd {
+                attr[attrStart..<attrEnd].font = chineseFont
+            }
+        }
+    }
+
+    public func applyPairedBodyFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        size: CGFloat? = nil
+    ) {
+        let baseSize = size ?? CGFloat(fontSize)
+        let cjkSize = max(12.5, (baseSize * 0.92 * 2).rounded() / 2)
+        applyPairedFonts(
+            to: &attr,
+            sourceText: sourceText,
+            latinFont: fontFamily.bodyFont(size: baseSize),
+            chineseFont: chineseFontFamily.bodyFont(size: cjkSize)
+        )
+    }
+
+    public func applyPairedTranslationFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        size: CGFloat? = nil
+    ) {
+        let baseSize = size ?? CGFloat(fontSize)
+        let latinSize = max(14, baseSize - 0.5)
+        let cjkSize = size != nil
+            ? max(12.5, (baseSize * 0.90 * 2).rounded() / 2)
+            : opticalChineseBodySize
+        applyPairedFonts(
+            to: &attr,
+            sourceText: sourceText,
+            latinFont: fontFamily.bodyFont(size: latinSize),
+            chineseFont: chineseFontFamily.bodyFont(size: cjkSize)
+        )
+    }
+
+    public func applyPairedTitleFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        size: CGFloat
+    ) {
+        let cjkSize = max(15, (size * 0.93 * 2).rounded() / 2)
+        applyPairedFonts(
+            to: &attr,
+            sourceText: sourceText,
+            latinFont: fontFamily.titleFont(size: size),
+            chineseFont: chineseFontFamily.titleFont(size: cjkSize)
+        )
+    }
+
+    public func applyPairedHeadingFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        level: Int,
+        baseSize: CGFloat
+    ) {
+        let multiplier: CGFloat
+        switch level {
+        case 1: multiplier = 1.42
+        case 2: multiplier = 1.22
+        default: multiplier = 1.10
+        }
+        applyPairedTitleFonts(to: &attr, sourceText: sourceText, size: baseSize * multiplier)
+    }
+
+    public func pairedBodyAttributed(_ text: String, size: CGFloat? = nil) -> AttributedString {
+        var attr = AttributedString(text)
+        applyPairedBodyFonts(to: &attr, sourceText: text, size: size)
+        return attr
+    }
+
+    public func pairedTranslationAttributed(_ text: String, size: CGFloat? = nil) -> AttributedString {
+        var attr = AttributedString(text)
+        applyPairedTranslationFonts(to: &attr, sourceText: text, size: size)
+        return attr
+    }
+
+    public func pairedTitleAttributed(_ text: String, size: CGFloat) -> AttributedString {
+        var attr = AttributedString(text)
+        applyPairedTitleFonts(to: &attr, sourceText: text, size: size)
+        return attr
+    }
 }
 
 public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
@@ -783,57 +1058,120 @@ public final class LiveTranslationCache {
 
     private static let legacyStorageKey = "readerpod.liveTranslationCache.v1"
     private static let maxCachedArticles = 100
-    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
+    private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
 
-    private struct ArticleTranslationBucket: Codable {
-        var lastAccessedAt: Date
-        var blocks: [String: String]
+    private struct ArticleTranslationBucket: Codable { var lastAccessedAt: Date; var blocks: [String: String] }
+    private struct DiskTranslationEnvelope: Codable { var schemaVersion: Int; var articles: [String: ArticleTranslationBucket] }
+    private struct PendingTranslationRequest: Equatable, Sendable {
+        let blocks: [ContentBlock]
+        let articleTitle: String
+        let priorityLocatorID: String?
+        let sourceLanguage: ArticleLanguageCode?
+    }
+    private struct ViewportExecutionPlan {
+        let viewportPlan: TranslationViewportPlan
+        let untranslatedBlocks: [ContentBlock]
+        let trimmedTitle: String
+        let titleLocatorID: String
+        let needsTitleTranslation: Bool
     }
 
-    private struct DiskTranslationEnvelope: Codable {
-        var schemaVersion: Int
-        var articles: [String: ArticleTranslationBucket]
+    private struct EdgeBlockInputDTO: Encodable, Sendable {
+        let locator_id: String
+        let text: String
+    }
+
+    private struct EdgeTranslationRequestDTO: Encodable, Sendable {
+        let target_lang: String
+        let article_title: String
+        let article_context: String
+        let blocks: [EdgeBlockInputDTO]
+    }
+
+    private struct EdgeBlockTranslationDTO: Decodable, Sendable {
+        let locator_id: String
+        let translated_text: String?
+    }
+
+    private struct EdgeTranslationResponseDTO: Decodable, Sendable {
+        let blocks: [EdgeBlockTranslationDTO]
+    }
+
+    private struct EdgeStreamEventDTO: Decodable, Sendable {
+        let type: String?
+        let locator_id: String?
+        let translated_text: String?
+    }
+
+    private struct BatchStreamConfig: Sendable {
+        let streamURL: URL
+        let fallbackURL: URL
+        let bearerToken: String?
+        let articleID: String
+        let articleTitle: String
+        let articleContext: String
+        let targetLanguage: SupportedLanguage
+        let flightKey: String
+        let workerToken: UUID
+    }
+
+    private struct BatchStreamResult: Sendable {
+        let failed: Bool
+        let didModify: Bool
     }
 
     public private(set) var translations: [String: String]
+    public private(set) var streamingTranslations: [String: String] = [:]
     public private(set) var inFlightArticleKeys: Set<String> = []
     public private(set) var failedArticleKeys: Set<String> = []
+    private var activeRequestByFlightKey: [String: PendingTranslationRequest] = [:]
+    private var pendingRequestByFlightKey: [String: PendingTranslationRequest] = [:]
+    private var activeTasksByFlightKey: [String: Task<Void, Never>] = [:]
+    private var activeTaskTokensByFlightKey: [String: UUID] = [:]
+    private var streamingKeysByFlightKey: [String: Set<String>] = [:]
     private var articleBuckets: [String: ArticleTranslationBucket] = [:]
 
     private static var cacheFileURL: URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base
-            .appendingPathComponent("ReaderPod", isDirectory: true)
-            .appendingPathComponent("translations_v1.json", isDirectory: false)
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("ReaderPod", isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
     }
 
-    private struct ArticleTranslationResponseDTO: Decodable {
-        struct BlockDTO: Decodable {
-            let locator_id: String
-            let status: String
-            let is_passthrough: Bool
-            let translated_text: String?
+    private static func scrubPoisonedLegacyLocators(
+        in buckets: [String: ArticleTranslationBucket]
+    ) -> (buckets: [String: ArticleTranslationBucket], didModify: Bool) {
+        var didModify = false
+        var cleaned: [String: ArticleTranslationBucket] = [:]
+        for (articleKey, var bucket) in buckets {
+            let beforeCount = bucket.blocks.count
+            bucket.blocks = bucket.blocks.filter { !$0.key.hasSuffix("::blk_0001_summary") }
+            if bucket.blocks.count != beforeCount {
+                didModify = true
+            }
+            if !bucket.blocks.isEmpty {
+                cleaned[articleKey] = bucket
+            }
         }
-
-        let status: String
-        let blocks: [BlockDTO]
+        return (cleaned, didModify)
     }
 
     public init() {
         let fileURL = Self.cacheFileURL
         if let data = try? Data(contentsOf: fileURL),
            let envelope = try? JSONDecoder().decode(DiskTranslationEnvelope.self, from: data) {
-            let pruned = Self.pruneBuckets(envelope.articles)
-            self.articleBuckets = pruned
-            self.translations = Self.flattenBuckets(pruned)
+            let scrubbed = Self.scrubPoisonedLegacyLocators(in: Self.pruneBuckets(envelope.articles))
+            self.articleBuckets = scrubbed.buckets
+            self.translations = Self.flattenBuckets(scrubbed.buckets)
+            if scrubbed.didModify {
+                Self.persistBuckets(scrubbed.buckets)
+            }
         } else if let saved = UserDefaults.standard.dictionary(forKey: Self.legacyStorageKey) as? [String: String],
                   !saved.isEmpty {
+            let cleanSaved = saved.filter { !$0.key.hasSuffix("::blk_0001_summary") }
             let migrated: [String: ArticleTranslationBucket] = [
-                "legacy": ArticleTranslationBucket(lastAccessedAt: Date(), blocks: saved)
+                "legacy": ArticleTranslationBucket(lastAccessedAt: Date(), blocks: cleanSaved)
             ]
             self.articleBuckets = migrated
-            self.translations = saved
+            self.translations = cleanSaved
             Self.persistBuckets(migrated)
             UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
         } else {
@@ -842,59 +1180,87 @@ public final class LiveTranslationCache {
         }
     }
 
-    private static func pruneBuckets(
-        _ buckets: [String: ArticleTranslationBucket]
-    ) -> [String: ArticleTranslationBucket] {
+    private static func pruneBuckets(_ buckets: [String: ArticleTranslationBucket]) -> [String: ArticleTranslationBucket] {
         guard buckets.count > maxCachedArticles else { return buckets }
-        let kept = buckets
-            .sorted { $0.value.lastAccessedAt > $1.value.lastAccessedAt }
-            .prefix(maxCachedArticles)
-        var result: [String: ArticleTranslationBucket] = [:]
-        result.reserveCapacity(maxCachedArticles)
-        for (key, value) in kept {
-            result[key] = value
-        }
-        return result
+        let kept = buckets.sorted { $0.value.lastAccessedAt > $1.value.lastAccessedAt }.prefix(maxCachedArticles)
+        return Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
     }
 
     private static func flattenBuckets(_ buckets: [String: ArticleTranslationBucket]) -> [String: String] {
-        var flat: [String: String] = [:]
-        for bucket in buckets.values {
-            for (key, value) in bucket.blocks {
-                flat[key] = value
-            }
+        buckets.values.reduce(into: [:]) { flat, bucket in
+            for (key, value) in bucket.blocks { flat[key] = value }
         }
-        return flat
     }
 
     private static func persistBuckets(_ buckets: [String: ArticleTranslationBucket]) {
         let fileURL = cacheFileURL
         do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let envelope = DiskTranslationEnvelope(schemaVersion: 1, articles: buckets)
-            let data = try JSONEncoder().encode(envelope)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(DiskTranslationEnvelope(schemaVersion: 1, articles: buckets))
             try data.write(to: fileURL, options: .atomic)
         } catch {
             logger.error("Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    public func cacheKey(locatorID: String, targetLanguage: SupportedLanguage) -> String {
-        "\(targetLanguage.rawValue)::\(locatorID)"
+    public static func isTranslatableBlock(_ block: ContentBlock) -> Bool {
+        block.blockType != "code"
+            && block.blockType != "formula"
+            && block.blockType != "divider"
+            && block.blockType != "image"
+            && block.blockType != "video"
+            && block.blockType != "cover"
+            && !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    public func translatedText(
-        for block: ContentBlock,
+    public func cacheKey(locatorID: String, targetLanguage: SupportedLanguage) -> String { "\(targetLanguage.rawValue)::\(locatorID)" }
+    public func titleLocatorID(for articleID: String, originalTitle: String? = nil) -> String {
+        TranslationViewportPlanner.titleCacheLocatorID(articleID: articleID, originalTitle: originalTitle)
+    }
+
+    public func translatedTitle(
+        for articleID: String,
+        originalTitle: String? = nil,
         targetLanguage: SupportedLanguage
     ) -> String? {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
-            return nil
-        }
-        guard targetLanguage != .en else { return nil }
+        let key = cacheKey(locatorID: titleLocatorID(for: articleID, originalTitle: originalTitle), targetLanguage: targetLanguage)
+        return translations[key] ?? streamingTranslations[key]
+    }
+
+    public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
+        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
+        let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
+        return translations[key] ?? streamingTranslations[key]
+    }
+
+    /// Returns only finalized, committed translations (never partial streaming deltas),
+    /// suitable for TTS playback and persisted lookups.
+    public func committedTranslatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
+        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
+    }
+
+    public func isStreaming(block: ContentBlock, targetLanguage: SupportedLanguage) -> Bool {
+        let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
+        return translations[key] == nil && streamingTranslations[key] != nil
+    }
+
+    public func viewportDescriptors(
+        for blocks: [ContentBlock],
+        targetLanguage: SupportedLanguage
+    ) -> [TranslationViewportBlockDescriptor] {
+        blocks.map { block in
+            let isTranslatable = Self.isTranslatableBlock(block)
+            let committed = translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
+            let isTranslated = !isTranslatable
+                || committed != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+            return TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: isTranslatable,
+                isTranslated: isTranslated
+            )
+        }
     }
 
     public func isTranslating(articleID: String, targetLanguage: SupportedLanguage) -> Bool {
@@ -905,214 +1271,564 @@ public final class LiveTranslationCache {
         failedArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
     }
 
+    private func clearStreamingKeys(for flightKey: String) {
+        guard let keys = streamingKeysByFlightKey.removeValue(forKey: flightKey), !keys.isEmpty else { return }
+        var next = streamingTranslations
+        for key in keys {
+            next.removeValue(forKey: key)
+        }
+        streamingTranslations = next
+    }
+
+    /// Immediately cancels any in-flight or queued translation work for this article so turning off
+    /// translation halts network batches and clears spinners on Frame 0.
+    public func cancelArticleTranslation(articleID: String, targetLanguage: SupportedLanguage? = nil) {
+        let matchingKeys: [String]
+        if let targetLanguage {
+            matchingKeys = ["\(targetLanguage.rawValue)::\(articleID)"]
+        } else {
+            let suffix = "::\(articleID)"
+            let allKeys = Set(activeTasksByFlightKey.keys)
+                .union(pendingRequestByFlightKey.keys)
+                .union(inFlightArticleKeys)
+                .union(failedArticleKeys)
+                .union(streamingKeysByFlightKey.keys)
+            matchingKeys = allKeys.filter { $0.hasSuffix(suffix) }
+        }
+        for key in matchingKeys {
+            activeTasksByFlightKey.removeValue(forKey: key)?.cancel()
+            activeTaskTokensByFlightKey.removeValue(forKey: key)
+            activeRequestByFlightKey.removeValue(forKey: key)
+            pendingRequestByFlightKey.removeValue(forKey: key)
+            inFlightArticleKeys.remove(key)
+            failedArticleKeys.remove(key)
+            clearStreamingKeys(for: key)
+        }
+    }
+
+    public func clearAll() {
+        for task in activeTasksByFlightKey.values {
+            task.cancel()
+        }
+        activeTasksByFlightKey = [:]
+        activeTaskTokensByFlightKey = [:]
+        activeRequestByFlightKey = [:]
+        pendingRequestByFlightKey = [:]
+        streamingKeysByFlightKey = [:]
+        translations = [:]
+        streamingTranslations = [:]
+        articleBuckets = [:]
+        inFlightArticleKeys = []
+        failedArticleKeys = []
+        try? FileManager.default.removeItem(at: Self.cacheFileURL)
+        UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
+    }
+
+    private func buildExecutionPlan(
+        articleID: String,
+        request: PendingTranslationRequest,
+        targetLanguage: SupportedLanguage
+    ) -> ViewportExecutionPlan {
+        // Proactive ReadFrog sliding lookahead window (TranslationViewportPlanner):
+        // - Scans strictly forward from anchorIdx (never anchorIdx - N, zero above-viewport CLS)
+        // - Skips images, videos, cover, code, formulas, and dividers so media/bullets never starve lookahead
+        // - Keeps ~2-3 phone screens translated ahead and proactively refills when < 8 blocks remain
+        let blocks = request.blocks
+        let anchorIdx = request.priorityLocatorID.flatMap { id in
+            blocks.firstIndex(where: { $0.locatorID == id })
+        } ?? 0
+        let windowStart = anchorIdx
+        let descriptors = viewportDescriptors(for: blocks, targetLanguage: targetLanguage)
+        let viewportPlan = TranslationViewportPlanner.plan(blocks: descriptors, anchorIndex: windowStart)
+        let targetLocatorSet = Set(viewportPlan.locatorIDsToTranslate)
+        let untranslatedBlocks = blocks[windowStart...].filter { targetLocatorSet.contains($0.locatorID) }
+        let trimmedTitle = request.articleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleLocator = titleLocatorID(for: articleID, originalTitle: trimmedTitle)
+        let titleKey = cacheKey(locatorID: titleLocator, targetLanguage: targetLanguage)
+        let needsTitleTranslation = !trimmedTitle.isEmpty
+            && translations[titleKey] == nil
+            && ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) == trimmedTitle
+        return ViewportExecutionPlan(
+            viewportPlan: viewportPlan,
+            untranslatedBlocks: Array(untranslatedBlocks),
+            trimmedTitle: trimmedTitle,
+            titleLocatorID: titleLocator,
+            needsTitleTranslation: needsTitleTranslation
+        )
+    }
+
     public func requestArticleTranslation(
         articleID: String,
         blocks: [ContentBlock],
         targetLanguage: SupportedLanguage,
         articleTitle: String = "",
-        priorityLocatorID: String? = nil
+        priorityLocatorID: String? = nil,
+        sourceLanguage: ArticleLanguageCode? = nil
     ) async {
-        guard targetLanguage != .en else { return }
-
-        // Viewport-first ordering: prioritize paragraphs around the reader's current position
-        // so the visible viewport translates in Batch 1 (~2-3s), then backfill the rest.
-        let orderedBlocks: [ContentBlock] = {
-            guard let priorityLocatorID,
-                  let anchorIdx = blocks.firstIndex(where: { $0.locatorID == priorityLocatorID }) else {
-                return blocks
-            }
-            let start = max(0, anchorIdx - 1)
-            let forward = Array(blocks[start...])
-            let preceding = start > 0 ? Array(blocks[0..<start].reversed()) : []
-            return forward + preceding
-        }()
-
-        let untranslatedBlocks = orderedBlocks.filter { block in
-            guard block.blockType != "code",
-                  block.blockType != "formula",
-                  block.blockType != "divider",
-                  block.blockType != "image",
-                  block.blockType != "video",
-                  !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return false
-            }
-            if translatedText(for: block, targetLanguage: targetLanguage) != nil {
-                return false
-            }
-            return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) == block.plainText
+        let detectedSource = sourceLanguage
+            ?? LanguagePreferences.detectArticleLanguage(title: articleTitle, blocks: blocks)
+        guard LanguagePreferences.needsTranslation(from: detectedSource, to: targetLanguage) else {
+            return
         }
+
+        guard !blocks.isEmpty else { return }
+
         let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
-        guard !untranslatedBlocks.isEmpty else {
+        let request = PendingTranslationRequest(
+            blocks: blocks,
+            articleTitle: articleTitle,
+            priorityLocatorID: priorityLocatorID,
+            sourceLanguage: detectedSource
+        )
+
+        // If a worker is already running for this (article, language), save the full fresh request
+        // (updated blocks, title, and anchor — even when priorityLocatorID is nil) so newly extracted
+        // blocks or scroll updates are never dropped or replayed with stale placeholder blocks.
+        if let existingTask = activeTasksByFlightKey[flightKey] {
+            if pendingRequestByFlightKey[flightKey] != nil || activeRequestByFlightKey[flightKey] != request {
+                pendingRequestByFlightKey[flightKey] = request
+            }
+            await existingTask.value
+            return
+        }
+
+        let initialPlan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
+        guard !initialPlan.untranslatedBlocks.isEmpty || initialPlan.needsTitleTranslation else {
             failedArticleKeys.remove(flightKey)
             return
         }
 
-        guard !inFlightArticleKeys.contains(flightKey) else { return }
         failedArticleKeys.remove(flightKey)
         inFlightArticleKeys.insert(flightKey)
-        defer { inFlightArticleKeys.remove(flightKey) }
+
+        // Own the worker task inside LiveTranslationCache so transient SwiftUI .task cancellations
+        // (e.g. bookmarking a preview item) never strand queued viewport updates, while explicit
+        // user cancellation (`cancelArticleTranslation`) terminates it immediately.
+        let workerToken = UUID()
+        let workerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeTaskTokensByFlightKey[flightKey] == workerToken {
+                    self.inFlightArticleKeys.remove(flightKey)
+                    self.activeRequestByFlightKey.removeValue(forKey: flightKey)
+                    self.activeTasksByFlightKey.removeValue(forKey: flightKey)
+                    self.activeTaskTokensByFlightKey.removeValue(forKey: flightKey)
+                    self.clearStreamingKeys(for: flightKey)
+                }
+            }
+
+            var currentRequest: PendingTranslationRequest? = request
+            while let activeReq = currentRequest {
+                if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
+                self.activeRequestByFlightKey[flightKey] = activeReq
+                await self.executeSingleViewportCycle(
+                    flightKey: flightKey,
+                    articleID: articleID,
+                    request: activeReq,
+                    targetLanguage: targetLanguage,
+                    workerToken: workerToken
+                )
+                if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
+                currentRequest = self.pendingRequestByFlightKey.removeValue(forKey: flightKey)
+            }
+        }
+        activeTaskTokensByFlightKey[flightKey] = workerToken
+        activeTasksByFlightKey[flightKey] = workerTask
+        await workerTask.value
+    }
+
+    private func applyStreamingDelta(
+        locatorID: String,
+        rawText: String,
+        targetLanguage: SupportedLanguage,
+        flightKey: String,
+        workerToken: UUID
+    ) {
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+        guard translations[key] == nil else { return }
+        streamingTranslations[key] = rawText
+        streamingKeysByFlightKey[flightKey, default: []].insert(key)
+    }
+
+    private func clearStreamingKeys(
+        for locatorIDs: [String],
+        targetLanguage: SupportedLanguage,
+        flightKey: String,
+        workerToken: UUID
+    ) {
+        guard activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        guard !locatorIDs.isEmpty else { return }
+        var next = streamingTranslations
+        var didRemove = false
+        for locatorID in locatorIDs {
+            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+            if next.removeValue(forKey: key) != nil {
+                didRemove = true
+            }
+            streamingKeysByFlightKey[flightKey]?.remove(key)
+        }
+        if didRemove {
+            streamingTranslations = next
+        }
+    }
+
+    private func commitBatchPairs(
+        _ pairs: [(String, String)],
+        targetLanguage: SupportedLanguage,
+        flightKey: String,
+        workerToken: UUID,
+        persistNow: Bool
+    ) -> Bool {
+        guard !Task.isCancelled,
+              activeTaskTokensByFlightKey[flightKey] == workerToken,
+              !pairs.isEmpty else {
+            return false
+        }
+        var updated = translations
+        var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+        var didAdd = false
+        var keysToClearFromStreaming: [String] = []
+        for (locatorID, rawText) in pairs {
+            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+            if streamingTranslations[key] != nil {
+                keysToClearFromStreaming.append(key)
+            }
+            if updated[key] != rawText {
+                updated[key] = rawText
+                didAdd = true
+            }
+            bucket.blocks[key] = rawText
+        }
+        bucket.lastAccessedAt = Date()
+        articleBuckets[flightKey] = bucket
+        // Commit finalized translations BEFORE clearing streaming entries so readers never observe a nil gap.
+        if didAdd {
+            translations = updated
+            if persistNow {
+                Self.persistBuckets(articleBuckets)
+            }
+        }
+        if !keysToClearFromStreaming.isEmpty {
+            var nextStreaming = streamingTranslations
+            for key in keysToClearFromStreaming {
+                nextStreaming.removeValue(forKey: key)
+                streamingKeysByFlightKey[flightKey]?.remove(key)
+            }
+            streamingTranslations = nextStreaming
+        }
+        return didAdd
+    }
+
+    private nonisolated func translateBatchJSONFallback(
+        _ batch: [EdgeBlockInputDTO],
+        config: BatchStreamConfig
+    ) async -> ([(String, String)], Bool) {
+        if Task.isCancelled { return ([], false) }
+        var req = URLRequest(url: config.fallbackURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let bearerToken = config.bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        let targetLangCode = config.targetLanguage.rawValue
+        let fallbackPrefix = "[\(targetLangCode)] "
+        let payload = EdgeTranslationRequestDTO(
+            target_lang: targetLangCode,
+            article_title: config.articleTitle,
+            article_context: config.articleContext,
+            blocks: batch
+        )
+        guard let bodyData = try? JSONEncoder().encode(payload) else { return ([], true) }
+        req.httpBody = bodyData
+
+        do {
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return ([], !Task.isCancelled)
+            }
+            let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
+            let pairs: [(String, String)] = decoded.blocks.compactMap { block in
+                guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !rawText.isEmpty,
+                      !rawText.hasPrefix(fallbackPrefix) else {
+                    return nil
+                }
+                return (block.locator_id, rawText)
+            }
+            return (pairs, !batch.isEmpty && pairs.isEmpty)
+        } catch is CancellationError {
+            return ([], false)
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return ([], false)
+        } catch {
+            if Task.isCancelled { return ([], false) }
+            Self.logger.error("Edge block translation fallback failed for \(config.articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return ([], true)
+        }
+    }
+
+    private nonisolated func streamSingleBatch(
+        _ batch: [EdgeBlockInputDTO],
+        config: BatchStreamConfig
+    ) async -> BatchStreamResult {
+        if Task.isCancelled { return BatchStreamResult(failed: false, didModify: false) }
+        var req = URLRequest(url: config.streamURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 45
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if let bearerToken = config.bearerToken, !bearerToken.isEmpty {
+            req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        }
+        let targetLangCode = config.targetLanguage.rawValue
+        let fallbackPrefix = "[\(targetLangCode)] "
+        let payload = EdgeTranslationRequestDTO(
+            target_lang: targetLangCode,
+            article_title: config.articleTitle,
+            article_context: config.articleContext,
+            blocks: batch
+        )
+        guard let bodyData = try? JSONEncoder().encode(payload) else {
+            return BatchStreamResult(failed: true, didModify: false)
+        }
+        req.httpBody = bodyData
+
+        let batchLocatorIDs = batch.map(\.locator_id)
+        var receivedBlocks = 0
+        var didModify = false
+        let decoder = JSONDecoder()
+
+        func processEvent(_ sseEvent: SSEEvent) async throws -> Bool {
+            let trimmedData = sseEvent.data.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedData.isEmpty, trimmedData != "[DONE]",
+                  let data = trimmedData.data(using: .utf8),
+                  let event = try? decoder.decode(EdgeStreamEventDTO.self, from: data) else {
+                return false
+            }
+            let eventType = event.type ?? sseEvent.event
+            if eventType == "done" {
+                return true
+            }
+            if eventType == "error" {
+                if receivedBlocks == 0 {
+                    throw ResilientHTTPClientError.invalidHTTPResponse
+                }
+                return true
+            }
+            if eventType == "delta",
+               let locatorID = event.locator_id,
+               let text = event.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty,
+               !text.hasPrefix(fallbackPrefix) {
+                await applyStreamingDelta(
+                    locatorID: locatorID,
+                    rawText: text,
+                    targetLanguage: config.targetLanguage,
+                    flightKey: config.flightKey,
+                    workerToken: config.workerToken
+                )
+            } else if eventType == "block",
+                      let locatorID = event.locator_id,
+                      let text = event.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty,
+                      !text.hasPrefix(fallbackPrefix) {
+                receivedBlocks += 1
+                let committed = await commitBatchPairs(
+                    [(locatorID, text)],
+                    targetLanguage: config.targetLanguage,
+                    flightKey: config.flightKey,
+                    workerToken: config.workerToken,
+                    persistNow: true
+                )
+                if committed { didModify = true }
+            }
+            return false
+        }
+
+        let result: BatchStreamResult
+        do {
+            let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: req)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else {
+                throw ResilientHTTPClientError.invalidHTTPResponse
+            }
+            var parser = SSEEventParser()
+            var finishedStream = false
+            for try await byte in bytes {
+                if Task.isCancelled {
+                    finishedStream = true
+                    break
+                }
+                if let sseEvent = parser.feed(byte) {
+                    if try await processEvent(sseEvent) {
+                        finishedStream = true
+                        break
+                    }
+                }
+            }
+            if !finishedStream && !Task.isCancelled {
+                for sseEvent in parser.finish() {
+                    if try await processEvent(sseEvent) {
+                        break
+                    }
+                }
+            }
+            result = BatchStreamResult(
+                failed: !Task.isCancelled && !batch.isEmpty && receivedBlocks == 0,
+                didModify: didModify
+            )
+        } catch is CancellationError {
+            result = BatchStreamResult(failed: false, didModify: didModify)
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            result = BatchStreamResult(failed: false, didModify: didModify)
+        } catch {
+            if Task.isCancelled {
+                result = BatchStreamResult(failed: false, didModify: didModify)
+            } else if receivedBlocks > 0 {
+                result = BatchStreamResult(failed: false, didModify: didModify)
+            } else {
+                // Transparent fallback to non-streaming JSON endpoint if SSE route is temporarily unreachable
+                let (pairs, failed) = await translateBatchJSONFallback(batch, config: config)
+                if !Task.isCancelled && !pairs.isEmpty {
+                    let committed = await commitBatchPairs(
+                        pairs,
+                        targetLanguage: config.targetLanguage,
+                        flightKey: config.flightKey,
+                        workerToken: config.workerToken,
+                        persistNow: true
+                    )
+                    if committed { didModify = true }
+                }
+                result = BatchStreamResult(failed: failed, didModify: didModify)
+            }
+        }
+
+        await clearStreamingKeys(
+            for: batchLocatorIDs,
+            targetLanguage: config.targetLanguage,
+            flightKey: config.flightKey,
+            workerToken: config.workerToken
+        )
+        return result
+    }
+
+    private func executeSingleViewportCycle(
+        flightKey: String,
+        articleID: String,
+        request: PendingTranslationRequest,
+        targetLanguage: SupportedLanguage,
+        workerToken: UUID
+    ) async {
+        let blocks = request.blocks
+        guard !blocks.isEmpty else { return }
+
+        let plan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
+        guard !plan.untranslatedBlocks.isEmpty || plan.needsTitleTranslation else {
+            failedArticleKeys.remove(flightKey)
+            return
+        }
 
         // Build compact article context (opening 2 paragraphs, <=600 chars) for cross-batch terminology consistency.
         let articleContext = String(
             blocks
-                .filter {
-                    $0.blockType != "code" && $0.blockType != "formula"
-                        && $0.blockType != "divider" && $0.blockType != "image" && $0.blockType != "video"
-                }
+                .filter { Self.isTranslatableBlock($0) }
                 .prefix(2)
                 .map(\.plainText)
                 .joined(separator: " ")
                 .prefix(600)
         )
 
-        // ReadFrog / Immersive-Translate style parallel batch pipeline:
-        // - Batch 1 is compact (<=4 blocks / 1000 chars) for ~1s first-viewport render.
-        // - Up to 4 batches run concurrently via Swift 6 TaskGroup, streaming results onto the UI as each lands.
-        let url = LiveServicesManager.apiBaseURL
+        let streamURL = LiveServicesManager.apiBaseURL
+            .appending(path: "translations/blocks/stream")
+        let fallbackURL = LiveServicesManager.apiBaseURL
             .appending(path: "translations/blocks")
         let bearerToken = try? await ClerkAuthTokenProvider().bearerToken()
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
 
-        struct EdgeBlockInputDTO: Encodable, Sendable {
-            let locator_id: String
-            let text: String
-        }
-        struct EdgeTranslationRequestDTO: Encodable, Sendable {
-            let target_lang: String
-            let article_title: String
-            let article_context: String
-            let blocks: [EdgeBlockInputDTO]
-        }
-        struct EdgeBlockTranslationDTO: Decodable, Sendable {
-            let locator_id: String
-            let translated_text: String?
-        }
-        struct EdgeTranslationResponseDTO: Decodable, Sendable {
-            let blocks: [EdgeBlockTranslationDTO]
-        }
-
+        // Read Frog small-batch sizing (`<=4` paragraphs, `<=1000` chars per batch) so first-paragraph
+        // SSE streaming renders in ~1.5-3s instead of stalling 10-20s on giant monolithic JSON batches.
+        let batchBlockCap = 4
+        let batchCharCap = 1000
         var batches: [[EdgeBlockInputDTO]] = []
         var currentBatch: [EdgeBlockInputDTO] = []
         var currentChars = 0
-
-        for block in untranslatedBlocks {
-            let isFirstBatch = batches.isEmpty
-            let maxBlocks = isFirstBatch ? 4 : 6
-            let maxChars = isFirstBatch ? 1000 : 1800
+        if plan.needsTitleTranslation {
+            currentBatch.append(EdgeBlockInputDTO(locator_id: plan.titleLocatorID, text: plan.trimmedTitle))
+            currentChars += plan.trimmedTitle.count
+        }
+        for block in plan.untranslatedBlocks {
             let len = block.plainText.count
-            if !currentBatch.isEmpty && (currentBatch.count >= maxBlocks || currentChars + len > maxChars) {
-                batches.append(currentBatch)
-                currentBatch = []
-                currentChars = 0
+            let hasOnlyTitle = plan.needsTitleTranslation && batches.isEmpty && currentBatch.count == 1
+            if !hasOnlyTitle && !currentBatch.isEmpty && (currentBatch.count >= batchBlockCap || currentChars + len > batchCharCap) {
+                batches.append(currentBatch); currentBatch = []; currentChars = 0
             }
             currentBatch.append(EdgeBlockInputDTO(locator_id: block.locatorID, text: block.plainText))
             currentChars += len
         }
-        if !currentBatch.isEmpty {
-            batches.append(currentBatch)
-        }
+        if !currentBatch.isEmpty { batches.append(currentBatch) }
 
-        let targetLangCode = targetLanguage.rawValue
-        let fallbackPrefix = "[\(targetLangCode)] "
-        let maxConcurrency = 4
-        let logger = Self.logger
+        let config = BatchStreamConfig(
+            streamURL: streamURL,
+            fallbackURL: fallbackURL,
+            bearerToken: bearerToken,
+            articleID: articleID,
+            articleTitle: request.articleTitle,
+            articleContext: articleContext,
+            targetLanguage: targetLanguage,
+            flightKey: flightKey,
+            workerToken: workerToken
+        )
 
-        @Sendable func translateBatch(_ batch: [EdgeBlockInputDTO]) async -> ([(String, String)], Bool) {
-            if Task.isCancelled { return ([], false) }
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 30
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let bearerToken, !bearerToken.isEmpty {
-                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            }
-            let payload = EdgeTranslationRequestDTO(
-                target_lang: targetLangCode,
-                article_title: articleTitle,
-                article_context: articleContext,
-                blocks: batch
-            )
-            guard let bodyData = try? JSONEncoder().encode(payload) else { return ([], true) }
-            request.httpBody = bodyData
-
-            do {
-                let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    return ([], !Task.isCancelled)
-                }
-                let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
-                let pairs: [(String, String)] = decoded.blocks.compactMap { block in
-                    guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !rawText.isEmpty,
-                          !rawText.hasPrefix(fallbackPrefix) else {
-                        return nil
-                    }
-                    return (block.locator_id, rawText)
-                }
-                let batchFailed = !batch.isEmpty && pairs.isEmpty
-                return (pairs, batchFailed)
-            } catch is CancellationError {
-                return ([], false)
-            } catch let urlError as URLError where urlError.code == .cancelled {
-                return ([], false)
-            } catch {
-                if Task.isCancelled { return ([], false) }
-                logger.error("Edge block translation batch failed for \(articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                return ([], true)
-            }
-        }
-
-        var nextBatchIndex = 0
         var didModifyAny = false
         var anyBatchFailed = false
 
-        await withTaskGroup(of: ([(String, String)], Bool).self) { group in
-            let initialCount = min(maxConcurrency, batches.count)
-            for _ in 0..<initialCount {
-                let batch = batches[nextBatchIndex]
-                nextBatchIndex += 1
-                group.addTask {
-                    await translateBatch(batch)
+        // Read Frog-style bounded concurrency (`maxConcurrent = 2`): streams the visible opening batch
+        // and the next small lookahead batch in parallel, while pivoting immediately on scroll or Stop.
+        let maxConcurrentBatches = 2
+        var nextBatchIdx = 0
+        await withTaskGroup(of: BatchStreamResult.self) { group in
+            @MainActor
+            func enqueueNext() {
+                guard nextBatchIdx < batches.count,
+                      !Task.isCancelled,
+                      activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+                let hasPendingPivot = pendingRequestByFlightKey[flightKey] != nil
+                if nextBatchIdx > 0 && hasPendingPivot { return }
+                let batch = batches[nextBatchIdx]
+                nextBatchIdx += 1
+                group.addTask { [self] in
+                    await self.streamSingleBatch(batch, config: config)
                 }
             }
 
-            for await (pairs, batchFailed) in group {
-                if batchFailed {
-                    anyBatchFailed = true
+            for _ in 0..<min(maxConcurrentBatches, batches.count) {
+                enqueueNext()
+            }
+
+            while let result = await group.next() {
+                if Task.isCancelled || activeTaskTokensByFlightKey[flightKey] != workerToken {
+                    group.cancelAll()
+                    break
                 }
-                if !pairs.isEmpty {
-                    var updated = translations
-                    var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
-                    var didAdd = false
-                    for (locatorID, rawText) in pairs {
-                        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-                        if updated[key] != rawText {
-                            updated[key] = rawText
-                            didAdd = true
-                        }
-                        bucket.blocks[key] = rawText
-                    }
-                    bucket.lastAccessedAt = Date()
-                    articleBuckets[flightKey] = bucket
-                    if didAdd {
-                        translations = updated
-                        didModifyAny = true
-                    }
-                }
-                if !Task.isCancelled && nextBatchIndex < batches.count {
-                    let batch = batches[nextBatchIndex]
-                    nextBatchIndex += 1
-                    group.addTask {
-                        await translateBatch(batch)
-                    }
+                if result.didModify { didModifyAny = true }
+                if result.failed { anyBatchFailed = true }
+                if pendingRequestByFlightKey[flightKey] == nil {
+                    enqueueNext()
                 }
             }
         }
 
-        if anyBatchFailed && !Task.isCancelled {
-            failedArticleKeys.insert(flightKey)
-        } else if !Task.isCancelled {
-            failedArticleKeys.remove(flightKey)
+        let isCurrentWorker = !Task.isCancelled && activeTaskTokensByFlightKey[flightKey] == workerToken
+        if isCurrentWorker {
+            clearStreamingKeys(for: flightKey)
+            if anyBatchFailed {
+                failedArticleKeys.insert(flightKey)
+            } else {
+                failedArticleKeys.remove(flightKey)
+            }
         }
 
         if didModifyAny {
@@ -1138,9 +1854,6 @@ public enum ArticleTranslationHelper {
         if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
             return block.plainText
         }
-        if targetLanguage == .en {
-            return block.plainText
-        }
         if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {
             return curated
         }
@@ -1152,7 +1865,6 @@ public enum ArticleTranslationHelper {
         _ originalTitle: String,
         targetLanguage: SupportedLanguage
     ) -> String {
-        if targetLanguage == .en { return originalTitle }
         if targetLanguage == .zhHans {
             if let curated = curatedZhHansTitles[originalTitle] {
                 return curated

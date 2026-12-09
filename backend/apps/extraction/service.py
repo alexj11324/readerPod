@@ -9,11 +9,13 @@ Implements ADR 0005 strict separation:
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import parse_qs, urljoin, urlsplit
 
@@ -346,6 +348,463 @@ class DirectHTTPFetcher:
             return FetchedDocument(
                 url=url,
                 canonical_url=current_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="network_error",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        finally:
+            if owns_client:
+                client.close()
+
+
+class FxTwitterProvider:
+    """Free server-side FxTwitter JSON API adapter for X Posts & X Long Articles (Issue #9/#11, ADR-0011).
+
+    Reuses the exact Draft.js blocks / cover_media / media_entities / quote contract from
+    `ios/Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift` without paid TwitterAPI.io
+    or X Official Paid API dependencies.
+    """
+
+    provider_name = "fxtwitter"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "https://api.fxtwitter.com",
+        client: httpx.Client | None = None,
+        resolve_dns: bool = False,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._client = client
+        self.resolve_dns = resolve_dns
+
+    @staticmethod
+    def parse_x_status(url: str) -> tuple[str, str] | None:
+        parsed = urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+        if host not in {
+            "x.com",
+            "www.x.com",
+            "mobile.x.com",
+            "twitter.com",
+            "www.twitter.com",
+            "mobile.twitter.com",
+            "fxtwitter.com",
+            "vxtwitter.com",
+        }:
+            return None
+        parts = [p for p in parsed.path.split("/") if p]
+        for idx, part in enumerate(parts):
+            if part.lower() in {"status", "statuses"} and idx + 1 < len(parts):
+                sid = parts[idx + 1]
+                if sid.isdigit():
+                    screen_name = parts[idx - 1] if idx > 0 else "i"
+                    return screen_name, sid
+        return None
+
+    def fetch(self, url: str, *, timeout_seconds: float = 12.0) -> FetchedDocument:
+        started = time.monotonic()
+        safe_url = assert_safe_public_url(url, resolve_dns=self.resolve_dns)
+        canonical_url, _ = canonicalize_url(safe_url)
+        domain = (urlsplit(canonical_url).hostname or "").lower()
+        parsed_ref = self.parse_x_status(canonical_url)
+        if parsed_ref is None:
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="unsupported_x_url",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+
+        screen_name, status_id = parsed_ref
+        api_url = f"{self.base_url}/{screen_name}/status/{status_id}"
+        owns_client = self._client is None
+        client = self._client or httpx.Client(
+            timeout=timeout_seconds,
+            headers={"User-Agent": "ReaderPod/1.0", "Accept": "application/json"},
+        )
+        try:
+            resp = client.get(api_url)
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if resp.status_code != 200:
+                return FetchedDocument(
+                    url=url,
+                    canonical_url=canonical_url,
+                    source_domain=domain,
+                    status_code=resp.status_code,
+                    provider_used=self.provider_name,
+                    error_category="provider_http_error",
+                    latency_ms=latency_ms,
+                )
+            payload = resp.json()
+            tweet = payload.get("tweet") if isinstance(payload, dict) else None
+            if not isinstance(tweet, dict):
+                return FetchedDocument(
+                    url=url,
+                    canonical_url=canonical_url,
+                    source_domain=domain,
+                    status_code=404,
+                    provider_used=self.provider_name,
+                    error_category="parse_failed",
+                    latency_ms=latency_ms,
+                )
+
+            author_obj = tweet.get("author") if isinstance(tweet.get("author"), dict) else {}
+            resolved_screen = str(author_obj.get("screen_name") or screen_name).strip() or "i"
+            author_name = str(author_obj.get("name") or "").strip() or f"@{resolved_screen}"
+            resolved_url = f"https://x.com/{resolved_screen}/status/{tweet.get('id') or status_id}"
+            article = tweet.get("article")
+
+            if isinstance(article, dict):
+                title = str(article.get("title") or "").strip() or f"X Article by {author_name}"
+                cover_url = (
+                    ((article.get("cover_media") or {}).get("media_info") or {}).get("original_img_url")
+                    or ""
+                )
+                media_lookup = {
+                    str(ent.get("media_id")): ent.get("media_info")
+                    for ent in (article.get("media_entities") or [])
+                    if isinstance(ent, dict) and ent.get("media_id") and isinstance(ent.get("media_info"), dict)
+                }
+                entity_lookup = {
+                    str(ent.get("key")): ent.get("value")
+                    for ent in ((article.get("content") or {}).get("entityMap") or [])
+                    if isinstance(ent, dict) and ent.get("key") is not None and isinstance(ent.get("value"), dict)
+                }
+                html_parts: list[str] = []
+                if cover_url:
+                    html_parts.append(f'<img src="{html_lib.escape(str(cover_url))}" alt="{html_lib.escape(title)}" />')
+                for block in (article.get("content") or {}).get("blocks") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = str(block.get("type") or "unstyled").lower()
+                    btext = str(block.get("text") or "")
+                    if btype == "atomic":
+                        for er in block.get("entityRanges") or []:
+                            if not isinstance(er, dict) or er.get("key") is None:
+                                continue
+                            ent_val = entity_lookup.get(str(er["key"])) or {}
+                            etype = str(ent_val.get("type") or "").upper()
+                            edata = ent_val.get("data") if isinstance(ent_val.get("data"), dict) else {}
+                            if etype == "MEDIA":
+                                for mitem in edata.get("mediaItems") or []:
+                                    mid = str(mitem.get("mediaId") or "") if isinstance(mitem, dict) else ""
+                                    info = media_lookup.get(mid) or {}
+                                    img = info.get("original_img_url") or (info.get("preview_image") or {}).get("original_img_url")
+                                    if img:
+                                        html_parts.append(f'<img src="{html_lib.escape(str(img))}" alt="Media" />')
+                            elif etype == "DIVIDER":
+                                html_parts.append("<hr/>")
+                            elif etype == "MARKDOWN" and edata.get("markdown"):
+                                html_parts.append(f"<pre>{html_lib.escape(str(edata['markdown']))}</pre>")
+                        continue
+                    trimmed = btext.strip()
+                    if not trimmed:
+                        continue
+                    esc = html_lib.escape(trimmed)
+                    if btype == "header-one":
+                        html_parts.append(f"<h1>{esc}</h1>")
+                    elif btype == "header-two":
+                        html_parts.append(f"<h2>{esc}</h2>")
+                    elif btype == "header-three":
+                        html_parts.append(f"<h3>{esc}</h3>")
+                    elif btype in {"unordered-list-item", "ordered-list-item"}:
+                        html_parts.append(f"<li>{esc}</li>")
+                    elif btype == "blockquote":
+                        html_parts.append(f"<blockquote>{esc}</blockquote>")
+                    elif btype == "code-block":
+                        html_parts.append(f"<pre>{esc}</pre>")
+                    else:
+                        for para in [p.strip() for p in btext.splitlines() if p.strip()]:
+                            html_parts.append(f"<p>{html_lib.escape(para)}</p>")
+
+                pub_iso = article.get("created_at")
+                if not pub_iso and isinstance(tweet.get("created_timestamp"), (int, float)):
+                    pub_iso = datetime.fromtimestamp(tweet["created_timestamp"], tz=UTC).isoformat()
+                x_identity = f"article:{article['id']}" if article.get("id") else f"status:{tweet.get('id') or status_id}"
+                rendered_html = (
+                    f'<!doctype html><html lang="en"><head>'
+                    f'<title>{html_lib.escape(title)}</title>'
+                    f'<meta name="author" content="{html_lib.escape(author_name)}"/>'
+                    + (f'<meta property="article:published_time" content="{html_lib.escape(str(pub_iso))}"/>' if pub_iso else "")
+                    + f"</head><body><article>{''.join(html_parts)}</article></body></html>"
+                )
+                return FetchedDocument(
+                    url=url,
+                    canonical_url=resolved_url,
+                    source_domain="x.com",
+                    status_code=200,
+                    content_type="text/html",
+                    html=rendered_html,
+                    metadata={
+                        "title": title,
+                        "author": author_name,
+                        "publishedTime": pub_iso,
+                        "x_content_kind": "x_article",
+                        "x_identity": x_identity,
+                    },
+                    provider_used=self.provider_name,
+                    latency_ms=latency_ms,
+                    cost_units=0.0,
+                )
+
+            # Case B: Regular X Post / Thread
+            text = str(tweet.get("text") or "").strip()
+            paragraphs = [p.strip() for p in text.splitlines() if p.strip()]
+            post_parts = [f"<p>{html_lib.escape(p)}</p>" for p in paragraphs]
+            for photo in (tweet.get("media") or {}).get("photos") or []:
+                if isinstance(photo, dict) and photo.get("url"):
+                    post_parts.append(
+                        f'<img src="{html_lib.escape(str(photo["url"]))}" alt="{html_lib.escape(str(photo.get("altText") or "Photo"))}" />'
+                    )
+            quote = tweet.get("quote")
+            if isinstance(quote, dict) and quote.get("text"):
+                post_parts.append(f'<blockquote>{html_lib.escape(str(quote["text"]).strip())}</blockquote>')
+
+            title = (paragraphs[0][:90] if paragraphs else f"Post by {author_name}")
+            pub_iso = (
+                datetime.fromtimestamp(tweet["created_timestamp"], tz=UTC).isoformat()
+                if isinstance(tweet.get("created_timestamp"), (int, float))
+                else None
+            )
+            rendered_html = (
+                f'<!doctype html><html lang="en"><head>'
+                f'<title>{html_lib.escape(title)}</title>'
+                f'<meta name="author" content="{html_lib.escape(author_name)}"/>'
+                + (f'<meta property="article:published_time" content="{html_lib.escape(str(pub_iso))}"/>' if pub_iso else "")
+                + f"</head><body><article>{''.join(post_parts)}</article></body></html>"
+            )
+            return FetchedDocument(
+                url=url,
+                canonical_url=resolved_url,
+                source_domain="x.com",
+                status_code=200,
+                content_type="text/html",
+                html=rendered_html,
+                metadata={
+                    "title": title,
+                    "author": author_name,
+                    "publishedTime": pub_iso,
+                    "x_content_kind": "x_post",
+                    "x_identity": f"status:{tweet.get('id') or status_id}",
+                },
+                provider_used=self.provider_name,
+                latency_ms=latency_ms,
+                cost_units=0.0,
+            )
+        except httpx.TimeoutException:
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="timeout",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        except (httpx.HTTPError, ValueError):
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="network_error",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        finally:
+            if owns_client:
+                client.close()
+
+
+class FirecrawlLocalProvider:
+    """On-demand Firecrawl Local container adapter (Issue #9/#11, ADR-0011).
+
+    Strictly rejects Firecrawl Cloud endpoints (`api.firecrawl.dev` / `*.firecrawl.dev`) so
+    local container extraction can NEVER accidentally incur cloud API billing.
+    """
+
+    provider_name = "firecrawl_local"
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        client: httpx.Client | None = None,
+        resolve_dns: bool = False,
+    ) -> None:
+        raw = base_url if base_url is not None else os.environ.get("FIRECRAWL_LOCAL_URL", "")
+        self.base_url = raw.strip().rstrip("/")
+        self._client = client
+        self.resolve_dns = resolve_dns
+
+    @staticmethod
+    def is_cloud_host(url: str) -> bool:
+        host = (urlsplit(url.strip()).hostname or "").lower()
+        return not host or host == "api.firecrawl.dev" or host.endswith(".firecrawl.dev")
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.base_url) and not self.is_cloud_host(self.base_url)
+
+    def fetch(self, url: str, *, timeout_seconds: float = 20.0) -> FetchedDocument:
+        started = time.monotonic()
+        canonical_url = assert_safe_public_url(url, resolve_dns=self.resolve_dns)
+        domain = (urlsplit(canonical_url).hostname or "").lower()
+        if not self.is_configured:
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="provider_unconfigured",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        owns_client = self._client is None
+        client = self._client or httpx.Client(timeout=timeout_seconds)
+        try:
+            resp = client.post(
+                f"{self.base_url}/v1/scrape",
+                headers={"Content-Type": "application/json"},
+                json={"url": canonical_url, "formats": ["html", "markdown"], "onlyMainContent": True},
+            )
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if resp.status_code >= 400:
+                return FetchedDocument(
+                    url=url,
+                    canonical_url=canonical_url,
+                    source_domain=domain,
+                    status_code=resp.status_code,
+                    provider_used=self.provider_name,
+                    error_category="provider_http_error",
+                    latency_ms=latency_ms,
+                )
+            payload = resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
+            metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+            source_url = metadata.get("sourceURL") or canonical_url
+            resolved_canonical, _ = canonicalize_url(source_url)
+            return FetchedDocument(
+                url=url,
+                canonical_url=resolved_canonical,
+                source_domain=(urlsplit(resolved_canonical).hostname or "").lower(),
+                status_code=int(metadata.get("statusCode", 200)),
+                content_type="text/html",
+                html=data.get("html") or "",
+                markdown=data.get("markdown"),
+                metadata=metadata,
+                provider_used=self.provider_name,
+                latency_ms=latency_ms,
+                cost_units=0.0,
+            )
+        except httpx.TimeoutException:
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="timeout",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        except (httpx.HTTPError, ValueError):
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="parse_failed",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        finally:
+            if owns_client:
+                client.close()
+
+
+class CloudflareBrowserRunProvider:
+    """Bounded Cloudflare Browser Run dynamic-rendering fallback (Issue #9/#11, ADR-0011)."""
+
+    provider_name = "cf_browser_run"
+
+    def __init__(
+        self,
+        *,
+        endpoint_url: str | None = None,
+        token: str | None = None,
+        client: httpx.Client | None = None,
+        resolve_dns: bool = False,
+    ) -> None:
+        self.endpoint_url = (
+            endpoint_url.strip()
+            if endpoint_url is not None
+            else os.environ.get("CF_BROWSER_RUN_URL", "").strip()
+        )
+        self._token = token.strip() if token is not None else os.environ.get("CF_BROWSER_RUN_TOKEN", "").strip()
+        self._client = client
+        self.resolve_dns = resolve_dns
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.endpoint_url)
+
+    def fetch(self, url: str, *, timeout_seconds: float = 12.0) -> FetchedDocument:
+        started = time.monotonic()
+        canonical_url = assert_safe_public_url(url, resolve_dns=self.resolve_dns)
+        domain = (urlsplit(canonical_url).hostname or "").lower()
+        if not self.is_configured:
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=0,
+                provider_used=self.provider_name,
+                error_category="provider_unconfigured",
+                latency_ms=int((time.monotonic() - started) * 1000),
+            )
+        owns_client = self._client is None
+        client = self._client or httpx.Client(timeout=timeout_seconds)
+        try:
+            headers = {"Content-Type": "application/json"}
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
+            resp = client.post(self.endpoint_url, headers=headers, json={"url": canonical_url})
+            latency_ms = int((time.monotonic() - started) * 1000)
+            if resp.status_code >= 400:
+                return FetchedDocument(
+                    url=url,
+                    canonical_url=canonical_url,
+                    source_domain=domain,
+                    status_code=resp.status_code,
+                    provider_used=self.provider_name,
+                    error_category="provider_http_error",
+                    latency_ms=latency_ms,
+                )
+            ct = (resp.headers.get("content-type") or "").lower()
+            html_out = resp.json().get("html", "") if "application/json" in ct else resp.text
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
+                source_domain=domain,
+                status_code=200,
+                content_type="text/html",
+                html=str(html_out or ""),
+                provider_used=self.provider_name,
+                latency_ms=latency_ms,
+                cost_units=0.0,
+            )
+        except (httpx.HTTPError, ValueError):
+            return FetchedDocument(
+                url=url,
+                canonical_url=canonical_url,
                 source_domain=domain,
                 status_code=0,
                 provider_used=self.provider_name,
@@ -722,6 +1181,112 @@ class SemanticHTMLParser:
                 spans.append({"type": "link", "href": href, "text": text})
         return spans
 
+    @staticmethod
+    def _pick_best_srcset(srcset: str | None, base_url: str) -> str | None:
+        if not srcset:
+            return None
+        parts = re.split(r",(?=\s*(?:https?://|//|/|\.\.?/))", srcset.strip(), flags=re.I)
+        best_url: str | None = None
+        best_score = -1
+        for idx, raw in enumerate(parts, start=1):
+            tokens = raw.strip().split()
+            if not tokens:
+                continue
+            cand = urljoin(base_url, tokens[0])
+            if not cand.startswith(("http://", "https://")):
+                continue
+            score = idx
+            if len(tokens) > 1:
+                wm = re.match(r"^(\d+)w$", tokens[1], flags=re.I)
+                dm = re.match(r"^(\d+(?:\.\d+)?)x$", tokens[1], flags=re.I)
+                if wm:
+                    score = int(wm.group(1))
+                elif dm:
+                    score = int(float(dm.group(1)) * 1000)
+            if score == idx:
+                parsed = urlsplit(cand)
+                qs = dict(
+                    pair.split("=", 1) for pair in parsed.query.split("&") if "=" in pair
+                )
+                w_raw = qs.get("width") or qs.get("w")
+                dpr_raw = qs.get("dpr")
+                if w_raw and w_raw.isdigit():
+                    dpr = float(dpr_raw) if dpr_raw and re.match(r"^\d+(?:\.\d+)?$", dpr_raw) else 1.0
+                    score = int(int(w_raw) * max(1.0, min(3.0, dpr)))
+            if score >= best_score:
+                best_score = score
+                best_url = cand
+        return best_url
+
+    @classmethod
+    def _resolve_img_src(cls, node: Tag, base_url: str) -> str | None:
+        for attr in ("data-src", "data-original", "data-lazy-src", "data-actualsrc", "data-url"):
+            val = str(node.get(attr) or "").strip()
+            if val and not val.startswith("data:"):
+                resolved = urljoin(base_url, val)
+                if resolved.startswith(("http://", "https://")):
+                    return resolved
+        pic = node.find_parent("picture")
+        if pic is not None:
+            best_non_avif: str | None = None
+            best_w = -1
+            fallback: str | None = None
+            for src_tag in pic.find_all("source"):
+                srcset = src_tag.get("data-srcset") or src_tag.get("srcset")
+                cand = cls._pick_best_srcset(str(srcset) if srcset else None, base_url)
+                if not cand:
+                    continue
+                t_attr = str(src_tag.get("type") or "").lower()
+                if "avif" not in t_attr and not re.search(r"\.avif(?:[?#]|$)", cand, flags=re.I):
+                    parsed = urlsplit(cand)
+                    qs = dict(p.split("=", 1) for p in parsed.query.split("&") if "=" in p)
+                    w_raw = qs.get("width") or qs.get("w")
+                    dpr_raw = qs.get("dpr")
+                    w = 0
+                    if w_raw and w_raw.isdigit():
+                        dpr = float(dpr_raw) if dpr_raw and re.match(r"^\d+(?:\.\d+)?$", dpr_raw) else 1.0
+                        w = int(int(w_raw) * max(1.0, min(3.0, dpr)))
+                    if best_non_avif is None or w > best_w:
+                        best_non_avif = cand
+                        best_w = w
+                elif fallback is None:
+                    fallback = cand
+            if best_non_avif or fallback:
+                return best_non_avif or fallback
+        img_srcset = cls._pick_best_srcset(
+            str(node.get("data-srcset") or node.get("srcset") or "") or None, base_url
+        )
+        if img_srcset:
+            return img_srcset
+        src = str(node.get("src") or "").strip()
+        if src and not src.startswith("data:"):
+            resolved = urljoin(base_url, src)
+            if resolved.startswith(("http://", "https://")):
+                return resolved
+        return None
+
+    @staticmethod
+    def _opaque_media_id(url: str) -> tuple[str, str] | None:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        for seg in parsed.path.split("/"):
+            clean = re.sub(r"\.[a-z0-9]{2,5}$", "", seg, flags=re.I).lower()
+            if re.match(r"^[0-9a-f]{16,64}$", clean) or re.match(
+                r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", clean
+            ):
+                return (host, clean)
+        return None
+
+    @classmethod
+    def _images_match(cls, url_a: str, url_b: str) -> bool:
+        pa, pb = urlsplit(url_a), urlsplit(url_b)
+        ka = f"{(pa.hostname or '').lower().removeprefix('www.')}{pa.path.rstrip('/')}"
+        kb = f"{(pb.hostname or '').lower().removeprefix('www.')}{pb.path.rstrip('/')}"
+        if ka == kb:
+            return True
+        ida, idb = cls._opaque_media_id(url_a), cls._opaque_media_id(url_b)
+        return ida is not None and ida == idb
+
     def parse(
         self,
         *,
@@ -738,6 +1303,14 @@ class SemanticHTMLParser:
         soup = BeautifulSoup(html or "", "html.parser")
         jsonld_free, duration_seconds = self._extract_jsonld_info(soup)
         title, authors, published_at, html_lang = self._extract_meta(soup, meta)
+        og_hero_url: str | None = None
+        for meta_key in ("og:image:secure_url", "og:image", "twitter:image"):
+            m = soup.find("meta", attrs={"property": meta_key}) or soup.find("meta", attrs={"name": meta_key})
+            if m and m.get("content"):
+                cand = urljoin(base_url, str(m["content"]).strip())
+                if cand.startswith(("http://", "https://")):
+                    og_hero_url = cand
+                    break
 
         # Capture full visible text before stripping for accurate paywall/cookie-wall detection
         soup_for_text = BeautifulSoup(html or "", "html.parser")
@@ -829,11 +1402,8 @@ class SemanticHTMLParser:
                 if text:
                     raw_blocks.append({"block_type": "formula", "plain_text": text})
             elif node.name == "img":
-                src = str(node.get("src") or node.get("data-src") or "").strip()
-                if not src or src.startswith("data:"):
-                    continue
-                abs_src = urljoin(base_url, src)
-                if not abs_src.startswith(("http://", "https://")):
+                abs_src = self._resolve_img_src(node, base_url)
+                if not abs_src:
                     continue
                 caption = str(node.get("alt") or "").strip()
                 fig = node.find_parent("figure")
@@ -849,11 +1419,46 @@ class SemanticHTMLParser:
             elif node.name == "hr":
                 raw_blocks.append({"block_type": "divider", "plain_text": "---"})
 
+        # Signal-driven DOM hero promotion (matches Edge extract.ts — zero CSS-class or domain whitelists)
+        if og_hero_url:
+            dom_hero_url: str | None = None
+            dom_hero_caption = ""
+            for img_node in soup.find_all("img"):
+                if img_node.find_parent(["nav", "footer", "aside"]):
+                    continue
+                resolved = self._resolve_img_src(img_node, base_url)
+                if resolved and self._images_match(resolved, og_hero_url):
+                    dom_hero_url = resolved
+                    fig = img_node.find_parent("figure")
+                    if fig and fig.find("figcaption"):
+                        dom_hero_caption = fig.find("figcaption").get_text(" ", strip=True)
+                    break
+            if dom_hero_url:
+                raw_blocks = [
+                    b
+                    for b in raw_blocks
+                    if not (
+                        b.get("block_type") == "image"
+                        and b.get("media_ref")
+                        and self._images_match(str(b["media_ref"]), dom_hero_url)
+                    )
+                ]
+                raw_blocks.insert(
+                    0,
+                    {
+                        "block_type": "cover",
+                        "plain_text": dom_hero_caption,
+                        "media_ref": dom_hero_url,
+                    },
+                )
+
         blocks = build_content_blocks(raw_blocks) if raw_blocks else []
         if not blocks and markdown:
             blocks = parse_markdown_to_blocks(markdown)
 
-        all_text = " ".join(b.plain_text for b in blocks if b.block_type not in {"image", "divider"})
+        all_text = " ".join(
+            b.plain_text for b in blocks if b.block_type not in {"image", "cover", "divider"}
+        )
         word_count = _count_words(all_text)
         detected_language = _detect_language(html_lang, all_text or title)
 
@@ -925,7 +1530,7 @@ def classify_access_state(
         return "partial_extraction", "http200_incomplete"
 
     # Minimum substantive content thresholds by source type
-    substantive_blocks = [b for b in parsed.blocks if b.block_type not in {"image", "divider"}]
+    substantive_blocks = [b for b in parsed.blocks if b.block_type not in {"image", "cover", "divider"}]
     if source_type == "x_post":
         if parsed.word_count < 3 and not substantive_blocks:
             return "partial_extraction", "http200_incomplete"
@@ -987,32 +1592,55 @@ class ExtractedContent:
 
 
 class ContentExtractionService:
-    """Unified multi-source extraction service with low-cost-first + Firecrawl escalation."""
+    """Unified multi-source extraction service with free-first routing (Issue #9/#11, ADR-0011):
+      - X Posts & X Long Articles: Free FxTwitter (`api.fxtwitter.com`) first; zero paid auto-fallback.
+      - Standard Web: DirectHTTP -> Firecrawl Local (non-cloud container) -> CF Browser Run ->
+        Firecrawl Cloud ONLY when explicitly approved (`allow_paid_fallback=True` & non-Discover context).
+    """
 
     def __init__(
         self,
         *,
         primary_fetcher: ContentAcquisitionProvider | None = None,
+        fxtwitter_provider: FxTwitterProvider | ContentAcquisitionProvider | None = None,
+        firecrawl_local_provider: FirecrawlLocalProvider | ContentAcquisitionProvider | None = None,
+        browser_run_provider: CloudflareBrowserRunProvider | ContentAcquisitionProvider | None = None,
         firecrawl_provider: FirecrawlProvider | ContentAcquisitionProvider | None = None,
         parser: SemanticHTMLParser | None = None,
         transcript_resolver: TranscriptResolver | None = None,
         resolve_dns: bool = False,
-        allow_paid_fallback: bool = True,
+        allow_paid_fallback: bool | None = None,
+        context: Literal["reader", "discover"] = "reader",
         firecrawl_budget_cap_usd: float | None = None,
     ) -> None:
         self.primary_fetcher: ContentAcquisitionProvider = primary_fetcher or DirectHTTPFetcher(
             resolve_dns=resolve_dns
         )
+        self.fxtwitter_provider = fxtwitter_provider
+        self.firecrawl_local_provider = firecrawl_local_provider
+        self.browser_run_provider = browser_run_provider
         self.firecrawl_provider = firecrawl_provider
         self.parser = parser or SemanticHTMLParser()
         self.transcript_resolver = transcript_resolver or TranscriptResolver(
             resolve_dns_for_audio=resolve_dns
         )
         self.resolve_dns = resolve_dns
-        self.allow_paid_fallback = allow_paid_fallback
+        self.context = context
+        # Discover context ALWAYS blocks paid cloud fallback; reader context is fail-closed by default
+        # unless `allow_paid_fallback=True` is explicitly approved.
+        if context == "discover":
+            self.allow_paid_fallback = False
+        elif allow_paid_fallback is not None:
+            self.allow_paid_fallback = allow_paid_fallback
+        else:
+            self.allow_paid_fallback = (
+                os.environ.get("ALLOW_PAID_EXTRACTION_FALLBACK", "").strip().lower() == "true"
+            )
         self.firecrawl_budget_cap_usd = firecrawl_budget_cap_usd
 
     def _firecrawl_available(self) -> bool:
+        if self.context == "discover" or not self.allow_paid_fallback:
+            return False
         if self.firecrawl_provider is None:
             return False
         if not getattr(self.firecrawl_provider, "is_configured", True):
@@ -1029,8 +1657,9 @@ class ContentExtractionService:
             return False
 
     def _fetch_for_source(self, url: str, source_type: str) -> FetchedDocument:
-        # ADR 0005: Complex P0 multi-source targets route through Firecrawl when configured;
-        # standard web articles always try low-cost primary extraction first.
+        # X Posts & X Long Articles: free FxTwitter first when provider configured (zero paid X API / Firecrawl Cloud default)
+        if source_type in {"x_post", "x_article"} and self.fxtwitter_provider is not None:
+            return self.fxtwitter_provider.fetch(url)
         if source_type in {"x_post", "x_article", "wechat"} and self._firecrawl_available():
             assert self.firecrawl_provider is not None
             return self.firecrawl_provider.fetch(url)
@@ -1117,6 +1746,10 @@ class ContentExtractionService:
         else:
             fetched = self._fetch_for_source(canonical_url, source_type)
 
+        # Propagate FxTwitter detected `x_article` vs `x_post` identity instead of trusting `/status/` path alone
+        if isinstance(fetched.metadata, dict) and fetched.metadata.get("x_content_kind") in {"x_article", "x_post"}:
+            source_type = str(fetched.metadata["x_content_kind"])
+
         # Parse initial response
         parsed = self.parser.parse(
             html=fetched.html,
@@ -1169,36 +1802,50 @@ class ContentExtractionService:
             transcript=transcript,
         )
 
-        # Escalate standard web articles to Firecrawl ONLY when low-cost extraction is
-        # partial or failed (NEVER escalate paywall 401/403 or unsupported formats).
-        if (
-            source_type == "web"
-            and authorized_html is None
-            and access_state in {"partial_extraction", "fetch_failed"}
-            and self._firecrawl_available()
-            and fetched.provider_used != "firecrawl"
-        ):
-            assert self.firecrawl_provider is not None
-            escalated_fetched = self.firecrawl_provider.fetch(fetched.canonical_url)
-            escalated_parsed = self.parser.parse(
-                html=escalated_fetched.html,
-                base_url=escalated_fetched.canonical_url,
-                markdown=escalated_fetched.markdown,
-                metadata=escalated_fetched.metadata,
-                source_type=source_type,
-            )
-            esc_state, esc_reason = classify_access_state(
-                fetched=escalated_fetched,
-                parsed=escalated_parsed,
-                source_type=source_type,
-                transcript=None,
-            )
-            # Adopt escalated result if it improved access state or word count
-            if esc_state in {"public_full", "authorized_full"} or escalated_parsed.word_count > parsed.word_count:
-                fetched = escalated_fetched
-                parsed = escalated_parsed
-                access_state, fallback_reason = esc_state, esc_reason
-                all_outbound = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
+        # Free-first fallback chain for standard web articles when Stage 1 is partial/failed
+        # (NEVER escalate 401/403 paywalls or unsupported formats):
+        #   Stage 2a: Firecrawl Local (non-cloud container)
+        #   Stage 2b: Cloudflare Browser Run (bounded dynamic rendering)
+        #   Stage 3: Firecrawl Cloud (ONLY if explicitly approved & non-Discover)
+        if source_type == "web" and authorized_html is None and access_state in {"partial_extraction", "fetch_failed"}:
+            escalation_chain: list[ContentAcquisitionProvider] = []
+            if (
+                self.firecrawl_local_provider is not None
+                and getattr(self.firecrawl_local_provider, "is_configured", True)
+            ):
+                escalation_chain.append(self.firecrawl_local_provider)
+            if (
+                self.browser_run_provider is not None
+                and getattr(self.browser_run_provider, "is_configured", True)
+            ):
+                escalation_chain.append(self.browser_run_provider)
+            if self._firecrawl_available() and self.firecrawl_provider is not None:
+                escalation_chain.append(self.firecrawl_provider)
+
+            for fallback_provider in escalation_chain:
+                if access_state in {"public_full", "authorized_full"}:
+                    break
+                if fetched.provider_used == fallback_provider.provider_name:
+                    continue
+                escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
+                escalated_parsed = self.parser.parse(
+                    html=escalated_fetched.html,
+                    base_url=escalated_fetched.canonical_url,
+                    markdown=escalated_fetched.markdown,
+                    metadata=escalated_fetched.metadata,
+                    source_type=source_type,
+                )
+                esc_state, esc_reason = classify_access_state(
+                    fetched=escalated_fetched,
+                    parsed=escalated_parsed,
+                    source_type=source_type,
+                    transcript=None,
+                )
+                if esc_state in {"public_full", "authorized_full"} or escalated_parsed.word_count > parsed.word_count:
+                    fetched = escalated_fetched
+                    parsed = escalated_parsed
+                    access_state, fallback_reason = esc_state, esc_reason
+                    all_outbound = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
 
         detected_lang = parsed.detected_language
         if transcript is not None and (not parsed.blocks or parsed.word_count < 15):

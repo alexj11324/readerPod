@@ -5,6 +5,8 @@ import SwiftUI
 public struct iPadRootSplitView: View {
     @Bindable var store: ReaderPodAppStore
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var isPresentingSubscriptionStatus: Bool = false
+    @State private var shouldPresentProPaywallAfterSubscriptionDismiss: Bool = false
 
     public init(store: ReaderPodAppStore) {
         self.store = store
@@ -24,16 +26,9 @@ public struct iPadRootSplitView: View {
 
                 Section("Library") {
                     NavigationLink(value: SidebarDestination.notebook) {
-                        HStack {
-                            Label(SidebarDestination.notebook.title, systemImage: SidebarDestination.notebook.systemImage)
-                            Spacer()
-                            if !store.annotations.isEmpty {
-                                Text("\(store.annotations.count)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        Label(SidebarDestination.notebook.title, systemImage: SidebarDestination.notebook.systemImage)
                     }
+                    .badge(notebookEntryCount)
 
                     NavigationLink(value: SidebarDestination.archive) {
                         Label(SidebarDestination.archive.title, systemImage: SidebarDestination.archive.systemImage)
@@ -68,19 +63,24 @@ public struct iPadRootSplitView: View {
                     Button {
                         store.isPresentingProfileSheet = true
                     } label: {
-                        Label("Profile", systemImage: "person.fill")
+                        Label("Profile", systemImage: "person")
                     }
                     .accessibilityLabel("Profile and settings")
                 }
 
                 ToolbarItem(placement: .bottomBar) {
                     Button {
-                        store.isPresentingProPaywall = true
+                        if store.isProEntitled {
+                            isPresentingSubscriptionStatus = true
+                        } else {
+                            store.isPresentingProPaywall = true
+                        }
                     } label: {
                         Label(
                             store.isProEntitled ? "ReaderPod Pro Active" : "Upgrade to Pro",
                             systemImage: "sparkles"
                         )
+                        .labelStyle(.titleAndIcon)
                     }
                     .font(.footnote)
                 }
@@ -115,17 +115,18 @@ public struct iPadRootSplitView: View {
         }
         .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.audioPlayer.hasActiveSession {
+            if store.audioPlayer.hasActiveSession && store.selectedArticleID == nil {
                 AudioMiniPlayerView(controller: store.audioPlayer) {
                     store.isPresentingRootAudioSheet = true
                 }
                 .frame(maxWidth: 460)
                 .padding(.horizontal, 20)
-                .padding(.bottom, 14)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.snappy, value: store.audioPlayer.hasActiveSession)
+        .animation(.snappy, value: store.audioPlayer.hasActiveSession && store.selectedArticleID == nil)
         .sheet(isPresented: $store.isPresentingRootAudioSheet) {
             FullAudioPlayerSheet(
                 controller: store.audioPlayer,
@@ -138,6 +139,26 @@ public struct iPadRootSplitView: View {
                 }
             )
         }
+        .sheet(isPresented: $isPresentingSubscriptionStatus, onDismiss: {
+            if shouldPresentProPaywallAfterSubscriptionDismiss {
+                shouldPresentProPaywallAfterSubscriptionDismiss = false
+                store.isPresentingProPaywall = true
+            }
+        }) {
+            NavigationStack {
+                SubscriptionStatusView(store: store) {
+                    shouldPresentProPaywallAfterSubscriptionDismiss = true
+                    isPresentingSubscriptionStatus = false
+                }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            isPresentingSubscriptionStatus = false
+                        }
+                    }
+                }
+            }
+        }
         .onChange(of: store.selectedSidebarDestination) { _, newValue in
             if case .primary(let destination) = newValue, store.selectedPrimaryTab != destination {
                 store.selectedPrimaryTab = destination
@@ -148,6 +169,14 @@ public struct iPadRootSplitView: View {
                 store.selectedSidebarDestination = .primary(newValue)
             }
         }
+    }
+
+    private var notebookEntryCount: Int {
+        let noteOnlyArticles = store.items.filter { item in
+            !item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && store.annotations(for: item.id).isEmpty
+        }.count
+        return store.annotations.count + noteOnlyArticles
     }
 
     private var erroredFeedCount: Int {

@@ -1,8 +1,9 @@
-# ADR 0003: Author & Publisher Registry, 4-Class Image Separation, and Edge Enrichment Pipeline
+# ADR-0012: Author & Publisher Registry, 4-Class Image Separation, and Edge Enrichment Pipeline
 
 - **Status**: Accepted
 - **Date**: 2026-12-08
-- **Related Issue / Spec**: `#1`, `specs/ROADMAP.md`
+- **Related Issue**: `#12`
+- **Related Spec**: `#1`, `specs/ROADMAP.md`
 - **Owners**: Edge Gateway (`infra/workers/authors.ts`, `infra/workers/extract.ts`) & Backend Registry
 
 ## Context

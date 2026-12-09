@@ -118,7 +118,7 @@ def test_privacy_scoped_cache_keys_isolate_zone_c_users() -> None:
 
 def test_all_registered_policies_have_verified_metadata() -> None:
     for key, policy in PROVIDER_POLICIES.items():
-        assert policy.verified_at == "2026-12-07", f"{key} missing verified_at"
+        assert policy.verified_at in {"2026-12-07", "2026-12-09"}, f"{key} missing verified_at"
         assert policy.source_url.startswith("https://"), f"{key} missing source_url"
 
 
@@ -312,6 +312,16 @@ def test_fish_stt_transcribe_bytes_parses_vercel_v4_transcription_segments(
     assert captured["json"] == {
         "audio": base64.b64encode(raw_audio).decode("ascii"),
         "mediaType": "audio/mpeg",
+        "providerOptions": {
+            "fishAudio": {
+                "ignore_timestamps": False,
+                "diarize": "auto",
+                "text_format": "written",
+                "verbatim": False,
+                "tag_audio_events": False,
+                "language": "en",
+            }
+        },
     }
     assert result["provider"] == "vercel_ai_gateway"
     assert result["model"] == "fish-audio/transcribe-2-pro"
@@ -389,8 +399,34 @@ def test_vertex_gemini_38_flash_standard_and_batch_policies() -> None:
     assert batch_policy.commercial_status == CommercialStatus.VERIFIED_COMMERCIAL
     assert batch_policy.verified_at == "2026-12-07"
     assert batch_policy.source_url == "https://ai.google.dev/gemini-api/docs/pricing"
-    assert "50% batch discount" in batch_policy.quota_note
-    assert "never auto-escalates to Standard" in batch_policy.quota_note
+    assert "DISABLED for Discover" in batch_policy.quota_note
+
+    # Discover V2 provider gate blocks translation/TTS/STT/embedding/ranking/paid search
+    from apps.core.provider_governance import assert_discover_provider_allowed
+
+    assert assert_discover_provider_allowed("typesafe:jev-1.14.0").model_id == "jev-1.14.0"
+    assert assert_discover_provider_allowed("fxtwitter:public").model_id == "api.fxtwitter.com"
+    assert assert_discover_provider_allowed("firecrawl:local").model_id == "firecrawl-local-container"
+    # CF Browser Run is fail-closed unless explicitly opted in for bounded JS-heavy fallback
+    with pytest.raises(PaidFallbackNotApprovedError):
+        assert_discover_provider_allowed("cloudflare:browser_run")
+    assert (
+        assert_discover_provider_allowed(
+            "cloudflare:browser_run", allow_cf_browser_run=True
+        ).model_id
+        == "cf-browser-run"
+    )
+    for forbidden in (
+        "google_vertex_ai:gemini-3.8-flash-batch",
+        "google_vertex_ai:gemini-3.8-flash",
+        "google_cloud:ranking-api",
+        "google_vertex_ai:gemini-embedding-001",
+        "firecrawl:cloud",
+        "exa:search",
+        "apify:twitter-scraper",
+    ):
+        with pytest.raises(PaidFallbackNotApprovedError):
+            assert_discover_provider_allowed(forbidden)
 
     # Fail-closed when allow_paid_fallback=False
     with pytest.raises(PaidFallbackNotApprovedError):

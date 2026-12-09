@@ -1,0 +1,332 @@
+import SwiftUI
+
+/// Single source of truth unifying Settings' global Auto-Translate toggle, per-source-language
+/// Reader overrides (including explicit opt-outs), and the user's preferred translation layout
+/// (`"bilingual"` vs `"fullTranslation"`).
+@MainActor
+public enum ReaderTranslationPolicy {
+    public static let preferredLayoutDefaultsKey = "readerpod.reader.preferredTranslationLayout"
+    public static let disabledAutoTranslateLanguagesKey = "readerpod.lang.disabledAutoTranslateLanguages"
+    public static let enabledAutoTranslateLanguagesKey = "readerpod.lang.enabledAutoTranslateLanguages"
+    public static let bilingualStorageValue = "bilingual"
+    public static let fullTranslationStorageValue = "fullTranslation"
+
+    public static var preferredTranslationLayout: ReaderLanguageMode {
+        let defaults = UserDefaults.standard
+        if let raw = defaults.string(forKey: preferredLayoutDefaultsKey) {
+            return decodeLayout(raw)
+        }
+        if let legacy = defaults.string(forKey: "readerpod.reader.defaultMode"),
+           legacy == fullTranslationStorageValue
+            || legacy == ReaderLanguageMode.fullTranslation.rawValue
+            || legacy == "translated" {
+            return .fullTranslation
+        }
+        return .bilingual
+    }
+
+    public static func decodeLayout(_ raw: String) -> ReaderLanguageMode {
+        if raw == fullTranslationStorageValue
+            || raw == ReaderLanguageMode.fullTranslation.rawValue
+            || raw == "translated" {
+            return .fullTranslation
+        }
+        return .bilingual
+    }
+
+    public static func storageValue(for mode: ReaderLanguageMode) -> String {
+        mode == .fullTranslation ? fullTranslationStorageValue : bilingualStorageValue
+    }
+
+    public static func setPreferredTranslationLayout(_ mode: ReaderLanguageMode) {
+        guard mode == .bilingual || mode == .fullTranslation else { return }
+        UserDefaults.standard.set(storageValue(for: mode), forKey: preferredLayoutDefaultsKey)
+    }
+
+    public static var disabledAutoTranslateLanguages: Set<String> {
+        let list = UserDefaults.standard.stringArray(forKey: disabledAutoTranslateLanguagesKey) ?? []
+        return Set(list.map { LanguagePreferences.normalizeLanguageCode($0) })
+    }
+
+    public static var enabledAutoTranslateLanguages: Set<String> {
+        let list = UserDefaults.standard.stringArray(forKey: enabledAutoTranslateLanguagesKey) ?? []
+        return Set(list.map { LanguagePreferences.normalizeLanguageCode($0) })
+    }
+
+    public static func isAutoTranslateEffective(
+        for articleLanguage: ArticleLanguageCode,
+        globalAutoTranslate: Bool
+    ) -> Bool {
+        let normalized = LanguagePreferences.normalizeLanguageCode(articleLanguage)
+        guard !normalized.isEmpty, normalized != "und" else { return false }
+        // Read LanguagePreferences.shared so @Observable invalidates SwiftUI menus on toggle.
+        let legacyEnabled = LanguagePreferences.shared.isAutoTranslateEnabled(for: normalized)
+        if disabledAutoTranslateLanguages.contains(normalized) {
+            return false
+        }
+        if enabledAutoTranslateLanguages.contains(normalized) || legacyEnabled {
+            return true
+        }
+        return globalAutoTranslate
+    }
+
+    public static func setAutoTranslate(_ enabled: Bool, for articleLanguage: ArticleLanguageCode) {
+        let normalized = LanguagePreferences.normalizeLanguageCode(articleLanguage)
+        guard !normalized.isEmpty, normalized != "und" else { return }
+        var disabled = disabledAutoTranslateLanguages
+        var enabledSet = enabledAutoTranslateLanguages
+        if enabled {
+            disabled.remove(normalized)
+            enabledSet.insert(normalized)
+        } else {
+            enabledSet.remove(normalized)
+            disabled.insert(normalized)
+        }
+        let defaults = UserDefaults.standard
+        defaults.set(Array(disabled).sorted(), forKey: disabledAutoTranslateLanguagesKey)
+        defaults.set(Array(enabledSet).sorted(), forKey: enabledAutoTranslateLanguagesKey)
+        LanguagePreferences.shared.setAutoTranslate(enabled, for: normalized)
+    }
+
+    public static func clearPerLanguageOverrides() {
+        let defaults = UserDefaults.standard
+        let affected = disabledAutoTranslateLanguages.union(enabledAutoTranslateLanguages)
+        defaults.removeObject(forKey: disabledAutoTranslateLanguagesKey)
+        defaults.removeObject(forKey: enabledAutoTranslateLanguagesKey)
+        for code in affected {
+            LanguagePreferences.shared.setAutoTranslate(false, for: code)
+        }
+        for lang in SupportedLanguage.allCases where LanguagePreferences.shared.isAutoTranslateEnabled(for: lang.rawValue) {
+            LanguagePreferences.shared.setAutoTranslate(false, for: lang.rawValue)
+        }
+    }
+
+    public static func initialDisplayMode(
+        articleLanguage: ArticleLanguageCode,
+        targetLanguage: SupportedLanguage,
+        globalAutoTranslate: Bool
+    ) -> ReaderLanguageMode {
+        guard LanguagePreferences.needsTranslation(from: articleLanguage, to: targetLanguage) else {
+            return .original
+        }
+        guard isAutoTranslateEffective(for: articleLanguage, globalAutoTranslate: globalAutoTranslate) else {
+            return .original
+        }
+        return preferredTranslationLayout
+    }
+}
+
+/// Native iOS 26 toolbar button for 1-tap translation (`Original <-> Preferred Layout`) with
+/// long-press menu for Display Mode, per-source-language Auto-Translate, and Target Language.
+///
+/// Smart-hides (`EmptyView`) when the article is already in the user's preferred reading language.
+public struct ReaderTranslateToolbarButton: View {
+    public let articleLanguage: ArticleLanguageCode
+    public let isTranslating: Bool
+    public let isTranslated: Bool
+    public let globalAutoTranslate: Bool
+    @Binding public var displayMode: ReaderLanguageMode
+    public let onToggleTranslate: () -> Void
+    public let onSelectMode: (ReaderLanguageMode) -> Void
+    public let onSelectTargetLanguage: ((TranslationLanguage) -> Void)?
+
+    public init(
+        articleLanguage: ArticleLanguageCode,
+        isTranslating: Bool,
+        isTranslated: Bool,
+        globalAutoTranslate: Bool = false,
+        displayMode: Binding<ReaderLanguageMode>,
+        onToggleTranslate: @escaping () -> Void,
+        onSelectMode: @escaping (ReaderLanguageMode) -> Void,
+        onSelectTargetLanguage: ((TranslationLanguage) -> Void)? = nil
+    ) {
+        self.articleLanguage = articleLanguage
+        self.isTranslating = isTranslating
+        self.isTranslated = isTranslated
+        self.globalAutoTranslate = globalAutoTranslate
+        self._displayMode = displayMode
+        self.onToggleTranslate = onToggleTranslate
+        self.onSelectMode = onSelectMode
+        self.onSelectTargetLanguage = onSelectTargetLanguage
+    }
+
+    private var preferences: LanguagePreferences {
+        LanguagePreferences.shared
+    }
+
+    private var isAutoTranslateActiveForArticle: Bool {
+        ReaderTranslationPolicy.isAutoTranslateEffective(
+            for: articleLanguage,
+            globalAutoTranslate: globalAutoTranslate
+        )
+    }
+
+    public var body: some View {
+        if preferences.shouldOfferTranslation(articleLanguage: articleLanguage) {
+            Menu {
+                Section("Display Mode") {
+                    modeButton(.original, title: "Original")
+                    modeButton(.bilingual, title: "Bilingual")
+                    modeButton(.fullTranslation, title: "Translated")
+                }
+
+                let langName = LanguagePreferences.displayName(for: articleLanguage)
+                Button {
+                    let nextEnabled = !isAutoTranslateActiveForArticle
+                    ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
+                    if nextEnabled && displayMode == .original {
+                        onSelectMode(ReaderTranslationPolicy.preferredTranslationLayout)
+                    }
+                } label: {
+                    if isAutoTranslateActiveForArticle {
+                        Label("Stop Auto-Translating \(langName)", systemImage: "xmark.circle")
+                    } else {
+                        Label("Always Translate \(langName)", systemImage: "wand.and.stars")
+                    }
+                }
+
+                Section("Translate To") {
+                    Button {
+                        let systemLang = LanguagePreferences.defaultPreferredLanguage()
+                        preferences.followsSystemLanguage = true
+                        preferences.preferredReadingLanguage = systemLang
+                        onSelectTargetLanguage?(systemLang)
+                    } label: {
+                        let title = "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))"
+                        if preferences.followsSystemLanguage {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+
+                    ForEach(SupportedLanguage.allCases) { lang in
+                        Button {
+                            preferences.followsSystemLanguage = false
+                            preferences.preferredReadingLanguage = lang
+                            onSelectTargetLanguage?(lang)
+                        } label: {
+                            if !preferences.followsSystemLanguage && preferences.preferredReadingLanguage == lang {
+                                Label(lang.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(lang.displayName)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                if isTranslating {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                } else {
+                    Image(systemName: "translate")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(isTranslated ? Color(uiColor: .systemBlue) : .primary)
+                }
+            } primaryAction: {
+                onToggleTranslate()
+            }
+            .accessibilityLabel(
+                isTranslating
+                    ? "Stop translating"
+                    : (isTranslated ? "Turn off translation" : "Translate article")
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func modeButton(_ mode: ReaderLanguageMode, title: String) -> some View {
+        Button {
+            onSelectMode(mode)
+        } label: {
+            if displayMode == mode {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+}
+
+/// Inline in-article header pill placed beside `Summary` right above the opening paragraph.
+/// Shows real-time translation progress and lets the reader stop/cancel translation immediately on tap.
+public struct ReaderHeaderTranslatePill: View {
+    public let languageMode: ReaderLanguageMode
+    public let isTranslating: Bool
+    public let primaryTextColor: Color
+    public let secondaryTextColor: Color
+    public let surfaceColor: Color
+    public let onToggleTranslate: () -> Void
+
+    public init(
+        languageMode: ReaderLanguageMode,
+        isTranslating: Bool,
+        primaryTextColor: Color,
+        secondaryTextColor: Color,
+        surfaceColor: Color,
+        onToggleTranslate: @escaping () -> Void
+    ) {
+        self.languageMode = languageMode
+        self.isTranslating = isTranslating
+        self.primaryTextColor = primaryTextColor
+        self.secondaryTextColor = secondaryTextColor
+        self.surfaceColor = surfaceColor
+        self.onToggleTranslate = onToggleTranslate
+    }
+
+    private var isActive: Bool { isTranslating || languageMode != .original }
+
+    public var body: some View {
+        Button(action: onToggleTranslate) {
+            HStack(spacing: 6) {
+                if isTranslating {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Color(uiColor: .systemBlue))
+                    Text("Translating")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Image(systemName: "stop.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                } else if languageMode != .original {
+                    Image(systemName: "translate")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                    Text(languageMode == .bilingual ? "Bilingual" : "Translated")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(secondaryTextColor)
+                } else {
+                    Image(systemName: "translate")
+                        .font(.footnote.weight(.semibold))
+                    Text("Translate")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .foregroundStyle(isActive ? Color(uiColor: .systemBlue) : primaryTextColor)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                isActive ? Color(uiColor: .systemBlue).opacity(0.14) : surfaceColor,
+                in: Capsule()
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            isTranslating
+                ? "Stop translating"
+                : (languageMode != .original ? "Turn off translation" : "Translate article")
+        )
+        .accessibilityIdentifier("reader.header.translate")
+    }
+}

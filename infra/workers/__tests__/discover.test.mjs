@@ -1,0 +1,1253 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { beforeEach, describe, it } from "node:test";
+
+import worker from "../index.ts";
+import {
+  CURATED_DISCOVER_SOURCES,
+  DISCOVER_CADENCE_HOURS,
+  VALID_DISCOVER_SECTIONS,
+  applyPublisherDiversityCap,
+  buildSectionItems,
+  canonicalizeUrl,
+  classifyNonEssayDiscoverReason,
+  extractImageUrl,
+  hasQualifiedDiscoverCover,
+  isDailyDiscoverRunDue,
+  isDiscoverSourcePermitted,
+  isLowResOrRejectedCoverUrl,
+  isNonEssayDiscoverCandidate,
+  isPlaceholderRssDescription,
+  normalizeCoverImageUrl,
+  parseApplePodcastsTopEpisodesJson,
+  parseImageDimensionsFromBytes,
+  parseRssOrAtomFeed,
+  parseXWorkMindRankingsHtml,
+  rankRelatedArticles,
+  refreshDiscoverCatalog,
+  resetDiscoverCacheForTests,
+} from "../discover.ts";
+import {
+  extractXPostOrArticleViaFxTwitter,
+  handleWebExtract,
+  isFirecrawlCloudEndpoint,
+  parseXStatusUrl,
+} from "../extract.ts";
+import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
+
+function makeMemoryR2Bucket() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      if (!store.has(key)) return null;
+      const raw = store.get(key);
+      return {
+        async text() {
+          return raw;
+        },
+        async json() {
+          return JSON.parse(raw);
+        },
+      };
+    },
+    async put(key, value) {
+      store.set(key, typeof value === "string" ? value : String(value));
+    },
+  };
+}
+
+const SAMPLE_RSS_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Quanta Magazine</title>
+    <item>
+      <title><![CDATA[How Transformer Models Learn Hierarchical World Representations]]></title>
+      <link>https://www.quantamagazine.org/transformer-world-models-2026/?utm_source=rss&amp;utm_medium=feed</link>
+      <dc:creator>Anil Ananthaswamy</dc:creator>
+      <pubDate>Tue, 08 Dec 2026 09:00:00 GMT</pubDate>
+      <category>AI</category>
+      <category>Science</category>
+      <media:content url="https://www.quantamagazine.org/images/transformers-hero.jpg" medium="image" />
+      <description><![CDATA[<p>New interpretability experiments reveal how large AI models build internal geometric maps of language &amp; reasoning.</p>]]></description>
+    </item>
+    <item>
+      <title><![CDATA[How Transformer Models Learn Hierarchical World Representations]]></title>
+      <link>https://www.quantamagazine.org/transformer-world-models-2026/?ref=dup</link>
+      <pubDate>Tue, 08 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Duplicate entry that should be deduplicated by canonical URL.</description>
+    </item>
+    <item>
+      <title>The Mathematics of Fluid Turbulence &amp; Chaos</title>
+      <link>https://www.quantamagazine.org/fluid-turbulence-2026/</link>
+      <dc:creator>Jordana Cepelewicz</dc:creator>
+      <pubDate>Mon, 07 Dec 2026 12:00:00 GMT</pubDate>
+      <category>Physics</category>
+      <description><![CDATA[<p>Mathematicians close in on singularities in fluid dynamics equations.</p><img src="https://www.quantamagazine.org/images/fluid.png" />]]></description>
+    </item>
+  </channel>
+</rss>`;
+
+const SAMPLE_ATOM_XML = `<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Simon Willison's Weblog</title>
+  <entry>
+    <title>Running Local AI Models on Apple Silicon</title>
+    <link rel="alternate" href="https://simonwillison.net/2026/Dec/8/local-ai-models/?utm_campaign=atom"/>
+    <author><name>Simon Willison</name></author>
+    <published>2026-12-08T10:30:00Z</published>
+    <category term="ai"/>
+    <category term="engineering"/>
+    <summary>Benchmarks and practical tips for running quantized AI models fast on Apple Silicon laptops.</summary>
+  </entry>
+  <entry>
+    <title>SQLite WAL Mode Tips for Mobile Apps</title>
+    <link rel="alternate" href="https://simonwillison.net/2026/Dec/6/sqlite-wal-tips/"/>
+    <author><name>Simon Willison</name></author>
+    <published>2026-12-06T08:00:00Z</published>
+    <category term="engineering"/>
+    <summary>Quick five-minute checklist for avoiding SQLITE_BUSY in concurrent mobile apps.</summary>
+  </entry>
+</feed>`;
+
+function buildSyntheticSnapshot() {
+  const now = Date.now();
+  const mk = (overrides) => ({
+    id: `id-${overrides.slug}`,
+    canonical_url: `https://${overrides.domain}/articles/${overrides.slug}`,
+    title: overrides.title,
+    summary: overrides.summary || `Detailed essay about ${overrides.title}.`,
+    author_name: overrides.author || "Staff Writer",
+    author_slug: "staff-writer",
+    source_slug: overrides.sourceSlug || overrides.domain.split(".")[0],
+    source_name: overrides.sourceName || overrides.domain,
+    source_domain: overrides.domain,
+    cover_image_url: `https://${overrides.domain}/img/${overrides.slug}.jpg`,
+    detected_language: "en",
+    topics: overrides.topics || ["tech"],
+    reading_time_minutes: overrides.minutes ?? 8,
+    word_count: (overrides.minutes ?? 8) * 225,
+    published_at: new Date(now - (overrides.hoursAgo ?? 6) * 3_600_000).toISOString(),
+    quality_weight: overrides.quality ?? 0.94,
+  });
+
+  const items = [
+    mk({ slug: "ai-models-1", domain: "quantamagazine.org", title: "How AI Models Reason Under Uncertainty", topics: ["ai", "science"], minutes: 14, hoursAgo: 2, quality: 0.99 }),
+    mk({ slug: "ai-models-2", domain: "quantamagazine.org", title: "Scaling Laws for AI Reasoning Models", topics: ["ai", "science"], minutes: 12, hoursAgo: 5, quality: 0.98 }),
+    mk({ slug: "ai-models-3", domain: "quantamagazine.org", title: "Third Quanta Story Should Hit Diversity Cap", topics: ["ai", "science"], minutes: 15, hoursAgo: 4, quality: 0.99 }),
+    mk({ slug: "short-ai-1", domain: "simonwillison.net", title: "Fast Prompt Caching for AI Models", topics: ["ai", "engineering"], minutes: 4, hoursAgo: 1, quality: 0.95 }),
+    mk({ slug: "short-econ-1", domain: "marginalrevolution.com", title: "Productivity Growth in 2026", topics: ["economics", "society"], minutes: 3, hoursAgo: 3, quality: 0.9 }),
+    mk({ slug: "short-eng-1", domain: "jvns.ca", title: "How DNS Caching Actually Works", topics: ["engineering", "tech"], minutes: 5, hoursAgo: 8, quality: 0.93 }),
+    mk({ slug: "short-psych-1", domain: "fs.blog", title: "Mental Models for Clear Thinking", topics: ["psychology", "philosophy"], minutes: 5, hoursAgo: 12, quality: 0.91 }),
+    mk({ slug: "deep-phil-1", domain: "aeon.co", title: "Consciousness and the Architecture of Memory", topics: ["philosophy", "culture"], minutes: 16, hoursAgo: 10, quality: 0.98 }),
+    mk({ slug: "deep-econ-1", domain: "worksinprogress.co", title: "How Urban Transit Shaped Modern Cities", topics: ["economics", "history"], minutes: 18, hoursAgo: 24, quality: 0.97 }),
+    mk({ slug: "deep-long-1", domain: "theguardian.com", title: "Inside the Global Subsea Fiber Network", topics: ["culture", "tech"], minutes: 20, hoursAgo: 18, quality: 0.96 }),
+    mk({ slug: "deep-bio-1", domain: "asimov.press", title: "Engineering Synthetic Biology at Scale", topics: ["science", "engineering"], minutes: 15, hoursAgo: 30, quality: 0.95 }),
+    mk({ slug: "short-tech-1", domain: "interconnected.org", title: "Ambient Interfaces and Calm Computing", topics: ["tech", "culture"], minutes: 4, hoursAgo: 6, quality: 0.89 }),
+  ];
+
+  return {
+    version: 1,
+    generated_at: new Date(now).toISOString(),
+    source_count: 10,
+    synced_sources: 10,
+    failed_sources: [],
+    item_count: items.length,
+    items,
+  };
+}
+
+describe("Cloudflare Edge Discover Recommendation API", () => {
+  beforeEach(() => {
+    resetDiscoverCacheForTests();
+  });
+
+  it("curates at least 20 flagship sources with unique slugs and valid URLs", () => {
+    assert.ok(CURATED_DISCOVER_SOURCES.length >= 20, `Expected >= 20 sources, got ${CURATED_DISCOVER_SOURCES.length}`);
+    const slugs = new Set();
+    for (const src of CURATED_DISCOVER_SOURCES) {
+      assert.equal(slugs.has(src.slug), false, `Duplicate source slug: ${src.slug}`);
+      slugs.add(src.slug);
+      assert.ok(src.feedUrl.startsWith("http://") || src.feedUrl.startsWith("https://"));
+      assert.ok(src.topics.length >= 1);
+    }
+  });
+
+  it("parseRssOrAtomFeed parses RSS 2.0 & Atom 1.0, strips tracking params, extracts cover images, and deduplicates", () => {
+    const quantaSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
+    const simonSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "simon-willison");
+    assert.ok(quantaSource && simonSource);
+
+    const rssItems = parseRssOrAtomFeed(SAMPLE_RSS_XML, quantaSource, "2026-12-08T12:00:00Z");
+    assert.equal(rssItems.length, 2, "Duplicate canonical URL should be deduplicated");
+    assert.equal(rssItems[0].canonical_url, "https://www.quantamagazine.org/transformer-world-models-2026");
+    assert.equal(rssItems[0].author_name, "Anil Ananthaswamy");
+    assert.equal(rssItems[0].cover_image_url, "https://www.quantamagazine.org/images/transformers-hero.jpg");
+    assert.ok(rssItems[0].summary.includes("language & reasoning"));
+    assert.equal(rssItems[1].cover_image_url, "https://www.quantamagazine.org/images/fluid.png");
+
+    const atomItems = parseRssOrAtomFeed(SAMPLE_ATOM_XML, simonSource, "2026-12-08T12:00:00Z");
+    assert.equal(atomItems.length, 2);
+    assert.equal(atomItems[0].canonical_url, "https://simonwillison.net/2026/Dec/8/local-ai-models");
+    assert.equal(atomItems[0].author_name, "Simon Willison");
+    assert.ok(atomItems[0].topics.includes("ai"));
+    assert.equal(canonicalizeUrl("https://example.com/a/?utm_source=x&fbclid=1#top"), "https://example.com/a");
+  });
+
+  it("applyPublisherDiversityCap enforces max 2 items per source_domain", () => {
+    const items = [
+      { id: "1", source_domain: "quantamagazine.org" },
+      { id: "2", source_domain: "quantamagazine.org" },
+      { id: "3", source_domain: "quantamagazine.org" },
+      { id: "4", source_domain: "aeon.co" },
+      { id: "5", source_domain: "simonwillison.net" },
+    ];
+    const capped = applyPublisherDiversityCap(items, 5, 2);
+    assert.deepEqual(
+      capped.map((i) => i.id),
+      ["1", "2", "4", "5"]
+    );
+  });
+
+  it("refreshDiscoverCatalog hydrates from mocked RSS/Atom feeds and persists snapshot into R2", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("quantamagazine")) {
+        return new Response(SAMPLE_RSS_XML, { status: 200, headers: { "Content-Type": "application/xml" } });
+      }
+      if (target.includes("simonwillison")) {
+        return new Response(SAMPLE_ATOM_XML, { status: 200, headers: { "Content-Type": "application/atom+xml" } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const subset = CURATED_DISCOVER_SOURCES.filter(
+        (s) => s.slug === "quanta-magazine" || s.slug === "simon-willison"
+      );
+      const snapshot = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, subset);
+      assert.equal(snapshot.synced_sources, 2);
+      assert.equal(snapshot.item_count, 4);
+      assert.ok(bucket.store.has("discover/catalog_v1.json"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("GET /v1/discover/feed returns all 6 sections with diversity cap and GET /v1/discover/sections/:slug paginates", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+
+    const feedResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/feed?topics=ai,science"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(feedResp.status, 200);
+    const feed = await feedResp.json();
+    assert.equal(feed.ranking_engine, "sql_rules_hybrid");
+    assert.equal(feed.personalization_state, "personalized");
+    assert.deepEqual(
+      feed.sections.map((s) => s.slug),
+      [...VALID_DISCOVER_SECTIONS]
+    );
+    for (const sec of feed.sections) {
+      assert.ok(sec.cards.length >= 4, `Section ${sec.slug} should have >= 4 cards, got ${sec.cards.length}`);
+      const domainCounts = new Map();
+      for (const card of sec.cards) {
+        const count = (domainCounts.get(card.source_domain) || 0) + 1;
+        domainCounts.set(card.source_domain, count);
+        assert.ok(count <= 2, `Publisher diversity cap exceeded in ${sec.slug} for ${card.source_domain}`);
+      }
+    }
+
+    // Deep reads should prioritize >= 10 min articles; 5-min reads should prioritize <= 6 min
+    const deepSection = feed.sections.find((s) => s.slug === "deep_reads");
+    const fiveMinSection = feed.sections.find((s) => s.slug === "five_min_reads");
+    assert.ok(deepSection.cards[0].reading_time_minutes >= 10);
+    assert.ok(fiveMinSection.cards[0].reading_time_minutes <= 6);
+
+    // Section pagination + 404 on unknown slug
+    const page1 = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/sections/deep_reads?limit=3&cursor=0"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(page1.status, 200);
+    const page1Json = await page1.json();
+    assert.equal(page1Json.cards.length, 3);
+    assert.equal(page1Json.next_cursor, "3");
+
+    const badSection = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/sections/nonexistent"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(badSection.status, 404);
+  });
+
+  it("POST /v1/discover/signals records feedback into R2 and personalizes subsequent feeds", async () => {
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(buildSyntheticSnapshot()));
+
+    const dismissResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: "user_abc",
+          item_url: "https://quantamagazine.org/articles/ai-models-1",
+          signal: "dismiss",
+          section: "top_picks",
+        }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(dismissResp.status, 202);
+
+    const saveResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: "user_abc",
+          item_url: "https://aeon.co/articles/deep-phil-1",
+          signal: "save",
+          topics: ["philosophy"],
+        }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(saveResp.status, 202);
+
+    const feedResp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/feed?user_id=user_abc"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    const feed = await feedResp.json();
+    assert.equal(feed.personalization_state, "personalized");
+
+    const allCards = feed.sections.flatMap((s) => s.cards);
+    assert.equal(
+      allCards.some((c) => c.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
+      false,
+      "Dismissed article should be suppressed"
+    );
+    const savedCard = allCards.find((c) => c.canonical_url === "https://aeon.co/articles/deep-phil-1");
+    assert.ok(savedCard, "Saved article should appear in feed");
+    assert.equal(savedCard.is_saved, true);
+
+    // Invalid signal returns 400
+    const badSig = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/signals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item_url: "https://aeon.co/x", signal: "invalid_type" }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(badSig.status, 400);
+  });
+
+  it("GET /v1/discover/related ranks related articles by lexical/topic overlap and excludes the anchor URL", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildSyntheticSnapshot();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    const resp = await worker.fetch(
+      new Request(
+        "https://api.readerpod.app/v1/discover/related?url=https://quantamagazine.org/articles/ai-models-1&title=AI+models+reasoning&limit=4"
+      ),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    assert.equal(data.items.length, 4);
+    assert.equal(
+      data.items.some((i) => i.canonical_url === "https://quantamagazine.org/articles/ai-models-1"),
+      false,
+      "Anchor URL must be excluded from related items"
+    );
+    assert.ok(
+      data.items[0].topics.includes("ai"),
+      `Top related item should be AI-related, got: ${data.items[0].title}`
+    );
+
+    // Direct unit check on rankRelatedArticles
+    const direct = rankRelatedArticles(snapshot.items, { title: "AI models", limit: 3 });
+    assert.equal(direct.length, 3);
+    assert.ok(direct[0].title.toLowerCase().includes("ai"));
+  });
+
+  it("NEVER calls Google Ranking API even when legacy credentials are present, and routes TypeSafe Jev via native Cloudflare env.AI binding", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildSyntheticSnapshot();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    let googleCalled = false;
+    let jevCalls = 0;
+    const bindingCalls = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("discoveryengine.googleapis.com")) {
+        googleCalled = true;
+        return Response.json({ records: [] });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const mockAiBinding = {
+      async run(model, inputs, options) {
+        jevCalls += 1;
+        bindingCalls.push({ model, inputs, options });
+        const candidates = inputs?.state?.candidates || {};
+        const answers = {};
+        for (const [key, cand] of Object.entries(candidates)) {
+          const title = String(cand.title || "").toLowerCase();
+          const high = title.includes("consciousness");
+          answers[`rel_${key}`] = { type: "noul", noul: high ? 0.96 : 0.45 };
+          answers[`standalone_${key}`] = { type: "noul", noul: 0.94 };
+        }
+        return {
+          model: "jev-1.14.0",
+          answers,
+          usage: { input_tokens: 950, output_tokens: 0 },
+        };
+      },
+    };
+
+    try {
+      // 1. Even with Google credentials set, Google Ranking API MUST NOT be invoked
+      const rulesResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
+        {
+          CONTENT_BUCKET: bucket,
+          GOOGLE_DISCOVERY_ENGINE_PROJECT_ID: "legacy-project",
+          GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN: "ya29.legacy-token",
+          GOOGLE_RANKING_API_KEY: "legacy-key",
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(rulesResp.status, 200);
+      const rulesData = await rulesResp.json();
+      assert.equal(rulesData.ranking_engine, "sql_rules_hybrid");
+      assert.equal(googleCalled, false, "Google Ranking API must NEVER be called in Discover V2");
+
+      // 2. When opted into Jev personalized rerank with native env.AI binding, routes via readerpod-ai-gateway
+      //    using ONE single batched shortlist request (not N separate requests)
+      const jevResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
+        {
+          AI: mockAiBinding,
+          CONTENT_BUCKET: bucket,
+          CF_AIG_GATEWAY_ID: "readerpod-ai-gateway",
+          DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+          JEV_MONTHLY_BUDGET_USD: "5.0",
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(jevResp.status, 200);
+      const jevData = await jevResp.json();
+      assert.equal(jevData.ranking_engine, "jev_system_one");
+      assert.equal(jevCalls, 1, "Shortlist rerank must pack candidates into ONE single Jev request");
+      assert.equal(bindingCalls[0].model, "typesafe/jev-1.14.0");
+      assert.deepEqual(bindingCalls[0].options, { gateway: { id: "readerpod-ai-gateway" } });
+      const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
+      assert.equal(ledger.calls, 1);
+      assert.ok(ledger.estimated_cost_usd > 0 && ledger.estimated_cost_usd < 0.01);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enables XWorkMind parsing, Apple Podcasts episode parsing, 24h daily cron idempotency, and zero paid search", async () => {
+    const xwm = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "xworkmind-overseas");
+    assert.ok(xwm, "XWorkMind should be registered in source catalog");
+    assert.equal(xwm.isActive, true);
+    assert.equal(isDiscoverSourcePermitted(xwm), true);
+    assert.equal(DISCOVER_CADENCE_HOURS, 24);
+
+    const sampleXwmHtml = `
+      <li data-card="article"><a title="How to get dangerously good with AI agents" href="/en/rankings/articles/overseas/2128546860163879229">Title</a>
+      <img src="https://pbs.twimg.com/media/HYodiixXkAAIgGf?format=jpg&amp;name=small"/>
+      <span title="Bookmarks 109,685">110K</span>
+      <a href="https://x.com/gregisenberg/status/2128546860163879229">Open</a></li>
+      <script>self.__next_f.push([1,"{\\"href\\":\\"/en/rankings/articles/overseas/2128550948322558103\\",\\"prefetch\\":false,\\"title\\":\\"$$4.6M of YouTube Scripting Knowledge\\"} Bookmarks 2,540 https://pbs.twimg.com/media/HYohqNcWkAApCxo?format=jpg https://x.com/FaradayYouTube/status/2128550948322558103"])</script>
+    `;
+    const xwmItems = parseXWorkMindRankingsHtml(sampleXwmHtml, xwm, "2026-12-09T05:00:00Z");
+    assert.equal(xwmItems.length, 2);
+    assert.equal(xwmItems[0].canonical_url, "https://x.com/gregisenberg/status/2128546860163879229");
+    assert.equal(xwmItems[0].title, "How to get dangerously good with AI agents");
+    assert.equal(xwmItems[0].external_bookmarks, 109685);
+    assert.equal(xwmItems[0].content_kind, "x_article");
+    assert.equal(xwmItems[0].published_at, null);
+    assert.equal(xwmItems[1].title, "$4.6M of YouTube Scripting Knowledge");
+    assert.equal(xwmItems[1].external_bookmarks, 2540);
+
+    // Parse Apple Podcasts Top Episodes JSON (episode-level only, no Top Shows, no STT/TTS)
+    const appleSrc = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "apple-podcasts-top-episodes");
+    assert.ok(appleSrc);
+    const episodes = parseApplePodcastsTopEpisodesJson(
+      {
+        feed: {
+          results: [
+            {
+              id: "1000806361452",
+              name: "The Secret Money Behind D.C.",
+              artistName: "The New York Times",
+              kind: "podcast-episodes",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/100x100bb.png",
+              genres: [{ name: "Daily News" }],
+              url: "https://podcasts.apple.com/us/podcast/the-daily/id1200361736?i=1000806361452",
+            },
+            {
+              id: "99999",
+              name: "Show Entry Should Be Ignored",
+              artistName: "Show",
+              kind: "podcasts",
+              url: "https://podcasts.apple.com/us/podcast/show/id99999",
+            },
+          ],
+        },
+      },
+      appleSrc,
+      "2026-12-09T05:00:00Z"
+    );
+    assert.equal(episodes.length, 1);
+    assert.equal(episodes[0].content_kind, "podcast_episode");
+    assert.equal(episodes[0].external_guid, "apple-episode:1000806361452");
+    assert.equal(episodes[0].summary, "");
+    assert.equal(episodes[0].published_at, null);
+
+    // Verify paid discovery search is disabled by default even when EXA_API_KEY/APIFY_API_TOKEN exist
+    const originalFetch = globalThis.fetch;
+    let outboundCalls = 0;
+    globalThis.fetch = async () => {
+      outboundCalls += 1;
+      return new Response("unexpected", { status: 500 });
+    };
+    try {
+      const searchResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discovery/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: "robotics essays" }),
+        }),
+        { EXA_API_KEY: "exa_test", APIFY_API_TOKEN: "apify_test" },
+        { waitUntil() {} }
+      );
+      assert.equal(searchResp.status, 200);
+      const searchJson = await searchResp.json();
+      assert.equal(searchJson.provider, "none");
+      assert.equal(searchJson.disabled_by_policy, true);
+      assert.equal(outboundCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Verify 24h daily run idempotency marker
+    const bucket = makeMemoryR2Bucket();
+    assert.equal(await isDailyDiscoverRunDue({ CONTENT_BUCKET: bucket }, "2026-12-09"), true);
+    await bucket.put("discover/daily-run/v1/2026-12-09.json", JSON.stringify({ run_date: "2026-12-09" }));
+    assert.equal(await isDailyDiscoverRunDue({ CONTENT_BUCKET: bucket }, "2026-12-09"), false);
+  });
+
+  it("extracts X Long Articles via free FxTwitter server adapter and blocks paid cloud fallbacks by default", async () => {
+    assert.deepEqual(parseXStatusUrl("https://x.com/0xMovez/status/2129225587289890865"), {
+      screenName: "0xMovez",
+      statusId: "2129225587289890865",
+    });
+    assert.equal(isFirecrawlCloudEndpoint("https://api.firecrawl.dev/v1/scrape"), true);
+    assert.equal(isFirecrawlCloudEndpoint("http://firecrawl-local:3002"), false);
+
+    const originalFetch = globalThis.fetch;
+    const requestedUrls = [];
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(target);
+      if (target === "https://api.fxtwitter.com/0xMovez/status/2129225587289890865") {
+        return Response.json({
+          code: 200,
+          tweet: {
+            id: "2129225587289890865",
+            created_timestamp: 1796481913,
+            author: { name: "Movez", screen_name: "0xMovez", avatar_url: "https://pbs.twimg.com/avatar.jpg" },
+            article: {
+              id: "art_9001",
+              title: "How to become a Robotics Engineer",
+              preview_text: "A structured roadmap from kinematics to real hardware.",
+              created_at: "2026-12-05T14:45:13.000Z",
+              cover_media: { media_info: { original_img_url: "https://pbs.twimg.com/cover.jpg" } },
+              content: {
+                blocks: [
+                  { type: "header-one", text: "Foundations" },
+                  { type: "unstyled", text: "Start with linear algebra and rigid body dynamics." },
+                  { type: "atomic", text: " ", entityRanges: [{ key: 0 }] },
+                ],
+                entityMap: [
+                  { key: "0", value: { type: "MEDIA", data: { mediaItems: [{ mediaId: "m1" }] } } },
+                ],
+              },
+              media_entities: [
+                { media_id: "m1", media_info: { __typename: "ApiImage", original_img_url: "https://pbs.twimg.com/fig1.png" } },
+              ],
+            },
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const direct = await extractXPostOrArticleViaFxTwitter("https://x.com/0xMovez/status/2129225587289890865");
+      assert.ok(direct);
+      assert.equal(direct.extractor_provider, "fxtwitter");
+      assert.equal(direct.x_content_kind, "x_article");
+      assert.equal(direct.x_identity, "article:art_9001");
+      assert.equal(direct.title, "How to become a Robotics Engineer");
+      assert.equal(direct.blocks.some((b) => b.block_type === "cover"), true);
+      assert.equal(direct.blocks.some((b) => b.block_type === "heading"), true);
+      assert.equal(direct.blocks.some((b) => b.block_type === "image"), true);
+
+      // Failure on FxTwitter MUST NOT escalate to paid Exa / Firecrawl Cloud / Apify even if keys are set
+      const failResp = await handleWebExtract(
+        new Request("https://api.readerpod.app/v1/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://x.com/missing/status/999999", context: "discover" }),
+        }),
+        { EXA_API_KEY: "exa_k", FIRECRAWL_API_KEY: "fc_k", APIFY_API_TOKEN: "apify_k" }
+      );
+      assert.equal(failResp.status, 502);
+      assert.equal(
+        requestedUrls.some((u) => u.includes("api.exa.ai") || u.includes("api.firecrawl.dev") || u.includes("apify.com")),
+        false,
+        "Paid cloud extractors must never be invoked automatically on FxTwitter failure"
+      );
+
+      // Jev privacy guard rejects user_id in state
+      const priv = await callJevSystemOne(
+        { TYPESAFE_API_KEY: "ts_key" },
+        { user_id: "usr_secret_123", title: "Test" },
+        { q: { type: "noul", instructions: "Test?" } }
+      );
+      assert.equal(priv.ok, false);
+      assert.equal(priv.unavailableReason, "privacy_violation");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("pull-to-refresh (refresh=1) reloads fresh R2 snapshot without blocking on upstream source scrapes and returns Cache-Control: no-store", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const nowIso = new Date().toISOString();
+    const makeItem = (idx, title) => ({
+      id: `item_${idx}`,
+      article_id: `art_${idx}`,
+      canonical_url: `https://example.com/article-${idx}`,
+      title,
+      summary: `Substantive essay number ${idx} covering AI engineering and distributed systems.`,
+      authors: ["Test Author"],
+      source_slug: "test-source",
+      source_name: "Test Source",
+      source_domain: "example.com",
+      cover_image_url: null,
+      topics: ["ai", "engineering"],
+      reading_time_minutes: 6,
+      published_at: nowIso,
+      discovered_at: nowIso,
+      detected_language: "en",
+      content_kind: "article",
+      quality_weight: 0.9,
+      is_classic: false,
+    });
+
+    await bucket.put(
+      "discover/catalog_v1.json",
+      JSON.stringify({
+        version: 1,
+        generated_at: nowIso,
+        source_count: 1,
+        synced_sources: 1,
+        failed_sources: [],
+        item_count: 2,
+        items: [makeItem(1, "Old Cached Title"), makeItem(2, "Second Article")],
+      })
+    );
+
+    const originalFetch = globalThis.fetch;
+    let upstreamFetches = 0;
+    globalThis.fetch = async () => {
+      upstreamFetches += 1;
+      throw new Error("Upstream feed scrape must NOT run synchronously on end-user refresh=1");
+    };
+
+    try {
+      // Warm isolate memory first
+      const r1 = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai"),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(r1.status, 200);
+      assert.equal(upstreamFetches, 0);
+
+      // Update R2 snapshot behind isolate memory
+      await bucket.put(
+        "discover/catalog_v1.json",
+        JSON.stringify({
+          version: 1,
+          generated_at: nowIso,
+          source_count: 1,
+          synced_sources: 1,
+          failed_sources: [],
+          item_count: 2,
+          items: [makeItem(1, "Updated R2 Daily Snapshot Title"), makeItem(2, "Second Article")],
+        })
+      );
+
+      // End-user pull-to-refresh (?refresh=1) bypasses isolate memory, reads fresh R2, never crawls upstream, sets no-store
+      const r2 = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=ios_reader&topics=ai&refresh=1"),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("cache-control"), "no-store");
+      assert.equal(upstreamFetches, 0);
+      const body2 = await r2.json();
+      const allTitles = body2.sections.flatMap((s) => s.cards.map((c) => c.title));
+      assert.ok(
+        allTitles.includes("Updated R2 Daily Snapshot Title"),
+        "refresh=1 must pick up the latest R2 catalog snapshot immediately"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("guards against module-scope Promise state in Discover/Jev Workers (Cloudflare Error 1101 prevention)", () => {
+    for (const relPath of ["../discover.ts", "../jev.ts"]) {
+      const src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), "utf8");
+      assert.equal(
+        /^(?:export\s+)?(?:let|const|var)\s+\w+\s*(?::\s*Promise<|=\s*Promise\.)/m.test(src),
+        false,
+        `${relPath} must never declare module-level Promise variables (causes Cloudflare Error 1101 across requests)`
+      );
+    }
+  });
+
+  it("unwraps Techmeme RSS aggregator permalinks to real target article URLs, real publisher domains, and HTTPS covers", () => {
+    const techmemeSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "techmeme");
+    assert.ok(techmemeSource);
+    const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel>
+        <item>
+          <title>The UK government launches its National Cyber Action Plan (Alexander Martin/The Record)</title>
+          <link>https://www.techmeme.com/261209/p18#a261209p18</link>
+          <description><![CDATA[<A HREF="https://therecord.media/uk-national-cyber-action-plan"><IMG SRC="http://www.techmeme.com/261209/i18.jpg"></A>
+          <P><A HREF="https://www.techmeme.com/261209/p18#a261209p18"><IMG SRC="http://www.techmeme.com/img/pml.png"></A> Alexander Martin / <A HREF="https://therecord.media/">The Record</A>:<BR>
+          <SPAN STYLE="font-size:1.3em;"><B><A HREF="https://therecord.media/uk-national-cyber-action-plan">The UK government launches its National Cyber Action Plan</A></B></SPAN>&nbsp; &mdash;&nbsp; The British government is launching its long-delayed National Cyber Action Plan on Wednesday.</P>]]></description>
+          <pubDate>Wed, 09 Dec 2026 06:05:00 -0500</pubDate>
+        </item>
+        <item>
+          <title>Techmeme self-only stub without destination link</title>
+          <link>https://www.techmeme.com/261209/p99#a261209p99</link>
+          <description><![CDATA[<A HREF="https://www.techmeme.com/261209/p99"><IMG SRC="http://www.techmeme.com/img/pml.png"></A>]]></description>
+        </item>
+      </channel></rss>`;
+
+    const items = parseRssOrAtomFeed(sampleXml, techmemeSource);
+    assert.equal(items.length, 1, "Techmeme items without external target URL must be skipped");
+    assert.equal(items[0].canonical_url, "https://therecord.media/uk-national-cyber-action-plan");
+    assert.equal(items[0].source_domain, "therecord.media");
+    assert.equal(items[0].source_name, "The Record");
+    assert.equal(items[0].author_name, "Alexander Martin");
+    assert.equal(items[0].title, "The UK government launches its National Cyber Action Plan");
+    // Tiny Techmeme 124x83 preview thumbnails must be rejected so high-res og:image enrichment runs instead
+    assert.equal(items[0].cover_image_url, null);
+    assert.ok(items[0].summary.startsWith("The British government is launching"));
+
+    // Verify ALDaily assigns the underlying essay's domain, not aldaily.com
+    const aldailySource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "arts-and-letters-daily");
+    assert.ok(aldailySource);
+    const alXml = `<?xml version="1.0"?><rss version="2.0"><channel><item>
+      <title>How Harold Bloom Got John Ashbery</title>
+      <link>https://evankindley.substack.com/p/how-harold-bloom-got-john-ashbery</link>
+      <description>A close reading of literary influence.</description>
+    </item></channel></rss>`;
+    const alItems = parseRssOrAtomFeed(alXml, aldailySource);
+    assert.equal(alItems.length, 1);
+    assert.equal(alItems[0].source_domain, "evankindley.substack.com");
+  });
+
+  it("upgrades Guardian 140px RSS thumbnails to 1200px clean master URLs, unwraps broken Longreads Jetpack CDN, and excludes no-image articles from Discover", () => {
+    const guardianBlock = `
+      <media:content width="140" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=140&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=833f" />
+      <media:content width="460" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=460&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=999a" />
+    `;
+    const guardianCover = extractImageUrl(guardianBlock, []);
+    assert.equal(
+      guardianCover,
+      "https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=1200&dpr=1&s=none&crop=none"
+    );
+
+    // Unwraps broken Longreads i0.wp.com Jetpack proxy
+    assert.equal(
+      normalizeCoverImageUrl(
+        "https://i0.wp.com/longreads.com/wp-content/uploads/2026/12/A-Year-in-Reading-Brendan.jpg?fit=1024%2C605&ssl=1"
+      ),
+      "https://longreads.com/wp-content/uploads/2026/12/A-Year-in-Reading-Brendan.jpg"
+    );
+
+    // Rejects tiny Techmeme preview thumbnails and small wordmarks
+    assert.equal(isLowResOrRejectedCoverUrl("https://www.techmeme.com/261209/i15.jpg"), true);
+    assert.equal(
+      isLowResOrRejectedCoverUrl("https://i0.wp.com/stratechery.com/wp-content/uploads/2026/10/logo.png?resize=330%2C138&ssl=1"),
+      true
+    );
+
+    // Parses PNG IHDR width/height from raw bytes
+    const pngHeader = new Uint8Array(24);
+    pngHeader.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    pngHeader.set([0x00, 0x00, 0x04, 0xb0, 0x00, 0x00, 0x01, 0xe0], 16);
+    assert.deepEqual(parseImageDimensionsFromBytes(pngHeader), { width: 1200, height: 480 });
+
+    // Strict visual gate excludes plain-text (no-cover) essays when >= 4 illustrated items exist
+    const nowMs = Date.now();
+    const mixedCatalog = [
+      ...buildSyntheticSnapshot().items.slice(0, 6),
+      {
+        id: "no-cover-pg",
+        canonical_url: "https://paulgraham.com/ace.html",
+        title: "Billionaires Build",
+        summary: "No cover artwork essay",
+        author_name: "Paul Graham",
+        author_slug: "paul-graham",
+        source_slug: "paul-graham",
+        source_name: "Paul Graham",
+        source_domain: "paulgraham.com",
+        cover_image_url: null,
+        detected_language: "en",
+        topics: ["startups", "tech"],
+        reading_time_minutes: 12,
+        word_count: 2500,
+        published_at: new Date(nowMs - 3600_000).toISOString(),
+        quality_weight: 0.99,
+      },
+    ];
+    assert.equal(hasQualifiedDiscoverCover(mixedCatalog[mixedCatalog.length - 1]), false);
+    const ranked = buildSectionItems("top_picks", mixedCatalog, {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    assert.equal(
+      ranked.some((r) => r.item.canonical_url === "https://paulgraham.com/ace.html"),
+      false,
+      "Articles without qualified high-res cover images must be excluded from Discover visual sections"
+    );
+  });
+
+  it("Layer 1 deterministically drops Open Thread 463, Hidden Open Threads, AMAs, Classifieds, Housekeeping, and Link Stubs without false positives on real essays", () => {
+    // 1. Placeholder RSS descriptions ("...", "Comments") must be recognized so <content:encoded> is used
+    assert.equal(isPlaceholderRssDescription("..."), true);
+    assert.equal(isPlaceholderRssDescription("Comments"), true);
+    assert.equal(isPlaceholderRssDescription("Read more"), true);
+    assert.equal(isPlaceholderRssDescription("A thorough investigation of modern compilers."), false);
+
+    // 2. Exact Astral Codex Ten RSS fixture (with <description><![CDATA[...]]></description>)
+    const acxSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "astral-codex-ten");
+    assert.ok(acxSource);
+    const acxXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Astral Codex Ten</title>
+          <item>
+            <title><![CDATA[Open Thread 463]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://www.astralcodexten.com/p/open-thread-463</link>
+            <dc:creator><![CDATA[Scott Alexander]]></dc:creator>
+            <pubDate>Sun, 06 Dec 2026 21:01:33 GMT</pubDate>
+            <content:encoded><![CDATA[<p>This is the weekly visible open thread. Post about anything you want, ask random questions, whatever. ACX has an unofficial subreddit, Discord, and bulletin board, and in-person meetups around the world. Most content is free, some is subscriber only; you can subscribe here. Also: 1: Our World In Data is looking for a new writer to join their team.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title><![CDATA[Hidden Open Thread 463.5]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://www.astralcodexten.com/p/hidden-open-thread-463-5</link>
+            <pubDate>Wed, 09 Dec 2026 02:00:00 GMT</pubDate>
+            <content:encoded><![CDATA[<p>Subscriber hidden open thread for comments.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title><![CDATA[Testing The Multiple Stage Fallacy]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://www.astralcodexten.com/p/testing-the-multiple-stage-fallacy</link>
+            <dc:creator><![CDATA[Scott Alexander]]></dc:creator>
+            <pubDate>Mon, 07 Dec 2026 23:50:02 GMT</pubDate>
+            <enclosure url="https://substack-post-media.s3.amazonaws.com/public/images/chart_1200x675.png" length="0" type="image/png"/>
+            <content:encoded><![CDATA[<p>In clinical trials and multi-stage screening pipelines, researchers often assume false positives compound symmetrically. Here is an empirical test across twelve published cohorts showing why the true error rate behaves differently.</p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsedAcx = parseRssOrAtomFeed(acxXml, acxSource, "2026-12-09T12:00:00Z");
+    assert.equal(parsedAcx.length, 1, "Open Thread 463 and Hidden Open Thread must be dropped at RSS ingestion");
+    assert.equal(parsedAcx[0].title, "Testing The Multiple Stage Fallacy");
+    assert.ok(
+      parsedAcx[0].summary.startsWith("In clinical trials and multi-stage screening"),
+      `ACX essay summary must fall back to <content:encoded> instead of '...', got: ${parsedAcx[0].summary}`
+    );
+
+    // 3. Comprehensive negative (must-drop) non-essay cases
+    const mustDrop = [
+      {
+        title: "Open Thread 463",
+        summary: "This is the weekly visible open thread. Post about anything you want, ask random questions, whatever.",
+        canonical_url: "https://www.astralcodexten.com/p/open-thread-463",
+      },
+      { title: "Hidden Open Thread", summary: "" },
+      { title: "Subscriber Open Thread #14", summary: "" },
+      { title: "Subscriber AMA Thread", summary: "Ask me anything in the comments below!" },
+      { title: "Ask Me Anything: December 2026", summary: "" },
+      { title: "Weekly Discussion Thread", summary: "" },
+      { title: "Monthly Discussion", summary: "" },
+      { title: "Thread #88", summary: "" },
+      { title: "ACX Classifieds", summary: "" },
+      { title: "Job Board: Fall 2026", summary: "" },
+      { title: "GMU assistant professor of economics advertisement", summary: "Two tenure-track slots, here is the ad." },
+      { title: "Housekeeping: New Newsletter Schedule", summary: "" },
+      { title: "Vote In The 2026 Book Review Contest", summary: "" },
+      { title: "Monday assorted links", summary: "1. Link one. 2. Link two." },
+      { title: "Reading List 12/05/2026", summary: "Links for this week." },
+      { title: "datasette-llm 0.3a0", summary: "Release: datasette-llm 0.3a0" },
+      {
+        title: "Nothing but highlights: is Power Slap the sport we deserve? – podcast",
+        canonical_url: "https://www.theguardian.com/news/audio/2026/dec/07/power-slap-podcast",
+        content_kind: "article",
+      },
+      {
+        title: "December Community Catchup",
+        summary: "Drop your questions in the comments and we will answer them all afternoon!",
+      },
+    ];
+    for (const bad of mustDrop) {
+      assert.equal(
+        isNonEssayDiscoverCandidate(bad),
+        true,
+        `Expected non-essay candidate to be dropped: ${bad.title}`
+      );
+    }
+    assert.equal(classifyNonEssayDiscoverReason({ title: "Open Thread 463" }), "community_open_thread");
+    assert.equal(classifyNonEssayDiscoverReason({ title: "ACX Classifieds" }), "classifieds_or_job_board");
+
+    // 4. False-positive protection: legitimate essays with words like "open", "thread", "classified", "AMA", "reading list"
+    const mustKeep = [
+      { title: "The Open-Source AI Revolution", summary: "Why open-weight models reshaped inference economics." },
+      { title: "Pulling the Thread on Subsea Cables", summary: "Inside the fragile fiber network beneath the oceans." },
+      { title: "A Classified History of Cold War Satellites", summary: "Declassified reconnaissance archives from 1962." },
+      { title: "The AMA's Role in Modern Medical Licensing", summary: "How physician credentialing evolved over a century." },
+      { title: "Python 3.14 Introduces a New Tail-Call Interpreter", summary: "Compiler engineering benchmarks and bytecode design." },
+      { title: "A Reading List for Understanding Quantum Computing", summary: "An annotated essay guiding readers through key textbooks." },
+      { title: "Why Software Threads Are Hard to Debug", summary: "Race conditions, lock contention, and structured concurrency." },
+      { title: "Opening a New Chapter in Fusion Energy", summary: "Magnetic confinement milestones at ITER and Commonwealth Fusion." },
+    ];
+    for (const good of mustKeep) {
+      assert.equal(
+        isNonEssayDiscoverCandidate(good),
+        false,
+        `Legitimate essay must NEVER be false-positive filtered: ${good.title}`
+      );
+    }
+  });
+
+  it("defensively hides cached Open Thread 463 and Jev-suppressed items from stale R2 snapshots across all sections and related", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildSyntheticSnapshot();
+    const nowIso = new Date().toISOString();
+    snapshot.items.unshift(
+      {
+        id: "stale-open-thread-463",
+        canonical_url: "https://www.astralcodexten.com/p/open-thread-463",
+        title: "Open Thread 463",
+        summary: "...",
+        author_name: "Scott Alexander",
+        author_slug: "scott-alexander",
+        source_slug: "astral-codex-ten",
+        source_name: "Astral Codex Ten",
+        source_domain: "astralcodexten.com",
+        cover_image_url: "https://substack-post-media.s3.amazonaws.com/public/images/hero_1200x675.png",
+        detected_language: "en",
+        topics: ["science", "psychology", "economics"],
+        reading_time_minutes: 14,
+        word_count: 3150,
+        published_at: nowIso,
+        quality_weight: 0.99,
+      },
+      {
+        id: "jev-suppressed-meta",
+        canonical_url: "https://example.com/articles/sneaky-housekeeping",
+        title: "Spring Community Check-in Notes",
+        summary: "Quick meta update about our upcoming member survey and meetup schedule.",
+        author_name: "Editor",
+        author_slug: "editor",
+        source_slug: "example",
+        source_name: "Example",
+        source_domain: "example.com",
+        cover_image_url: "https://example.com/img/checkin_1200x675.jpg",
+        detected_language: "en",
+        topics: ["science", "psychology"],
+        reading_time_minutes: 12,
+        word_count: 2400,
+        published_at: nowIso,
+        quality_weight: 0.99,
+        jev_assessed: true,
+        jev_triage_action: "suppress_from_discover",
+      }
+    );
+    snapshot.item_count = snapshot.items.length;
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    const resp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/feed?topics=science,psychology"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(resp.status, 200);
+    const feed = await resp.json();
+    const servedUrls = feed.sections.flatMap((s) => s.cards.map((c) => c.canonical_url));
+    assert.equal(
+      servedUrls.includes("https://www.astralcodexten.com/p/open-thread-463"),
+      false,
+      "Stale cached Open Thread 463 must be excluded immediately at serving time across all sections"
+    );
+    assert.equal(
+      servedUrls.includes("https://example.com/articles/sneaky-housekeeping"),
+      false,
+      "Jev-suppressed item must be excluded across all sections"
+    );
+
+    const related = rankRelatedArticles(snapshot.items, {
+      title: "Science psychology open discussion",
+      topics: ["science", "psychology"],
+      limit: 10,
+    });
+    assert.equal(
+      related.some((c) => c.canonical_url === "https://www.astralcodexten.com/p/open-thread-463"),
+      false,
+      "Related articles must also exclude Open Thread 463"
+    );
+    assert.equal(
+      related.some((c) => c.canonical_url === "https://example.com/articles/sneaky-housekeeping"),
+      false,
+      "Related articles must also exclude Jev-suppressed items"
+    );
+  });
+
+  it("audits 100% of catalog items (>24, zero arbitrary cap) via batched Jev calls, caches v2 assessments, and gates unaudited items fail-closed", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const nowIso = new Date().toISOString();
+
+    // Generate 30 RSS items (> old 24 cap) from two mocked feeds + 1 Open Thread + 1 sneaky housekeeping post
+    const makeRss = (prefix, count, includeSpecials) => {
+      const entries = [];
+      if (includeSpecials) {
+        entries.push(`
+          <item>
+            <title><![CDATA[Open Thread 463]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://${prefix}.example.org/p/open-thread-463</link>
+            <pubDate>${new Date().toUTCString()}</pubDate>
+            <content:encoded><![CDATA[<p>This is the weekly visible open thread. Post about anything you want.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title><![CDATA[December Community Note]]></title>
+            <description><![CDATA[Quick scheduling note about subscriber meetups and comment guidelines for next week.]]></description>
+            <link>https://${prefix}.example.org/p/december-community-note</link>
+            <pubDate>${new Date().toUTCString()}</pubDate>
+            <media:content url="https://${prefix}.example.org/img/note_1200x675.jpg" width="1200" height="675" />
+          </item>
+        `);
+      }
+      for (let i = 1; i <= count; i += 1) {
+        entries.push(`
+          <item>
+            <title><![CDATA[${prefix} Deep Engineering Essay ${i}]]></title>
+            <description><![CDATA[Detailed analysis number ${i} examining distributed consensus, memory ordering, and production benchmarks.]]></description>
+            <link>https://${prefix}.example.org/essays/essay-${i}</link>
+            <pubDate>${new Date(Date.now() - i * 3600_000).toUTCString()}</pubDate>
+            <media:content url="https://${prefix}.example.org/img/essay-${i}_1200x675.jpg" width="1200" height="675" />
+          </item>
+        `);
+      }
+      return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>${prefix}</title>${entries.join("")}</channel></rss>`;
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("feed-alpha")) {
+        return new Response(makeRss("alpha", 16, true), { status: 200 });
+      }
+      if (target.includes("feed-beta")) {
+        return new Response(makeRss("beta", 16, false), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    let jevBatchCalls = 0;
+    const mockAiBinding = {
+      async run(_model, inputs) {
+        jevBatchCalls += 1;
+        const articles = inputs?.state?.articles || {};
+        const answers = {};
+        for (const [key, art] of Object.entries(articles)) {
+          const isHousekeeping = String(art.title || "").includes("Community Note");
+          answers[`${key}_content_format`] = {
+            type: "choice",
+            choice: isHousekeeping ? "housekeeping_or_announcement" : "standalone_essay_or_report",
+            confidence: 0.95,
+            probabilities: {
+              [isHousekeeping ? "housekeeping_or_announcement" : "standalone_essay_or_report"]: 0.95,
+            },
+          };
+          answers[`${key}_is_standalone_reading`] = {
+            type: "noul",
+            noul: isHousekeeping ? 0.08 : 0.94,
+          };
+          answers[`${key}_is_promotional_dominant`] = { type: "noul", noul: 0.03 };
+          answers[`${key}_is_seo_filler_or_repetitive`] = { type: "noul", noul: 0.04 };
+          answers[`${key}_has_substantive_information`] = {
+            type: "noul",
+            noul: isHousekeeping ? 0.25 : 0.91,
+          };
+          answers[`${key}_fits_canonical_topic`] = { type: "noul", noul: isHousekeeping ? 0.2 : 0.93 };
+          answers[`${key}_primary_topic`] = {
+            type: "choice",
+            choice: "engineering",
+            confidence: 0.88,
+            probabilities: { engineering: 0.88, tech: 0.24 },
+          };
+          answers[`${key}_substantive_depth_score`] = {
+            type: "score",
+            score: isHousekeeping ? 0.3 : 2.6,
+            confidence: 0.88,
+            legend: { "0": "non-standalone", "1": "brief", "2": "solid", "3": "deep" },
+            probabilities: isHousekeeping
+              ? { "0": 0.85, "1": 0.1, "2": 0.04, "3": 0.01 }
+              : { "0": 0.02, "1": 0.08, "2": 0.3, "3": 0.6 },
+          };
+        }
+        return {
+          model: "jev-1.14.0",
+          answers,
+          usage: { input_tokens: 2200, output_tokens: 0 },
+        };
+      },
+    };
+
+    const twoSources = [
+      {
+        slug: "alpha-src",
+        name: "Alpha Journal",
+        domain: "alpha.example.org",
+        feedUrl: "https://feed-alpha.example.org/rss",
+        topics: ["engineering", "tech"],
+        kind: "publisher",
+        qualityWeight: 0.94,
+        typicalReadMinutes: 10,
+      },
+      {
+        slug: "beta-src",
+        name: "Beta Review",
+        domain: "beta.example.org",
+        feedUrl: "https://feed-beta.example.org/rss",
+        topics: ["engineering", "ai"],
+        kind: "publisher",
+        qualityWeight: 0.93,
+        typicalReadMinutes: 11,
+      },
+    ];
+
+    try {
+      const snap1 = await refreshDiscoverCatalog(
+        { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+        undefined,
+        twoSources,
+        { enrichCovers: false }
+      );
+      // 32 essays + 1 sneaky Community Note = 33 items (Open Thread 463 already dropped by Layer 1!)
+      assert.equal(snap1.item_count, 33);
+      assert.equal(snap1.jev_enriched_count, 33, "ALL 33 items (> old 24 cap) must be Jev-audited in one sync");
+      assert.equal(snap1.jev_total_assessed_count, 33);
+      assert.equal(jevBatchCalls, 4, "33 items should run in ceil(33/10)=4 batched Jev calls");
+      assert.equal(
+        snap1.items.some((i) => i.title === "Open Thread 463"),
+        false,
+        "Open Thread 463 must not enter the catalog"
+      );
+      const communityNote = snap1.items.find((i) => i.title === "December Community Note");
+      assert.ok(communityNote);
+      assert.equal(communityNote.jev_triage_action, "suppress_from_discover");
+
+      // Second sync with identical URLs must reuse persisted article_intel_v2 assessments (0 extra Jev calls)
+      jevBatchCalls = 0;
+      const snap2 = await refreshDiscoverCatalog(
+        { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+        undefined,
+        twoSources,
+        { enrichCovers: false }
+      );
+      assert.equal(jevBatchCalls, 0, "Persisted article_intel_v2 items must not be re-scored on next sync");
+      assert.equal(snap2.jev_total_assessed_count, 33);
+
+      // Fail-closed gating: inject an unaudited high-weight item into a catalog with >=10 Jev-audited items;
+      // Discover sections MUST hold back the unaudited item rather than letting it leak fail-open.
+      const withUnauditedLeak = [
+        ...snap1.items,
+        {
+          id: "unaudited-leak",
+          canonical_url: "https://unverified.example.org/mystery-post",
+          title: "Mystery Unaudited Post",
+          summary: "Not yet audited by Jev due to a transient failure.",
+          author_name: "Unknown",
+          author_slug: "unknown",
+          source_slug: "unverified",
+          source_name: "Unverified",
+          source_domain: "unverified.example.org",
+          cover_image_url: "https://unverified.example.org/hero_1200x675.jpg",
+          detected_language: "en",
+          topics: ["engineering", "ai"],
+          reading_time_minutes: 12,
+          word_count: 2500,
+          published_at: nowIso,
+          quality_weight: 0.99,
+          jev_assessed: false,
+        },
+      ];
+      const topPicks = buildSectionItems("top_picks", withUnauditedLeak, {
+        nowMs: Date.now(),
+        preferredTopics: new Set(),
+        profile: null,
+      });
+      assert.equal(
+        topPicks.some((e) => e.item.canonical_url === "https://unverified.example.org/mystery-post"),
+        false,
+        "Unaudited item must be held back fail-closed when Jev-audited items are available"
+      );
+      assert.equal(
+        topPicks.some((e) => e.item.title === "December Community Note"),
+        false,
+        "Jev-suppressed housekeeping post must never appear in top_picks"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});

@@ -6,8 +6,8 @@ import UIKit
 
 /// Calm, Matter-style vertical reading queue aligned 1:1 with Figma 02A, 02B, and 02C:
 /// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
-/// publish date / read checkmark / tag pills / star & highlight badges, compact centered
-/// Save Link modal, Tags half-sheet, Import a library sheet, Desktop/Phone save modals,
+/// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
+/// Tags half-sheet, Import a library sheet, Desktop/Phone save modals,
 /// and Bulk Select mode with Send to Kindle setup.
 public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
@@ -26,13 +26,40 @@ public struct QueueListView: View {
     @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
 
+    private enum QueueActiveSheet: Identifiable {
+        case tags
+        case editTags(LibraryItemViewModel)
+        case importLibrary
+        case phoneSetup
+        case desktopSetup
+        case kindleSetup
+        case kindleExport(KindleExportPayload)
+
+        var id: String {
+            switch self {
+            case .tags:
+                return "tags"
+            case .editTags(let item):
+                return "editTags-\(item.id)"
+            case .importLibrary:
+                return "importLibrary"
+            case .phoneSetup:
+                return "phoneSetup"
+            case .desktopSetup:
+                return "desktopSetup"
+            case .kindleSetup:
+                return "kindleSetup"
+            case .kindleExport(let payload):
+                return "kindleExport-\(payload.id.uuidString)"
+            }
+        }
+    }
+
     private var isBulkSelecting: Bool { editMode.isEditing }
-    @State private var isShowingTagsSheet: Bool = false
-    @State private var isShowingImportSheet: Bool = false
-    @State private var isShowingPhoneSetupSheet: Bool = false
-    @State private var isShowingDesktopSetupSheet: Bool = false
-    @State private var isShowingKindleSetupSheet: Bool = false
-    @State private var kindleExportPayload: KindleExportPayload? = nil
+    @State private var activeSheet: QueueActiveSheet? = nil
+    @State private var shouldExitBulkSelectOnSheetDismiss: Bool = false
+    @State private var shouldSendSelectedToKindleAfterSetup: Bool = false
+    @State private var isSendingBulkKindle: Bool = false
     @State private var kindleExportErrorMessage: String? = nil
     @State private var statusToastMessage: String? = nil
     @State private var isShowingBulkTagPrompt: Bool = false
@@ -63,17 +90,16 @@ public struct QueueListView: View {
         store.queueSort != .manual || store.queueFilter.isActive
     }
 
-    private func highlightCount(for item: LibraryItemViewModel) -> Int {
-        store.annotations.filter { $0.itemID == item.id || $0.articleID == item.articleID }.count
+    private var approvedKindleSender: String {
+        let configured = store.kindleDeliveryEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if configured.isEmpty || configured.lowercased().hasPrefix("kindle_delivery_") {
+            return "kindle@getreaderpod.app"
+        }
+        return configured
     }
 
-    private var hasBottomInsetContent: Bool {
-        store.isAddingArticleToastVisible
-            || statusToastMessage != nil
-            || store.bannerMessage != nil
-            || store.undoSnapshot != nil
-            || isBulkSelecting
-            || (!store.isProEntitled && store.trialDaysRemaining > 0)
+    private func highlightCount(for item: LibraryItemViewModel) -> Int {
+        store.annotations.filter { $0.itemID == item.id || $0.articleID == item.articleID }.count
     }
 
     public var body: some View {
@@ -83,80 +109,61 @@ public struct QueueListView: View {
             queueListContent
         }
         .navigationDestination(item: $activeReaderItem) { item in
-            ArticleReaderView(item: item, store: store)
+            if item.isTranscriptItem {
+                TranscriptReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            } else {
+                ArticleReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            }
         }
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if !isBulkSelecting {
-                ClipboardLinkPromptBanner(store: store)
-            }
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if hasBottomInsetContent {
-                VStack(spacing: 8) {
-                    if let undo = store.undoSnapshot {
-                        UndoToastBar(
-                            message: undo.actionLabel,
-                            onUndo: { store.performUndo() },
-                            onDismiss: { store.dismissUndo() }
-                        )
-                    } else if store.isAddingArticleToastVisible {
-                        DarkStatusToast(message: "Adding article to your queue...")
-                    } else if let statusToastMessage {
-                        DarkStatusToast(message: statusToastMessage)
-                    } else if let bannerMessage = store.bannerMessage {
-                        DarkStatusToast(message: bannerMessage)
-                    }
-
-                    if isBulkSelecting {
-                        BulkActionToolbar(
-                            selectedCount: selectedIDs.count,
-                            showMoveToQueue: false,
-                            onMoveToQueue: {},
-                            onTag: { isShowingBulkTagPrompt = true },
-                            onKindle: { handleBulkSendToKindle() },
-                            onArchive: {
-                                store.bulkArchive(selectedIDs)
-                                exitBulkSelect()
-                            },
-                            onDelete: {
-                                isConfirmingBulkDelete = true
-                            },
-                            onDone: exitBulkSelect
-                        )
-                    } else if !store.isProEntitled && store.trialDaysRemaining > 0 {
-                        proTrialPill
-                    }
+            VStack(spacing: 8) {
+                if let undo = store.undoSnapshot {
+                    UndoToastBar(
+                        message: undo.actionLabel,
+                        onUndo: { store.performUndo() },
+                        onDismiss: { store.dismissUndo() }
+                    )
+                } else if store.isAddingArticleToastVisible {
+                    DarkStatusToast(message: "Saving to Queue…")
+                } else if let statusToastMessage {
+                    DarkStatusToast(message: statusToastMessage)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 6)
-                .padding(.bottom, 12)
+
+                if isBulkSelecting {
+                    BulkActionToolbar(
+                        selectedCount: selectedIDs.count,
+                        showMoveToQueue: false,
+                        onMoveToQueue: {},
+                        onTag: { isShowingBulkTagPrompt = true },
+                        onKindle: { handleBulkSendToKindle() },
+                        onArchive: {
+                            store.bulkArchive(selectedIDs)
+                            exitBulkSelect()
+                        },
+                        onDelete: {
+                            isConfirmingBulkDelete = true
+                        },
+                        onDone: exitBulkSelect
+                    )
+                } else if !store.isProEntitled && store.trialDaysRemaining > 0 {
+                    proTrialPill
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 12)
         }
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(isBulkSelecting ? headerTitle : "Queue")
+        .navigationBarTitleDisplayMode(isBulkSelecting ? .inline : .large)
+        .toolbarVisibility(isBulkSelecting ? .hidden : .automatic, for: .tabBar)
         .toolbar {
             if isBulkSelecting {
-                if #available(iOS 26.0, *) {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Text(headerTitle)
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .fixedSize()
-                    }
-                    .sharedBackgroundVisibility(.hidden)
-                } else {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Text(headerTitle)
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .fixedSize()
-                    }
-                }
-
-                ToolbarItemGroup(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
                     let allSelected = !visibleItems.isEmpty && selectedIDs.count == visibleItems.count
                     Button {
                         if allSelected {
@@ -165,29 +172,18 @@ public struct QueueListView: View {
                             selectedIDs = Set(visibleItems.map(\.id))
                         }
                     } label: {
-                        Text(allSelected ? "Deselect" : "All")
+                        Text(allSelected ? "Deselect All" : "Select All")
                             .font(.subheadline.weight(.semibold))
                     }
                     .disabled(visibleItems.isEmpty)
+                }
 
-                    Button {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
                         exitBulkSelect()
-                    } label: {
-                        Image(systemName: "checkmark")
-                            .font(.subheadline.weight(.semibold))
                     }
-                    .accessibilityLabel("Done selecting")
                 }
             } else {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        store.isPresentingProfileSheet = true
-                    } label: {
-                        Label("Profile", systemImage: "person.fill")
-                    }
-                    .accessibilityLabel("Profile and settings")
-                }
-
                 ToolbarItem(placement: .principal) {
                     Picker("Queue View", selection: $selectedSegment) {
                         ForEach(QueueSegment.allCases) { segment in
@@ -196,6 +192,7 @@ public struct QueueListView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 176)
+                    .accessibilityIdentifier("queue.segment.picker")
                     .accessibilityLabel("Switch between Unread and Read")
                 }
 
@@ -207,78 +204,115 @@ public struct QueueListView: View {
                         showSortOptions: true,
                         showReadStatusFilters: false,
                         canSelectItems: !visibleItems.isEmpty,
-                        onOpenFromPhone: { isShowingPhoneSetupSheet = true },
-                        onOpenFromComputer: { isShowingDesktopSetupSheet = true },
-                        onOpenTags: { isShowingTagsSheet = true },
-                        onOpenImport: { isShowingImportSheet = true },
+                        onOpenFromPhone: { activeSheet = .phoneSetup },
+                        onOpenFromComputer: { activeSheet = .desktopSetup },
+                        onOpenTags: { activeSheet = .tags },
+                        onOpenImport: { activeSheet = .importLibrary },
                         onOpenArchive: { isShowingArchive = true },
                         onStartSelect: { editMode = .active }
                     )
                 }
+
+                if #available(iOS 26.0, *) {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.isPresentingProfileSheet = true
+                    } label: {
+                        Label("Profile", systemImage: "person")
+                    }
+                    .accessibilityLabel("Profile and settings")
+                }
             }
         }
-        .sheet(isPresented: $isShowingTagsSheet) {
-            QueueTagsSheet(
-                availableTags: store.allTags,
-                selectedTag: $store.queueFilter.tag,
-                noTagsOnly: $store.queueFilter.noTagsOnly
-            )
-            .presentationDetents([.fraction(0.35), .medium])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $isShowingImportSheet) {
-            ImportLibrarySheet(store: store)
-                .presentationDetents([.height(345)])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $isShowingPhoneSetupSheet) {
-            SetUpLinkSavingSheet(
-                onCompleted: {
-                    store.hasEnabledSaveFromPhone = true
-                    isShowingPhoneSetupSheet = false
-                }
-            )
-            .presentationDetents([.large])
-        }
-        .sheet(isPresented: $isShowingDesktopSetupSheet) {
-            SaveFromDesktopSheet(
-                onCompleted: {
-                    isShowingDesktopSetupSheet = false
-                }
-            )
-            .presentationDetents([.large])
-        }
-        .sheet(isPresented: $isShowingKindleSetupSheet) {
-            KindleSetupSheet(
-                approvedSender: store.kindleDeliveryEmail,
-                kindleEmail: $store.userKindleEmail,
-                onSaved: {
-                    isShowingKindleSetupSheet = false
-                    showTemporaryToast("Kindle email saved")
-                }
-            )
-            .presentationDetents([.large])
-        }
-        .sheet(item: $kindleExportPayload, onDismiss: {
-            exitBulkSelect()
-        }) { payload in
-            KindleExportShareSheet(payload: payload)
-                .presentationDetents([.height(260)])
-                .presentationDragIndicator(.visible)
-        }
-        .alert(
-            "Kindle Export Failed",
-            isPresented: Binding(
-                get: { kindleExportErrorMessage != nil },
-                set: { if !$0 { kindleExportErrorMessage = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {
-                kindleExportErrorMessage = nil
+        .sheet(item: $activeSheet, onDismiss: {
+            shouldSendSelectedToKindleAfterSetup = false
+            if shouldExitBulkSelectOnSheetDismiss {
+                shouldExitBulkSelectOnSheetDismiss = false
+                exitBulkSelect()
             }
-        } message: {
-            Text(kindleExportErrorMessage ?? "Could not prepare the selected articles for Kindle.")
+        }) { sheet in
+            switch sheet {
+            case .tags:
+                QueueTagsSheet(
+                    availableTags: store.allTags,
+                    selectedTag: $store.queueFilter.tag,
+                    noTagsOnly: $store.queueFilter.noTagsOnly
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            case .editTags(let item):
+                AddTagsSheetView(
+                    itemTitle: item.title,
+                    existingTags: item.tags,
+                    suggestedTags: store.allTags,
+                    onSave: { updatedTags in
+                        store.setTags(updatedTags, for: item.id)
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            case .importLibrary:
+                ImportLibrarySheet(store: store)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            case .phoneSetup:
+                SetUpLinkSavingSheet(
+                    onCompleted: {
+                        store.hasEnabledSaveFromPhone = true
+                        activeSheet = nil
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            case .desktopSetup:
+                SaveFromDesktopSheet(
+                    onCompleted: {
+                        activeSheet = nil
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            case .kindleSetup:
+                KindleSetupSheet(
+                    approvedSender: approvedKindleSender,
+                    kindleEmail: $store.userKindleEmail,
+                    onSaved: {
+                        let shouldAutoSend = shouldSendSelectedToKindleAfterSetup && isBulkSelecting && !selectedIDs.isEmpty
+                        shouldSendSelectedToKindleAfterSetup = false
+                        activeSheet = nil
+                        if shouldAutoSend {
+                            handleBulkSendToKindle()
+                        } else {
+                            showTemporaryToast("Kindle email saved")
+                        }
+                    }
+                )
+                .presentationDetents([.large])
+            case .kindleExport(let payload):
+                KindleExportShareSheet(payload: payload)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
         }
+        .background(
+            Color.clear
+                .alert(
+                    "Kindle Export Failed",
+                    isPresented: Binding(
+                        get: { kindleExportErrorMessage != nil },
+                        set: { if !$0 { kindleExportErrorMessage = nil } }
+                    )
+                ) {
+                    Button("OK", role: .cancel) {
+                        kindleExportErrorMessage = nil
+                    }
+                } message: {
+                    Text(kindleExportErrorMessage ?? "Could not prepare the selected articles for Kindle.")
+                }
+        )
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
             TextField("Tag name", text: $bulkTagInput)
                 .textInputAutocapitalization(.never)
@@ -308,14 +342,8 @@ public struct QueueListView: View {
         } message: {
             Text("Selected items will be removed from your library. You can still undo immediately afterward.")
         }
-        .onChange(of: store.bannerMessage) { _, newValue in
-            guard let message = newValue else { return }
-            Task { @MainActor in
-                try? await Task.sleep(for: .seconds(3.0))
-                if store.bannerMessage == message {
-                    store.bannerMessage = nil
-                }
-            }
+        .task {
+            await store.backfillMissingAutoTagsIfNeeded()
         }
     }
 
@@ -332,7 +360,7 @@ public struct QueueListView: View {
         }
         switch selectedSegment {
         case .unread: return "You're all caught up"
-        case .read: return "No finished items yet"
+        case .read: return "No read articles yet"
         }
     }
 
@@ -346,12 +374,13 @@ public struct QueueListView: View {
                     .listRowBackground(surfaceBackground)
                     .listRowSeparator(.hidden)
                     .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
+                    .selectionDisabled(true)
             }
 
             if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
                 GetStartedChecklistCard(
                     phoneCompleted: store.hasEnabledSaveFromPhone,
-                    onEnablePhone: { isShowingPhoneSetupSheet = true },
+                    onEnablePhone: { activeSheet = .phoneSetup },
                     onDismiss: {
                         withAnimation(.easeOut(duration: 0.2)) {
                             store.isGetStartedDismissed = true
@@ -361,6 +390,7 @@ public struct QueueListView: View {
                 .listRowBackground(surfaceBackground)
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 10, trailing: 16))
+                .selectionDisabled(true)
             }
 
             if visibleItems.isEmpty {
@@ -377,7 +407,7 @@ public struct QueueListView: View {
                         Button {
                             store.isPresentingSaveLinkSheet = true
                         } label: {
-                            Text("Save a link to your Queue")
+                            Text("Save a Link")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBackground))
                                 .padding(.horizontal, 22)
@@ -392,6 +422,7 @@ public struct QueueListView: View {
                 .padding(.vertical, 48)
                 .listRowBackground(surfaceBackground)
                 .listRowSeparator(.hidden)
+                .selectionDisabled(true)
             } else {
                 ForEach(visibleItems) { item in
                     rowContainer(for: item)
@@ -433,10 +464,21 @@ public struct QueueListView: View {
                                 Label(item.isPinned ? "Unpin" : "Pin to Top", systemImage: item.isPinned ? "pin.slash" : "pin")
                             }
                             Button {
+                                store.toggleFavorite(item.id)
+                            } label: {
+                                Label(item.isFavorite ? "Unfavorite" : "Favorite", systemImage: item.isFavorite ? "star.slash" : "star")
+                            }
+                            Button {
+                                activeSheet = .editTags(item)
+                            } label: {
+                                Label("Edit Tags", systemImage: "tag")
+                            }
+                            Button {
                                 store.moveItem(item.id, to: .archive)
                             } label: {
                                 Label("Archive", systemImage: "archivebox")
                             }
+                            Divider()
                             Button(role: .destructive) {
                                 store.deleteItem(item.id)
                             } label: {
@@ -456,14 +498,18 @@ public struct QueueListView: View {
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .tint(DesignTokens.Colors.destructive)
                         }
                 }
-                .onMove(perform: store.queueSort == .manual ? { handleMove(from: $0, to: $1) } : nil)
+                .onMove(perform: (store.queueSort == .manual && !isBulkSelecting) ? { handleMove(from: $0, to: $1) } : nil)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(surfaceBackground)
+        .refreshable {
+            await store.refreshFromCloud()
+        }
         .readerPodSoftScrollEdges()
         .environment(\.editMode, $editMode)
     }
@@ -484,17 +530,17 @@ public struct QueueListView: View {
                     }
                 }
                 if let maxMin = store.queueFilter.maxMinutes {
-                    removableChip(maxMin <= 5 ? "Quick read" : "Under \(maxMin) min") {
+                    removableChip(maxMin <= 5 ? "Under 5 Min" : "Under \(maxMin) Min") {
                         store.queueFilter.maxMinutes = nil
                     }
                 }
                 if store.queueFilter.oldieOnly {
-                    removableChip("Oldie") {
+                    removableChip("Older Saves") {
                         store.queueFilter.oldieOnly = false
                     }
                 }
                 if store.queueFilter.noTagsOnly {
-                    removableChip("No tags") {
+                    removableChip("Untagged") {
                         store.queueFilter.noTagsOnly = false
                     }
                 }
@@ -532,14 +578,18 @@ public struct QueueListView: View {
         Button(action: onRemove) {
             HStack(spacing: 6) {
                 Text(title)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.footnote.weight(.medium))
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
             }
             .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .readerPodGlassCapsule(prominent: false)
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -555,7 +605,11 @@ public struct QueueListView: View {
                 Circle()
                     .fill(Color(red: 0.62, green: 0.36, blue: 0.94))
                     .frame(width: 7, height: 7)
-                Text("\(store.trialDaysRemaining) days left of Pro")
+                Text(
+                    store.trialDaysRemaining == 1
+                        ? "1 day left in Pro trial"
+                        : "\(store.trialDaysRemaining) days left in Pro trial"
+                )
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary.opacity(0.85))
             }
@@ -608,19 +662,84 @@ public struct QueueListView: View {
     }
 
     private func handleBulkSendToKindle() {
+        guard !isSendingBulkKindle else { return }
         let kindleEmail = store.userKindleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !kindleEmail.isEmpty else {
-            isShowingKindleSetupSheet = true
+        guard KindleEmailValidator.isValidKindleEmail(kindleEmail) else {
+            shouldSendSelectedToKindleAfterSetup = true
+            activeSheet = .kindleSetup
             return
         }
         let selectedItems = visibleItems.filter { selectedIDs.contains($0.id) }
         guard !selectedItems.isEmpty else { return }
 
-        do {
-            let fileURL = try Self.exportKindleHTML(items: selectedItems, kindleEmail: kindleEmail)
-            kindleExportPayload = KindleExportPayload(fileURL: fileURL, kindleEmail: kindleEmail)
-        } catch {
-            kindleExportErrorMessage = error.localizedDescription
+        isSendingBulkKindle = true
+        statusToastMessage = selectedItems.count == 1
+            ? "Sending to Kindle…"
+            : "Sending 1 of \(selectedItems.count) to Kindle…"
+
+        Task { @MainActor in
+            defer { isSendingBulkKindle = false }
+            var sentCount = 0
+            var failedItems: [LibraryItemViewModel] = []
+            var lastErrorMessage: String?
+
+            for (index, item) in selectedItems.enumerated() {
+                if selectedItems.count > 1 {
+                    statusToastMessage = "Sending \(index + 1) of \(selectedItems.count) to Kindle…"
+                }
+                let paragraphs = item.blocks.map(\.plainText).filter { !$0.isEmpty }
+                let effectiveParagraphs = paragraphs.isEmpty
+                    ? [item.summary].filter { !$0.isEmpty }
+                    : paragraphs
+                let html = KindleHTMLFormatter.buildHTML(
+                    title: item.title,
+                    author: item.authors.joined(separator: ", "),
+                    url: item.canonicalURL,
+                    paragraphs: effectiveParagraphs
+                )
+                do {
+                    _ = try await IntegrationsService.shared.sendToKindle(
+                        email: kindleEmail,
+                        title: item.title,
+                        author: item.authors.joined(separator: ", "),
+                        url: item.canonicalURL,
+                        htmlContent: html
+                    )
+                    sentCount += 1
+                } catch {
+                    failedItems.append(item)
+                    lastErrorMessage = error.localizedDescription
+                }
+            }
+
+            if failedItems.isEmpty {
+                exitBulkSelect()
+                let confirmation = sentCount == 1
+                    ? "Sent to \(kindleEmail)"
+                    : "Sent \(sentCount) articles to \(kindleEmail)"
+                showTemporaryToast(confirmation)
+            } else if sentCount > 0 {
+                exitBulkSelect()
+                showTemporaryToast("Sent \(sentCount) of \(selectedItems.count) to \(kindleEmail)")
+                let noun = failedItems.count == 1 ? "article" : "articles"
+                kindleExportErrorMessage = "Sent \(sentCount) of \(selectedItems.count) articles to \(kindleEmail). \(failedItems.count) \(noun) couldn’t be delivered right now."
+            } else {
+                statusToastMessage = nil
+                do {
+                    let fileURL = try Self.exportKindleHTML(items: selectedItems, kindleEmail: kindleEmail)
+                    shouldExitBulkSelectOnSheetDismiss = true
+                    activeSheet = .kindleExport(
+                        KindleExportPayload(
+                            fileURL: fileURL,
+                            kindleEmail: kindleEmail,
+                            itemCount: selectedItems.count,
+                            fallbackReason: lastErrorMessage
+                        )
+                    )
+                } catch {
+                    kindleExportErrorMessage = lastErrorMessage ?? error.localizedDescription
+                }
+            }
         }
     }
 
@@ -692,6 +811,8 @@ private struct KindleExportPayload: Identifiable {
     let id = UUID()
     let fileURL: URL
     let kindleEmail: String
+    let itemCount: Int
+    let fallbackReason: String?
 }
 
 private struct KindleExportShareSheet: View {
@@ -699,40 +820,47 @@ private struct KindleExportShareSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(spacing: 18) {
-            VStack(spacing: 6) {
-                Text("Send to Kindle")
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.primary)
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    Text(
+                        payload.fallbackReason != nil
+                            ? "Cloud delivery to \(payload.kindleEmail) isn’t available right now. Share this formatted file directly to the Kindle app instead."
+                            : (payload.itemCount == 1
+                                ? "Ready to share this article with \(payload.kindleEmail)."
+                                : "Ready to share your digest with \(payload.kindleEmail).")
+                    )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
 
-                Text("Ready to share your digest with \(payload.kindleEmail).")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                    ShareLink(
+                        item: payload.fileURL,
+                        subject: Text("Send to Kindle (\(payload.kindleEmail))")
+                    ) {
+                        Label("Share to Kindle", systemImage: "square.and.arrow.up")
+                            .font(.headline)
+                            .foregroundStyle(Color(uiColor: .systemBackground))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 50)
+                            .background(Color.primary, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 20)
             }
-
-            ShareLink(
-                item: payload.fileURL,
-                subject: Text("Send to Kindle (\(payload.kindleEmail))")
-            ) {
-                Label("Share to Kindle", systemImage: "square.and.arrow.up")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .readerPodGlassCapsule(prominent: true)
+            .navigationTitle("Send to Kindle")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
             }
-            .buttonStyle(.plain)
-
-            Button("Done") {
-                dismiss()
-            }
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .frame(minHeight: 44)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 20)
     }
 }
 
@@ -754,13 +882,12 @@ struct GetStartedChecklistCard: View {
                 Spacer()
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 44, height: 44, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.vertical, -14)
                 .accessibilityLabel("Dismiss Get Started card")
             }
 
@@ -809,24 +936,16 @@ struct GetStartedChecklistCard: View {
 
             if isCompleted {
                 Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 20))
+                    .font(.title3)
                     .foregroundStyle(.primary)
             } else {
-                Button(action: action) {
-                    Text("Enable")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(
-                            colorScheme == .dark
-                                ? Color(red: 0.42, green: 0.70, blue: 1.0)
-                                : Color(red: 0.10, green: 0.40, blue: 0.85)
-                        )
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .readerPodGlassCapsule(prominent: false)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                Button("Set Up", action: action)
+                    .font(.footnote.weight(.semibold))
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .tint(.blue)
+                    .frame(minHeight: 44)
             }
         }
     }

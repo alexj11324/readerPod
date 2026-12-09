@@ -4,9 +4,14 @@
 
 **Created**: 2026-12-07
 
-**Last Updated**: 2026-12-07
+**Last Updated**: 2026-12-09
 
-**Status**: Draft (Aligned with Constitution v1.1.0 and ADRs 0001–0005)
+**Status**: Active — Updated with 2026-12-09 Discover Zero-Background-Translation Amendment (Issues `#1`, `#8`, `#11`, `#14`)
+
+> **2026-12-09 Amendment (Binding — Supersedes Background/Default Discover Card Translation)**:
+> - **Discover cards display original-language titles and original publisher descriptions only.** Automatic background translation of Discover titles, summaries, or full text — including Vertex/Gemini Batch API pre-translation — is **prohibited** (`#8`, `#11`, `#14`).
+> - `UserLanguagePreference.translate_discover_cards` defaults to `false`. Saving, opening, refreshing, or syncing an article MUST NOT trigger translation API calls.
+> - **User-initiated on-demand Reader translation** (Original / Full Translation / Paragraph-by-Paragraph Bilingual) with exact `locator_id` anchoring, terminology consistency, partial-failure retry, and permission-scoped R2 caching remains **100% intact**. Existing legitimate cached translations remain readable without deletion.
 
 **Input**: Issue #1 Section P0.3 ("跨语言发现、全文翻译与双语阅读") and Constitution v1.1.0 Principles I, III, IV, V — Deliver a language-agnostic cross-language reading architecture (`en` -> `zh-Hans` primary launch pair) covering auto-detected source languages, translated Discover titles/summaries with one-tap original reveal and machine-translation disclosure, seamless Reader switching between **Original**, **Full Translation**, and **Paragraph-by-Paragraph Bilingual** modes preserving exact `locator_id` position and rich formatting, and on-demand segmented full-text translation with progressive display, partial-failure retry, terminology consistency, and permission-scoped R2 caching.
 

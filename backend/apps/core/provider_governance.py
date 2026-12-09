@@ -107,6 +107,26 @@ PROVIDER_POLICIES: dict[str, ProviderModelPolicy] = {
         max_concurrency=8,
         timeout_seconds=25.0,
     ),
+    "vercel_ai_gateway:fish-audio/s3-pro": ProviderModelPolicy(
+        provider="vercel_ai_gateway",
+        model_id="fish-audio/s3-pro",
+        modality="tts",
+        billing_tier=BillingTier.TIME_LIMITED_FREE,
+        billing_unit="1m_bytes",
+        unit_price=15.0,
+        currency="USD",
+        quota_note=(
+            "Routes via Cloudflare AI Gateway BYOK -> custom-vercel-ai-gateway (/v4/ai/speech-model) "
+            "at $0 promo unit cost until 2027-01-01 08:00 UTC as same-voice fallback for native Fish "
+            "HTTP streaming (zero cross-voice fallback to Edge TTS)"
+        ),
+        promo_expires_at=datetime(2027, 1, 1, 8, 0, 0, tzinfo=timezone.utc),
+        source_url="https://vercel.com/ai-gateway",
+        verified_at="2026-12-09",
+        commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
+        max_concurrency=10,
+        timeout_seconds=45.0,
+    ),
     "fish_audio:s3-pro-free": ProviderModelPolicy(
         provider="fish_audio",
         model_id="s3-pro-free",
@@ -218,8 +238,8 @@ PROVIDER_POLICIES: dict[str, ProviderModelPolicy] = {
         unit_price=0.075,
         currency="USD",
         quota_note=(
-            "Vertex AI Batch API (50% batch discount) for Discover card titles/summaries only; "
-            "never auto-escalates to Standard on failure"
+            "DISABLED for Discover background translation (2026-12-09 Issues #8/#11/#14). "
+            "Retained only for historical compatibility; must never run in Discover background pipelines."
         ),
         promo_expires_at=None,
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
@@ -268,15 +288,125 @@ PROVIDER_POLICIES: dict[str, ProviderModelPolicy] = {
         billing_unit="credit",
         unit_price=0.001,
         currency="USD",
-        quota_note="On-demand fallback for JS-heavy or blocked pages only when direct HTTP fails",
+        quota_note="Disabled by default in Discover V2 (2026-12-09); requires explicit paid opt-in outside Discover",
         promo_expires_at=None,
         source_url="https://docs.firecrawl.dev/",
-        verified_at="2026-12-07",
+        verified_at="2026-12-09",
         commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
         max_concurrency=5,
         timeout_seconds=30.0,
     ),
+    "firecrawl:local": ProviderModelPolicy(
+        provider="firecrawl_local",
+        model_id="firecrawl-local-container",
+        modality="extraction",
+        billing_tier=BillingTier.ZERO_UNIT_COST,
+        billing_unit="request",
+        unit_price=0.0,
+        currency="USD",
+        quota_note=(
+            "On-demand Firecrawl Local Linux Container ($0 API fee; CF Container CPU/mem/sleep billed separately; "
+            "AGPL-3.0 compliance & live container spike pending verification; cloud api.firecrawl.dev strictly prohibited)"
+        ),
+        promo_expires_at=None,
+        source_url="https://github.com/firecrawl/firecrawl",
+        verified_at="2026-12-09",
+        commercial_status=CommercialStatus.UNVERIFIED,
+        max_concurrency=4,
+        timeout_seconds=20.0,
+    ),
+    "cloudflare:browser_run": ProviderModelPolicy(
+        provider="cloudflare_browser_run",
+        model_id="cf-browser-run",
+        modality="extraction",
+        billing_tier=BillingTier.CREDIT_COVERED,
+        billing_unit="browser_minute",
+        unit_price=0.002,
+        currency="USD",
+        quota_note="Bounded dynamic rendering fallback for permitted JS-heavy pages only when free HTTP/Firecrawl Local fail",
+        promo_expires_at=None,
+        source_url="https://developers.cloudflare.com/browser-run/",
+        verified_at="2026-12-09",
+        commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
+        max_concurrency=4,
+        timeout_seconds=15.0,
+    ),
+    "fxtwitter:public": ProviderModelPolicy(
+        provider="fxtwitter",
+        model_id="api.fxtwitter.com",
+        modality="extraction",
+        billing_tier=BillingTier.ZERO_UNIT_COST,
+        billing_unit="request",
+        unit_price=0.0,
+        currency="USD",
+        quota_note="Free community JSON API for X Posts & X Long Articles (reuses LiveWebArticleExtractor contract; no auto paid fallback)",
+        promo_expires_at=None,
+        source_url="https://github.com/FixTweet/FxTwitter",
+        verified_at="2026-12-09",
+        commercial_status=CommercialStatus.UNVERIFIED,
+        max_concurrency=6,
+        timeout_seconds=12.0,
+    ),
+    "typesafe:jev-1.14.0": ProviderModelPolicy(
+        provider="typesafe",
+        model_id="jev-1.14.0",
+        modality="decision",
+        billing_tier=BillingTier.PAID,
+        billing_unit="1m_input_tokens",
+        unit_price=0.042,
+        currency="USD",
+        quota_note=(
+            "Sole default paid third-party API for Discover V2 (Issue #11, 2026-12-09): routed via "
+            "Cloudflare AI Gateway BYOK (`readerpod-ai-gateway/typesafe`), $0.042/Mtok input, "
+            "$0 output, 64k per-request / 32k per-question default context; initial hard cap $5.00/mo"
+        ),
+        promo_expires_at=None,
+        source_url="https://docs.typesafe.ai/models",
+        verified_at="2026-12-09",
+        commercial_status=CommercialStatus.UNVERIFIED,
+        max_concurrency=8,
+        timeout_seconds=15.0,
+    ),
 }
+
+DISCOVER_ALLOWED_POLICY_KEYS: frozenset[str] = frozenset(
+    {
+        "direct_http:beautifulsoup",
+        "fxtwitter:public",
+        "firecrawl:local",
+        "cloudflare:browser_run",
+        "typesafe:jev-1.14.0",
+    }
+)
+
+
+def assert_discover_provider_allowed(
+    policy_key: str,
+    *,
+    estimated_cost_usd: float = 0.0,
+    budget_cap_usd: float | None = 5.0,
+    allow_jev_paid: bool = True,
+    allow_cf_browser_run: bool = False,
+) -> ProviderModelPolicy:
+    """Strict Discover V2 provider gate (2026-12-09 Issues #1/#5/#7/#8/#9/#11/#14).
+
+    Prohibits Discover background jobs from invoking translation, summary, TTS, STT, embedding,
+    Google Ranking API, Firecrawl Cloud, Exa, Apify, or paid X APIs.
+    """
+    if policy_key not in DISCOVER_ALLOWED_POLICY_KEYS:
+        raise PaidFallbackNotApprovedError(
+            f"Provider '{policy_key}' is prohibited in Discover V2 background pipelines "
+            "(zero background translation/summary/TTS/STT/embedding/paid-search policy)."
+        )
+    allow_paid = (policy_key == "typesafe:jev-1.14.0" and allow_jev_paid) or (
+        policy_key == "cloudflare:browser_run" and allow_cf_browser_run
+    )
+    return assert_billing_allowed(
+        policy_key,
+        allow_paid_fallback=allow_paid,
+        estimated_cost_usd=estimated_cost_usd,
+        budget_cap_usd=budget_cap_usd,
+    )
 
 
 def assert_billing_allowed(

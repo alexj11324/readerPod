@@ -22,6 +22,18 @@ public extension View {
         modifier(ReaderPodGlassRoundedRectModifier(cornerRadius: cornerRadius, interactive: interactive))
     }
 
+    /// Interactive iOS 26 Liquid Glass thumb for sliding/draggable segmented controls
+    /// (e.g., paywall plan selector), honoring Reduce Transparency and Increased Contrast.
+    func readerPodGlassInteractiveTab(cornerRadius: CGFloat = 17) -> some View {
+        modifier(ReaderPodGlassInteractiveTabModifier(cornerRadius: cornerRadius))
+    }
+
+    /// Translucent iOS 26 Liquid Glass container surface for dark modal overlays and paywall surfaces,
+    /// honoring Reduce Transparency and Increased Contrast.
+    func readerPodGlassSurface(cornerRadius: CGFloat = 24) -> some View {
+        modifier(ReaderPodGlassSurfaceModifier(cornerRadius: cornerRadius))
+    }
+
     /// Applies iOS 26's native soft progressive scroll-edge dissolution under floating toolbars
     /// and navigation headers, eliminating harsh horizontal clip seams.
     @ViewBuilder
@@ -242,5 +254,87 @@ private struct ReaderPodTabPillModifier: ViewModifier {
                     )
                 }
             }
+    }
+}
+
+private struct ReaderPodGlassInteractiveTabModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content
+                .background(GlassFallbackSurface.opaqueFill, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: true),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: true)
+                    )
+                )
+        } else if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular.interactive(), in: shape)
+                .overlay {
+                    if contrast == .increased {
+                        shape.strokeBorder(
+                            GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                            lineWidth: 1
+                        )
+                    }
+                }
+        } else {
+            content
+                .background(.thinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: false)
+                    )
+                )
+        }
+    }
+}
+
+private struct ReaderPodGlassSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if reduceTransparency {
+            content
+                .background(GlassFallbackSurface.opaqueFill, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: true),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: true)
+                    )
+                )
+        } else if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: shape)
+                .overlay {
+                    if contrast == .increased {
+                        shape.strokeBorder(
+                            GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                            lineWidth: 1
+                        )
+                    }
+                }
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        GlassFallbackSurface.borderColor(for: contrast, opaque: false),
+                        lineWidth: GlassFallbackSurface.borderWidth(for: contrast, opaque: false)
+                    )
+                )
+        }
     }
 }

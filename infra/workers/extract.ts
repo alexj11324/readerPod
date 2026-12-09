@@ -1,4 +1,5 @@
 import { Readability } from "@mozilla/readability";
+import Defuddle from "defuddle";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
@@ -6,17 +7,39 @@ import {
   runApifyWebsiteCrawler,
   type ApifyEnv,
 } from "./apify";
+import { classifyArticleTopics, type ClassifyEnv } from "./classify";
+import { scheduleR2Write, sha256Hex } from "./r2-cache";
+
+const EXTRACT_R2_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+function canonicalizeUrlForExtractCache(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return rawUrl.trim();
+  }
+}
 
 export type ExtractorProvider =
+  | "dom_defuddle"
   | "dom_readability"
+  | "fxtwitter"
+  | "firecrawl_local"
+  | "cf_browser_run"
   | "exa_contents"
   | "firecrawl"
   | "apify_crawler"
   | "paywall_allowlist_policy";
 
-export interface ExtractEnv extends PostHogEnv, ApifyEnv {
+export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv {
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
+  FIRECRAWL_LOCAL_URL?: string;
+  CF_BROWSER_RUN_URL?: string;
+  CF_BROWSER_RUN_TOKEN?: string;
+  ALLOW_PAID_EXTRACTION_FALLBACK?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
   PAYWALL_ALLOWLIST_DOMAINS?: string;
@@ -226,16 +249,26 @@ export interface ExtractedBlock {
   position: number;
   block_type:
     | "cover"
+    | "video"
     | "heading"
     | "paragraph"
     | "blockquote"
     | "list_item"
     | "code"
     | "image"
+    | "tweet"
     | "divider";
   level: number | null;
   plain_text: string;
   media_ref: string | null;
+  type?: "video";
+  text?: string;
+  image_url?: string | null;
+  poster?: string | null;
+  video_url?: string | null;
+  embed_url?: string | null;
+  duration_seconds?: number | null;
+  provider?: string | null;
 }
 
 export interface ExtractionQualitySignals {
@@ -252,6 +285,12 @@ export interface WebExtractResponse {
   author_avatar_url: string | null;
   summary: string;
   hero_image_url: string | null;
+  hero_video_url?: string | null;
+  hero_video_embed_url?: string | null;
+  hero_video_poster_url?: string | null;
+  hero_video_duration_seconds?: number | null;
+  hero_video_provider?: string | null;
+  content_type?: "article" | "video";
   published_at: string | null;
   estimated_reading_minutes: number;
   blocks: ExtractedBlock[];
@@ -262,6 +301,9 @@ export interface WebExtractResponse {
   paywall_policy?: PaywallPolicyLabel;
   is_paywall_allowlisted?: boolean;
   canonical_url?: string;
+  suggested_tags?: string[];
+  x_content_kind?: "x_article" | "x_post";
+  x_identity?: string;
 }
 
 interface RawBlock {
@@ -269,6 +311,28 @@ interface RawBlock {
   level: number | null;
   plain_text: string;
   media_ref: string | null;
+  video_url?: string | null;
+  embed_url?: string | null;
+  duration_seconds?: number | null;
+  provider?: string | null;
+}
+
+interface JsonLdVideoObject {
+  embedUrl: string | null;
+  contentUrl: string | null;
+  thumbnailUrl: string | null;
+  durationSeconds: number | null;
+  name: string | null;
+  description: string | null;
+}
+
+interface HeroVideoMetadata {
+  videoUrl: string;
+  embedUrl: string | null;
+  posterUrl: string | null;
+  durationSeconds: number | null;
+  provider: string | null;
+  caption: string | null;
 }
 
 interface JsonLdMetadata {
@@ -276,6 +340,7 @@ interface JsonLdMetadata {
   authorAvatarUrl: string | null;
   publisherName: string | null;
   publishedAt: string | null;
+  videoObject: JsonLdVideoObject | null;
 }
 
 const DESKTOP_USER_AGENT =
@@ -318,9 +383,6 @@ const NOISE_CONTAINER_SELECTOR = [
 
 const NOISE_CLASS_ID_RE =
   /(?:^|[\s_-])(author[-_]?bio|author[-_]?card|author[-_]?box|author[-_]?info|writer[-_]?bio|about[-_]?author|byline[-_]?card|qrcode|qr[-_]?code|share[-_]?(?:bar|box|buttons?|links?)|social[-_]?(?:share|links?|bar)|related[-_]?(?:posts?|articles?|stories|links?)|recommended[-_]?(?:posts?|articles?)|more[-_]?stories|read[-_]?next|newsletter[-_]?(?:signup|box|form|cta)|subscribe[-_]?(?:box|form|banner|cta)|comments?[-_]?(?:section|list|area)|footer[-_]?widget|sidebar|promo[-_]?box|ad[-_]?slot|advertisement)(?:$|[\s_-])/i;
-
-const HERO_CONTAINER_RE =
-  /(?:^|[\s_-])(hero|cover|featured|lead[-_]?image|post[-_]?image|article[-_]?image|banner|masthead|entry[-_]?thumbnail|article[-_]?hero)(?:$|[\s_-])/i;
 
 const NOISE_IMAGE_ATTR_RE =
   /(作者头像|头像|二维码|avatar|head[-_]?img|profile[-_]?pic|author[-_]?photo|author[-_]?img|qrcode|qr[-_]?code|emoji|emoticon|favicon|site[-_]?logo|brand[-_]?logo|badge|spacer|pixel|tracking|1x1|blank\.gif)/i;
@@ -499,12 +561,154 @@ function parseIsoDate(raw: string | null | undefined): string | null {
   return null;
 }
 
+function parseIso8601DurationSeconds(raw: string | number | null | undefined): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  }
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    return Number.isFinite(num) && num > 0 ? Math.round(num) : null;
+  }
+  const match = trimmed.match(/^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
+  if (!match) return null;
+  const days = match[1] ? Number.parseInt(match[1], 10) : 0;
+  const hours = match[2] ? Number.parseInt(match[2], 10) : 0;
+  const minutes = match[3] ? Number.parseInt(match[3], 10) : 0;
+  const seconds = match[4] ? Number.parseFloat(match[4]) : 0;
+  const total = Math.round(days * 86400 + hours * 3600 + minutes * 60 + seconds);
+  return total > 0 ? total : null;
+}
+
+function detectVideoProvider(urlString: string | null | undefined): string | null {
+  if (!urlString) return null;
+  try {
+    const parsed = new URL(urlString);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "vimeo.com" || host.endsWith(".vimeo.com")) return "vimeo";
+    if (
+      host === "youtube.com" ||
+      host.endsWith(".youtube.com") ||
+      host === "youtu.be" ||
+      host === "youtube-nocookie.com" ||
+      host.endsWith(".youtube-nocookie.com")
+    ) {
+      return "youtube";
+    }
+    if (host === "dailymotion.com" || host.endsWith(".dailymotion.com")) return "dailymotion";
+    if (host === "wistia.com" || host.endsWith(".wistia.com") || host.endsWith(".wistia.net")) return "wistia";
+    if (host.endsWith(".brightcove.net")) return "brightcove";
+    if (host === "mux.com" || host.endsWith(".mux.com")) return "mux";
+    if (host.endsWith(".cloudflarestream.com") || host.endsWith(".videodelivery.net")) return "cloudflare_stream";
+    if (/\.(mp4|m3u8|webm|mov|m4v)(?:[?#]|$)/i.test(parsed.pathname)) return "html5";
+    return "embed";
+  } catch {
+    return null;
+  }
+}
+
+function normalizeVideoEmbedUrl(urlString: string | null | undefined): string | null {
+  if (!urlString) return null;
+  try {
+    const parsed = new URL(urlString);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "youtu.be") {
+      const id = parsed.pathname.replace(/^\/+/, "").split("/")[0];
+      return id ? `https://www.youtube.com/embed/${encodeURIComponent(id)}` : null;
+    }
+    if (host === "youtube.com" || host === "m.youtube.com" || host === "youtube-nocookie.com") {
+      if (parsed.pathname.startsWith("/embed/")) {
+        return parsed.toString();
+      }
+      const v = parsed.searchParams.get("v");
+      if (v) {
+        return `https://www.youtube.com/embed/${encodeURIComponent(v)}`;
+      }
+      const shortsMatch = parsed.pathname.match(/^\/shorts\/([^/?#]+)/);
+      if (shortsMatch?.[1]) {
+        return `https://www.youtube.com/embed/${encodeURIComponent(shortsMatch[1])}`;
+      }
+      return null;
+    }
+    if (host === "player.vimeo.com" && parsed.pathname.includes("/video/")) {
+      return parsed.toString();
+    }
+    if (host === "vimeo.com") {
+      const idMatch = parsed.pathname.match(/^\/(?:video\/)?(\d+)/);
+      if (idMatch?.[1]) {
+        return `https://player.vimeo.com/video/${idMatch[1]}`;
+      }
+    }
+    if (
+      host.includes("dailymotion.com") ||
+      host.includes("wistia.net") ||
+      host.includes("brightcove.net") ||
+      host.includes("cloudflarestream.com") ||
+      host.includes("videodelivery.net")
+    ) {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isKnownVideoEmbedUrl(urlString: string): boolean {
+  try {
+    const parsed = new URL(urlString);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "player.vimeo.com" || host === "vimeo.com") {
+      return /\/(?:video\/)?\d+/.test(parsed.pathname);
+    }
+    if (host === "youtube.com" || host === "youtube-nocookie.com" || host === "m.youtube.com") {
+      return parsed.pathname.startsWith("/embed/") || Boolean(parsed.searchParams.get("v"));
+    }
+    if (host === "youtu.be") {
+      return parsed.pathname.replace(/^\/+/, "").length > 0;
+    }
+    if (
+      host.endsWith(".wistia.net") ||
+      host.endsWith(".brightcove.net") ||
+      host.endsWith(".cloudflarestream.com") ||
+      host.endsWith(".videodelivery.net") ||
+      (host.includes("dailymotion.com") && parsed.pathname.includes("/embed/"))
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function resolveJsonLdImageUrl(raw: unknown, baseUrl: string): string | null {
+  if (!raw) return null;
+  if (typeof raw === "string") return resolveHttpUrl(raw, baseUrl);
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const resolved = resolveJsonLdImageUrl(item, baseUrl);
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+  if (typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.url === "string") return resolveHttpUrl(obj.url, baseUrl);
+    if (typeof obj.contentUrl === "string") return resolveHttpUrl(obj.contentUrl, baseUrl);
+  }
+  return null;
+}
+
 function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
   const result: JsonLdMetadata = {
     authorNames: [],
     authorAvatarUrl: null,
     publisherName: null,
     publishedAt: null,
+    videoObject: null,
   };
   const scripts = Array.from(doc.querySelectorAll('script[type="application/ld+json"]'));
   const seenAuthors = new Set<string>();
@@ -539,6 +743,14 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
     }
   };
 
+  const isVideoObjectType = (rawType: unknown): boolean => {
+    if (typeof rawType === "string") return rawType.toLowerCase() === "videoobject";
+    if (Array.isArray(rawType)) {
+      return rawType.some((t) => typeof t === "string" && t.toLowerCase() === "videoobject");
+    }
+    return false;
+  };
+
   const visitNode = (node: unknown): void => {
     if (!node) return;
     if (Array.isArray(node)) {
@@ -549,6 +761,25 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
     const obj = node as Record<string, unknown>;
     if (Array.isArray(obj["@graph"])) {
       visitNode(obj["@graph"]);
+    }
+    if (obj.video && typeof obj.video === "object") {
+      visitNode(obj.video);
+    }
+    if (isVideoObjectType(obj["@type"]) && !result.videoObject) {
+      const embedUrl = typeof obj.embedUrl === "string" ? resolveHttpUrl(obj.embedUrl, baseUrl) : null;
+      const contentUrl = typeof obj.contentUrl === "string" ? resolveHttpUrl(obj.contentUrl, baseUrl) : null;
+      if (embedUrl || contentUrl) {
+        result.videoObject = {
+          embedUrl,
+          contentUrl,
+          thumbnailUrl: resolveJsonLdImageUrl(obj.thumbnailUrl ?? obj.image, baseUrl),
+          durationSeconds: parseIso8601DurationSeconds(
+            typeof obj.duration === "string" || typeof obj.duration === "number" ? obj.duration : null
+          ),
+          name: typeof obj.name === "string" ? cleanTextWhitespace(obj.name) || null : null,
+          description: typeof obj.description === "string" ? cleanTextWhitespace(obj.description) || null : null,
+        };
+      }
     }
     if (obj.author) {
       visitAuthor(obj.author);
@@ -563,6 +794,7 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
     if (!result.publishedAt) {
       const dateCandidate =
         (typeof obj.datePublished === "string" && obj.datePublished) ||
+        (typeof obj.uploadDate === "string" && obj.uploadDate) ||
         (typeof obj.dateCreated === "string" && obj.dateCreated) ||
         null;
       if (dateCandidate) {
@@ -582,6 +814,97 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
     }
   }
   return result;
+}
+
+function extractPrimaryHeroVideo(
+  doc: Document,
+  effectiveUrl: string,
+  jsonLdVideo: JsonLdVideoObject | null,
+  heroImageUrl: string | null
+): HeroVideoMetadata | null {
+  const ogVideoSecure = resolveHttpUrl(getMetaContent(doc, ["og:video:secure_url"]), effectiveUrl);
+  const ogVideo = resolveHttpUrl(getMetaContent(doc, ["og:video", "og:video:url"]), effectiveUrl);
+  const twitterPlayer = resolveHttpUrl(getMetaContent(doc, ["twitter:player"]), effectiveUrl);
+
+  let iframeEmbedUrl: string | null = null;
+  let iframeTitle: string | null = null;
+  for (const iframe of Array.from(doc.querySelectorAll("iframe"))) {
+    if (iframe.getAttribute("aria-hidden") === "true") continue;
+    if (iframe.closest("footer, nav, aside")) continue;
+    const src = resolveHttpUrl(
+      iframe.getAttribute("src") || iframe.getAttribute("data-src") || iframe.getAttribute("data-lazy-src"),
+      effectiveUrl
+    );
+    if (!src) continue;
+    if (isKnownVideoEmbedUrl(src)) {
+      iframeEmbedUrl = normalizeVideoEmbedUrl(src) || src;
+      const rawTitle = iframe.getAttribute("title");
+      iframeTitle = rawTitle ? cleanTextWhitespace(rawTitle) || null : null;
+      break;
+    }
+  }
+
+  let html5VideoUrl: string | null = null;
+  let html5PosterUrl: string | null = null;
+  let html5Duration: number | null = null;
+  for (const videoEl of Array.from(doc.querySelectorAll("video"))) {
+    if (videoEl.closest("footer, nav, aside")) continue;
+    const directSrc = resolveHttpUrl(videoEl.getAttribute("src"), effectiveUrl);
+    let sourceSrc: string | null = null;
+    if (!directSrc) {
+      for (const srcEl of Array.from(videoEl.querySelectorAll("source"))) {
+        const candidate = resolveHttpUrl(srcEl.getAttribute("src"), effectiveUrl);
+        if (candidate) {
+          sourceSrc = candidate;
+          break;
+        }
+      }
+    }
+    const resolvedSrc = directSrc || sourceSrc;
+    if (resolvedSrc) {
+      html5VideoUrl = resolvedSrc;
+      html5PosterUrl = resolveHttpUrl(videoEl.getAttribute("poster"), effectiveUrl);
+      html5Duration = parseIso8601DurationSeconds(videoEl.getAttribute("data-duration"));
+      break;
+    }
+  }
+
+  const rawEmbedCandidate =
+    jsonLdVideo?.embedUrl ||
+    iframeEmbedUrl ||
+    twitterPlayer ||
+    normalizeVideoEmbedUrl(ogVideoSecure || ogVideo || jsonLdVideo?.contentUrl);
+  const embedUrl = rawEmbedCandidate
+    ? normalizeVideoEmbedUrl(rawEmbedCandidate) || rawEmbedCandidate
+    : null;
+
+  const directOrEmbedUrl =
+    jsonLdVideo?.contentUrl ||
+    html5VideoUrl ||
+    ogVideoSecure ||
+    ogVideo ||
+    embedUrl;
+
+  if (!directOrEmbedUrl && !embedUrl) {
+    return null;
+  }
+
+  const posterUrl = jsonLdVideo?.thumbnailUrl || html5PosterUrl || heroImageUrl || null;
+  const durationSeconds = jsonLdVideo?.durationSeconds ?? html5Duration ?? null;
+  const provider =
+    detectVideoProvider(embedUrl) ||
+    detectVideoProvider(directOrEmbedUrl) ||
+    (html5VideoUrl ? "html5" : "embed");
+  const caption = jsonLdVideo?.name || iframeTitle || null;
+
+  return {
+    videoUrl: directOrEmbedUrl || embedUrl!,
+    embedUrl,
+    posterUrl,
+    durationSeconds,
+    provider,
+    caption,
+  };
 }
 
 function extractWeChatMetadata(
@@ -676,59 +999,128 @@ function extractWeChatMetadata(
 
 function pickBestSrcsetUrl(srcset: string | null | undefined, baseUrl: string): string | null {
   if (!srcset) return null;
-  const entries = srcset
-    .split(",")
-    .map((part) => part.trim().split(/\s+/)[0])
-    .filter(Boolean);
-  // Prefer the last (typically highest-res) valid candidate
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const resolved = resolveHttpUrl(entries[i], baseUrl);
-    if (resolved) return resolved;
+  // Split srcset carefully: URLs themselves may contain commas inside CDN transforms (e.g. `f_auto,q_auto`)
+  // while candidate boundaries occur after whitespace + descriptor or before `https?://` / `/`
+  const rawParts = srcset.split(/,(?=\s*(?:https?:\/\/|\/\/|\/|\.\.?\/))/i);
+  let bestUrl: string | null = null;
+  let bestScore = -1;
+  let order = 0;
+
+  for (const rawPart of rawParts) {
+    const trimmed = rawPart.trim();
+    if (!trimmed) continue;
+    const tokens = trimmed.split(/\s+/);
+    const urlToken = tokens[0];
+    if (!urlToken) continue;
+    const resolved = resolveHttpUrl(urlToken, baseUrl);
+    if (!resolved) continue;
+
+    order += 1;
+    let score = order;
+    const descriptor = tokens[1] || "";
+    const widthMatch = /^(\d+)w$/i.exec(descriptor);
+    const densityMatch = /^(\d+(?:\.\d+)?)x$/i.exec(descriptor);
+    if (widthMatch) {
+      score = Number.parseInt(widthMatch[1], 10);
+    } else if (densityMatch) {
+      score = Math.round(Number.parseFloat(densityMatch[1]) * 1000);
+    } else {
+      // Fallback: inspect `?width=` / `?w=` (and optional `?dpr=`) query hints when descriptors are absent
+      try {
+        const u = new URL(resolved);
+        const wq = u.searchParams.get("width") || u.searchParams.get("w");
+        const dprRaw = u.searchParams.get("dpr");
+        const dpr = dprRaw && /^\d+(?:\.\d+)?$/.test(dprRaw) ? Math.min(3, Math.max(1, Number.parseFloat(dprRaw))) : 1;
+        if (wq && /^\d+$/.test(wq)) {
+          score = Math.round(Number.parseInt(wq, 10) * dpr);
+        }
+      } catch {
+        // Keep positional order score
+      }
+    }
+
+    if (score >= bestScore) {
+      bestScore = score;
+      bestUrl = resolved;
+    }
   }
-  return null;
+  return bestUrl;
+}
+
+function resolvePictureSourceUrl(img: Element, baseUrl: string): string | null {
+  const parent = img.closest("picture");
+  if (!parent) return null;
+  const sources = Array.from(parent.querySelectorAll("source"));
+  let bestNonAvif: string | null = null;
+  let bestNonAvifWidth = -1;
+  let fallbackUrl: string | null = null;
+
+  const extractHintWidth = (u: string): number => {
+    try {
+      const parsed = new URL(u);
+      const wq = parsed.searchParams.get("width") || parsed.searchParams.get("w");
+      const dprRaw = parsed.searchParams.get("dpr");
+      const dpr = dprRaw && /^\d+(?:\.\d+)?$/.test(dprRaw) ? Math.min(3, Math.max(1, Number.parseFloat(dprRaw))) : 1;
+      if (wq && /^\d+$/.test(wq)) return Math.round(Number.parseInt(wq, 10) * dpr);
+    } catch {
+      // ignore
+    }
+    return 0;
+  };
+
+  for (const source of sources) {
+    const typeAttr = (source.getAttribute("type") || "").toLowerCase();
+    // Note: linkedom's getAttribute() is case-sensitive, and React SSR / DCR often emits camelCase `srcSet`.
+    const rawSrcset =
+      source.getAttribute("data-srcset") ||
+      source.getAttribute("data-srcSet") ||
+      source.getAttribute("srcset") ||
+      source.getAttribute("srcSet");
+    const resolved = pickBestSrcsetUrl(rawSrcset, baseUrl);
+    if (!resolved) continue;
+    // Prefer universally decodable JPEG/PNG/WebP over AVIF when both are offered
+    if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(resolved)) {
+      const w = extractHintWidth(resolved);
+      if (!bestNonAvif || w > bestNonAvifWidth) {
+        bestNonAvif = resolved;
+        bestNonAvifWidth = w;
+      }
+    } else if (!fallbackUrl) {
+      fallbackUrl = resolved;
+    }
+  }
+  return bestNonAvif || fallbackUrl;
 }
 
 function resolveImgElementSrc(img: Element, baseUrl: string): string | null {
-  const candidates = [
+  // 1. Explicit lazy-loaded full-res attributes take priority (WeChat, WordPress, Substack, etc.)
+  const lazyCandidates = [
     img.getAttribute("data-src"),
     img.getAttribute("data-original"),
     img.getAttribute("data-lazy-src"),
     img.getAttribute("data-actualsrc"),
     img.getAttribute("data-url"),
-    img.getAttribute("src"),
   ];
-  for (const candidate of candidates) {
+  for (const candidate of lazyCandidates) {
     const resolved = resolveHttpUrl(candidate, baseUrl);
     if (resolved) return resolved;
   }
+
+  // 2. Responsive <picture><source srcset/srcSet=...> and <img srcset/srcSet=...> outperform low-res fallback <img src>
+  const fromPicture = resolvePictureSourceUrl(img, baseUrl);
+  if (fromPicture) return fromPicture;
+
   const fromImgSrcset = pickBestSrcsetUrl(
-    img.getAttribute("data-srcset") || img.getAttribute("srcset"),
+    img.getAttribute("data-srcset") ||
+      img.getAttribute("data-srcSet") ||
+      img.getAttribute("srcset") ||
+      img.getAttribute("srcSet"),
     baseUrl
   );
   if (fromImgSrcset) return fromImgSrcset;
 
-  // NYT and modern responsive publishers frequently wrap <img> inside <picture><source srcset=...></picture>
-  const parent = img.parentElement;
-  if (parent && parent.tagName.toLowerCase() === "picture") {
-    const sources = Array.from(parent.querySelectorAll("source"));
-    let fallbackUrl: string | null = null;
-    for (const source of sources) {
-      const typeAttr = (source.getAttribute("type") || "").toLowerCase();
-      const resolved = pickBestSrcsetUrl(
-        source.getAttribute("data-srcset") || source.getAttribute("srcset"),
-        baseUrl
-      );
-      if (!resolved) continue;
-      // Prefer universally decodable JPEG/PNG/WebP over AVIF when both are offered
-      if (!typeAttr.includes("avif") && !/\.avif(?:[?#]|$)/i.test(resolved)) {
-        return resolved;
-      }
-      if (!fallbackUrl) fallbackUrl = resolved;
-    }
-    if (fallbackUrl) return fallbackUrl;
-  }
-
-  return null;
+  // 3. Plain <img src> fallback
+  return resolveHttpUrl(img.getAttribute("src"), baseUrl);
 }
 
 function normalizedEditorialAssetStem(urlString: string): string {
@@ -747,26 +1139,56 @@ function normalizedEditorialAssetStem(urlString: string): string {
   }
 }
 
+function extractOpaqueMediaId(urlString: string): { host: string; mediaId: string } | null {
+  try {
+    const u = new URL(urlString);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    const segments = u.pathname.split("/").filter(Boolean);
+    for (const seg of segments) {
+      const clean = seg.replace(/\.[a-z0-9]{2,5}$/i, "").toLowerCase();
+      // Match SHA/MD5 content hashes (>= 16 hex chars) or standard UUIDs
+      if (
+        /^[0-9a-f]{16,64}$/.test(clean) ||
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(clean)
+      ) {
+        return { host, mediaId: clean };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
   if (normalizedImageDedupKey(urlA) === normalizedImageDedupKey(urlB)) return true;
   const stemA = normalizedEditorialAssetStem(urlA);
   const stemB = normalizedEditorialAssetStem(urlB);
-  return stemA.length > 0 && stemA === stemB;
+  if (stemA.length > 0 && stemA === stemB) return true;
+  // Same-host CDN crop variants sharing an opaque content hash or UUID (e.g. /img/media/<sha1>/<crop>/master/...)
+  const idA = extractOpaqueMediaId(urlA);
+  const idB = extractOpaqueMediaId(urlB);
+  return Boolean(idA && idB && idA.host === idB.host && idA.mediaId === idB.mediaId);
 }
 
-const SOCIAL_ONLY_CARD_DOMAINS = new Set([
-  "weixin.qq.com",
-  "github.com",
-  "arxiv.org",
-  "news.ycombinator.com",
-]);
+const SOCIAL_SHARE_CARD_URL_RE =
+  /(?:^https?:\/\/opengraph\.|\/(?:og[-_]?image|social[-_]?card|share[-_]?card|twitter[-_]?card)(?:\/|\.|$)|[-_/](?:site[-_]?)?logo(?:[-_.]|$))/i;
 
-function isSocialOnlyCardHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^www\./, "");
-  for (const domain of SOCIAL_ONLY_CARD_DOMAINS) {
-    if (host === domain || host.endsWith(`.${domain}`)) return true;
+function isLikelySocialShareCardUrl(urlString: string): boolean {
+  return NOISE_IMAGE_URL_RE.test(urlString) || SOCIAL_SHARE_CARD_URL_RE.test(urlString);
+}
+
+function hasSocialOverlayWatermark(urlString: string): boolean {
+  try {
+    const u = new URL(urlString);
+    const keys = Array.from(u.searchParams.keys()).map((k) => k.toLowerCase());
+    return (
+      keys.some((k) => k.startsWith("overlay-")) ||
+      /facebookjumbo/i.test(u.pathname)
+    );
+  } catch {
+    return false;
   }
-  return false;
 }
 
 function isNoiseImage(img: Element, resolvedUrl: string): boolean {
@@ -790,30 +1212,73 @@ function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   return false;
 }
 
-function hasExplicitHeroImageInDom(doc: Document, heroUrl: string, baseUrl: string): boolean {
-  const containers = Array.from(doc.querySelectorAll("header, figure, div, section"));
-  for (const el of containers) {
-    const tag = el.tagName.toLowerCase();
-    const classAndId = `${el.getAttribute("class") || ""} ${el.getAttribute("id") || ""}`;
-    const testId = (el.getAttribute("data-testid") || "").toLowerCase();
-    const isHeroContainer =
-      tag === "header" ||
-      HERO_CONTAINER_RE.test(classAndId) ||
-      testId.includes("photoviewer") ||
-      testId.includes("hero") ||
-      testId.includes("lead");
-    if (!isHeroContainer) {
-      continue;
+function isInsideNoiseAncestor(el: Element): boolean {
+  let cur: Element | null = el.parentElement;
+  while (cur) {
+    const tag = cur.tagName.toLowerCase();
+    if (
+      tag === "nav" ||
+      tag === "footer" ||
+      tag === "aside" ||
+      tag === "template" ||
+      tag === "noscript"
+    ) {
+      return true;
     }
-    const imgs = Array.from(el.querySelectorAll("img"));
-    for (const img of imgs) {
-      const src = resolveImgElementSrc(img, baseUrl);
-      if (src && !isNoiseImage(img, src) && imagesMatchEditorialAsset(src, heroUrl)) {
+    const role = (cur.getAttribute("role") || "").toLowerCase();
+    if (role === "navigation" || role === "contentinfo" || role === "complementary") {
+      return true;
+    }
+    if ((cur.getAttribute("aria-hidden") || "").toLowerCase() === "true") {
+      return true;
+    }
+    const classAndId = `${cur.getAttribute("class") || ""} ${cur.getAttribute("id") || ""}`.trim();
+    if (classAndId && NOISE_CLASS_ID_RE.test(classAndId)) {
+      const textLen = (cur.textContent || "").trim().length;
+      if (textLen < 1200 && cur.id !== "js_content") {
         return true;
       }
     }
+    cur = cur.parentElement;
   }
   return false;
+}
+
+/**
+ * Signal-driven DOM hero detection (ZERO CSS-class whitelist, ZERO domain whitelist):
+ * Proves that `heroUrl` (from og:image / twitter:image) is an actual visible editorial photograph
+ * rendered inside the document's non-noise DOM — even on CSS-in-JS / Tailwind / React sites whose
+ * lead `<figure>` sits outside Readability's extracted body container.
+ * Also prefers the clean un-watermarked DOM image URL over social-share overlay variants.
+ */
+function findEditorialHeroInDom(
+  doc: Document,
+  heroUrl: string,
+  baseUrl: string
+): { mediaUrl: string; caption: string } | null {
+  const imgs = Array.from(doc.querySelectorAll("img"));
+  for (const img of imgs) {
+    if (isInsideNoiseAncestor(img)) continue;
+    const resolved = resolveImgElementSrc(img, baseUrl);
+    const rawSrc = resolveHttpUrl(img.getAttribute("src"), baseUrl);
+    const candidates = [resolved, rawSrc].filter((u): u is string => Boolean(u));
+    if (candidates.length === 0) continue;
+
+    const primaryUrl = candidates[0];
+    if (isNoiseImage(img, primaryUrl)) continue;
+
+    if (candidates.some((c) => imagesMatchEditorialAsset(c, heroUrl))) {
+      const figure = img.closest("figure");
+      const figcaption = figure?.querySelector("figcaption");
+      const caption = figcaption?.textContent ? cleanTextWhitespace(figcaption.textContent) : "";
+      const preferredUrl = hasSocialOverlayWatermark(heroUrl) ? primaryUrl : primaryUrl || heroUrl;
+      return {
+        mediaUrl: preferredUrl,
+        caption,
+      };
+    }
+  }
+  return null;
 }
 
 function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
@@ -1230,7 +1695,12 @@ async function computeBlockLocator(position: number, plainText: string): Promise
 function countEffectiveWords(blocks: Array<{ block_type: string; plain_text: string }>): number {
   let effectiveWords = 0;
   for (const b of blocks) {
-    if (b.block_type === "image" || b.block_type === "cover" || b.block_type === "divider") {
+    if (
+      b.block_type === "image" ||
+      b.block_type === "cover" ||
+      b.block_type === "video" ||
+      b.block_type === "divider"
+    ) {
       continue;
     }
     const text = b.plain_text;
@@ -1248,13 +1718,28 @@ function estimateReadingMinutes(blocks: RawBlock[]): number {
 
 function computeQualitySignals(
   rawImgCount: number,
-  blocks: Array<{ block_type: string; plain_text: string }>,
+  blocks: Array<{
+    block_type: string;
+    plain_text: string;
+    media_ref?: string | null;
+    image_url?: string | null;
+    poster?: string | null;
+  }>,
   heroImageUrl: string | null
 ): ExtractionQualitySignals {
   const extractedImageCount = blocks.filter(
-    (b) => b.block_type === "image" || b.block_type === "cover"
+    (b) =>
+      b.block_type === "image" ||
+      b.block_type === "cover" ||
+      (b.block_type === "video" && Boolean(b.media_ref || b.image_url || b.poster))
   ).length;
-  const hasCoverImage = Boolean(heroImageUrl) || blocks.some((b) => b.block_type === "cover");
+  const hasCoverImage =
+    Boolean(heroImageUrl) ||
+    blocks.some(
+      (b) =>
+        b.block_type === "cover" ||
+        (b.block_type === "video" && Boolean(b.media_ref || b.image_url || b.poster))
+    );
   const wordCount = countEffectiveWords(blocks);
   const imageRetentionRatio =
     rawImgCount > 0 ? Number(Math.min(1, extractedImageCount / rawImgCount).toFixed(3)) : 1;
@@ -1265,6 +1750,18 @@ function computeQualitySignals(
     word_count: wordCount,
     image_retention_ratio: imageRetentionRatio,
   };
+}
+
+function hasSufficientExtractedProse(blocks: RawBlock[]): boolean {
+  const proseBlocks = blocks.filter(
+    (b) =>
+      b.block_type === "paragraph" ||
+      b.block_type === "blockquote" ||
+      b.block_type === "list_item" ||
+      b.block_type === "code"
+  );
+  const words = countEffectiveWords(blocks);
+  return (proseBlocks.length >= 2 && words >= 25) || (proseBlocks.length >= 1 && words >= 35);
 }
 
 export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: string): Promise<WebExtractResponse> {
@@ -1290,8 +1787,13 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const heroImageUrl = resolveHttpUrl(rawHero, effectiveUrl);
   const rawImgCount = countRawEditorialImages(rawHtml, effectiveUrl);
 
-  // Check structural hero container BEFORE Readability strips <header>
-  const hasExplicitHero = heroImageUrl ? hasExplicitHeroImageInDom(origDoc, heroImageUrl, effectiveUrl) : false;
+  // Check structural editorial hero image & primary hero video BEFORE Readability strips lead slots/<iframe>
+  const domHero = heroImageUrl ? findEditorialHeroInDom(origDoc, heroImageUrl, effectiveUrl) : null;
+  const effectiveHeroImageUrl =
+    domHero && heroImageUrl && hasSocialOverlayWatermark(heroImageUrl)
+      ? domHero.mediaUrl
+      : heroImageUrl;
+  const heroVideo = extractPrimaryHeroVideo(origDoc, effectiveUrl, jsonLd.videoObject, effectiveHeroImageUrl);
 
   // Published date
   const timeEl = origDoc.querySelector("time[datetime]");
@@ -1310,8 +1812,10 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     ) ||
     parseIsoDate(timeEl?.getAttribute("datetime"));
 
-  // 2. Isolate primary article DOM
+  // 2. Isolate primary article DOM (ADR-0019: Defuddle primary + Readability Tier-2 safety fallback)
   let articleRoot: Element | null = null;
+  let prewalkedBlocks: RawBlock[] | null = null;
+  let usedProvider: ExtractorProvider = "dom_readability";
   let readabilityTitle: string | null = null;
   let readabilityByline: string | null = null;
   let readabilityExcerpt: string | null = null;
@@ -1321,11 +1825,40 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     if (wechatContent) {
       normalizeLazyImagesAndStripNoise(wechatContent, effectiveUrl);
       articleRoot = wechatContent;
+      usedProvider = "dom_readability";
     }
   }
 
   if (!articleRoot) {
-    // Parse a dedicated copy for Readability (Readability mutates the DOM in place)
+    // Tier 1: Defuddle (MIT) on a fresh pre-normalized DOM copy
+    const { document: defuddleDoc } = parseHTML(rawHtml);
+    normalizeLazyImagesAndStripNoise(defuddleDoc, effectiveUrl);
+    try {
+      const defParsed = new Defuddle(defuddleDoc, {
+        url: effectiveUrl,
+      }).parse();
+      if (defParsed?.content) {
+        const { document: defContentDoc } = parseHTML(
+          `<!doctype html><html><body>${defParsed.content}</body></html>`
+        );
+        normalizeLazyImagesAndStripNoise(defContentDoc, effectiveUrl);
+        const defBlocks = walkDomToBlocks(defContentDoc.body, effectiveUrl);
+        if (hasSufficientExtractedProse(defBlocks)) {
+          articleRoot = defContentDoc.body;
+          prewalkedBlocks = defBlocks;
+          usedProvider = "dom_defuddle";
+          readabilityTitle = defParsed.title ? cleanTextWhitespace(defParsed.title) : null;
+          readabilityByline = defParsed.author ? cleanTextWhitespace(defParsed.author) : null;
+          readabilityExcerpt = defParsed.description ? cleanTextWhitespace(defParsed.description) : null;
+        }
+      }
+    } catch {
+      // Fall through cleanly to Tier-2 @mozilla/readability safety fallback
+    }
+  }
+
+  if (!articleRoot) {
+    // Tier 2: @mozilla/readability safety fallback (mutates DOM in place)
     const { document: readDoc } = parseHTML(rawHtml);
     normalizeLazyImagesAndStripNoise(readDoc, effectiveUrl);
 
@@ -1342,6 +1875,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         const { document: contentDoc } = parseHTML(`<!doctype html><html><body>${parsed.content}</body></html>`);
         normalizeLazyImagesAndStripNoise(contentDoc, effectiveUrl);
         articleRoot = contentDoc.body;
+        usedProvider = "dom_readability";
       }
     } catch {
       // Fall back to semantic container below
@@ -1354,6 +1888,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
         origDoc.querySelector("main") ||
         origDoc.querySelector('[role="main"]') ||
         origDoc.body;
+      usedProvider = "dom_readability";
     }
   }
 
@@ -1412,7 +1947,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const authorAvatarUrl = wechatMeta.avatarUrl || jsonLd.authorAvatarUrl || null;
 
   // 5. Walk cleaned DOM tree in exact document order
-  let parsedBlocks: RawBlock[] = articleRoot ? walkDomToBlocks(articleRoot, effectiveUrl) : [];
+  let parsedBlocks: RawBlock[] =
+    prewalkedBlocks !== null
+      ? [...prewalkedBlocks]
+      : articleRoot
+        ? walkDomToBlocks(articleRoot, effectiveUrl)
+        : [];
 
   // Drop duplicate leading heading matching the article title
   if (
@@ -1423,34 +1963,91 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     parsedBlocks.shift();
   }
 
-  // 6. Universal cover-banner promotion (NEVER fabricate from hidden social-only og:image)
+  // 6. Universal hero promotion: playable `video` hero takes precedence over static `cover` photo
   const finalRawBlocks: RawBlock[] = [];
-  if (heroImageUrl) {
+  let promotedLeadCoverUrl: string | null = null;
+  if (heroVideo) {
+    finalRawBlocks.push({
+      block_type: "video",
+      level: null,
+      plain_text: heroVideo.caption || resolvedTitle,
+      media_ref: heroVideo.posterUrl,
+      video_url: heroVideo.videoUrl,
+      embed_url: heroVideo.embedUrl,
+      duration_seconds: heroVideo.durationSeconds,
+      provider: heroVideo.provider,
+    });
+    parsedBlocks = parsedBlocks.filter((b) => {
+      if (b.block_type !== "image" || !b.media_ref) return true;
+      if (heroVideo.posterUrl && imagesMatchEditorialAsset(b.media_ref, heroVideo.posterUrl)) return false;
+      if (heroImageUrl && imagesMatchEditorialAsset(b.media_ref, heroImageUrl)) return false;
+      return true;
+    });
+  } else if (effectiveHeroImageUrl) {
     const firstIsMatchingHero =
       parsedBlocks.length > 0 &&
       parsedBlocks[0].block_type === "image" &&
       parsedBlocks[0].media_ref !== null &&
-      imagesMatchEditorialAsset(parsedBlocks[0].media_ref, heroImageUrl);
+      imagesMatchEditorialAsset(parsedBlocks[0].media_ref, effectiveHeroImageUrl);
 
     if (firstIsMatchingHero) {
       const lead = parsedBlocks.shift()!;
+      promotedLeadCoverUrl = lead.media_ref;
       finalRawBlocks.push({
         block_type: "cover",
         level: null,
-        plain_text: lead.plain_text,
+        plain_text: lead.plain_text || domHero?.caption || "",
         media_ref: lead.media_ref,
       });
-    } else if (hasExplicitHero) {
+    } else if (domHero) {
+      promotedLeadCoverUrl = domHero.mediaUrl;
       finalRawBlocks.push({
         block_type: "cover",
         level: null,
-        plain_text: "",
-        media_ref: heroImageUrl,
+        plain_text: domHero.caption,
+        media_ref: domHero.mediaUrl,
       });
       parsedBlocks = parsedBlocks.filter(
-        (b) => !(b.block_type === "image" && b.media_ref && imagesMatchEditorialAsset(b.media_ref, heroImageUrl))
+        (b) =>
+          !(
+            b.block_type === "image" &&
+            b.media_ref &&
+            (imagesMatchEditorialAsset(b.media_ref, domHero.mediaUrl) ||
+              imagesMatchEditorialAsset(b.media_ref, effectiveHeroImageUrl))
+          )
       );
+    } else if (
+      parsedBlocks.length > 0 &&
+      parsedBlocks[0].block_type === "image" &&
+      parsedBlocks[0].media_ref !== null &&
+      !NOISE_IMAGE_URL_RE.test(parsedBlocks[0].media_ref)
+    ) {
+      // Universal lead image promotion: when the first extracted block before prose is a real
+      // editorial photograph (e.g. cross-CDN lede photo where og:image lives on a social CDN),
+      // promote it directly to `cover` without site-specific domain whitelists.
+      const lead = parsedBlocks.shift()!;
+      promotedLeadCoverUrl = lead.media_ref;
+      finalRawBlocks.push({
+        block_type: "cover",
+        level: null,
+        plain_text: lead.plain_text || "",
+        media_ref: lead.media_ref,
+      });
     }
+  } else if (
+    parsedBlocks.length > 0 &&
+    parsedBlocks[0].block_type === "image" &&
+    parsedBlocks[0].media_ref !== null &&
+    !NOISE_IMAGE_URL_RE.test(parsedBlocks[0].media_ref)
+  ) {
+    const lead = parsedBlocks.shift()!;
+    promotedLeadCoverUrl = lead.media_ref;
+    finalRawBlocks.push({
+      block_type: "cover",
+      level: null,
+      plain_text: lead.plain_text || "",
+      media_ref: lead.media_ref,
+    });
   }
 
   for (const b of parsedBlocks) {
@@ -1459,7 +2056,11 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
   // Ensure non-empty blocks if metaDescription exists
   const hasProse = finalRawBlocks.some(
-    (b) => b.block_type !== "image" && b.block_type !== "cover" && b.block_type !== "divider"
+    (b) =>
+      b.block_type !== "image" &&
+      b.block_type !== "cover" &&
+      b.block_type !== "video" &&
+      b.block_type !== "divider"
   );
   if (!hasProse && metaDescription) {
     finalRawBlocks.push({
@@ -1480,32 +2081,60 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
   // 7. Compute locators
   const blocks: ExtractedBlock[] = await Promise.all(
-    finalRawBlocks.map(async (raw, idx) => ({
-      locator_id: await computeBlockLocator(idx, raw.plain_text || raw.media_ref || raw.block_type),
-      position: idx,
-      block_type: raw.block_type,
-      level: raw.level,
-      plain_text: raw.plain_text,
-      media_ref: raw.media_ref,
-    }))
+    finalRawBlocks.map(async (raw, idx) => {
+      const baseBlock: ExtractedBlock = {
+        locator_id: await computeBlockLocator(
+          idx,
+          raw.plain_text || raw.embed_url || raw.video_url || raw.media_ref || raw.block_type
+        ),
+        position: idx,
+        block_type: raw.block_type,
+        level: raw.level,
+        plain_text: raw.plain_text,
+        media_ref: raw.media_ref,
+      };
+      if (raw.block_type === "video") {
+        baseBlock.type = "video";
+        baseBlock.text = raw.plain_text;
+        baseBlock.image_url = raw.media_ref;
+        baseBlock.poster = raw.media_ref;
+        baseBlock.video_url = raw.video_url ?? null;
+        baseBlock.embed_url = raw.embed_url ?? null;
+        baseBlock.duration_seconds = raw.duration_seconds ?? null;
+        baseBlock.provider = raw.provider ?? null;
+      }
+      return baseBlock;
+    })
   );
 
   const firstPara = blocks.find((b) => b.block_type === "paragraph" && b.plain_text.length > 0)?.plain_text;
   const rawSummary = firstPara || readabilityExcerpt || metaDescription || resolvedTitle;
   const summary = rawSummary.length > 280 ? `${rawSummary.slice(0, 277).trimEnd()}...` : rawSummary;
 
-  const qualitySignals = computeQualitySignals(rawImgCount, blocks, heroImageUrl);
+  const effectiveHeroImage = effectiveHeroImageUrl || promotedLeadCoverUrl || heroVideo?.posterUrl || null;
+  const qualitySignals = computeQualitySignals(rawImgCount, blocks, effectiveHeroImage);
 
   return {
     title: resolvedTitle,
     authors,
     author_avatar_url: authorAvatarUrl,
     summary,
-    hero_image_url: heroImageUrl,
+    hero_image_url: effectiveHeroImage,
+    ...(heroVideo
+      ? {
+          hero_video_url: heroVideo.videoUrl,
+          hero_video_embed_url: heroVideo.embedUrl,
+          hero_video_poster_url: heroVideo.posterUrl,
+          hero_video_duration_seconds: heroVideo.durationSeconds,
+          hero_video_provider: heroVideo.provider,
+          content_type: "video" as const,
+        }
+      : {}),
     published_at: publishedAt,
     estimated_reading_minutes: estimateReadingMinutes(finalRawBlocks),
     blocks,
     quality_signals: qualitySignals,
+    extractor_provider: usedProvider,
   };
 }
 
@@ -1604,7 +2233,12 @@ function measureExtractionRichness(result: WebExtractResponse | null): {
   let textBlockCount = 0;
   let totalChars = 0;
   for (const b of result.blocks) {
-    if (b.block_type === "image" || b.block_type === "cover" || b.block_type === "divider") {
+    if (
+      b.block_type === "image" ||
+      b.block_type === "cover" ||
+      b.block_type === "video" ||
+      b.block_type === "divider"
+    ) {
       continue;
     }
     const len = b.plain_text.trim().length;
@@ -1617,6 +2251,9 @@ function measureExtractionRichness(result: WebExtractResponse | null): {
 }
 
 function isThinExtraction(result: WebExtractResponse | null): boolean {
+  if (result?.content_type === "video" && result.blocks.some((b) => b.block_type === "video")) {
+    return false;
+  }
   const { textBlockCount, totalChars } = measureExtractionRichness(result);
   return textBlockCount < MIN_RICH_TEXT_BLOCKS || totalChars < MIN_RICH_TOTAL_CHARS;
 }
@@ -1678,8 +2315,8 @@ async function buildExtractResponseFromMarkdown(params: {
   const markdownImgMatches = params.markdown.match(/!\[[^\]]*\]\([^)]+\)/g) || [];
   const rawImgCount = markdownImgMatches.length;
 
-  // Promote editorial hero image to a top `cover` block (zero duplicate cover+body images)
-  if (resolvedHero && !NOISE_IMAGE_URL_RE.test(resolvedHero) && !isSocialOnlyCardHost(cleanHost)) {
+  // Promote editorial hero image to a top `cover` block (signal-based social-card filter, zero domain list)
+  if (resolvedHero && !isLikelySocialShareCardUrl(resolvedHero)) {
     const firstIsMatchingHero =
       rawBlocks.length > 0 &&
       rawBlocks[0].block_type === "image" &&
@@ -1765,6 +2402,570 @@ function mergeFallbackMetadata(
     quality_signals: mergedQuality,
     extractor_provider: provider,
   };
+}
+
+const FXTWITTER_TIMEOUT_MS = 10_000;
+const FIRECRAWL_LOCAL_TIMEOUT_MS = 15_000;
+const CF_BROWSER_RUN_TIMEOUT_MS = 12_000;
+
+const X_STATUS_HOSTS = new Set([
+  "x.com",
+  "www.x.com",
+  "mobile.x.com",
+  "twitter.com",
+  "www.twitter.com",
+  "mobile.twitter.com",
+  "fxtwitter.com",
+  "vxtwitter.com",
+]);
+
+export function parseXStatusUrl(rawUrl: string): { screenName: string; statusId: string } | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (!X_STATUS_HOSTS.has(host)) return null;
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const statusIdx = parts.findIndex((p) => {
+      const lower = p.toLowerCase();
+      return lower === "status" || lower === "statuses";
+    });
+    if (statusIdx === -1 || statusIdx + 1 >= parts.length) return null;
+    const statusId = parts[statusIdx + 1];
+    if (!/^\d+$/.test(statusId)) return null;
+    const screenName = statusIdx > 0 ? parts[statusIdx - 1] : "i";
+    return { screenName, statusId };
+  } catch {
+    return null;
+  }
+}
+
+export function isXStatusUrl(rawUrl: string): boolean {
+  return parseXStatusUrl(rawUrl) !== null;
+}
+
+interface FxVideoVariant {
+  bit_rate?: number;
+  content_type?: string;
+  url?: string;
+}
+
+interface FxMediaInfo {
+  __typename?: string;
+  original_img_url?: string;
+  preview_image?: { original_img_url?: string };
+  variants?: FxVideoVariant[];
+}
+
+interface FxTweetPayload {
+  id?: string;
+  url?: string;
+  text?: string;
+  created_timestamp?: number;
+  author?: { name?: string; screen_name?: string; avatar_url?: string };
+  media?: {
+    photos?: Array<{ url?: string; altText?: string }>;
+    videos?: Array<{ url?: string; thumbnail_url?: string }>;
+  };
+  quote?: {
+    id?: string;
+    url?: string;
+    text?: string;
+    created_timestamp?: number;
+    author?: { name?: string; screen_name?: string; avatar_url?: string };
+    media?: {
+      photos?: Array<{ url?: string }>;
+      videos?: Array<{ url?: string; thumbnail_url?: string }>;
+    };
+  };
+  article?: {
+    id?: string;
+    title?: string;
+    preview_text?: string;
+    created_at?: string;
+    cover_media?: { media_id?: string; media_info?: FxMediaInfo };
+    content?: {
+      blocks?: Array<{
+        type?: string;
+        text?: string;
+        entityRanges?: Array<{ key?: number }>;
+      }>;
+      entityMap?: Array<{
+        key?: string;
+        value?: {
+          type?: string;
+          data?: {
+            mediaItems?: Array<{ mediaId?: string }>;
+            markdown?: string;
+            tweetId?: string;
+            tweet_id?: string;
+            url?: string;
+          };
+        };
+      }>;
+    };
+    media_entities?: Array<{ media_id?: string; media_info?: FxMediaInfo }>;
+  };
+}
+
+function selectBestMp4Variant(variants?: FxVideoVariant[]): string | null {
+  const mp4s = (variants || []).filter(
+    (v) => v.content_type?.toLowerCase() === "video/mp4" && Boolean(v.url?.trim())
+  );
+  if (mp4s.length === 0) return null;
+  const underCap = mp4s
+    .filter((v) => (v.bit_rate ?? 0) <= 12_000_000)
+    .sort((a, b) => (b.bit_rate ?? 0) - (a.bit_rate ?? 0));
+  if (underCap[0]?.url) return underCap[0].url;
+  mp4s.sort((a, b) => (b.bit_rate ?? 0) - (a.bit_rate ?? 0));
+  return mp4s[0]?.url || null;
+}
+
+/**
+ * Server-side free FxTwitter JSON API extractor (Issue #9 & #11, ADR-0011).
+ * Mirrors `LiveWebArticleExtractor.swift` Draft.js / media / cover / quote contract.
+ * Never falls back to paid TwitterAPI.io or X Official Paid API.
+ */
+export async function extractXPostOrArticleViaFxTwitter(
+  targetUrl: string
+): Promise<WebExtractResponse | null> {
+  const parsedRef = parseXStatusUrl(targetUrl);
+  if (!parsedRef) return null;
+
+  const apiUrl = `https://api.fxtwitter.com/${encodeURIComponent(parsedRef.screenName)}/status/${encodeURIComponent(parsedRef.statusId)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FXTWITTER_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(apiUrl, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "ReaderPod/1.0",
+        Accept: "application/json",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+
+    const decoded = (await resp.json()) as { tweet?: FxTweetPayload };
+    const tweet = decoded?.tweet;
+    if (!tweet) return null;
+
+    const screenName = (tweet.author?.screen_name || parsedRef.screenName || "i").trim();
+    const authorName =
+      tweet.author?.name?.trim() || (screenName && screenName !== "i" ? `@${screenName}` : "X");
+    const authorAvatarUrl = tweet.author?.avatar_url?.trim() || null;
+    const canonicalStatusUrl = `https://x.com/${screenName}/status/${tweet.id || parsedRef.statusId}`;
+
+    // Case A: X Long Article (`tweet.article`)
+    if (tweet.article) {
+      const article = tweet.article;
+      const title = cleanTextWhitespace(article.title || "") || `X Article by ${authorName}`;
+      const coverUrl = article.cover_media?.media_info?.original_img_url?.trim() || null;
+
+      const mediaLookup = new Map<string, FxMediaInfo>();
+      for (const ent of article.media_entities || []) {
+        if (ent.media_id && ent.media_info) {
+          mediaLookup.set(ent.media_id, ent.media_info);
+        }
+      }
+      const entityLookup = new Map<
+        string,
+        NonNullable<NonNullable<NonNullable<FxTweetPayload["article"]>["content"]>["entityMap"]>[number]["value"]
+      >();
+      for (const entry of article.content?.entityMap || []) {
+        if (entry.key !== undefined && entry.value) {
+          entityLookup.set(String(entry.key), entry.value);
+        }
+      }
+
+      const blocks: ExtractedBlock[] = [];
+      const appendBlock = async (
+        blockType: ExtractedBlock["block_type"],
+        text: string,
+        opts: { level?: number | null; mediaRef?: string | null; poster?: string | null } = {}
+      ) => {
+        const pos = blocks.length;
+        const seed = text || opts.mediaRef || `${blockType}-${pos}`;
+        const locatorId = await computeBlockLocator(pos, seed);
+        blocks.push({
+          locator_id: locatorId,
+          position: pos,
+          block_type: blockType,
+          level: opts.level ?? null,
+          plain_text: text,
+          media_ref: opts.mediaRef ?? null,
+          ...(blockType === "video" && opts.poster ? { poster: opts.poster } : {}),
+        });
+      };
+
+      if (coverUrl) {
+        await appendBlock("cover", "", { mediaRef: coverUrl });
+      }
+
+      let rawImgCount = coverUrl ? 1 : 0;
+      for (const draft of article.content?.blocks || []) {
+        const rawType = (draft.type || "unstyled").toLowerCase();
+        const rawText = draft.text || "";
+
+        if (rawType === "atomic") {
+          for (const range of draft.entityRanges || []) {
+            if (range.key === undefined) continue;
+            const entity = entityLookup.get(String(range.key));
+            if (!entity) continue;
+            const entityType = (entity.type || "").toUpperCase();
+            if (entityType === "MEDIA") {
+              for (const item of entity.data?.mediaItems || []) {
+                const info = item.mediaId ? mediaLookup.get(item.mediaId) : undefined;
+                if (!info) continue;
+                const typename = info.__typename || "";
+                const mp4 =
+                  typename === "ApiVideo" || typename === "ApiGif"
+                    ? selectBestMp4Variant(info.variants)
+                    : null;
+                if (mp4) {
+                  const poster = info.preview_image?.original_img_url || "";
+                  await appendBlock("video", poster, { mediaRef: mp4, poster });
+                } else {
+                  const imgUrl =
+                    info.original_img_url || info.preview_image?.original_img_url || null;
+                  if (imgUrl) {
+                    rawImgCount += 1;
+                    await appendBlock("image", "", { mediaRef: imgUrl });
+                  }
+                }
+              }
+            } else if (entityType === "TWEET") {
+              const tid =
+                entity.data?.tweetId?.trim() ||
+                entity.data?.tweet_id?.trim() ||
+                parseXStatusUrl(entity.data?.url || "")?.statusId;
+              if (tid) {
+                const embeddedPayload = JSON.stringify({
+                  tweetID: tid,
+                  authorName,
+                  screenName,
+                  avatarURL: authorAvatarUrl,
+                  text: "View post on X",
+                  tweetURL: `https://x.com/i/status/${tid}`,
+                });
+                await appendBlock("tweet", "View post on X", { mediaRef: embeddedPayload });
+              }
+            } else if (entityType === "DIVIDER") {
+              await appendBlock("divider", "");
+            } else if (entityType === "MARKDOWN" && entity.data?.markdown?.trim()) {
+              await appendBlock("code", entity.data.markdown.trim());
+            }
+          }
+          continue;
+        }
+
+        const trimmed = rawText.trim();
+        if (!trimmed) continue;
+
+        if (rawType === "header-one") {
+          await appendBlock("heading", trimmed, { level: 1 });
+        } else if (rawType === "header-two") {
+          await appendBlock("heading", trimmed, { level: 2 });
+        } else if (rawType === "header-three") {
+          await appendBlock("heading", trimmed, { level: 3 });
+        } else if (rawType === "unordered-list-item" || rawType === "ordered-list-item") {
+          await appendBlock("list_item", trimmed);
+        } else if (rawType === "blockquote") {
+          await appendBlock("blockquote", trimmed);
+        } else if (rawType === "code-block") {
+          await appendBlock("code", trimmed);
+        } else {
+          const subParas = rawText
+            .split(/\r?\n/)
+            .map((p) => p.trim())
+            .filter(Boolean);
+          for (const para of subParas) {
+            await appendBlock("paragraph", para);
+          }
+        }
+      }
+
+      if (blocks.length === 0) return null;
+
+      const qualitySignals = computeQualitySignals(rawImgCount, blocks, coverUrl);
+      const summary =
+        cleanTextWhitespace(article.preview_text || "") ||
+        blocks.find((b) => b.block_type === "paragraph")?.plain_text.slice(0, 280) ||
+        "";
+      const publishedAt =
+        parseIsoDate(article.created_at) ||
+        (typeof tweet.created_timestamp === "number"
+          ? new Date(tweet.created_timestamp * 1000).toISOString()
+          : null);
+      const xIdentity = article.id
+        ? `article:${article.id}`
+        : `status:${tweet.id || parsedRef.statusId}`;
+
+      return {
+        title,
+        authors: [authorName],
+        author_avatar_url: authorAvatarUrl,
+        summary,
+        hero_image_url: coverUrl,
+        published_at: publishedAt,
+        estimated_reading_minutes: Math.max(1, Math.ceil(Math.max(qualitySignals.word_count, 80) / 225)),
+        blocks,
+        quality_signals: qualitySignals,
+        extractor_provider: "fxtwitter",
+        access_state: "public_full",
+        canonical_url: canonicalStatusUrl,
+        x_content_kind: "x_article",
+        x_identity: xIdentity,
+      };
+    }
+
+    // Case B: Regular X Post / Thread
+    const fullText = (tweet.text || "").trim();
+    const paragraphs = fullText
+      .split(/\r?\n/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const blocks: ExtractedBlock[] = [];
+    let heroUrl: string | null = null;
+    let rawImgCount = 0;
+
+    for (const para of paragraphs) {
+      const pos = blocks.length;
+      blocks.push({
+        locator_id: await computeBlockLocator(pos, para),
+        position: pos,
+        block_type: "paragraph",
+        level: null,
+        plain_text: para,
+        media_ref: null,
+      });
+    }
+    for (const photo of tweet.media?.photos || []) {
+      if (!photo.url?.trim()) continue;
+      if (!heroUrl) heroUrl = photo.url.trim();
+      rawImgCount += 1;
+      const pos = blocks.length;
+      blocks.push({
+        locator_id: await computeBlockLocator(pos, photo.url.trim()),
+        position: pos,
+        block_type: "image",
+        level: null,
+        plain_text: photo.altText || "",
+        media_ref: photo.url.trim(),
+      });
+    }
+    for (const video of tweet.media?.videos || []) {
+      if (!video.url?.trim()) continue;
+      if (!heroUrl && video.thumbnail_url) heroUrl = video.thumbnail_url.trim();
+      const pos = blocks.length;
+      blocks.push({
+        locator_id: await computeBlockLocator(pos, video.url.trim()),
+        position: pos,
+        block_type: "video",
+        level: null,
+        plain_text: video.thumbnail_url || "",
+        media_ref: video.url.trim(),
+        ...(video.thumbnail_url ? { poster: video.thumbnail_url } : {}),
+      });
+    }
+    if (tweet.quote?.text?.trim()) {
+      const qHandle = tweet.quote.author?.screen_name || "x";
+      const qId = tweet.quote.id || `${parsedRef.statusId}-quote`;
+      const qPayload = JSON.stringify({
+        tweetID: qId,
+        authorName: tweet.quote.author?.name || `@${qHandle}`,
+        screenName: qHandle,
+        avatarURL: tweet.quote.author?.avatar_url || null,
+        text: tweet.quote.text.trim(),
+        tweetURL: tweet.quote.url || `https://x.com/${qHandle}/status/${qId}`,
+      });
+      const pos = blocks.length;
+      blocks.push({
+        locator_id: await computeBlockLocator(pos, tweet.quote.text.trim()),
+        position: pos,
+        block_type: "tweet",
+        level: null,
+        plain_text: tweet.quote.text.trim(),
+        media_ref: qPayload,
+      });
+    }
+
+    if (blocks.length === 0) return null;
+
+    const qualitySignals = computeQualitySignals(rawImgCount, blocks, heroUrl);
+    const titleCandidate = paragraphs[0] || `Post by ${authorName}`;
+    const title =
+      titleCandidate.length > 90 ? `${titleCandidate.slice(0, 87)}…` : titleCandidate;
+    const publishedAt =
+      typeof tweet.created_timestamp === "number"
+        ? new Date(tweet.created_timestamp * 1000).toISOString()
+        : null;
+
+    return {
+      title,
+      authors: [authorName],
+      author_avatar_url: authorAvatarUrl,
+      summary: paragraphs[0] || "",
+      hero_image_url: heroUrl,
+      published_at: publishedAt,
+      estimated_reading_minutes: Math.max(1, Math.ceil(Math.max(qualitySignals.word_count, 50) / 225)),
+      blocks,
+      quality_signals: qualitySignals,
+      extractor_provider: "fxtwitter",
+      access_state: "public_full",
+      canonical_url: canonicalStatusUrl,
+      x_content_kind: "x_post",
+      x_identity: `status:${tweet.id || parsedRef.statusId}`,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function isFirecrawlCloudEndpoint(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return host === "api.firecrawl.dev" || host.endsWith(".firecrawl.dev");
+  } catch {
+    return true;
+  }
+}
+
+async function fetchFirecrawlLocalFallback(
+  targetUrl: string,
+  localBaseUrl: string
+): Promise<WebExtractResponse | null> {
+  // Strictly prohibit cloud calls from the Firecrawl Local tier (Issue #9 & #11, ADR-0011)
+  if (!localBaseUrl.trim() || isFirecrawlCloudEndpoint(localBaseUrl)) {
+    return null;
+  }
+  const endpoint = `${localBaseUrl.replace(/\/+$/, "")}/v1/scrape`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FIRECRAWL_LOCAL_TIMEOUT_MS);
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        url: targetUrl,
+        formats: ["html", "markdown"],
+        onlyMainContent: true,
+      }),
+    });
+    if (!resp.ok) return null;
+
+    const payload = (await resp.json()) as {
+      data?: {
+        markdown?: string;
+        html?: string;
+        metadata?: {
+          title?: string;
+          description?: string;
+          author?: string;
+          ogImage?: string;
+          publishedTime?: string;
+          sourceURL?: string;
+        };
+      };
+    };
+    const data = payload.data;
+    if (!data) return null;
+
+    const effectiveUrl = data.metadata?.sourceURL || targetUrl;
+    const authors = data.metadata?.author
+      ? data.metadata.author
+          .split(",")
+          .map((s) => cleanTextWhitespace(s))
+          .filter(Boolean)
+      : [];
+    const meta = {
+      title: data.metadata?.title,
+      authors,
+      description: data.metadata?.description,
+      heroImageUrl: data.metadata?.ogImage,
+      publishedAt: data.metadata?.publishedTime,
+    };
+
+    let best: WebExtractResponse | null = null;
+    if (data.html?.trim()) {
+      try {
+        const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
+        best = mergeFallbackMetadata(fromHtml, meta, "firecrawl_local");
+      } catch {
+        // Fall through to markdown formatter
+      }
+    }
+    if (isThinExtraction(best) && data.markdown?.trim()) {
+      const fromMd = await buildExtractResponseFromMarkdown({
+        markdown: data.markdown,
+        effectiveUrl,
+        provider: "firecrawl_local",
+        ...meta,
+      });
+      best = pickRicherExtraction(best, fromMd);
+    }
+    return best;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchCfBrowserRunFallback(
+  targetUrl: string,
+  browserRunUrl: string,
+  token?: string
+): Promise<WebExtractResponse | null> {
+  if (!browserRunUrl.trim()) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), CF_BROWSER_RUN_TIMEOUT_MS);
+
+  try {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "text/html, application/json",
+    };
+    if (token?.trim()) {
+      headers.Authorization = `Bearer ${token.trim()}`;
+    }
+    const resp = await fetch(browserRunUrl.trim(), {
+      method: "POST",
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify({ url: targetUrl }),
+    });
+    if (!resp.ok) return null;
+
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    let html = "";
+    if (ct.includes("application/json")) {
+      const data = (await resp.json()) as { html?: string; result?: string };
+      html = data.html || data.result || "";
+    } else {
+      html = await resp.text();
+    }
+    if (!html.trim()) return null;
+    const extracted = await extractArticleFromHtml(html, targetUrl);
+    return {
+      ...extracted,
+      extractor_provider: "cf_browser_run",
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function fetchExaContentsFallback(
@@ -2189,13 +3390,83 @@ function buildBlocklistedResponse(
   );
 }
 
+/**
+ * Unwraps legacy saved Techmeme permalink URLs (`https://www.techmeme.com/YYMMDD/pN`)
+ * to the real underlying publisher article URL so Readability never extracts Techmeme's
+ * homepage list or "Featured Podcasts" sidebar as article content.
+ */
+async function unwrapTechmemePermalinkIfNeeded(parsedUrl: URL): Promise<URL | null> {
+  const host = parsedUrl.hostname.toLowerCase();
+  if (host !== "techmeme.com" && host !== "www.techmeme.com") return null;
+  const pathMatch = /^\/(\d{6})\/p(\d+)\b/i.exec(parsedUrl.pathname);
+  if (!pathMatch) return null;
+  const anchorToken = `${pathMatch[1]}/p${pathMatch[2]}`;
+  const anchorId = `a${pathMatch[1]}p${pathMatch[2]}`;
+
+  try {
+    const feedResp = await fetch("https://www.techmeme.com/feed.xml", {
+      headers: { "User-Agent": DESKTOP_USER_AGENT, Accept: "application/rss+xml, text/xml" },
+    });
+    if (feedResp.ok) {
+      const xml = await feedResp.text();
+      const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = itemRegex.exec(xml)) !== null) {
+        const block = m[1] || "";
+        if (!block.toLowerCase().includes(anchorToken.toLowerCase())) continue;
+        const descMatch = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(block);
+        const desc = (descMatch?.[1] || "")
+          .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+          .replace(/&amp;/gi, "&")
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+          .replace(/&quot;/gi, '"');
+        const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(desc);
+        const candidate = headlineMatch?.[1]?.trim();
+        if (candidate && /^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
+          return new URL(candidate);
+        }
+      }
+    }
+  } catch {
+    // Fall through to HTML anchor inspection
+  }
+
+  try {
+    const htmlResp = await fetch(parsedUrl.toString(), {
+      headers: { "User-Agent": DESKTOP_USER_AGENT, Accept: "text/html" },
+    });
+    if (htmlResp.ok) {
+      const html = await htmlResp.text();
+      const idIdx = html.toLowerCase().indexOf(anchorId.toLowerCase());
+      if (idIdx >= 0) {
+        const slice = html.slice(idIdx, idIdx + 4000);
+        const linkMatch = /<a\b[^>]*class\s*=\s*["'][^"']*ourh[^"']*["'][^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(slice)
+          || /<a\b[^>]*\bhref\s*=\s*["'](https?:\/\/(?!www\.techmeme\.com|techmeme\.com)[^"']+)["'][^>]*class\s*=\s*["'][^"']*ourh/i.exec(slice);
+        if (linkMatch?.[1]) {
+          return new URL(linkMatch[1].replace(/&amp;/gi, "&").trim());
+        }
+      }
+    }
+  } catch {
+    // Ignore unwrap failure
+  }
+  return null;
+}
+
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
   ctx?: ExecutionContext
 ): Promise<Response> {
   try {
-    const body = (await request.json()) as { url?: string; html?: string };
+    const body = (await request.json()) as {
+      url?: string;
+      html?: string;
+      force_refresh?: boolean;
+      context?: "discover" | "reader" | "import";
+    };
+    const isDiscoverContext = body.context === "discover";
     const rawUrl = (body.url || "").trim();
     if (!rawUrl) {
       return Response.json({ code: "INVALID_REQUEST", message: "url is required" }, { status: 400 });
@@ -2213,6 +3484,12 @@ export async function handleWebExtract(
     }
 
     const suppliedHtml = typeof body.html === "string" ? body.html : "";
+    if (!suppliedHtml.trim()) {
+      const unwrappedTechmeme = await unwrapTechmemePermalinkIfNeeded(parsedUrl);
+      if (unwrappedTechmeme) {
+        parsedUrl = unwrappedTechmeme;
+      }
+    }
     let effectiveUrl = parsedUrl.toString();
 
     if (!suppliedHtml.trim() && isPrivateOrBlockedHost(parsedUrl.hostname)) {
@@ -2228,7 +3505,82 @@ export async function handleWebExtract(
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
 
-    // Stage 1: Existing linkedom/worker + @mozilla/readability DOM extractor
+    // Zone A Shared R2 Extraction Cache (skips live fetch/parse on HIT; bypassed on force_refresh or supplied html)
+    const bucket = env?.CONTENT_BUCKET;
+    let extractCacheKey: string | null = null;
+    if (bucket && !suppliedHtml.trim()) {
+      const normalizedKeyUrl = canonicalizeUrlForExtractCache(effectiveUrl);
+      const urlHash = await sha256Hex(normalizedKeyUrl);
+      extractCacheKey = `cache/extract/v5/${urlHash}.json`;
+      if (body.force_refresh !== true) {
+        try {
+          const cachedObj = await bucket.get(extractCacheKey);
+          if (cachedObj) {
+            const cachedPayload = (await cachedObj.json()) as WebExtractResponse & {
+              _cached_at?: number;
+            };
+            const cachedAt = typeof cachedPayload._cached_at === "number" ? cachedPayload._cached_at : 0;
+            const isFresh = cachedAt > 0 && Date.now() - cachedAt < EXTRACT_R2_CACHE_TTL_MS;
+            if (
+              isFresh &&
+              cachedPayload.access_state !== "paywall_preview" &&
+              Array.isArray(cachedPayload.blocks) &&
+              cachedPayload.blocks.length > 0
+            ) {
+              return Response.json(cachedPayload, {
+                status: 200,
+                headers: {
+                  "Cache-Control": "public, max-age=300",
+                  "X-ReaderPod-Cache": "HIT",
+                },
+              });
+            }
+          }
+        } catch {
+          // Cache read failure falls through cleanly to live extraction
+        }
+      }
+    }
+
+    // Stage 1a: Free FxTwitter server-side adapter for X Posts & X Long Articles (Issue #9/#11, ADR-0011)
+    if (!suppliedHtml.trim() && isXStatusUrl(effectiveUrl)) {
+      const fxResult = await extractXPostOrArticleViaFxTwitter(effectiveUrl);
+      if (!fxResult) {
+        // Free-first rule: NEVER auto-fallback to paid TwitterAPI.io, X Paid API, Firecrawl Cloud, or Apify.
+        return Response.json(
+          {
+            code: "FXTWITTER_UNAVAILABLE",
+            message: "Unable to extract X post/article via free FxTwitter API; paid X API fallback is disabled.",
+            skipped_providers: ["twitterapi_io", "x_paid_api", "exa_contents", "firecrawl", "apify_crawler"],
+          },
+          { status: 502, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      const fxPayload: WebExtractResponse = {
+        ...fxResult,
+        paywall_policy: activePolicy.paywallPolicy,
+        is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
+      };
+      if (bucket && extractCacheKey && fxPayload.blocks.length > 0) {
+        await scheduleR2Write(
+          ctx,
+          bucket.put(
+            extractCacheKey,
+            JSON.stringify({ ...fxPayload, _cached_at: Date.now() }),
+            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          )
+        );
+      }
+      return Response.json(fxPayload, {
+        status: 200,
+        headers: {
+          "Cache-Control": "no-store",
+          "X-ReaderPod-Cache": "MISS",
+        },
+      });
+    }
+
+    // Stage 1b: Existing linkedom/worker + @mozilla/readability DOM extractor
     let stage1Result: WebExtractResponse | null = null;
     let stage1Error: unknown = null;
 
@@ -2265,7 +3617,7 @@ export async function handleWebExtract(
       const domExtracted = await extractArticleFromHtml(html, effectiveUrl);
       stage1Result = {
         ...domExtracted,
-        extractor_provider: "dom_readability",
+        extractor_provider: domExtracted.extractor_provider ?? "dom_readability",
       };
     } catch (err) {
       if (err instanceof UnsupportedContentTypeError) {
@@ -2274,39 +3626,76 @@ export async function handleWebExtract(
       stage1Error = err;
     }
 
-    // Lawful Fallback Waterfall when Stage 1 fails or yields thin content on a non-blocklisted URL
+    // Free-First Lawful Fallback Waterfall (Issue #9/#11, ADR-0011):
+    //   Stage 1: Workers fetch + Readability DOM
+    //   Stage 2a: Firecrawl Local (on-demand Linux Container; cloud api.firecrawl.dev strictly rejected)
+    //   Stage 2b: Cloudflare Browser Run (bounded dynamic rendering when configured)
+    //   Stage 3 (Paid Cloud Fallback): DISABLED BY DEFAULT; requires ALLOW_PAID_EXTRACTION_FALLBACK=true
+    //            and NEVER executes for Discover context.
     let bestResult: WebExtractResponse | null = stage1Result;
     const skippedProviders: string[] = [];
 
     if (isThinExtraction(bestResult) && !suppliedHtml.trim()) {
-      // Stage 2a: Exa Contents
-      const exaKey = (env?.EXA_API_KEY || "").trim();
-      if (!exaKey) {
-        skippedProviders.push("exa_contents");
+      // Stage 2a: Firecrawl Local (non-cloud container only)
+      const firecrawlLocalUrl = (env?.FIRECRAWL_LOCAL_URL || "").trim();
+      if (!firecrawlLocalUrl || isFirecrawlCloudEndpoint(firecrawlLocalUrl)) {
+        skippedProviders.push("firecrawl_local");
       } else {
-        const exaResult = await fetchExaContentsFallback(effectiveUrl, exaKey);
-        bestResult = pickRicherExtraction(bestResult, exaResult);
+        const localResult = await fetchFirecrawlLocalFallback(effectiveUrl, firecrawlLocalUrl);
+        bestResult = pickRicherExtraction(bestResult, localResult);
       }
 
-      // Stage 2b: Firecrawl Scrape
+      // Stage 2b: Cloudflare Browser Run (bounded dynamic rendering)
       if (isThinExtraction(bestResult)) {
-        const firecrawlKey = (env?.FIRECRAWL_API_KEY || "").trim();
-        if (!firecrawlKey) {
-          skippedProviders.push("firecrawl");
+        const browserRunUrl = (env?.CF_BROWSER_RUN_URL || "").trim();
+        if (!browserRunUrl) {
+          skippedProviders.push("cf_browser_run");
         } else {
-          const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, firecrawlKey);
-          bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+          const browserResult = await fetchCfBrowserRunFallback(
+            effectiveUrl,
+            browserRunUrl,
+            env?.CF_BROWSER_RUN_TOKEN
+          );
+          bestResult = pickRicherExtraction(bestResult, browserResult);
         }
       }
 
-      // Stage 3: Apify Website Content Crawler
+      // Stage 3: Paid Cloud Fallback — fail-closed by default (NEVER auto-escalate on free failure)
+      const allowPaidCloudFallback =
+        !isDiscoverContext &&
+        (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true";
+
       if (isThinExtraction(bestResult)) {
-        const apifyToken = (env?.APIFY_API_TOKEN || "").trim();
-        if (!apifyToken) {
-          skippedProviders.push("apify_crawler");
+        if (!allowPaidCloudFallback) {
+          skippedProviders.push("exa_contents", "firecrawl", "apify_crawler");
         } else {
-          const apifyResult = await fetchApifyCrawlerFallback(effectiveUrl, env!);
-          bestResult = pickRicherExtraction(bestResult, apifyResult);
+          const exaKey = (env?.EXA_API_KEY || "").trim();
+          if (!exaKey) {
+            skippedProviders.push("exa_contents");
+          } else {
+            const exaResult = await fetchExaContentsFallback(effectiveUrl, exaKey);
+            bestResult = pickRicherExtraction(bestResult, exaResult);
+          }
+
+          if (isThinExtraction(bestResult)) {
+            const firecrawlKey = (env?.FIRECRAWL_API_KEY || "").trim();
+            if (!firecrawlKey) {
+              skippedProviders.push("firecrawl");
+            } else {
+              const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, firecrawlKey);
+              bestResult = pickRicherExtraction(bestResult, firecrawlResult);
+            }
+          }
+
+          if (isThinExtraction(bestResult)) {
+            const apifyToken = (env?.APIFY_API_TOKEN || "").trim();
+            if (!apifyToken) {
+              skippedProviders.push("apify_crawler");
+            } else {
+              const apifyResult = await fetchApifyCrawlerFallback(effectiveUrl, env!);
+              bestResult = pickRicherExtraction(bestResult, apifyResult);
+            }
+          }
         }
       }
     }
@@ -2330,6 +3719,33 @@ export async function handleWebExtract(
       bestResult.quality_signals ??
       computeQualitySignals(0, bestResult.blocks, bestResult.hero_image_url);
 
+    let suggestedTags: string[] = [];
+    if (
+      !isDiscoverContext &&
+      (activePolicy.decision === "open" || activePolicy.decision === "allowlisted_paywall") &&
+      (env?.CF_AIG_TOKEN || "").trim().length > 0
+    ) {
+      const textExcerpt = bestResult.blocks
+        .filter((b) => b.block_type !== "image" && b.block_type !== "cover" && b.block_type !== "video")
+        .map((b) => b.plain_text)
+        .filter(Boolean)
+        .join("\n")
+        .slice(0, 1200);
+      const classification = await classifyArticleTopics(
+        {
+          title: bestResult.title,
+          content: textExcerpt || bestResult.summary,
+          summary: bestResult.summary,
+          url: effectiveUrl,
+        },
+        env,
+        { timeoutMs: 1100 }
+      );
+      if (classification.status === "ok" && classification.tags.length > 0) {
+        suggestedTags = classification.tags;
+      }
+    }
+
     const finalPayload: WebExtractResponse = {
       ...bestResult,
       quality_signals: qualitySignals,
@@ -2339,6 +3755,7 @@ export async function handleWebExtract(
       is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
       extractor_provider: bestResult.extractor_provider || "dom_readability",
       ...(skippedProviders.length > 0 ? { skipped_providers: skippedProviders } : {}),
+      ...(suggestedTags.length > 0 ? { suggested_tags: suggestedTags } : {}),
     };
 
     const domain = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
@@ -2361,7 +3778,11 @@ export async function handleWebExtract(
       );
     }
 
-    const hasCoverBlock = finalPayload.blocks.some((b) => b.block_type === "cover");
+    const hasCoverBlock = finalPayload.blocks.some(
+      (b) =>
+        b.block_type === "cover" ||
+        (b.block_type === "video" && Boolean(b.media_ref || b.image_url || b.poster))
+    );
     if (!finalPayload.hero_image_url && !hasCoverBlock) {
       capturePostHogEvent(
         env,
@@ -2377,10 +3798,30 @@ export async function handleWebExtract(
       );
     }
 
+    if (
+      bucket &&
+      extractCacheKey &&
+      !suppliedHtml.trim() &&
+      finalPayload.access_state !== "paywall_preview" &&
+      finalPayload.blocks.length > 0
+    ) {
+      const cacheRecord = {
+        ...finalPayload,
+        _cached_at: Date.now(),
+      };
+      await scheduleR2Write(
+        ctx,
+        bucket.put(extractCacheKey, JSON.stringify(cacheRecord), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+        })
+      );
+    }
+
     return Response.json(finalPayload, {
       status: 200,
       headers: {
         "Cache-Control": "no-store",
+        "X-ReaderPod-Cache": "MISS",
       },
     });
   } catch (err) {

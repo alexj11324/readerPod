@@ -86,6 +86,16 @@ public enum DesignTokens {
             #endif
         }
 
+        /// Opaque high-contrast charcoal toast surface (`#1C1C1E` Light / `#2C2C2E` Dark) so scrolling text never bleeds through.
+        public static func toastSurface(for colorScheme: ColorScheme) -> Color {
+            colorScheme == .dark
+                ? Color(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0)
+                : Color(red: 28.0 / 255.0, green: 28.0 / 255.0, blue: 30.0 / 255.0)
+        }
+
+        /// High-contrast sky-blue action tint (e.g. `Undo`) on opaque dark toast surfaces.
+        public static let toastAction: Color = Color(red: 0.42, green: 0.72, blue: 1.0)
+
         /// System primary background (used for inverted text on prominent pills).
         public static var systemBackground: Color {
             #if canImport(UIKit)
@@ -114,6 +124,8 @@ public enum DesignTokens {
         public static let accent = Color.accentColor
         /// Destructive action tint.
         public static let destructive = Color.red
+        /// Warning / attention / expired session tint.
+        public static let warning = Color.orange
         /// Positive / completed status tint.
         public static let success = Color.green
 
