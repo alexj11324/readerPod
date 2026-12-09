@@ -1,32 +1,65 @@
 import CryptoKit
+#if canImport(ImageIO)
+import ImageIO
+#endif
+import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
 #if canImport(UIKit)
-/// Industry-standard two-tier (Memory LRU + Persistent Disk) remote image cache with
-/// synchronous cache lookup for Frame-0 rendering and in-flight request deduplication.
+/// Industry-standard two-tier (Memory `NSCache` + Persistent Disk) remote image cache with
+/// strictly memory-only synchronous lookup for Frame-0 rendering, in-flight request deduplication,
+/// and off-MainActor disk reads + ImageIO downsampling (`CGImageSourceCreateThumbnailAtIndex`).
 public final class RemoteImageCache: @unchecked Sendable {
     public static let shared = RemoteImageCache()
 
-    private struct MemoryEntry {
-        let image: UIImage
-        let costBytes: Int
+    public struct ImageLoadOutcome: Sendable {
+        public let image: UIImage?
+        public let cacheSource: ReliabilityCacheHit
+        public let errorCategory: ReliabilityErrorCategory?
+
+        public init(
+            image: UIImage?,
+            cacheSource: ReliabilityCacheHit,
+            errorCategory: ReliabilityErrorCategory?
+        ) {
+            self.image = image
+            self.cacheSource = cacheSource
+            self.errorCategory = errorCategory
+        }
+    }
+
+    /// Swift-native reference key wrapper for `NSCache` (avoids legacy `NSString` ObjC bridging).
+    private final class CacheKeyBox: NSObject {
+        let rawValue: String
+
+        init(_ rawValue: String) {
+            self.rawValue = rawValue
+        }
+
+        override var hash: Int {
+            rawValue.hashValue
+        }
+
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? CacheKeyBox else { return false }
+            return rawValue == other.rawValue
+        }
     }
 
     private let maxMemoryCount = 150
     private let maxMemoryBytes = 80 * 1024 * 1024 // 80 MB
     private let maxDiskBytes: Int64 = 250 * 1024 * 1024 // 250 MB
     private let diskPruneTargetBytes: Int64 = 200 * 1024 * 1024 // 200 MB
-    private let syncDiskReadLimitBytes: Int64 = 2 * 1024 * 1024 // 2 MB
+    public static let defaultMaxPixelSize = 1600
 
     private let lock = NSLock()
-    private var memory: [String: MemoryEntry] = [:]
-    private var lruOrder: [String] = []
-    private var currentMemoryBytes: Int = 0
-    private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+    private let memoryCache = NSCache<CacheKeyBox, UIImage>()
+    private var inFlightTasks: [String: Task<ImageLoadOutcome, Never>] = [:]
     private var diskWriteCount: Int = 0
+    private var didEnsureDiskDirectory: Bool = false
 
     private let diskDirectory: URL
     private let session: URLSession
@@ -38,7 +71,9 @@ public final class RemoteImageCache: @unchecked Sendable {
         diskDirectory = caches
             .appendingPathComponent("ReaderPod", isDirectory: true)
             .appendingPathComponent("remote_images_v1", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+
+        memoryCache.countLimit = maxMemoryCount
+        memoryCache.totalCostLimit = maxMemoryBytes
 
         let config = URLSessionConfiguration.default
         config.requestCachePolicy = .returnCacheDataElseLoad
@@ -64,70 +99,93 @@ public final class RemoteImageCache: @unchecked Sendable {
 
     /// Evicts all in-memory images (e.g., on memory pressure) while preserving persistent disk cache.
     public func clearMemoryCache() {
-        lock.lock()
-        memory.removeAll(keepingCapacity: false)
-        lruOrder.removeAll(keepingCapacity: false)
-        currentMemoryBytes = 0
-        lock.unlock()
+        memoryCache.removeAllObjects()
     }
 
     /// Seeds the Tier-1 memory cache directly for instant Frame-0 rendering and deterministic tests.
-    public func seedMemoryCache(_ image: UIImage, for url: URL) {
-        storeInMemory(image, forKey: cacheKey(for: url))
+    public func seedMemoryCache(
+        _ image: UIImage,
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) {
+        storeInMemory(image, forKey: memoryCacheKey(for: url, maxPixelSize: maxPixelSize))
     }
 
-    /// Synchronous Tier-1 memory cache lookup for instant Frame-0 rendering.
-    public func memoryImage(for url: URL) -> UIImage? {
-        let key = cacheKey(for: url)
-        lock.lock()
-        defer { lock.unlock() }
-        guard let entry = memory[key] else { return nil }
-        touchLocked(key)
-        return entry.image
+    /// Synchronous Tier-1 memory-only (`NSCache`) lookup for instant Frame-0 rendering.
+    /// Never performs disk I/O or image decoding on the caller's thread.
+    /// Sized keys prevent low-resolution card thumbnails from colliding with full-screen lightbox renders.
+    public func memoryImage(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) -> UIImage? {
+        let exactKey = memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+        if let exact = memoryCache.object(forKey: CacheKeyBox(exactKey)) {
+            return exact
+        }
+        // Smaller thumbnails may safely reuse an already-decoded default-resolution image,
+        // whereas higher-resolution requests (e.g. 2400px lightbox) never fall back to smaller thumbnails.
+        if maxPixelSize < Self.defaultMaxPixelSize {
+            let defaultKey = memoryCacheKey(for: url, maxPixelSize: Self.defaultMaxPixelSize)
+            return memoryCache.object(forKey: CacheKeyBox(defaultKey))
+        }
+        return nil
     }
 
-    /// Synchronous Tier-1 (memory) + fast Tier-2 (disk <= 2 MB) lookup so previously loaded
-    /// images render on Frame 0 with zero spinner or flicker even right after cold app launch.
-    public func cachedImage(for url: URL) -> UIImage? {
-        if let mem = memoryImage(for: url) {
-            return mem
-        }
-        let key = cacheKey(for: url)
-        let fileURL = diskDirectory.appendingPathComponent(key)
-        guard let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey]),
-              let fileSize = values.fileSize,
-              Int64(fileSize) <= syncDiskReadLimitBytes,
-              let data = try? Data(contentsOf: fileURL),
-              let image = UIImage(data: data) else {
-            return nil
-        }
-        storeInMemory(image, forKey: key)
-        return image
+    /// Strictly memory-only synchronous cache lookup (`NSCache`) safe for SwiftUI `init`/`body`.
+    /// Disk reads and ImageIO downsampling are performed asynchronously off MainActor via `image(for:)`.
+    public func cachedImage(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) -> UIImage? {
+        memoryImage(for: url, maxPixelSize: maxPixelSize)
     }
 
-    /// Loads an image through Memory -> Disk -> Network with in-flight request deduplication.
-    public func image(for url: URL) async -> UIImage? {
-        if let mem = memoryImage(for: url) {
-            return mem
+    /// Loads an image through Memory -> Disk -> Network with in-flight request deduplication
+    /// and off-MainActor ImageIO downsampling.
+    public func image(for url: URL, maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize) async -> UIImage? {
+        await loadImageOutcome(for: url, maxPixelSize: maxPixelSize).image
+    }
+
+    /// Loads an image and returns structured cache-tier / error-category telemetry metadata.
+    public func loadImageOutcome(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) async -> ImageLoadOutcome {
+        if let mem = memoryImage(for: url, maxPixelSize: maxPixelSize) {
+            return ImageLoadOutcome(image: mem, cacheSource: .memory, errorCategory: nil)
         }
 
-        let key = cacheKey(for: url)
-        let task = deduplicatedTask(for: url, key: key)
+        let diskKey = cacheKey(for: url)
+        let memKey = memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+        let task = deduplicatedTask(for: url, diskKey: diskKey, memoryKey: memKey, maxPixelSize: maxPixelSize)
         return await task.value
     }
 
-    private func deduplicatedTask(for url: URL, key: String) -> Task<UIImage?, Never> {
+    private func deduplicatedTask(
+        for url: URL,
+        diskKey: String,
+        memoryKey: String,
+        maxPixelSize: Int
+    ) -> Task<ImageLoadOutcome, Never> {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = inFlightTasks[key] {
+        if let existing = inFlightTasks[memoryKey] {
             return existing
         }
-        let newTask = Task<UIImage?, Never> { [weak self] in
-            guard let self else { return nil }
-            defer { self.clearInFlightTask(forKey: key) }
-            return await self.loadFromDiskOrNetwork(url: url, key: key)
+        // detached-justification: offload disk cache read, network fetch, and ImageIO downsampling strictly off MainActor.
+        let newTask = Task.detached(priority: .userInitiated) { [weak self] () -> ImageLoadOutcome in
+            guard let self else {
+                return ImageLoadOutcome(image: nil, cacheSource: .none, errorCategory: .cancelled)
+            }
+            defer { self.clearInFlightTask(forKey: memoryKey) }
+            return await self.loadFromDiskOrNetwork(
+                url: url,
+                diskKey: diskKey,
+                memoryKey: memoryKey,
+                maxPixelSize: maxPixelSize
+            )
         }
-        inFlightTasks[key] = newTask
+        inFlightTasks[memoryKey] = newTask
         return newTask
     }
 
@@ -137,15 +195,20 @@ public final class RemoteImageCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func loadFromDiskOrNetwork(url: URL, key: String) async -> UIImage? {
+    private func loadFromDiskOrNetwork(
+        url: URL,
+        diskKey: String,
+        memoryKey: String,
+        maxPixelSize: Int
+    ) async -> ImageLoadOutcome {
         let lowerHost = url.host?.lowercased() ?? ""
 
-        let fileURL = diskDirectory.appendingPathComponent(key)
+        let fileURL = diskDirectory.appendingPathComponent(diskKey)
         if let data = try? Data(contentsOf: fileURL),
-           let image = UIImage(data: data) {
-            storeInMemory(image, forKey: key)
+           let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) {
+            storeInMemory(image, forKey: memoryKey)
             touchDiskFile(at: fileURL)
-            return image
+            return ImageLoadOutcome(image: image, cacheSource: .disk, errorCategory: nil)
         }
 
         // Upgrade plain http:// image URLs to https:// defensively so iOS ATS never blocks legacy covers.
@@ -181,20 +244,69 @@ public final class RemoteImageCache: @unchecked Sendable {
             request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
         }
 
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let image = UIImage(data: data) else {
-            return nil
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            return ImageLoadOutcome(
+                image: nil,
+                cacheSource: .network,
+                errorCategory: ReliabilityErrorCategory.classify(error)
+            )
         }
 
-        store(data, image: image, forKey: key)
-        return image
+        guard let http = response as? HTTPURLResponse else {
+            return ImageLoadOutcome(image: nil, cacheSource: .network, errorCategory: .network)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            return ImageLoadOutcome(
+                image: nil,
+                cacheSource: .network,
+                errorCategory: ReliabilityErrorCategory.fromHTTPStatus(http.statusCode)
+            )
+        }
+        guard let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else {
+            return ImageLoadOutcome(image: nil, cacheSource: .network, errorCategory: .decodeFailed)
+        }
+
+        store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
+        return ImageLoadOutcome(image: image, cacheSource: .network, errorCategory: nil)
+    }
+
+    /// Off-MainActor ImageIO downsampling & immediate pixel buffer decode so Core Animation
+    /// never stalls the main thread decoding multi-megapixel images during scroll commits.
+    private static func decodeDownsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        #if canImport(ImageIO)
+        let clampedCap = max(64, maxPixelSize)
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelW = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
+            let pixelH = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+            let maxDimension = max(pixelW, pixelH)
+            let targetPixelSize = maxDimension > 0 ? min(maxDimension, clampedCap) : clampedCap
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, targetPixelSize)
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        #endif
+        return UIImage(data: data)
     }
 
     private func cacheKey(for url: URL) -> String {
         let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func memoryCacheKey(for url: URL, maxPixelSize: Int) -> String {
+        "\(cacheKey(for: url))@\(max(64, maxPixelSize))"
     }
 
     private func estimatedCost(for image: UIImage) -> Int {
@@ -205,40 +317,27 @@ public final class RemoteImageCache: @unchecked Sendable {
         return max(1, pixels * 4)
     }
 
-    private func touchLocked(_ key: String) {
-        if let idx = lruOrder.lastIndex(of: key) {
-            if idx != lruOrder.count - 1 {
-                lruOrder.remove(at: idx)
-                lruOrder.append(key)
-            }
-        } else {
-            lruOrder.append(key)
-        }
-    }
-
     private func storeInMemory(_ image: UIImage, forKey key: String) {
         let cost = estimatedCost(for: image)
-        lock.lock()
-        if let previous = memory[key] {
-            currentMemoryBytes -= previous.costBytes
-        }
-        memory[key] = MemoryEntry(image: image, costBytes: cost)
-        currentMemoryBytes += cost
-        touchLocked(key)
-
-        while (memory.count > maxMemoryCount || currentMemoryBytes > maxMemoryBytes),
-              let oldestKey = lruOrder.first {
-            lruOrder.removeFirst()
-            if let evicted = memory.removeValue(forKey: oldestKey) {
-                currentMemoryBytes = max(0, currentMemoryBytes - evicted.costBytes)
-            }
-        }
-        lock.unlock()
+        memoryCache.setObject(image, forKey: CacheKeyBox(key), cost: cost)
     }
 
-    private func store(_ data: Data, image: UIImage, forKey key: String) {
-        storeInMemory(image, forKey: key)
-        let fileURL = diskDirectory.appendingPathComponent(key)
+    private func ensureDiskDirectoryIfNeeded() {
+        lock.lock()
+        let alreadyEnsured = didEnsureDiskDirectory
+        if !alreadyEnsured {
+            didEnsureDiskDirectory = true
+        }
+        lock.unlock()
+        if !alreadyEnsured {
+            try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+        }
+    }
+
+    private func store(_ data: Data, image: UIImage, diskKey: String, memoryKey: String) {
+        storeInMemory(image, forKey: memoryKey)
+        ensureDiskDirectoryIfNeeded()
+        let fileURL = diskDirectory.appendingPathComponent(diskKey)
         try? data.write(to: fileURL, options: .atomic)
 
         lock.lock()
@@ -301,10 +400,13 @@ public final class RemoteImageCache: @unchecked Sendable {
 }
 
 /// Zero-flicker SwiftUI remote image view backed by `RemoteImageCache`.
-/// Synchronously resolves memory/fast-disk cache hits in `init` so cached images render on Frame 0.
+/// Synchronously resolves memory-only (`NSCache`) hits in `init` and performs disk reads +
+/// ImageIO downsampling strictly off MainActor inside `.task(id:)`.
 public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
     private let url: URL
     private let placeholderDelay: Duration?
+    private let maxPixelSize: Int
+    private let telemetrySurface: ReliabilityImageSurface?
     private let onFailure: (() -> Void)?
     private let content: (Image) -> Content
     private let placeholder: () -> Placeholder
@@ -318,6 +420,8 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
     public init(
         url: URL,
         placeholderDelay: Duration? = nil,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize,
+        telemetrySurface: ReliabilityImageSurface? = nil,
         onFailure: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
@@ -325,11 +429,14 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
     ) {
         self.url = url
         self.placeholderDelay = placeholderDelay
+        self.maxPixelSize = maxPixelSize
+        self.telemetrySurface = telemetrySurface
         self.onFailure = onFailure
         self.content = content
         self.placeholder = placeholder
         self.failure = failure
-        let initial = RemoteImageCache.shared.cachedImage(for: url)
+        // Strictly memory-only (NSCache) lookup — zero disk I/O or decode on MainActor.
+        let initial = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
         self._loadedImage = State(initialValue: initial)
         self._loadedURL = State(initialValue: initial != nil ? url : nil)
         self._showDelayedPlaceholder = State(initialValue: placeholderDelay == nil)
@@ -339,7 +446,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         if loadedURL == url, let loadedImage {
             return loadedImage
         }
-        return RemoteImageCache.shared.memoryImage(for: url)
+        return RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
     }
 
     public var body: some View {
@@ -355,13 +462,19 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
             }
         }
         .task(id: url) {
-            if let cached = RemoteImageCache.shared.cachedImage(for: url) {
+            // Do not re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
+            if loadedURL == url && loadedImage != nil {
+                didFail = false
+                return
+            }
+            if let cached = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize) {
                 loadedImage = cached
                 loadedURL = url
                 didFail = false
                 return
             }
 
+            let timer = ReliabilityOperationTimer()
             loadedImage = nil
             loadedURL = nil
             didFail = false
@@ -377,17 +490,44 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 }
             }
 
-            let fetched = await RemoteImageCache.shared.image(for: url)
+            let outcome = await RemoteImageCache.shared.loadImageOutcome(
+                for: url,
+                maxPixelSize: maxPixelSize
+            )
             delayTask?.cancel()
             guard !Task.isCancelled else { return }
 
-            if let fetched {
+            let elapsedMS = timer.elapsedMilliseconds()
+            if let fetched = outcome.image {
                 loadedImage = fetched
                 loadedURL = url
                 didFail = false
+                if let surface = telemetrySurface {
+                    LiveServicesManager.reliabilityTelemetry.recordArticleImageLoad(
+                        operationID: timer.operationID,
+                        surface: surface,
+                        result: .success,
+                        cacheHit: outcome.cacheSource,
+                        durationMS: elapsedMS,
+                        networkState: .online
+                    )
+                }
             } else {
                 didFail = true
                 onFailure?()
+                if let surface = telemetrySurface {
+                    let errorCat = outcome.errorCategory ?? .unknown
+                    let networkState: ReliabilityNetworkState = (errorCat == .offline) ? .offline : .online
+                    LiveServicesManager.reliabilityTelemetry.recordArticleImageLoad(
+                        operationID: timer.operationID,
+                        surface: surface,
+                        result: .failure,
+                        cacheHit: outcome.cacheSource,
+                        errorCategory: errorCat,
+                        durationMS: elapsedMS,
+                        networkState: networkState
+                    )
+                }
             }
         }
     }
@@ -408,6 +548,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let enableFullScreenTap: Bool
     private let onOpenFullScreen: ((URL) -> Void)?
     private let onFailure: (() -> Void)?
+    private let telemetrySurface: ReliabilityImageSurface
     private let placeholder: () -> Placeholder
     private let failure: () -> Failure
 
@@ -422,6 +563,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         enableFullScreenTap: Bool = false,
         onOpenFullScreen: ((URL) -> Void)? = nil,
         onFailure: (() -> Void)? = nil,
+        telemetrySurface: ReliabilityImageSurface = .articleInline,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -433,6 +575,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.enableFullScreenTap = enableFullScreenTap
         self.onOpenFullScreen = onOpenFullScreen
         self.onFailure = onFailure
+        self.telemetrySurface = telemetrySurface
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -445,6 +588,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         enableFullScreenTap: Bool = false,
         onOpenFullScreen: ((URL) -> Void)? = nil,
         onFailure: (() -> Void)? = nil,
+        telemetrySurface: ReliabilityImageSurface = .articleHero,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -456,6 +600,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.enableFullScreenTap = enableFullScreenTap
         self.onOpenFullScreen = onOpenFullScreen
         self.onFailure = onFailure
+        self.telemetrySurface = telemetrySurface
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -470,6 +615,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         enableFullScreenTap: Bool = false,
         onOpenFullScreen: ((URL) -> Void)? = nil,
         onFailure: (() -> Void)? = nil,
+        telemetrySurface: ReliabilityImageSurface = .discoverCard,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -481,8 +627,16 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.enableFullScreenTap = enableFullScreenTap
         self.onOpenFullScreen = onOpenFullScreen
         self.onFailure = onFailure
+        self.telemetrySurface = telemetrySurface
         self.placeholder = placeholder
         self.failure = failure
+    }
+
+    private var targetMaxPixelSize: Int {
+        if let fixedHeight {
+            return min(RemoteImageCache.defaultMaxPixelSize, max(360, Int((fixedHeight * 3.0).rounded())))
+        }
+        return RemoteImageCache.defaultMaxPixelSize
     }
 
     public var body: some View {
@@ -491,6 +645,8 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                 if let url {
                     CachedRemoteImage(
                         url: url,
+                        maxPixelSize: targetMaxPixelSize,
+                        telemetrySurface: telemetrySurface,
                         onFailure: onFailure,
                         content: { image in
                             image
@@ -575,6 +731,8 @@ public struct NaturalFitRemoteImage: View {
     public var body: some View {
         let remoteImage = CachedRemoteImage(
             url: url,
+            maxPixelSize: RemoteImageCache.defaultMaxPixelSize,
+            telemetrySurface: .articleInline,
             content: { image in
                 image
                     .resizable()
@@ -663,6 +821,8 @@ public struct FullScreenImageViewer: View {
             CachedRemoteImage(
                 url: url,
                 placeholderDelay: .milliseconds(150),
+                maxPixelSize: 2400,
+                telemetrySurface: .fullScreen,
                 content: { image in
                     image
                         .resizable()

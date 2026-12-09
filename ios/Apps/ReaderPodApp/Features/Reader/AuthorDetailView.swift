@@ -986,7 +986,10 @@ public struct AuthorDetailView: View {
         if liveEssays.isEmpty, let lastError = fallbackResult.lastError {
             let httpStatus: Int? = if let rssErr = lastError as? RSSFeedFetcherError, case .httpError(let code) = rssErr { code } else { nil }
             LiveServicesManager.trackAuthorFeedLoadFailed(
-                domain: fallbackDomain, author: displayAuthorName, reason: lastError.localizedDescription, httpStatus: httpStatus
+                domain: fallbackDomain,
+                author: displayAuthorName,
+                reason: ReliabilityErrorCategory.classify(lastError).rawValue,
+                httpStatus: httpStatus
             )
             feedErrorMessage = displayEssays.isEmpty ? "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again." : nil
         }

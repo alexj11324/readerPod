@@ -6,6 +6,17 @@ import PostHog
 import ReaderPodCore
 import RevenueCat
 import StoreKit
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private struct PostHogReliabilityTelemetrySink: ReliabilityTelemetrySink {
+    func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+        Task { @MainActor in
+            LiveServicesManager.captureReliabilityEvent(event, properties: properties)
+        }
+    }
+}
 
 /// Configures live Clerk, RevenueCat, and PostHog SDKs from Info.plist keys (zero hardcoded secrets in Swift).
 @MainActor
@@ -16,6 +27,37 @@ public enum LiveServicesManager {
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static let accountEmailDefaultsKey = "readerpod.account.email"
+    private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
+
+    /// Privacy-safe, bounded, monotonic-clock reliability telemetry emitter reusing the existing PostHog SDK.
+    /// High-frequency image events use a lower 25% deterministic sample rate and isolated 40/min bucket
+    /// so scrolling can never starve core reader/feed/source lifecycle events.
+    public nonisolated static let reliabilityTelemetry = ReliabilityTelemetryEmitter(
+        sink: PostHogReliabilityTelemetrySink(),
+        context: .fallback,
+        configuration: ReliabilityTelemetryConfiguration(
+            isEnabled: true,
+            defaultSampleRate: 1.0,
+            imageSampleRate: 0.25,
+            maxQueuedEvents: 128,
+            maxEventsPerMinute: 120,
+            maxImageEventsPerMinute: 40,
+            deliverSynchronously: false
+        )
+    )
+
+    static func captureReliabilityEvent(
+        _ event: String,
+        properties: [String: ReliabilityPropertyValue]
+    ) {
+        guard isPostHogConfigured, isTelemetryEnabled else { return }
+        var bridged: [String: Any] = [:]
+        bridged.reserveCapacity(properties.count)
+        for (key, value) in properties {
+            bridged[key] = value.rawFoundationValue
+        }
+        PostHogSDK.shared.capture(event, properties: bridged)
+    }
 
     public enum ProPurchaseError: LocalizedError {
         case notConfigured
@@ -95,9 +137,65 @@ public enum LiveServicesManager {
         return components.url ?? URL(fileURLWithPath: "/")
     }
 
+    public static var isTelemetryEnabled: Bool {
+        !UserDefaults.standard.bool(forKey: telemetryOptOutDefaultsKey)
+    }
+
+    public static func setTelemetryEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(!enabled, forKey: telemetryOptOutDefaultsKey)
+        reliabilityTelemetry.setEnabled(enabled)
+        guard isPostHogConfigured else { return }
+        if enabled {
+            PostHogSDK.shared.optIn()
+        } else {
+            PostHogSDK.shared.optOut()
+        }
+    }
+
+    private static func buildTelemetryContext() -> ReliabilityTelemetryContext {
+        let appVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.0.0"
+        let appBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "1"
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osVersionString = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+        let deviceClass: ReliabilityDeviceClass = {
+            #if targetEnvironment(simulator)
+            return .simulator
+            #elseif canImport(UIKit)
+            switch UIDevice.current.userInterfaceIdiom {
+            case .pad: return .ipad
+            case .phone: return .iphone
+            case .mac: return .mac
+            default: return .unknown
+            }
+            #else
+            return .mac
+            #endif
+        }()
+        let environment: String = {
+            #if DEBUG
+            return "debug"
+            #else
+            return apiBaseURL.host?.contains("preview") == true ? "staging" : "release"
+            #endif
+        }()
+        return ReliabilityTelemetryContext(
+            appVersion: appVersion,
+            appBuild: appBuild,
+            osVersion: osVersionString,
+            deviceClass: deviceClass,
+            environment: environment
+        )
+    }
+
     public static func configureIfNeeded() {
         guard !isConfigured else { return }
         isConfigured = true
+
+        let telemetryEnabled = isTelemetryEnabled
+        reliabilityTelemetry.updateContext(buildTelemetryContext())
+        reliabilityTelemetry.setEnabled(telemetryEnabled)
 
         if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
            !clerkKey.isEmpty
@@ -119,6 +217,11 @@ public enum LiveServicesManager {
                 .flatMap { $0.isEmpty ? nil : $0 } ?? "https://us.i.posthog.com"
             let config = PostHogConfig(projectToken: phToken, host: phHost)
             config.errorTrackingConfig.autoCapture = true
+            // Session replay stays disabled by default for private reading, newsletters, and Folio (Issue #30).
+            #if os(iOS)
+            config.sessionReplay = false
+            #endif
+            config.optOut = !telemetryEnabled
             PostHogSDK.shared.setup(config)
             isPostHogConfigured = true
         }
@@ -158,20 +261,23 @@ public enum LiveServicesManager {
 
     /// Captures structured critical-path telemetry (extraction, transcript waterfall, translation, Folio, audio) into PostHog.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
+        guard isPostHogConfigured, isTelemetryEnabled else { return }
         PostHogSDK.shared.capture(event, properties: properties)
     }
 
-    /// Captures structured author feed/profile resolution failures into PostHog for observability.
+    /// Captures privacy-sanitized author feed/profile resolution failures into PostHog without leaking raw error text or PII.
     public static func trackAuthorFeedLoadFailed(
         domain: String,
         author: String,
         reason: String,
         httpStatus: Int? = nil
     ) {
+        _ = author
+        let safeDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
+        let safeReason = ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary(reason)
         var properties: [String: Any] = [
-            "domain": domain,
-            "author": author,
-            "reason": reason
+            "domain": ReliabilityPrivacySanitizer.isSafeStringValue(safeDomain) ? safeDomain : "unknown",
+            "error_category": safeReason
         ]
         if let httpStatus {
             properties["http_status"] = httpStatus
@@ -185,7 +291,9 @@ public enum LiveServicesManager {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
         guard let userID = currentUserID, !userID.isEmpty else { return }
-        PostHogSDK.shared.identify(userID)
+        if isPostHogConfigured, isTelemetryEnabled {
+            PostHogSDK.shared.identify(userID)
+        }
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logIn(userID)
         }
@@ -375,6 +483,7 @@ public enum LiveServicesManager {
             _ = try? await Purchases.shared.logOut()
         }
         PostHogSDK.shared.reset()
+        reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
 
@@ -411,6 +520,7 @@ public enum LiveServicesManager {
             _ = try? await Purchases.shared.logOut()
         }
         PostHogSDK.shared.reset()
+        reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
     }
 
