@@ -69,7 +69,7 @@ jobs:
           echo "All feature spec directories validated."
 
       - name: Check PR traceability (SDD Track or Lightweight Track)
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'mergify/merge-queue/')
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |

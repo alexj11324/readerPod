@@ -134,5 +134,14 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       typeof pkg.scripts?.deploy === "string" && pkg.scripts.deploy.includes('process.env.CI !== "true"'),
       "infra/package.json deploy script must fail closed outside CI"
     );
+
+    const backendCi = readText(".github/workflows/backend-ci.yml");
+    assert.ok(backendCi.includes("name: Backend CI Gate"), "backend-ci.yml must expose always-reporting Backend CI Gate");
+    const iosCi = readText(".github/workflows/ios-ci.yml");
+    assert.ok(iosCi.includes("name: iOS Core & Build Gate"), "ios-ci.yml must expose always-reporting iOS Core & Build Gate");
+    const mergify = readText(".mergify.yml");
+    assert.ok(mergify.includes("queue_rules:"), ".mergify.yml must define queue_rules for Mergify Merge Queue");
+    assert.ok(mergify.includes("check-success = Backend CI Gate"), ".mergify.yml must gate merges on Backend CI Gate");
+    assert.ok(mergify.includes("check-success = iOS Core & Build Gate"), ".mergify.yml must gate merges on iOS Core & Build Gate");
   });
 });
