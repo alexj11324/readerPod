@@ -253,20 +253,32 @@ jobs:
           curl -fsS https://api.getreaderpod.app/health | grep -q '"status":"ok"'
           echo "==> Checking deep Django -> PlanetScale Postgres -> R2 readiness (/v1/health/deep)"
           DEEP_BODY="$(mktemp)"
+          trap 'rm -f "${DEEP_BODY}"' EXIT
           DEEP_STATUS="000"
-          for attempt in 1 2 3 4; do
-            DEEP_STATUS="$(curl -sS --max-time 30 -o "${DEEP_BODY}" -w '%{http_code}' https://api.getreaderpod.app/v1/health/deep || echo "000")"
-            if [ "${DEEP_STATUS}" = "200" ] || [ "${DEEP_STATUS}" = "503" ]; then
+          MAX_ATTEMPTS=6
+          for ATTEMPT in $(seq 1 "${MAX_ATTEMPTS}"); do
+            : > "${DEEP_BODY}"
+            if ! DEEP_STATUS="$(curl -sS --max-time 45 -o "${DEEP_BODY}" -w '%{http_code}' https://api.getreaderpod.app/v1/health/deep)"; then
+              DEEP_STATUS="000"
+            fi
+            echo "Attempt ${ATTEMPT}/${MAX_ATTEMPTS}: HTTP ${DEEP_STATUS}"
+            cat "${DEEP_BODY}"
+            echo ""
+            if [ "${DEEP_STATUS}" = "200" ]; then
               break
             fi
-            echo "  Attempt ${attempt}/4 returned HTTP ${DEEP_STATUS} (container cold start); retrying in 5s..."
-            sleep 5
+            if [ "${DEEP_STATUS}" = "503" ] && grep -qE '"(pending_migrations|r2_credentials_missing)"' "${DEEP_BODY}" 2>/dev/null; then
+              echo "::error::Deterministic readiness failure on GET /v1/health/deep (attempt ${ATTEMPT}/${MAX_ATTEMPTS}); aborting cold-start retries."
+              break
+            fi
+            if [ "${ATTEMPT}" -lt "${MAX_ATTEMPTS}" ]; then
+              echo "Retrying /v1/health/deep in 10s (waiting for DjangoBackendContainer cold start)..."
+              sleep 10
+            fi
           done
-          cat "${DEEP_BODY}"
-          echo ""
           if [ "${REQUIRE_DEEP_HEALTH:-true}" != "false" ]; then
             if [ "${DEEP_STATUS}" != "200" ]; then
-              echo "::error::Deep readiness gate FAILED (HTTP ${DEEP_STATUS}) on GET /v1/health/deep — production Postgres migrations or R2 credentials are out of sync!"
+              echo "::error::Deep readiness gate FAILED (HTTP ${DEEP_STATUS}) on GET /v1/health/deep after ${MAX_ATTEMPTS} attempts — production Postgres migrations or R2 credentials are out of sync!"
               exit 1
             fi
           fi

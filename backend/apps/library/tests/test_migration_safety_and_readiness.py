@@ -211,3 +211,33 @@ def test_django_migration_safety_guard_passes_repo_and_blocks_hazards(tmp_path):
     )
     _, violations = guard.scan_migrations(tmp_path)
     assert any("DESTRUCTIVE_RAW_SQL" in v for v in violations)
+
+
+def test_parse_database_url_preserves_planetscale_sslmode_verify_full():
+    from readerpod.settings import parse_database_url
+
+    pscale_url = (
+        "postgresql://readerpod:secret@gcp-us-east4-1.pg.psdb.cloud:5432/postgres"
+        "?sslmode=verify-full&sslrootcert=system"
+    )
+    cfg = parse_database_url(pscale_url)
+    assert cfg["ENGINE"] == "django.db.backends.postgresql"
+    assert cfg["CONN_MAX_AGE"] == 60
+    assert cfg["OPTIONS"]["sslmode"] == "verify-full"
+    assert cfg["OPTIONS"]["sslrootcert"] == "system"
+
+    # Postgres URLs without an explicit sslmode still fail-closed to sslmode=require.
+    bare_pg_url = "postgresql://readerpod:secret@gcp-us-east4-1.pg.psdb.cloud:5432/postgres"
+    bare_cfg = parse_database_url(bare_pg_url)
+    assert bare_cfg["OPTIONS"]["sslmode"] == "require"
+
+    # Empty sslmode query values also fall back to sslmode=require.
+    blank_ssl_url = f"{bare_pg_url}?sslmode="
+    blank_cfg = parse_database_url(blank_ssl_url)
+    assert blank_cfg["OPTIONS"]["sslmode"] == "require"
+
+    # SQLite URLs must never inject sslmode.
+    sqlite_cfg = parse_database_url("sqlite:///tmp/readerpod-test.sqlite3")
+    assert sqlite_cfg["ENGINE"] == "django.db.backends.sqlite3"
+    assert sqlite_cfg["CONN_MAX_AGE"] == 0
+    assert "sslmode" not in sqlite_cfg.get("OPTIONS", {})
