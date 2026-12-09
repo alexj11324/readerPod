@@ -297,12 +297,14 @@ private struct ArticleNotebookContentView: View {
                             )
                             .padding(.top, 24)
                         } else {
+                            let resolutionContext = ArticleHighlightResolutionContext(item: liveItem)
+                            let fallbackLang = store.languagePreferences.preferredReadLanguage
                             ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
                                 highlightEntryRow(
                                     ann,
                                     percent: readingPercent(for: ann, in: liveItem, index: index),
                                     canJump: liveItem != nil,
-                                    isUnresolved: isAnnotationUnresolved(ann, in: liveItem)
+                                    isUnresolved: resolutionContext?.isUnresolved(ann, fallbackLanguage: fallbackLang) ?? false
                                 )
                             }
                         }
@@ -412,12 +414,14 @@ private struct ArticleNotebookContentView: View {
                                     .padding(.vertical, 2)
                                 }
 
+                                let resolutionContext = ArticleHighlightResolutionContext(item: group.item)
+                                let fallbackLang = store.languagePreferences.preferredReadLanguage
                                 ForEach(Array(group.annotations.enumerated()), id: \.element.id) { index, ann in
                                     highlightEntryRow(
                                         ann,
                                         percent: readingPercent(for: ann, in: group.item, index: index),
                                         canJump: group.item != nil,
-                                        isUnresolved: isAnnotationUnresolved(ann, in: group.item)
+                                        isUnresolved: resolutionContext?.isUnresolved(ann, fallbackLanguage: fallbackLang) ?? false
                                     )
                                 }
                             }
@@ -577,40 +581,52 @@ private struct ArticleNotebookContentView: View {
         .accessibilityLabel(isPresentedAsSheet ? "Notebook options" : "Highlights options")
     }
 
-    private func isAnnotationUnresolved(_ ann: ReaderAnnotation, in item: LibraryItemViewModel?) -> Bool {
-        guard let item, !item.blocks.isEmpty else { return false }
-        let aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: item.articleID)
-        let canonicalLocatorID = LocatorBuilder.resolveLocator(ann.locatorID, aliases: aliases)
-        guard let block = item.blocks.first(where: { $0.locatorID == canonicalLocatorID }) else {
-            return true
+    private struct ArticleHighlightResolutionContext {
+        let blocksByLocator: [String: ContentBlock]
+        let aliases: [String: String]?
+        let detectedLanguage: String
+
+        init?(item: LibraryItemViewModel?) {
+            guard let item, !item.blocks.isEmpty else { return nil }
+            self.blocksByLocator = Dictionary(
+                item.blocks.map { ($0.locatorID, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            self.aliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: item.articleID)
+            self.detectedLanguage = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
         }
-        let detectedLanguage = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
-        let anchor = ann.highlightAnchor(articleDetectedLanguage: detectedLanguage)
-        if anchor.track == .original {
+
+        func isUnresolved(_ ann: ReaderAnnotation, fallbackLanguage: SupportedLanguage) -> Bool {
+            let canonicalLocatorID = LocatorBuilder.resolveLocator(ann.locatorID, aliases: aliases)
+            guard let block = blocksByLocator[canonicalLocatorID] else {
+                return true
+            }
+            let anchor = ann.highlightAnchor(articleDetectedLanguage: detectedLanguage)
+            if anchor.track == .original {
+                let res = HighlightAnchorResolver.resolve(
+                    anchor: anchor,
+                    in: block.plainText,
+                    targetLocatorID: block.locatorID,
+                    targetTrack: .original,
+                    locatorAliases: aliases
+                )
+                return !res.isResolved
+            }
+            let targetLang = SupportedLanguage(rawValue: anchor.viewLanguage) ?? fallbackLanguage
+            guard let cachedTranslation = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLang),
+                  !cachedTranslation.isEmpty else {
+                return false
+            }
             let res = HighlightAnchorResolver.resolve(
                 anchor: anchor,
-                in: block.plainText,
+                in: cachedTranslation,
                 targetLocatorID: block.locatorID,
-                targetTrack: .original,
+                targetTrack: .translation,
+                targetLanguage: anchor.viewLanguage,
                 locatorAliases: aliases
             )
             return !res.isResolved
         }
-        // Translation track may not be cached yet on cold launch; only flag unresolved if cached text disagrees.
-        let targetLang = SupportedLanguage(rawValue: anchor.viewLanguage) ?? store.languagePreferences.preferredReadLanguage
-        guard let cachedTranslation = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLang),
-              !cachedTranslation.isEmpty else {
-            return false
-        }
-        let res = HighlightAnchorResolver.resolve(
-            anchor: anchor,
-            in: cachedTranslation,
-            targetLocatorID: block.locatorID,
-            targetTrack: .translation,
-            targetLanguage: anchor.viewLanguage,
-            locatorAliases: aliases
-        )
-        return !res.isResolved
     }
 
     private func highlightEntryRow(

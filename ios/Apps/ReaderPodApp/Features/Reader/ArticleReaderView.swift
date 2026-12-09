@@ -757,7 +757,9 @@ public struct ArticleReaderView: View {
                     )
                 case .annotationEditor(let block, let anchor, let selectedQuote):
                     let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: selectedQuote)
-                    let activeText = (selectedQuote?.isEmpty == false) ? selectedQuote! : ((existingAnnotation?.quotedText.isEmpty == false) ? existingAnnotation!.quotedText : activeDisplayText(for: block))
+                    let activeText = selectedQuote.flatMap { $0.isEmpty ? nil : $0 }
+                        ?? existingAnnotation.flatMap { $0.quotedText.isEmpty ? nil : $0.quotedText }
+                        ?? activeDisplayText(for: block)
                     let effectiveLanguage = anchor?.viewLanguage ?? (languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue)
                     let effectiveTrack = anchor?.track ?? (languageMode == .fullTranslation ? .translation : .original)
                     let effectiveVersion = anchor?.contentVersion ?? ArticleDocumentProjectionCache.shared.contentVersion(for: liveItem.articleID)

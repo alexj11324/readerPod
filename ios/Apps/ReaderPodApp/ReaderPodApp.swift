@@ -1208,13 +1208,21 @@ private struct ReaderPodCommands: Commands {
 
             Divider()
 
-            Button("Find in Library") {
-                dismissModals()
-                store.selectedPrimaryTab = .search
-                store.selectedSidebarDestination = .primary(.search)
+            if store.activeReaderDepth > 0 {
+                Button("Find in Article") {
+                    NotificationCenter.default.post(name: .readerPodPresentNativeFind, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
+            } else {
+                Button("Find in Library") {
+                    dismissModals()
+                    store.selectedPrimaryTab = .search
+                    store.selectedSidebarDestination = .primary(.search)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(commandsDisabled)
             }
-            .keyboardShortcut("f", modifiers: .command)
-            .disabled(commandsDisabled)
         }
     }
 }

@@ -242,6 +242,8 @@ final class TextKit2NativeReaderTests: XCTestCase {
     func testReaderFindHostProvidesIPadKeyboardShortcuts() {
         let host = ReaderFindHostView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         XCTAssertTrue(host.canBecomeFirstResponder)
+        XCTAssertTrue(host.isUserInteractionEnabled, "isUserInteractionEnabled must stay true so UIKit becomeFirstResponder & UIFindInteraction succeed")
+        XCTAssertNil(host.hitTest(.zero, with: nil), "hitTest must return nil so touches pass cleanly through to ScrollView")
         let inputs = Set((host.keyCommands ?? []).compactMap(\.input))
         XCTAssertTrue(inputs.contains("f"))
         XCTAssertTrue(inputs.contains("g"))

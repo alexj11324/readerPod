@@ -270,6 +270,12 @@ public final class ReaderFindHostView: UIView {
 
     public override var canBecomeFirstResponder: Bool { true }
 
+    /// Pass all pointer/touch events through while keeping `isUserInteractionEnabled == true`
+    /// so `becomeFirstResponder()` and `UIFindInteraction` succeed on UIKit.
+    public override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        nil
+    }
+
     public override var keyCommands: [UIKeyCommand]? {
         var commands: [UIKeyCommand] = [
             UIKeyCommand(
@@ -371,7 +377,7 @@ struct ReaderNativeFindHost: UIViewRepresentable {
     func makeUIView(context: Context) -> ReaderFindHostView {
         let hostView = ReaderFindHostView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         hostView.backgroundColor = .clear
-        hostView.isUserInteractionEnabled = false
+        hostView.isUserInteractionEnabled = true
         hostView.isAccessibilityElement = false
         let interaction = UIFindInteraction(sessionDelegate: context.coordinator)
         hostView.addInteraction(interaction)
@@ -421,6 +427,10 @@ struct ReaderNativeFindHost: UIViewRepresentable {
 }
 #endif
 
+public extension Notification.Name {
+    static let readerPodPresentNativeFind = Notification.Name("readerpod.reader.presentNativeFind")
+}
+
 extension View {
     @ViewBuilder
     func readerNativeFindHost(controller: ReaderDocumentFindController) -> some View {
@@ -433,7 +443,9 @@ extension View {
                 documentSignature: controller.currentDocumentSignature
             )
             .frame(width: 1, height: 1)
-            .allowsHitTesting(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .readerPodPresentNativeFind)) { _ in
+            controller.requestPresentFindNavigator()
         }
         #else
         self
