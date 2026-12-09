@@ -67,6 +67,12 @@ import {
 } from "./discover-prewarm";
 import type { AiBindingLike } from "./jev";
 import {
+  admitEdgeFishTtsCall,
+  admitEdgeVertexCall,
+  EdgeBudgetAdmissionError,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
+import {
   parseMarkdownToCanonicalDocument,
   verifyMarkdownMarkerIntegrity,
   type MarkdownSidecar,
@@ -89,7 +95,8 @@ import {
 
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE">,
-    Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
+    Omit<IntegrationsEnv, "CONTENT_BUCKET">,
+    CostGuardEnv {
   IMPORT_QUEUE: Queue<
     ImportJobQueueMessage | AuthorEnrichQueueMessage | PublisherBrandEnrichQueueMessage
   >;
@@ -694,6 +701,12 @@ export async function callVertexGeminiDetailed(
   }
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:generateContent`;
+  const admission = admitEdgeVertexCall(env, {
+    action: "edge:vertex_generate_content",
+    promptChars: systemInstruction.length + userPrompt.length,
+    endpoint,
+    trigger: "user_tap_translate",
+  });
   const generationConfig: Record<string, unknown> = {
     temperature: options.temperature ?? 0.15,
     thinkingConfig: { thinkingLevel: options.thinkingLevel ?? "LOW" },
@@ -716,36 +729,49 @@ export async function callVertexGeminiDetailed(
 
   const serializedBody = JSON.stringify(requestBody);
   let resp: Response | undefined;
-  for (let attempt = 0; attempt <= VERTEX_RETRY_BASE_DELAYS_MS.length; attempt += 1) {
-    resp = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "cf-aig-authorization": `Bearer ${token}`,
-      },
-      body: serializedBody,
-    });
+  try {
+    for (let attempt = 0; attempt <= VERTEX_RETRY_BASE_DELAYS_MS.length; attempt += 1) {
+      resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "cf-aig-authorization": `Bearer ${token}`,
+        },
+        body: serializedBody,
+      });
 
-    if (resp.ok) {
-      break;
-    }
-
-    const errText = await resp.text();
-    const isRetryable = resp.status === 429 || resp.status === 503;
-    if (isRetryable && attempt < VERTEX_RETRY_BASE_DELAYS_MS.length) {
-      const delayMs = computeVertexRetryDelayMs(attempt, resp.headers.get("Retry-After"));
-      if (delayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (resp.ok) {
+        break;
       }
-      continue;
+
+      const errText = await resp.text();
+      const isRetryable = resp.status === 429 || resp.status === 503;
+      if (isRetryable && attempt < VERTEX_RETRY_BASE_DELAYS_MS.length) {
+        const delayMs = computeVertexRetryDelayMs(attempt, resp.headers.get("Retry-After"));
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+        }
+        continue;
+      }
+
+      throw new Error(`Vertex AI HTTP ${resp.status}: ${errText.slice(0, 300)}`);
     }
 
-    throw new Error(`Vertex AI HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+    if (!resp || !resp.ok) {
+      throw new Error("Vertex AI request failed after retries");
+    }
+  } catch (err) {
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: "vertex_generate_error",
+    });
+    throw err;
   }
-
-  if (!resp || !resp.ok) {
-    throw new Error("Vertex AI request failed after retries");
-  }
+  admission.guard.reconcile(admission.reservation.reservationId, {
+    succeeded: true,
+    reason: "vertex_generate_ok",
+  });
 
   const data = (await resp.json()) as {
     candidates?: Array<{
@@ -821,6 +847,12 @@ async function callVertexGeminiStreamResponse(
   }
 
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:streamGenerateContent?alt=sse`;
+  const admission = admitEdgeVertexCall(env, {
+    action: "edge:vertex_stream_generate",
+    promptChars: systemInstruction.length + userPrompt.length,
+    endpoint,
+    trigger: "user_tap_translate",
+  });
   const requestBody = {
     systemInstruction: { parts: [{ text: systemInstruction }] },
     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
@@ -830,22 +862,41 @@ async function callVertexGeminiStreamResponse(
     },
   };
 
-  const resp = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-      "cf-aig-authorization": `Bearer ${token}`,
-      "cf-aig-skip-cache": "true",
-    },
-    body: JSON.stringify(requestBody),
-    signal: options.signal,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "cf-aig-authorization": `Bearer ${token}`,
+        "cf-aig-skip-cache": "true",
+      },
+      body: JSON.stringify(requestBody),
+      signal: options.signal,
+    });
+  } catch (err) {
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: "vertex_stream_fetch_error",
+    });
+    throw err;
+  }
 
   if (!resp.ok) {
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      succeeded: false,
+      cancelled: true,
+      reason: `vertex_stream_http_${resp.status}`,
+    });
     const errText = await resp.text().catch(() => "");
     throw new Error(`Vertex AI stream (${region}) HTTP ${resp.status}: ${errText.slice(0, 300)}`);
   }
+  admission.guard.reconcile(admission.reservation.reservationId, {
+    succeeded: true,
+    reason: "vertex_stream_ok",
+  });
   return resp;
 }
 
@@ -1892,6 +1943,12 @@ export async function handleLiveBlockTranslation(
       }
     );
   } catch (err) {
+    if (err instanceof EdgeBudgetAdmissionError) {
+      return Response.json(
+        { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
+        { status: err.httpStatus }
+      );
+    }
     return Response.json(
       { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
       { status: 502 }
@@ -2287,7 +2344,10 @@ export async function handleLiveCoReaderAsk(
           grounding_sources: grounded.groundingSources,
           suggested_follow_ups: followUps,
         });
-      } catch {
+      } catch (searchErr) {
+        if (searchErr instanceof EdgeBudgetAdmissionError) {
+          throw searchErr;
+        }
         // Graceful fallback without Google Search so Folio Q&A never fails
       }
     }
@@ -2316,6 +2376,12 @@ export async function handleLiveCoReaderAsk(
       suggested_follow_ups: suggestedFollowUps,
     });
   } catch (err) {
+    if (err instanceof EdgeBudgetAdmissionError) {
+      return Response.json(
+        { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
+        { status: err.httpStatus }
+      );
+    }
     return Response.json(
       { code: "COREADER_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
       { status: 502 }
@@ -2781,6 +2847,21 @@ async function openFishAudioNativeStream(
   const model = (env.FISH_TTS_MODEL || "s3-pro-free").trim() || "s3-pro-free";
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-fish-audio/v1/tts`;
 
+  try {
+    const admission = admitEdgeFishTtsCall(env, {
+      skuId: "fish_audio:s3-pro-free",
+      text,
+      endpoint,
+    });
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      actualUnits: text.length,
+      succeeded: true,
+      reason: "fish_native_tts_admitted",
+    });
+  } catch {
+    return null;
+  }
+
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "cf-aig-authorization": `Bearer ${token}`,
@@ -2839,6 +2920,21 @@ async function synthesizeViaVercelFishS3Pro(
   const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
   const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
   const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
+
+  try {
+    const admission = admitEdgeFishTtsCall(env, {
+      skuId: "vercel_ai_gateway:fish-audio/s3-pro",
+      text,
+      endpoint,
+    });
+    admission.guard.reconcile(admission.reservation.reservationId, {
+      actualUnits: text.length,
+      succeeded: true,
+      reason: "vercel_fish_tts_admitted",
+    });
+  } catch {
+    return null;
+  }
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
