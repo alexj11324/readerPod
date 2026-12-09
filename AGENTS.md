@@ -62,7 +62,13 @@ When product or technical requirements change, **update `spec.md` and acceptance
 ## 4. How to Start a New Feature
 
 1. Check `specs/ROADMAP.md` for feature priority, dependencies, and open ADRs.
-2. Create a clean git branch from `main` (e.g., `002-discover-and-cold-start`).
+2. **Dedicated Git Worktree & Single-Task Branch (MANDATORY)**: Every new feature, bugfix, or independent task MUST start in its own isolated `git worktree` and dedicated branch created from `origin/main`:
+   ```bash
+   git fetch origin main
+   git worktree add -b <type>/<short-topic> <worktree-path> origin/main
+   ```
+   - **One task = one worktree = one branch = one PR.** Never mix unrelated tasks in the same branch or worktree, never push unrelated fixes onto another open PR's branch, and never share a working tree across concurrent agents/sessions.
+   - Remove the temporary worktree (`git worktree remove <worktree-path>`) once its PR is merged.
 3. Run the formal SDD flow via your coding agent starting with `/speckit-specify`, followed by `/speckit-clarify` -> `/speckit-plan` -> `/speckit-checklist` -> `/speckit-tasks` -> `/speckit-analyze`.
 4. Complete any required Phase 0 spikes and ADRs in `docs/adr/` before `/speckit-implement`.
 5. Execute `verification-plan.md` locally on real iOS/iPadOS simulators/devices and staging/local backend before opening a PR.
@@ -77,11 +83,12 @@ Pure documentation edits, typo fixes, dependency bumps without behavior changes,
 ## 6. Non-Skippable Quality Gates
 
 1. **Constitution & ADR Compliance**: Zero AWS, zero cross-platform UI frameworks, zero paywall bypassing, and clear separation of decided baseline vs. unverified candidates.
-2. **Traceability**: Every feature PR links to `specs/###-*/spec.md`, `plan.md`, `tasks.md`, and `verification-plan.md` (or declares Lightweight Track).
-3. **Local Real Acceptance Before CI**: For UI/E2E features, verify on real iPhone & iPad simulators/devices with real English long-form articles, failure paths, and screenshots/recordings. Compile-only or mock screenshots never substitute for real acceptance.
-4. **Repository Hygiene**: Never commit secrets, `.env` files, local caches, or hardcoded local machine paths (`/Users/...`, `/home/...`).
-5. **Non-Interactive Commands**: All shell commands executed by agents MUST be 100% non-interactive (no PTY prompts).
-6. **Simulator Inspection & Figma 1:1 Visual Audit Discipline (MANDATORY)**:
+2. **Worktree & Branch Isolation (MANDATORY)**: Every new feature, bugfix, or independent doc/infra change MUST be developed in its own dedicated `git worktree` + dedicated branch off `origin/main` (see §4). Working on unrelated tasks in the same branch or pushing unrelated commits to another open PR's branch is forbidden.
+3. **Traceability**: Every feature PR links to `specs/###-*/spec.md`, `plan.md`, `tasks.md`, and `verification-plan.md` (or declares Lightweight Track).
+4. **Local Real Acceptance Before CI**: For UI/E2E features, verify on real iPhone & iPad simulators/devices with real English long-form articles, failure paths, and screenshots/recordings. Compile-only or mock screenshots never substitute for real acceptance.
+5. **Repository Hygiene**: Never commit secrets, `.env` files, local caches, or hardcoded local machine paths (`/Users/...`, `/home/...`).
+6. **Non-Interactive Commands**: All shell commands executed by agents MUST be 100% non-interactive (no PTY prompts).
+7. **Simulator Inspection & Figma 1:1 Visual Audit Discipline (MANDATORY)**:
    - **Zero Kill-and-Restart Loops**: NEVER run `xcrun simctl terminate` + `xcrun simctl launch` in a loop to capture multiple screens. Launch `app.readerpod.ios` **once**, then switch screens in-process on the live running app via `scripts/sim-capture.sh <udid> <out_dir> <screens...>` (Darwin notification `app.readerpod.debug.navigate` — zero alerts, zero restarts). Only terminate/relaunch after a fresh `xcodebuild` binary install.
    - **Full Figma 1:1 Coverage (Never Subset-Audit)**: Visual parity audits MUST enumerate **all pages** in Figma (`JS5EViwJvH8J0uUVNWff23`, including Profile sub-screens `06A`/`06B`/`06C`/`06D`/`06E`, `04B`, `02A–02C`, `03A–03F`, `05`), fetch the actual Figma PNG via `figma_figma:get_screenshot`, and inspect side-by-side against live Simulator PNGs. Never report PASS from a partial screen subset or memory.
    - **Real Content First**: Never leave hardcoded fake/placeholder articles as the primary user-visible demo when real extracted articles from the live backend/feed can be displayed.
@@ -97,6 +104,7 @@ Every coding agent, subagent, and contributor MUST follow these 8-domain standar
 5. **D5 — AI / LLM Evals, Prompt Regression & Rendering**: Externalize and version prompts; gate prompt, model, or AI-handler changes with the offline Golden Prompt Eval suite (schema validity, locator grounding, non-refusal, latency/token ceilings) and CJK/Markdown normalization tests.
 6. **D6 — Client–Server API Contracts & Failure Resilience**: Never introduce breaking field renames across Django Ninja or Cloudflare Workers `/v1/*` routes; keep OpenAPI/Edge schemas and Swift DTOs locked via contract checks. Route all iOS HTTP traffic through `ResilientHTTPClient` / `ReaderPodAPIClient` (never bare `URLSession.shared` bypasses) with timeouts, jittered `5xx`/`429` retries, circuit breaking, and Edge rate limiting (`429 Retry-After`) + fail-closed auth.
 7. **D7 — Release Engineering, Feature Flags, CI/CD & Post-Incident Guard Loop**:
+   - **Enterprise CI & Docs-Only Fast-Skip Discipline**: Pure documentation PRs (`**/*.md`, `docs/**`, `specs/**`, `.github/**/*.md`, `LICENSE*`) MUST skip heavy code builds, `macos-26` runners, SwiftLint, Postgres/Django tests, `npm ci`, and deploys via the **Always-Reporting Path-Filter Gate** pattern (never add top-level `on.pull_request.paths` or `paths-ignore` to workflows that own Required Status Checks, or GitHub Ruleset/Mergify checks will hang in Pending). Every workflow MUST declare least-privilege top-level `permissions: contents: read`, explicit `timeout-minutes` per job, PR `concurrency.cancel-in-progress`, Node 24 native actions, and zero non-`main` branches in production deploy triggers. Guard all CI changes with `bash scripts/ci-governance-guard.sh`.
    - Keep `ios/Config/{Debug,Staging,Release}.xcconfig` strictly isolated — NEVER leak `pk_test_*` keys or `preview.workers.dev` URLs into `Release`.
    - Wrap risky AI, extraction, and UI capabilities behind **PostHog Feature Flags** kill-switches with fail-safe local defaults so production regressions can be mitigated in < 60s without an App Store hotfix.
    - **Mandatory Post-Incident → Permanent Guard Loop**: Every bugfix or regression resolution MUST add a permanent automated guard (unit test, golden HTML/prompt fixture, contract test, snapshot test, or `scripts/ios-architecture-guard.sh` rule) so the same bug class can never recur.
@@ -110,6 +118,9 @@ Every coding agent, subagent, and contributor MUST follow these 8-domain standar
 Run every command applicable to the domains you touched (all non-interactive) and report concrete pass/fail output:
 
 ```bash
+# Enterprise CI workflow, Ruleset & Mergify governance guard
+bash scripts/ci-governance-guard.sh
+
 # iOS static architecture, HIG & Anti-AI-Slop guard (43 rules)
 bash scripts/ios-architecture-guard.sh
 

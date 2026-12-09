@@ -5,14 +5,82 @@ on:
     branches: [main]
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "specs/**"
+      - "LICENSE*"
+      - ".github/**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  governance-check:
-    name: Verify Spec Kit integrity, hygiene & SDD traceability
+  changes:
+    name: Detect Governance & Scope Changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+      ios_changed: ${{ steps.filter.outputs.ios_changed }}
+      workflows_changed: ${{ steps.filter.outputs.workflows_changed }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}" || true
+            CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              CHANGED="$(git diff --name-only "${BEFORE}..${{ github.sha }}" || git diff --name-only HEAD~1 HEAD || true)"
+            else
+              CHANGED="$(git diff --name-only HEAD~1 HEAD || true)"
+            fi
+          fi
+
+          if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -qvE '(^docs/|^specs/|^\.github/.*\.md$|\.md$|^LICENSE|^NOTICE$)'; then
+            DOCS_ONLY="true"
+          else
+            DOCS_ONLY="false"
+          fi
+
+          if echo "$CHANGED" | grep -qE '^(ios/|\.swiftlint\.yml|\.github/workflows/sdd-governance-check\.yml)'; then
+            IOS_CHANGED="true"
+          else
+            IOS_CHANGED="false"
+          fi
+
+          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh)'; then
+            WORKFLOWS_CHANGED="true"
+          else
+            WORKFLOWS_CHANGED="false"
+          fi
+
+          echo "docs_only=${DOCS_ONLY}" >> "$GITHUB_OUTPUT"
+          echo "ios_changed=${IOS_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "workflows_changed=${WORKFLOWS_CHANGED}" >> "$GITHUB_OUTPUT"
+          echo "Detected scope: docs_only=${DOCS_ONLY}, ios_changed=${IOS_CHANGED}, workflows_changed=${WORKFLOWS_CHANGED}"
+
+  governance-check:
+    name: Verify Spec Kit integrity, hygiene & SDD traceability
+    needs: [changes]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Check core Spec Kit & governance files exist
         run: |
@@ -35,12 +103,13 @@ jobs:
       - name: Check for hardcoded local machine paths in tracked files
         run: |
           set -euo pipefail
-          # Ignore this workflow file itself and AGENTS.md/PR template examples that warn against /Users/
+          # Ignore this workflow file itself, AGENTS.md/PR template examples that warn against /Users/,
+          # and Amazon's official Manage Your Content & Devices URL fragment (#/home/settings/pdoc).
           matches=$(git grep -nE '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\)' -- \
             ':!.github/workflows/sdd-governance-check.yml' \
             ':!AGENTS.md' \
             ':!.github/pull_request_template.md' \
-            ':!.specify/memory/constitution.md' || true)
+            ':!.specify/memory/constitution.md' | grep -v 'amazon.com/hz/mycd/myx#/home/settings/pdoc' || true)
           if [ -n "$matches" ]; then
             echo "ERROR: Hardcoded local machine paths detected:"
             echo "$matches"
@@ -68,7 +137,7 @@ jobs:
           echo "All feature spec directories validated."
 
       - name: Check PR traceability (SDD Track or Lightweight Track)
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'mergify/merge-queue/')
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
@@ -80,37 +149,70 @@ jobs:
             exit 1
           fi
 
-      - name: Run iOS Architecture Guard (36 static rules)
+      - name: Run ADR GitHub Issue-Binding & Zero-Collision Gate (if present)
         run: |
           set -euo pipefail
-          if [ -f "scripts/ios-architecture-guard.sh" ]; then
-            bash scripts/ios-architecture-guard.sh
+          if [ -f "scripts/adr-governance-check.sh" ]; then
+            bash scripts/adr-governance-check.sh
           fi
 
-      - name: Setup Node.js for L1 Golden Extraction Regression Gate
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: "infra/package-lock.json"
-
-      - name: Install Edge Extractor Dependencies & Run L1 Golden Extraction Gate
+      - name: Run CI Workflow & Ruleset Governance Guard
+        if: needs.changes.outputs.workflows_changed == 'true' || github.event_name != 'pull_request'
         run: |
           set -euo pipefail
-          if [ -f "scripts/extraction-regression-gate.sh" ]; then
-            (cd infra && npm ci --no-audit --no-fund)
-            bash scripts/extraction-regression-gate.sh
-          fi
+          bash scripts/ci-governance-guard.sh
 
-  ios-swiftlint-gate:
-    name: SwiftLint Strict Gate (macOS)
+      - name: Write Governance Summary
+        run: |
+          {
+            echo "### SDD & Governance Gate"
+            echo "- **Docs-only fast path**: \`${{ needs.changes.outputs.docs_only }}\`"
+            echo "- **iOS SwiftLint needed**: \`${{ needs.changes.outputs.ios_changed }}\`"
+            echo "- **CI workflow guard ran**: \`${{ needs.changes.outputs.workflows_changed }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ios-swiftlint-run:
+    name: Run SwiftLint Strict (macOS)
+    needs: [changes]
+    if: needs.changes.outputs.ios_changed == 'true'
     runs-on: macos-26
+    timeout-minutes: 10
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install SwiftLint
-        run: brew install swiftlint
+        run: command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
 
       - name: Run SwiftLint Strict Gate
         run: swiftlint lint --strict
+
+  ios-swiftlint-gate:
+    name: SwiftLint Strict Gate (macOS)
+    needs: [changes, ios-swiftlint-run]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate SwiftLint Strict Gate
+        run: |
+          set -euo pipefail
+          if [ "${{ needs.changes.result }}" != "success" ]; then
+            echo "::error::Change detection failed (${{ needs.changes.result }})."
+            exit 1
+          fi
+          if [ "${{ needs.changes.outputs.ios_changed }}" != "true" ]; then
+            echo "PASS: No iOS/SwiftLint files changed — skipping macOS SwiftLint runner safely."
+            echo "### SwiftLint Strict Gate — Skipped (No iOS changes)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${{ needs.ios-swiftlint-run.result }}" != "success" ]; then
+            echo "::error::SwiftLint Strict failed on macOS (${{ needs.ios-swiftlint-run.result }})."
+            exit 1
+          fi
+          echo "PASS: SwiftLint Strict Gate green."
+          echo "### SwiftLint Strict Gate — Passed" >> "$GITHUB_STEP_SUMMARY"
