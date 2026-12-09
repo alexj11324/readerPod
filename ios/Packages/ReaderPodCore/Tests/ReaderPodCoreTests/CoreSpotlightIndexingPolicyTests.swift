@@ -101,6 +101,22 @@ struct CoreSpotlightIndexingPolicyTests {
             sourceDomain: "local",
             canonicalURL: "readerpod://local/epub/manuscript.epub"
         )
+        let p1HostedEPUB = Self.makeCandidate(
+            id: "p1-epub-1",
+            articleID: "p1-epub-1",
+            title: "P1 Imported Book",
+            sourceDomain: "epub.local",
+            canonicalURL: "https://local.getreaderpod.app/p1-epub-1",
+            tags: ["epub", "p1-import"]
+        )
+        let localParserVariants: [(String, String)] = [
+            ("local.pdf", "https://local.getreaderpod.app/doc-pdf"),
+            ("local.text", "https://local.getreaderpod.app/doc-txt"),
+            ("local.markdown", "https://local.getreaderpod.app/doc-md"),
+            ("local.html", "https://local.getreaderpod.app/doc-html"),
+            ("local.epub", "https://local.getreaderpod.app/doc-epub"),
+            ("pdf.local", "https://local.getreaderpod.app/doc-p1-pdf")
+        ]
         let publicWeb = Self.makeCandidate(
             id: "web-1",
             articleID: "web-1",
@@ -111,6 +127,20 @@ struct CoreSpotlightIndexingPolicyTests {
         #expect(standardOnlyPolicy.evaluate(forwardedItem, accountID: "acct-A", isAuthorized: true) == .excluded(.privateNewsletterOptOut))
         #expect(standardOnlyPolicy.evaluate(localPDF, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut))
         #expect(standardOnlyPolicy.evaluate(localEPUB, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut))
+        #expect(standardOnlyPolicy.evaluate(p1HostedEPUB, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut))
+        for (domain, url) in localParserVariants {
+            let localDoc = Self.makeCandidate(
+                id: "doc-\(domain)",
+                articleID: "doc-\(domain)",
+                title: "Imported \(domain)",
+                sourceDomain: domain,
+                canonicalURL: url
+            )
+            #expect(
+                standardOnlyPolicy.evaluate(localDoc, accountID: "acct-A", isAuthorized: true) == .excluded(.privateLocalDocumentOptOut),
+                "Expected local import domain '\(domain)' to be classified as privateLocalDocument"
+            )
+        }
 
         if case .eligible(let doc) = standardOnlyPolicy.evaluate(publicWeb, accountID: "acct-A", isAuthorized: true) {
             #expect(doc.zone == .standardLibraryArticle)

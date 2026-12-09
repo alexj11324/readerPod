@@ -303,9 +303,7 @@ public extension ReaderPodAppStore {
 
         case .deny(let reason):
             if let stale = fallbackStaleIdentifier,
-               reason == .accountMismatch
-                || reason == .articleNotAuthorizedOrMissing
-                || reason == .unauthenticated {
+               reason == .accountMismatch || reason == .articleNotAuthorizedOrMissing {
                 await spotlightIndexService.pruneStaleSpotlightItem(identifier: stale)
             }
             switch reason {

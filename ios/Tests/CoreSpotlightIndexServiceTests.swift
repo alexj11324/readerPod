@@ -535,7 +535,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             debounceDuration: .milliseconds(10)
         )
 
-        var activeAccountID: String? = "acct-alpha"
+        let activeAccount = Mutex<String?>("acct-alpha")
         let db = try ReaderPodDatabase.inMemory()
         let publicRecord = LocalLibraryRecord(
             id: "lib-fts-1",
@@ -559,6 +559,16 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             accessState: "authorized_full",
             importStatus: "ready"
         )
+        let localP1EPUBRecord = LocalLibraryRecord(
+            id: "lib-p1-epub",
+            articleID: "p1-epub-1",
+            canonicalURL: "https://local.getreaderpod.app/p1-epub-1",
+            sourceDomain: "epub.local",
+            title: "Confidential Local EPUB",
+            tagsText: "epub p1-import",
+            accessState: "authorized_full",
+            importStatus: "ready"
+        )
         let secondPublicRecord = LocalLibraryRecord(
             id: "lib-fts-2",
             articleID: "art-fts-2",
@@ -571,6 +581,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
         try db.upsert(publicRecord)
         try db.upsert(privateNewsletterRecord)
+        try db.upsert(localP1EPUBRecord)
         try db.upsert(secondPublicRecord)
 
         let store = ReaderPodAppStore(
@@ -579,7 +590,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             apiBaseURL: nil,
             overrideOnboardingCompleted: true,
             spotlightIndexService: service,
-            spotlightAccountIDProvider: { activeAccountID }
+            spotlightAccountIDProvider: { activeAccount.withLock { $0 } }
         )
         store.isAuthenticated = true
 
@@ -588,12 +599,13 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
         XCTAssertEqual(store.searchResults(for: "FTS5").map(\.id), ["lib-fts-1"])
 
-        // 2. Opt into Spotlight (private content still OFF) -> indexes ONLY 2 public items, never private Gmail.
+        // 2. Opt into Spotlight (private content still OFF) -> indexes ONLY 2 public items, never private Gmail or local EPUB.
         let optInReport = await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: false)
         XCTAssertEqual(optInReport.indexedItemsCount, 2)
         XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
         XCTAssertNotNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:gmail-sec-1"])
+        XCTAssertNil(client.snapshot().activeDocumentsByID["article:p1-epub-1"])
 
         // 3. Metadata update (setTags) updates Spotlight asynchronously off MainActor.
         store.setTags(["swift6", "spotlight"], for: "lib-fts-1")
@@ -621,7 +633,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
         // 5. Cross-account deep link (active account changed to acct-beta while domain is acct-alpha) -> denied & pruned!
         store.selectedArticleID = nil
-        activeAccountID = "acct-beta"
+        activeAccount.withLock { $0 = "acct-beta" }
         let crossAccountURL = try XCTUnwrap(URL(string: "readerpod://article/art-fts-1"))
         let deniedResult = await store.handleSpotlightDeepLinkURL(crossAccountURL)
         XCTAssertEqual(
@@ -632,8 +644,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-1"])
 
         // Restore acct-alpha & re-index for delete / clear / signOut checks.
-        activeAccountID = "acct-alpha"
-        _ = await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: false)
+        activeAccount.withLock { $0 = "acct-alpha" }
         _ = await service.reindexLibrary(
             candidates: store.items.map(CoreSpotlightIndexService.makeCandidate(from:)),
             accountID: "acct-alpha",
@@ -664,12 +675,153 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         XCTAssertFalse(settingsStore.loadSettings().isSpotlightIndexingEnabled)
         XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
 
-        // Signed-out Spotlight tap must be denied cleanly.
+        // Signed-out Spotlight tap must be denied cleanly without mutating selectedArticleID.
         let signedOutTap = await store.handleSpotlightIdentifier("article:art-fts-1")
         XCTAssertEqual(
             signedOutTap,
             .denied(reason: .unauthenticated, staleSpotlightIdentifier: "article:art-fts-1")
         )
         XCTAssertNil(store.selectedArticleID)
+    }
+
+    // MARK: - 6. Actor Reentrancy Regression: Concurrent Delete & Private Opt-Out Never Resurrect
+
+    func testConcurrentDeleteAndPrivateOptOutDuringMultiBatchReindexNeverResurrectItems() async {
+        final class SuspendingSpotlightClient: SpotlightIndexClient {
+            struct State: Sendable {
+                var activeDocumentsByID: [String: SpotlightIndexDocument] = [:]
+                var firstBatchStarted = false
+                var batchWriteCount = 0
+                var waitForFirstBatchContinuation: CheckedContinuation<Void, Never>?
+                var releaseFirstBatchContinuation: CheckedContinuation<Void, Never>?
+            }
+
+            private let state = Mutex(State())
+            var isIndexingAvailable: Bool { true }
+
+            func waitUntilFirstBatchSuspended() async {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let alreadyStarted = state.withLock { s -> Bool in
+                        if s.firstBatchStarted { return true }
+                        s.waitForFirstBatchContinuation = continuation
+                        return false
+                    }
+                    if alreadyStarted {
+                        continuation.resume()
+                    }
+                }
+            }
+
+            func releaseFirstBatch() {
+                let continuation = state.withLock { s -> CheckedContinuation<Void, Never>? in
+                    let c = s.releaseFirstBatchContinuation
+                    s.releaseFirstBatchContinuation = nil
+                    return c
+                }
+                continuation?.resume()
+            }
+
+            func activeIDs() -> Set<String> {
+                state.withLock { Set($0.activeDocumentsByID.keys) }
+            }
+
+            func indexDocuments(_ documents: [SpotlightIndexDocument]) async throws {
+                let shouldSuspend = state.withLock { s -> Bool in
+                    s.batchWriteCount += 1
+                    return s.batchWriteCount == 1
+                }
+                if shouldSuspend {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        let waiter = state.withLock { s -> CheckedContinuation<Void, Never>? in
+                            s.firstBatchStarted = true
+                            s.releaseFirstBatchContinuation = continuation
+                            let w = s.waitForFirstBatchContinuation
+                            s.waitForFirstBatchContinuation = nil
+                            return w
+                        }
+                        waiter?.resume()
+                    }
+                }
+                state.withLock { s in
+                    for doc in documents {
+                        s.activeDocumentsByID[doc.uniqueIdentifier] = doc
+                    }
+                }
+            }
+
+            func deleteItems(withIdentifiers identifiers: [String]) async throws {
+                state.withLock { s in
+                    for id in identifiers {
+                        s.activeDocumentsByID.removeValue(forKey: id)
+                    }
+                }
+            }
+
+            func deleteItems(withDomainIdentifiers domainIdentifiers: [String]) async throws {
+                let domainSet = Set(domainIdentifiers)
+                state.withLock { s in
+                    s.activeDocumentsByID = s.activeDocumentsByID.filter { !domainSet.contains($0.value.domainIdentifier) }
+                }
+            }
+
+            func deleteAllItems() async throws {
+                state.withLock { $0.activeDocumentsByID.removeAll() }
+            }
+        }
+
+        let client = SuspendingSpotlightClient()
+        let settingsStore = InMemorySpotlightSettingsStore(
+            settings: SpotlightPrivacySettings(
+                isSpotlightIndexingEnabled: true,
+                includePrivateNewslettersAndDocs: true
+            )
+        )
+        // Batch size = 2 so 4 items split into 2 batches:
+        // Batch 1: [pub-keep, pub-del-b1], Batch 2: [pub-del-b2, gmail-private-b2]
+        let service = CoreSpotlightIndexService(
+            client: client,
+            settingsStore: settingsStore,
+            limits: SpotlightIndexingLimits(maxBatchSize: 2),
+            debounceDuration: .milliseconds(5)
+        )
+
+        let candidates = [
+            makeCandidate(id: "pub-keep", articleID: "pub-keep", title: "Keep Me"),
+            makeCandidate(id: "pub-del-b1", articleID: "pub-del-b1", title: "Deleted During Batch 1"),
+            makeCandidate(id: "pub-del-b2", articleID: "pub-del-b2", title: "Deleted Before Batch 2"),
+            makeCandidate(
+                id: "gmail-private-b2",
+                articleID: "gmail-private-b2",
+                title: "Private Gmail Opted Out Mid-Reindex",
+                canonicalURL: "readerpod-mail://gmail/private-b2"
+            )
+        ]
+
+        let reindexTask = Task {
+            await service.reindexLibrary(candidates: candidates, accountID: "acct-race", isAuthorized: true)
+        }
+
+        // Wait until Batch 1 is suspended mid-write inside client.indexDocuments(_:).
+        await client.waitUntilFirstBatchSuspended()
+
+        // While Batch 1 is in flight, concurrently delete pub-del-b1 (in-flight!),
+        // delete pub-del-b2 (queued for Batch 2!), AND turn OFF private newsletters/docs!
+        _ = await service.deleteArticles(canonicalIDs: ["pub-del-b1", "pub-del-b2"])
+        _ = await service.updateSettings(
+            SpotlightPrivacySettings(
+                isSpotlightIndexingEnabled: true,
+                includePrivateNewslettersAndDocs: false
+            ),
+            activeAccountID: "acct-race",
+            isAuthorized: true,
+            currentCandidates: candidates
+        )
+
+        // Release Batch 1 and let reindex finish.
+        client.releaseFirstBatch()
+        _ = await reindexTask.value
+
+        // ONLY pub-keep may remain; neither deleted item nor private newsletter may resurrect!
+        XCTAssertEqual(client.activeIDs(), ["article:pub-keep"])
     }
 }

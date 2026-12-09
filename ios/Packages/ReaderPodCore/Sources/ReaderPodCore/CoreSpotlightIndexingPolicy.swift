@@ -704,12 +704,22 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
         }
         let urlLower = candidate.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let domainLower = candidate.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return urlLower.hasPrefix("readerpod://local-pdf/")
+        if urlLower.hasPrefix("readerpod://local-pdf/")
             || urlLower.hasPrefix("readerpod://local/")
+            || urlLower.hasPrefix("https://local.getreaderpod.app/")
             || urlLower.hasPrefix("file://")
             || domainLower == "local"
             || domainLower == "local-pdf"
             || domainLower == "local-file"
+            || domainLower == "local.getreaderpod.app"
+            || domainLower.hasPrefix("local.")
+            || domainLower.hasSuffix(".local") {
+            return true
+        }
+        return candidate.tags.contains { rawTag in
+            let tag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return tag == "p1-import" || tag == "local-import" || tag == "local-file"
+        }
     }
 
     public static func isPoisonedLoginPlaceholder(_ candidate: SpotlightArticleCandidate) -> Bool {
@@ -1120,7 +1130,14 @@ public struct CoreSpotlightIndexingPolicy: Equatable, Sendable {
         var candidates: [String] = []
         candidates.reserveCapacity(tags.count + 2)
         candidates.append(contentsOf: tags)
-        if !sourceDomain.isEmpty && sourceDomain != "local" && sourceDomain != "local-pdf" && sourceDomain != "local-file" {
+        let isSyntheticLocalDomain = sourceDomain.isEmpty
+            || sourceDomain == "local"
+            || sourceDomain == "local-pdf"
+            || sourceDomain == "local-file"
+            || sourceDomain == "local.getreaderpod.app"
+            || sourceDomain.hasPrefix("local.")
+            || sourceDomain.hasSuffix(".local")
+        if !isSyntheticLocalDomain {
             candidates.append(sourceDomain)
         }
         candidates.append(contentKind.rawValue)

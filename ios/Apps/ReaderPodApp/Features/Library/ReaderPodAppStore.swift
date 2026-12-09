@@ -408,9 +408,9 @@ public final class ReaderPodAppStore {
     }
 
     public func completeOnboarding() {
-        reconcileAuthenticationState()
         hasCompletedOnboarding = true
         isPresentingOnboardingReplay = false
+        reconcileAuthenticationState()
         Task { [weak self] in
             await self?.refreshFromCloud()
         }
@@ -1218,6 +1218,16 @@ public final class ReaderPodAppStore {
                     if synced.id != localID {
                         try? self.libraryStore?.deleteItem(id: localID)
                     }
+                    var replacedSpotlightIDs: [String] = []
+                    if synced.id != localID && synced.articleID != localID {
+                        replacedSpotlightIDs.append(localID)
+                    }
+                    if synced.articleID != oldArticleID && synced.id != oldArticleID {
+                        replacedSpotlightIDs.append(oldArticleID)
+                    }
+                    if !replacedSpotlightIDs.isEmpty {
+                        self.scheduleSpotlightDelete(canonicalIDs: replacedSpotlightIDs)
+                    }
                     self.persist(synced, includeContent: true)
                     self.bannerMessage = "Saved: \(synced.title)"
 
@@ -1420,12 +1430,21 @@ public final class ReaderPodAppStore {
         }
 
         guard !deletedIDs.isEmpty else { return }
+        let keptCanonicalIDs = Set(kept.flatMap { [$0.id, $0.articleID] })
+        let deletedIDSet = Set(deletedIDs)
+        let loserSpotlightIDs = items
+            .filter { deletedIDSet.contains($0.id) }
+            .flatMap { [$0.id, $0.articleID] }
+            .filter { !keptCanonicalIDs.contains($0) }
         items = kept
         for id in deletedIDs {
             try? libraryStore?.deleteItem(id: id)
             if let apiClient {
                 Task { try? await apiClient.deleteLibraryItem(itemID: id) }
             }
+        }
+        if !loserSpotlightIDs.isEmpty {
+            scheduleSpotlightDelete(canonicalIDs: loserSpotlightIDs)
         }
         for winner in kept where modifiedWinnerIDs.contains(winner.id) {
             persist(winner, includeContent: false)
@@ -2894,15 +2913,21 @@ public final class ReaderPodAppStore {
         subscriptions.removeAll { $0.id == id }
         if clearUnreadInbox {
             // Queue and Archive items (and any items with notes) are ALWAYS preserved per spec Q3.
-            let removedIDs = items.filter { item in
+            let removedItems = items.filter { item in
                 item.state == .inbox &&
                     item.sourceDomain == sub.siteDomain &&
                     item.note.isEmpty &&
                     item.progressRatio == 0
-            }.map(\.id)
-            items.removeAll { removedIDs.contains($0.id) }
+            }
+            let removedIDs = removedItems.map(\.id)
+            let removedArticleIDs = removedItems.map(\.articleID)
+            let removedIDSet = Set(removedIDs)
+            items.removeAll { removedIDSet.contains($0.id) }
             for removedID in removedIDs {
                 try? libraryStore?.deleteItem(id: removedID)
+            }
+            if !removedIDs.isEmpty {
+                scheduleSpotlightDelete(canonicalIDs: removedIDs + removedArticleIDs)
             }
         }
     }

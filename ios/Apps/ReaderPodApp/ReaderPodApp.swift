@@ -717,6 +717,7 @@ struct ReaderPodApp: App {
             store.bannerMessage = "Unsupported ReaderPod link."
             return
         }
+        store.reconcileAuthenticationState()
         Task { @MainActor in
             let resolution = await store.handleSpotlightIdentifier(identifier)
             if case .openArticle = resolution {
@@ -726,6 +727,7 @@ struct ReaderPodApp: App {
     }
 
     private func handleSpotlightDeepLinkURL(_ url: URL) {
+        store.reconcileAuthenticationState()
         Task { @MainActor in
             let resolution = await store.handleSpotlightDeepLinkURL(url)
             if case .openArticle = resolution {

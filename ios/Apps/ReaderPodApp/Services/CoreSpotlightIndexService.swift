@@ -291,6 +291,9 @@ public actor CoreSpotlightIndexService {
     private var policy: CoreSpotlightIndexingPolicy
     private var indexedDomainIdentifier: String?
     private var generation: UInt64 = 0
+    private var mutationSequence: UInt64 = 0
+    private var deleteSequenceByID: [String: UInt64] = [:]
+    private var privateOptOutSequence: UInt64 = 0
     private var pendingUpserts: [String: SpotlightIndexDocument] = [:]
     private var pendingUpsertOrder: [String] = []
     private var pendingDebounceTask: Task<Void, Never>?
@@ -368,6 +371,18 @@ public actor CoreSpotlightIndexService {
 
         // Turning private newsletters/docs OFF while Spotlight remains ON -> immediate targeted removal
         if previousSettings.includePrivateNewslettersAndDocs && !newSettings.includePrivateNewslettersAndDocs {
+            mutationSequence &+= 1
+            privateOptOutSequence = mutationSequence
+            let privatePendingIDs = pendingUpserts.values
+                .filter { $0.zone.requiresPrivateContentOptIn }
+                .map(\.uniqueIdentifier)
+            for id in privatePendingIDs {
+                pendingUpserts.removeValue(forKey: id)
+            }
+            if !privatePendingIDs.isEmpty {
+                let pendingSet = Set(privatePendingIDs)
+                pendingUpsertOrder.removeAll { pendingSet.contains($0) }
+            }
             let privateIDs = currentCandidates
                 .filter { CoreSpotlightIndexingPolicy.classifyZone(for: $0).requiresPrivateContentOptIn }
                 .map(\.canonicalItemID)
@@ -581,25 +596,36 @@ public actor CoreSpotlightIndexService {
     public func executePlan(_ plan: SpotlightSyncPlan) async -> SpotlightExecutionReport {
         if plan.shouldDeleteAll {
             generation &+= 1
+            mutationSequence &+= 1
+            deleteSequenceByID.removeAll()
             pendingDebounceTask?.cancel()
             pendingDebounceTask = nil
             pendingUpserts.removeAll()
             pendingUpsertOrder.removeAll()
         } else if !plan.domainIdentifiersToDelete.isEmpty {
             generation &+= 1
+            mutationSequence &+= 1
+            deleteSequenceByID.removeAll()
             pendingDebounceTask?.cancel()
             pendingDebounceTask = nil
             pendingUpserts.removeAll()
             pendingUpsertOrder.removeAll()
         } else if !plan.itemIdentifiersToDelete.isEmpty {
+            mutationSequence &+= 1
+            let deleteSeq = mutationSequence
             let deleteSet = Set(plan.itemIdentifiersToDelete)
+            if deleteSequenceByID.count + deleteSet.count > 4_096 {
+                deleteSequenceByID.removeAll(keepingCapacity: true)
+            }
             for id in deleteSet {
+                deleteSequenceByID[id] = deleteSeq
                 pendingUpserts.removeValue(forKey: id)
             }
             pendingUpsertOrder.removeAll { deleteSet.contains($0) }
         }
 
         let opGeneration = generation
+        let planStartSequence = mutationSequence
 
         guard client.isIndexingAvailable else {
             if plan.shouldDeleteAll {
@@ -676,27 +702,42 @@ public actor CoreSpotlightIndexService {
         }
 
         for batch in plan.upsertBatches {
-            // Re-verify monotonic generation & opt-in state after every suspension point (actor reentrancy guard).
+            // Re-verify monotonic generation, opt-in state, and per-item deletion/private-opt-out sequence
+            // before every batch write (actor reentrancy guard).
             guard opGeneration == generation,
                   !Task.isCancelled,
                   policy.settings.isSpotlightIndexingEnabled else {
                 break
             }
-            guard !batch.isEmpty else { continue }
+            let allowedBatch = batch.filter { doc in
+                !isDocumentRevokedOrOptedOutLocked(doc, planStartSequence: planStartSequence)
+            }
+            guard !allowedBatch.isEmpty else { continue }
             do {
-                try await client.indexDocuments(batch)
+                try await client.indexDocuments(allowedBatch)
                 if opGeneration != generation || !policy.settings.isSpotlightIndexingEnabled {
                     // A concurrent revocation/sign-out/opt-out landed while this batch was in flight:
                     // defensively scrub these identifiers so no stale item survives in Core Spotlight.
-                    let racingIDs = batch.map(\.uniqueIdentifier)
+                    let racingIDs = allowedBatch.map(\.uniqueIdentifier)
                     try? await client.deleteItems(withIdentifiers: racingIDs)
                     break
                 }
-                indexedBatchesCount += 1
-                indexedItemsCount += batch.count
-                if let domainID = batch.first?.domainIdentifier {
-                    indexedDomainIdentifier = domainID
-                    settingsStore.saveIndexedDomainIdentifier(domainID)
+                let racingRevokedIDs = allowedBatch
+                    .filter { isDocumentRevokedOrOptedOutLocked($0, planStartSequence: planStartSequence) }
+                    .map(\.uniqueIdentifier)
+                if !racingRevokedIDs.isEmpty {
+                    // A concurrent single/bulk delete or private-content opt-out landed mid-batch:
+                    // scrub those exact identifiers immediately so they cannot resurrect.
+                    try? await client.deleteItems(withIdentifiers: racingRevokedIDs)
+                }
+                let survivingCount = allowedBatch.count - racingRevokedIDs.count
+                if survivingCount > 0 {
+                    indexedBatchesCount += 1
+                    indexedItemsCount += survivingCount
+                    if let domainID = allowedBatch.first?.domainIdentifier {
+                        indexedDomainIdentifier = domainID
+                        settingsStore.saveIndexedDomainIdentifier(domainID)
+                    }
                 }
             } catch {
                 hadClientError = true
@@ -719,6 +760,21 @@ public actor CoreSpotlightIndexService {
             lastExecutionReport = report
         }
         return report
+    }
+
+    private func isDocumentRevokedOrOptedOutLocked(
+        _ document: SpotlightIndexDocument,
+        planStartSequence: UInt64
+    ) -> Bool {
+        if let deletedAt = deleteSequenceByID[document.uniqueIdentifier], deletedAt > planStartSequence {
+            return true
+        }
+        if document.zone.requiresPrivateContentOptIn {
+            if !policy.settings.includePrivateNewslettersAndDocs || privateOptOutSequence > planStartSequence {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Debounce Helpers
