@@ -6,6 +6,9 @@ options:
   xcodeVersion: "27.0"
   generateEmptyDirectories: true
 
+fileGroups:
+  - TestPlans
+
 configs:
   Debug: debug
   Staging: release
@@ -209,8 +212,35 @@ schemes:
         ReaderPodUITests: [test]
     run:
       config: Debug
+      disableMainThreadChecker: false
+      disableThreadPerformanceChecker: false
     test:
       config: Debug
+      testPlans:
+        - path: TestPlans/FastCore.xctestplan
+          defaultPlan: true
+        - path: TestPlans/RuntimeAPI.xctestplan
+        - path: TestPlans/ASan.xctestplan
+        - path: TestPlans/TSan.xctestplan
+        - path: TestPlans/UBSan.xctestplan
+        - path: TestPlans/ReleasePerformance.xctestplan
+        - path: TestPlans/DiagnosticDeep.xctestplan
+  ReaderPodReleasePerformance:
+    build:
       targets:
-        - ReaderPodAppTests
-        - ReaderPodUITests
+        ReaderPodApp: all
+        ShareExtension: all
+        ReaderPodUITests: [test]
+    run:
+      config: Release
+      disableMainThreadChecker: true
+      disableThreadPerformanceChecker: true
+      enableGPUFrameCaptureMode: disabled
+      enableGPUValidationMode: false
+    test:
+      config: Release
+      testPlans:
+        - path: TestPlans/ReleasePerformance.xctestplan
+          defaultPlan: true
+    profile:
+      config: Release
