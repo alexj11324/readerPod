@@ -413,10 +413,10 @@ struct EPUBImportSecurityPolicyTests {
         let reprojected = MarkdownBlockProjector.project(markdown: projection.markdownBody)
         #expect(projection.blocks == reprojected.blocks)
         #expect(projection.blocks.contains { block in
-            block.richSpans.contains { $0.kind == "link" && $0.href == "https://example.com/spec" }
+            (block.richSpans ?? []).contains { $0.kind == "link" && $0.href == "https://example.com/spec" }
         })
         #expect(projection.blocks.contains { block in
-            block.richSpans.contains { $0.kind == "bold" }
+            (block.richSpans ?? []).contains { $0.kind == "bold" }
         })
         #expect(projection.blocks.count >= 5)
         for block in projection.blocks {

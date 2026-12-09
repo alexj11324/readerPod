@@ -190,7 +190,7 @@ final class FileImportEPUBAndHTMLTests: XCTestCase {
         let projected = MarkdownBlockProjector.project(markdown: markdown)
         XCTAssertEqual(entry.blocks, projected.blocks)
         XCTAssertTrue(entry.blocks.contains { block in
-            block.richSpans.contains { $0.kind == "link" && $0.href == "https://example.com/essay" }
+            (block.richSpans ?? []).contains { $0.kind == "link" && $0.href == "https://example.com/essay" }
         })
 
         // EPUBLocatorBridge CFI parity
@@ -419,7 +419,7 @@ final class FileImportEPUBAndHTMLTests: XCTestCase {
         XCTAssertTrue(entry.blocks.contains { $0.blockType == "blockquote" && $0.plainText.contains("Never invent") })
         XCTAssertTrue(entry.blocks.contains { $0.blockType == "code" && $0.plainText.contains("def hello()") })
         XCTAssertTrue(entry.blocks.contains { block in
-            block.richSpans.contains { $0.kind == "link" && $0.href == "https://example.org/dom" }
+            (block.richSpans ?? []).contains { $0.kind == "link" && $0.href == "https://example.org/dom" }
         })
     }
 
