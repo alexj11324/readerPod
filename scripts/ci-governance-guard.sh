@@ -137,6 +137,25 @@ ruby -ryaml -e '
       end
       unless mergify_doc["queue_rules"].is_a?(Array) && !mergify_doc["queue_rules"].empty?
         errors << ".mergify.yml must define at least one queue in `queue_rules`"
+      else
+        default_q = mergify_doc["queue_rules"].find { |q| q.is_a?(Hash) && q["name"] == "default" }
+        if default_q
+          bs = default_q["batch_size"]
+          unless bs.is_a?(Hash) && bs["min"].is_a?(Integer) && bs["max"].is_a?(Integer) && bs["min"] >= 1 && bs["max"] >= 4 && bs["max"] > bs["min"]
+            errors << ".mergify.yml `default` queue must use dynamic `batch_size: { min: >=1, max: >=4 }` (not a static integer)"
+          end
+          if default_q.key?("merge_conditions") && !default_q["merge_conditions"].nil? && !default_q["merge_conditions"].empty?
+            errors << ".mergify.yml `default` queue must omit `merge_conditions` (single-step CI) so Mergify Direct Merge stays enabled"
+          end
+        end
+      end
+      mq = mergify_doc["merge_queue"]
+      unless mq.is_a?(Hash) && mq["max_parallel_checks"].is_a?(Integer) && mq["max_parallel_checks"] >= 2
+        errors << ".mergify.yml must configure `merge_queue.max_parallel_checks >= 2` for parallel speculative checks"
+      end
+      scopes = mergify_doc["scopes"]
+      unless scopes.is_a?(Hash) && scopes.dig("source", "files").is_a?(Hash) && !scopes.dig("source", "files").empty?
+        errors << ".mergify.yml must define file-pattern `scopes.source.files` for parallel scope batching and Direct Merge"
       end
     end
   end

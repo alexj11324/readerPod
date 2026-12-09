@@ -292,3 +292,32 @@ def test_exponential_backoff_and_error_recovery(users):
     assert feed.last_error_code == ""
     sub.refresh_from_db()
     assert sub.status == FeedSubscription.Status.ACTIVE
+
+
+@pytest.mark.django_db
+def test_content_g_cross_language_feed_conformance(users):
+    """Verify Django feedparser matches evals/feed-newsletter-conformance.json (Issue #38)."""
+    from pathlib import Path
+
+    from apps.library.models import CanonicalArticle
+
+    fixture_path = Path(__file__).resolve().parents[4] / "evals" / "feed-newsletter-conformance.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    for tc in fixture["feeds"]:
+        feed = FeedSource.objects.create(
+            canonical_feed_url=tc["feed_url"],
+            title="Pending",
+        )
+        FeedSubscription.objects.create(user=users["alice"], feed=feed)
+        result = poll_feed_source(
+            feed,
+            fetcher=lambda u, e, lm, body=tc["raw"]: FetchedFeedResponse(status_code=200, body=body),
+        )
+        assert result.status == "ok", f"Fixture {tc['id']} failed: {result.error_code}"
+        feed.refresh_from_db()
+        assert feed.title == tc["expected"]["title"]
+        article = CanonicalArticle.objects.get(canonical_url=tc["expected"]["first_entry"]["url"])
+        assert article.title == tc["expected"]["first_entry"]["title"]
+        assert article.word_count >= tc["expected"]["first_entry"]["min_word_count"]
+

@@ -1,9 +1,11 @@
 import calendar
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from html import unescape as html_unescape
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from uuid import UUID
 
 import feedparser
@@ -111,6 +113,55 @@ def _extract_entry_authors(entry: Any) -> list[dict[str, str]]:
     return authors
 
 
+_UNSAFE_XML_DECL_RE = re.compile(r"<!DOCTYPE\b[\s\S]*?(?:\]\s*>|>)|<!ENTITY\b[^>]*>", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]")
+
+
+def strip_unsafe_xml_declarations(raw_body: str) -> str:
+    """Remove DOCTYPE/ENTITY declarations before XML parsing (Content G security contract)."""
+    return _UNSAFE_XML_DECL_RE.sub("", raw_body or "")
+
+
+def extract_visible_entry_text(entry: Any) -> tuple[str, bool]:
+    """
+    Prefer `content:encoded` / Atom `<content>` over `<summary>` when richer, strip HTML
+    markup and raw URLs so word_count reflects visible body prose (Content G — Issue #38).
+    Returns `(plain_text, has_full_content)`.
+    """
+    content_html = ""
+    raw_content = entry.get("content")
+    if isinstance(raw_content, list):
+        for part in raw_content:
+            if isinstance(part, dict) and part.get("value"):
+                candidate = str(part.get("value") or "").strip()
+                if len(candidate) > len(content_html):
+                    content_html = candidate
+    summary_html = str(entry.get("summary") or entry.get("description") or "").strip()
+
+    def _clean(html_or_text: str) -> str:
+        text = html_unescape(_HTML_TAG_RE.sub(" ", html_or_text))
+        return " ".join(text.split()).strip()
+
+    content_text = _clean(content_html) if content_html else ""
+    summary_text = _clean(summary_html) if summary_html else ""
+    has_full = len(content_text) >= 120 and len(content_text) >= len(summary_text)
+    primary = content_text if len(content_text) >= len(summary_text) else summary_text
+    return primary, has_full
+
+
+def count_visible_prose_words(text: str) -> int:
+    """Count visible prose words excluding raw URL strings (parity with Edge feed/newsletter parser)."""
+    if not text:
+        return 0
+    without_urls = _RAW_URL_RE.sub(" ", text)
+    cjk_count = len(_CJK_CHAR_RE.findall(without_urls))
+    non_cjk = _CJK_CHAR_RE.sub(" ", without_urls)
+    latin_words = sum(1 for tok in non_cjk.split() if any(ch.isalnum() for ch in tok))
+    return latin_words + (cjk_count + 1) // 2
+
+
 def _ingest_parsed_entries(
     feed: FeedSource,
     parsed: Any,
@@ -119,19 +170,29 @@ def _ingest_parsed_entries(
     entries_created = 0
     entries_skipped = 0
 
+    feed_meta = getattr(parsed, "feed", {}) or {}
+    feed_base = (feed_meta.get("link") or feed.canonical_feed_url or "").strip()
+
     for entry in getattr(parsed, "entries", []):
         raw_link = (entry.get("link") or "").strip()
         if not raw_link:
+            guid = (entry.get("id") or "").strip()
+            if guid.startswith(("http://", "https://")):
+                raw_link = guid
+        if not raw_link:
             continue
+        if feed_base and not raw_link.startswith(("http://", "https://")):
+            raw_link = urljoin(feed_base, raw_link)
         try:
             safe_link = validate_safe_public_url(raw_link, resolve_dns=False)
             canonical_url, url_hash = canonicalize_url(safe_link)
         except UnsafeURLError:
             continue
 
-        title = (entry.get("title") or canonical_url).strip()
-        summary = (entry.get("summary") or "").strip()
-        word_count = len(summary.split()) if summary else 0
+        title = html_unescape(_HTML_TAG_RE.sub(" ", str(entry.get("title") or canonical_url))).strip()
+        title = " ".join(title.split()) or canonical_url
+        visible_text, _has_full = extract_visible_entry_text(entry)
+        word_count = count_visible_prose_words(visible_text)
         published_at = _parse_entry_published(entry)
         authors = _extract_entry_authors(entry)
         source_type = detect_source_type(canonical_url)
@@ -251,7 +312,7 @@ def poll_feed_source(
             feed, error_code=f"http_{response.status_code}", now=current_time
         )
 
-    parsed = feedparser.parse(response.body)
+    parsed = feedparser.parse(strip_unsafe_xml_declarations(response.body))
     feed_meta = getattr(parsed, "feed", {}) or {}
     feed_title = (feed_meta.get("title") or "").strip()
     entries = getattr(parsed, "entries", [])
@@ -330,7 +391,7 @@ def subscribe_user_to_feed(
                 f"Feed returned HTTP {response.status_code}",
                 error_code=f"http_{response.status_code}",
             )
-        parsed = feedparser.parse(response.body)
+        parsed = feedparser.parse(strip_unsafe_xml_declarations(response.body))
         feed_meta = getattr(parsed, "feed", {}) or {}
         feed_title = (feed_meta.get("title") or "").strip()
         entries = getattr(parsed, "entries", [])

@@ -1,3 +1,4 @@
+import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -136,8 +137,59 @@ public enum DesignTokens {
         /// Subtle obsidian hairline border for dark monochrome cards.
         public static let obsidianBorder = Color.white.opacity(0.14)
 
-        /// Dignified deep editorial ink fallback for the Apple News–style publication masthead
-        /// when a site's icon is monochrome (e.g. NYT, Paul Graham) or still loading.
+        /// Converts a validated `#RRGGBB` / `#RGB` brand hex into a SwiftUI `Color` without mutating
+        /// its true hue, saturation, or brightness.
+        public static func color(fromVerifiedHex hex: String?) -> Color? {
+            guard let rgb = EditorialMastheadPolicy.srgbComponents(ofHex: hex) else {
+                return nil
+            }
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+
+        /// Apple News–aligned subtle tinted light editorial masthead band (`#F3F4F6` in Light,
+        /// gently stepped paper tint in Paper/Sepia/Dawn/Winter/Forest).
+        public static func editorialMastheadLightBand(
+            for theme: ReaderTheme,
+            colorScheme: ColorScheme
+        ) -> Color {
+            switch theme {
+            case .light:
+                return Color(red: 0.953, green: 0.957, blue: 0.965) // #F3F4F6 (Apple News WSJ strip)
+            case .paper:
+                return Color(red: 0.945, green: 0.941, blue: 0.922)
+            case .sepia:
+                return Color(red: 0.929, green: 0.894, blue: 0.827)
+            case .dawn:
+                return Color(red: 0.949, green: 0.914, blue: 0.882)
+            case .forest:
+                return Color(red: 0.910, green: 0.945, blue: 0.922)
+            case .winter:
+                return Color(red: 0.918, green: 0.937, blue: 0.961)
+            case .dark, .carbon, .pureBlack:
+                return editorialMastheadFallback(for: theme, colorScheme: colorScheme)
+            case .matchSystem:
+                return colorScheme == .dark
+                    ? editorialMastheadFallback(for: theme, colorScheme: colorScheme)
+                    : Color(red: 0.953, green: 0.957, blue: 0.965)
+            }
+        }
+
+        /// Subtle bottom separator hairline for the publication masthead band.
+        public static func editorialMastheadHairline(
+            for style: EditorialMastheadSurfaceStyle
+        ) -> Color {
+            switch style {
+            case .seamlessLight:
+                return .clear
+            case .tintedLight:
+                return Color.black.opacity(0.06)
+            case .darkBrand:
+                return Color.white.opacity(0.14)
+            }
+        }
+
+        /// Dignified deep editorial ink fallback for dark publication mastheads
+        /// (Dark Reader themes or dark-canvas publishers).
         public static func editorialMastheadFallback(
             for theme: ReaderTheme,
             colorScheme: ColorScheme
@@ -149,13 +201,15 @@ public enum DesignTokens {
                 return Color(red: 0.08, green: 0.16, blue: 0.12)
             case .winter:
                 return Color(red: 0.10, green: 0.15, blue: 0.22)
-            case .dark, .carbon, .pureBlack:
-                return Color(red: 0.11, green: 0.12, blue: 0.14)
+            case .pureBlack:
+                return Color.black
+            case .dark, .carbon:
+                return Color(red: 0.10, green: 0.11, blue: 0.13)
             case .light, .paper:
                 return Color(red: 0.09, green: 0.10, blue: 0.13)
             case .matchSystem:
                 return colorScheme == .dark
-                    ? Color(red: 0.11, green: 0.12, blue: 0.14)
+                    ? Color(red: 0.10, green: 0.11, blue: 0.13)
                     : Color(red: 0.09, green: 0.10, blue: 0.13)
             }
         }

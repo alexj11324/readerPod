@@ -10,6 +10,7 @@
 // ZERO hardcoded editorial publication domain lists, ZERO Exa calls, ZERO Firecrawl Local calls,
 // ZERO per-publisher API clients.
 
+import { parseCanonicalFeed } from "./feed-parser";
 import {
   buildAuthorSlug,
   discoverAuthorViaLayer1,
@@ -2335,11 +2336,6 @@ async function discoverHtmlIndexArticlesWithPagination(
   return { articles: bestArticles, fetchedUrls, nextArchiveUrls };
 }
 
-function decodeXmlTagValue(raw: string): string {
-  const withoutCdata = raw.replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, "$1");
-  return decodeHtmlEntities(withoutCdata).replace(/\s+/g, " ").trim();
-}
-
 async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedAuthorArticle[]> {
   const trimmed = authorName.trim();
   if (!trimmed || trimmed.includes(".") || trimmed.split(/\s+/).length < 2) {
@@ -2360,35 +2356,20 @@ async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedA
     });
     if (!resp.ok) return [];
     const xml = (await resp.text()).slice(0, 250_000);
+    const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 15 });
+    if (!parsedFeed) return [];
     const items: ResolvedAuthorArticle[] = [];
-    const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-    let itemMatch: RegExpExecArray | null;
-    while ((itemMatch = itemRegex.exec(xml)) !== null && items.length < 15) {
-      const block = itemMatch[1];
-      const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(block);
-      const linkMatch = /<link>([\s\S]*?)<\/link>/i.exec(block);
-      const pubDateMatch = /<pubDate>([\s\S]*?)<\/pubDate>/i.exec(block);
-      const sourceMatch = /<source\b[^>]*>([\s\S]*?)<\/source>/i.exec(block);
-      if (!titleMatch?.[1] || !linkMatch?.[1]) continue;
-
-      let title = decodeXmlTagValue(titleMatch[1]);
-      const sourceName = sourceMatch?.[1] ? decodeXmlTagValue(sourceMatch[1]) : null;
+    for (const entry of parsedFeed.entries.slice(0, 15)) {
+      let title = entry.title;
+      const sourceName = entry.source_name && entry.source_name !== parsedFeed.title ? entry.source_name : null;
       if (sourceName && title.endsWith(` - ${sourceName}`)) {
         title = title.slice(0, -(sourceName.length + 3)).trim();
       }
-      const url = decodeXmlTagValue(linkMatch[1]);
-      if (!title || !url.startsWith("http")) continue;
-
-      let publishedAt: string | null = null;
-      if (pubDateMatch?.[1]) {
-        const parsed = Date.parse(decodeXmlTagValue(pubDateMatch[1]));
-        if (Number.isFinite(parsed)) publishedAt = new Date(parsed).toISOString();
-      }
-
+      if (!title || !entry.url.startsWith("http")) continue;
       items.push({
         title,
-        url,
-        published_at: publishedAt,
+        url: entry.url,
+        published_at: entry.published_at,
         summary: null,
         source_name: sourceName,
       });

@@ -116,7 +116,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let audioURL: String?
     public let publisherSiteName: String?
     public let publisherBrandColor: String?
+    public let publisherDarkSurfaceColor: String?
     public let publisherLogoURL: String?
+    public let publisherLogoDarkURL: String?
     public let publisherLogoSVGURL: String?
     public let publisherIconURL: String?
 
@@ -149,7 +151,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         audioURL: String? = nil,
         publisherSiteName: String? = nil,
         publisherBrandColor: String? = nil,
+        publisherDarkSurfaceColor: String? = nil,
         publisherLogoURL: String? = nil,
+        publisherLogoDarkURL: String? = nil,
         publisherLogoSVGURL: String? = nil,
         publisherIconURL: String? = nil
     ) {
@@ -181,7 +185,9 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
         self.audioURL = audioURL
         self.publisherSiteName = publisherSiteName
         self.publisherBrandColor = publisherBrandColor
+        self.publisherDarkSurfaceColor = publisherDarkSurfaceColor
         self.publisherLogoURL = publisherLogoURL
+        self.publisherLogoDarkURL = publisherLogoDarkURL
         self.publisherLogoSVGURL = publisherLogoSVGURL
         self.publisherIconURL = publisherIconURL
     }

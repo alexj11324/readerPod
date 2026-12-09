@@ -1,5 +1,6 @@
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import { parseCanonicalFeed } from "./feed-parser";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 
 export const URL_RESOLVER_MAX_HOPS = 6;
@@ -735,22 +736,21 @@ export const techmemeAdapter: UrlResolverAdapter = {
       });
       if (!feedResp.ok) return null;
       const xml = await feedResp.text();
-      const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
-      let m: RegExpExecArray | null;
-      while ((m = itemRegex.exec(xml)) !== null) {
-        const block = m[1] || "";
-        if (!block.toLowerCase().includes(anchorToken.toLowerCase())) continue;
-        const descMatch = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(block);
-        const desc = decodeBasicHtmlEntities(
-          (descMatch?.[1] || "").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-        );
-        const headlineMatch =
-          /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(desc);
-        const candidate = headlineMatch?.[1]?.trim();
-        if (candidate) {
-          const validated = validateSafePublicHttpUrl(candidate, url.toString());
-          if (validated.ok && !/^(?:www\.)?techmeme\.com$/i.test(validated.url.hostname)) {
-            return { targetUrl: validated.url.toString(), interstitialDetected: true };
+      const parsedFeed = parseCanonicalFeed(xml, "https://www.techmeme.com/feed.xml");
+      if (parsedFeed) {
+        const tokenLower = anchorToken.toLowerCase();
+        for (const entry of parsedFeed.entries) {
+          const desc = entry.summary_html || entry.summary_text || "";
+          const haystack = `${entry.url} ${entry.guid || ""} ${desc}`.toLowerCase();
+          if (!haystack.includes(tokenLower)) continue;
+          const headlineMatch =
+            /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(desc);
+          const candidate = headlineMatch?.[1]?.trim();
+          if (candidate) {
+            const validated = validateSafePublicHttpUrl(candidate, url.toString());
+            if (validated.ok && !/^(?:www\.)?techmeme\.com$/i.test(validated.url.hostname)) {
+              return { targetUrl: validated.url.toString(), interstitialDetected: true };
+            }
           }
         }
       }

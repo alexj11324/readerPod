@@ -4,29 +4,57 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Apple News–inspired brand-colored publication masthead band.
+/// RAII lease tracking `ReaderPodAppStore.activeReaderDepth` cleanly across interactive push/pop transitions.
+final class ReaderDepthLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var store: ReaderPodAppStore?
+
+    @MainActor func acquire(store: ReaderPodAppStore) {
+        let acquired = lock.withLock { () -> Bool in
+            guard self.store == nil else { return false }
+            self.store = store
+            return true
+        }
+        if acquired { store.activeReaderDepth += 1 }
+    }
+
+    @MainActor func release(isShowingAuthorDetail: Bool, hasPushedSimilar: Bool) {
+        guard !isShowingAuthorDetail && !hasPushedSimilar else { return }
+        if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
+            target.activeReaderDepth = max(0, target.activeReaderDepth - 1)
+        }
+    }
+
+    deinit {
+        if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
+            Task { @MainActor in target.activeReaderDepth = max(0, target.activeReaderDepth - 1) }
+        }
+    }
+}
+
+/// Apple News–aligned signal-driven publication masthead band.
 ///
 /// Sits cleanly BELOW the iOS 26 floating Liquid Glass navigation bar while seamlessly extending its
-/// auto-extracted brand color upward behind the translucent toolbar, status bar, and rubber-band
-/// overscroll — eliminating white fog over hero artwork and adapting automatically to every site.
-///
-/// Rendering hierarchy (zero hardcoded publisher whitelists):
-/// 1. X Posts / X Articles: real official `BrandX` asset (`BrandXMarkView`) on obsidian black — never fake text `X`/`𝕏`.
-/// 2. Permanent Cloudflare R2 horizontal wordmark PNG (hydrated on Frame 0 from Discover or via
-///    `PublisherBrandRegistryClient`; rasterized once at the Edge from SVG via `@resvg/resvg-wasm`).
-/// 3. Universal publication icon (`SourceFaviconView`) + first-party `og:site_name` (or clean domain) in editorial serif.
+/// resolved editorial canvas upward behind the translucent toolbar, status bar, and rubber-band
+/// overscroll — adapting automatically across Apple News's 3 archetypes with zero hardcoded domain lists:
+/// 1. Seamless Light (e.g. chromatic crimson wordmark on crisp white paper — un-tinted).
+/// 2. Tinted Light (`#F3F4F6` subtle editorial band with black/monochrome wordmark or favicon + serif title).
+/// 3. Dark Brand (pure `#000000` or genuine deep-dark brand hex `L <= 0.055`, e.g. `#00262F`, + light wordmark,
+///    or X Posts / X Articles with official `BrandX`, or Dark Reader themes).
 struct ArticlePublicationMastheadView: View {
     let domain: String
     let sourceType: SourceType
     let publicationTitle: String
     let theme: ReaderTheme
+    var onSurfacePolarityChanged: ((Bool) -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
-    @State private var resolvedBrandColor: Color?
+    @State private var resolvedBrandHex: String?
+    @State private var resolvedDarkSurfaceHex: String?
     @State private var resolvedSiteName: String?
     @State private var brandMetadataRevision: Int = 0
     #if canImport(UIKit)
-    @State private var resolvedWordmark: PublisherWordmarkService.ResolvedWordmark?
+    @State private var resolvedWordmarkSet: PublisherWordmarkService.ResolvedWordmarkSet?
     #endif
 
     static func resolvedTitle(for item: LibraryItemViewModel) -> String {
@@ -46,27 +74,75 @@ struct ArticlePublicationMastheadView: View {
         }
     }
 
+    /// Synchronous Frame-0 prediction of whether the masthead canvas is dark, keeping the initial
+    /// navigation bar & status bar color scheme aligned with zero flash on view push.
+    static func predictedIsDarkSurface(
+        domain: String,
+        sourceType: SourceType,
+        theme: ReaderTheme,
+        colorScheme: ColorScheme
+    ) -> Bool {
+        let isXSource = sourceType == .xPost || sourceType == .xArticle
+        let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
+        let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
+        let brandHex = isXSource ? nil : EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+        let darkSurfaceHex = (isXSource || skipRemoteBrand) ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
+        #if canImport(UIKit)
+        let wordmarks = (isXSource || skipRemoteBrand) ? nil : PublisherWordmarkService.cachedWordmarkSet(for: brandDomain)
+        let darkMetrics = wordmarks?.lightCanvasLogo?.metrics
+        let lightMetrics = wordmarks?.darkCanvasLogo?.metrics
+        #else
+        let darkMetrics: EditorialWordmarkVisualMetrics? = nil
+        let lightMetrics: EditorialWordmarkVisualMetrics? = nil
+        #endif
+        return EditorialMastheadPolicy.decide(
+            isXSource: isXSource,
+            isDarkReaderTheme: Self.isDarkReaderTheme(theme, systemColorScheme: colorScheme),
+            brandColorHex: brandHex,
+            darkSurfaceColorHex: darkSurfaceHex,
+            darkInkWordmarkMetrics: darkMetrics,
+            lightInkWordmarkMetrics: lightMetrics
+        ).isDarkSurface
+    }
+
+    private static func isDarkReaderTheme(_ theme: ReaderTheme, systemColorScheme: ColorScheme) -> Bool {
+        switch theme {
+        case .dark, .carbon, .pureBlack:
+            return true
+        case .matchSystem:
+            return systemColorScheme == .dark
+        case .light, .paper, .sepia, .dawn, .forest, .winter:
+            return false
+        }
+    }
+
     init(
         domain: String,
         sourceType: SourceType,
         publicationTitle: String,
-        theme: ReaderTheme
+        theme: ReaderTheme,
+        onSurfacePolarityChanged: ((Bool) -> Void)? = nil
     ) {
         self.domain = domain
         self.sourceType = sourceType
         self.publicationTitle = publicationTitle
         self.theme = theme
-        let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
-        self._resolvedBrandColor = State(
-            initialValue: EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain)
+        self.onSurfacePolarityChanged = onSurfacePolarityChanged
+        let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
+        let isXSource = sourceType == .xPost || sourceType == .xArticle
+        let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
+        self._resolvedBrandHex = State(
+            initialValue: isXSource ? nil : EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+        )
+        self._resolvedDarkSurfaceHex = State(
+            initialValue: (isXSource || skipRemoteBrand) ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
         )
         self._resolvedSiteName = State(
-            initialValue: EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            initialValue: EditorialBrandMetadataCache.siteName(for: brandDomain)
         )
         #if canImport(UIKit)
-        let isXSource = sourceType == .xPost || sourceType == .xArticle
-        self._resolvedWordmark = State(
-            initialValue: isXSource ? nil : PublisherWordmarkService.cachedWordmark(for: normalizedDomain)
+        self._resolvedWordmarkSet = State(
+            initialValue: (isXSource || skipRemoteBrand) ? nil : PublisherWordmarkService.cachedWordmarkSet(for: brandDomain)
         )
         #endif
     }
@@ -82,94 +158,126 @@ struct ArticlePublicationMastheadView: View {
         return publicationTitle
     }
 
-    private var activeBannerColor: Color {
-        if isXSource {
-            return Color.black
+    private var mastheadDecision: EditorialMastheadDecision {
+        #if canImport(UIKit)
+        let darkInkMetrics = resolvedWordmarkSet?.lightCanvasLogo?.metrics
+        let lightInkMetrics = resolvedWordmarkSet?.darkCanvasLogo?.metrics
+        #else
+        let darkInkMetrics: EditorialWordmarkVisualMetrics? = nil
+        let lightInkMetrics: EditorialWordmarkVisualMetrics? = nil
+        #endif
+        return EditorialMastheadPolicy.decide(
+            isXSource: isXSource,
+            isDarkReaderTheme: Self.isDarkReaderTheme(theme, systemColorScheme: systemColorScheme),
+            brandColorHex: resolvedBrandHex,
+            darkSurfaceColorHex: resolvedDarkSurfaceHex,
+            darkInkWordmarkMetrics: darkInkMetrics,
+            lightInkWordmarkMetrics: lightInkMetrics
+        )
+    }
+
+    private func bannerSurfaceColor(for decision: EditorialMastheadDecision) -> Color {
+        switch decision.surfaceStyle {
+        case .seamlessLight:
+            return theme.backgroundColor(for: systemColorScheme)
+        case .tintedLight:
+            return DesignTokens.Colors.editorialMastheadLightBand(for: theme, colorScheme: systemColorScheme)
+        case .darkBrand:
+            if let hexColor = DesignTokens.Colors.color(fromVerifiedHex: decision.darkBannerHex) {
+                return hexColor
+            }
+            return DesignTokens.Colors.editorialMastheadFallback(for: theme, colorScheme: systemColorScheme)
         }
-        return resolvedBrandColor
-            ?? DesignTokens.Colors.editorialMastheadFallback(for: theme, colorScheme: systemColorScheme)
     }
 
     var body: some View {
+        let decision = mastheadDecision
         HStack(spacing: DesignTokens.Spacing.sm) {
-            mastheadMarkContent
+            mastheadMarkContent(for: decision)
         }
         .frame(maxWidth: .infinity)
-        .frame(minHeight: 52)
+        .frame(minHeight: 54)
         .padding(.horizontal, DesignTokens.Spacing.xl)
         .padding(.top, DesignTokens.Spacing.xs)
         .padding(.bottom, DesignTokens.Spacing.md)
         .background(alignment: .bottom) {
-            activeBannerColor
+            bannerSurfaceColor(for: decision)
                 .frame(height: 460)
-                .animation(.easeOut(duration: 0.25), value: resolvedBrandColor)
+                .animation(.easeOut(duration: 0.22), value: decision)
         }
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color.white.opacity(0.14))
+                .fill(DesignTokens.Colors.editorialMastheadHairline(for: decision.surfaceStyle))
                 .frame(height: DesignTokens.Border.hairline)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Published by \(displayTitle)")
         .accessibilityIdentifier("reader.publicationMasthead")
+        .onAppear {
+            onSurfacePolarityChanged?(decision.isDarkSurface)
+        }
+        .onChange(of: decision.isDarkSurface) { _, isDark in
+            onSurfacePolarityChanged?(isDark)
+        }
         .task(id: "\(domain)|\(sourceType.rawValue)|\(publicationTitle)") {
-            let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
-            resolvedSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
+            let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
+            resolvedSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain)
             if isXSource {
-                resolvedBrandColor = nil
+                resolvedBrandHex = nil
+                resolvedDarkSurfaceHex = nil
                 #if canImport(UIKit)
-                resolvedWordmark = nil
+                resolvedWordmarkSet = nil
                 #endif
                 return
             }
-            guard !normalizedDomain.isEmpty, normalizedDomain.contains(".") else { return }
+            guard !brandDomain.isEmpty, brandDomain.contains(".") else { return }
 
-            resolvedBrandColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain)
+            resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+            resolvedDarkSurfaceHex = skipRemoteBrand ? nil : EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
             #if canImport(UIKit)
-            resolvedWordmark = PublisherWordmarkService.cachedWordmark(for: normalizedDomain)
+            resolvedWordmarkSet = skipRemoteBrand ? nil : PublisherWordmarkService.cachedWordmarkSet(for: brandDomain)
             #endif
 
-            if !EditorialBrandMetadataCache.hasPermanentBrandMetadata(for: normalizedDomain) {
-                let localThemeHex = EditorialBrandMetadataCache.themeColorHex(for: normalizedDomain)
-                let localSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            if !skipRemoteBrand && !EditorialBrandMetadataCache.hasPermanentBrandMetadata(for: brandDomain) {
+                let localThemeHex = EditorialBrandMetadataCache.themeColorHex(for: brandDomain)
+                let localSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain)
                 if let profile = await PublisherBrandRegistryClient.resolve(
-                    domain: normalizedDomain,
+                    domain: brandDomain,
                     themeColorHint: localThemeHex,
                     siteNameHint: localSiteName
                 ) {
                     guard !Task.isCancelled else { return }
-                    if let updatedSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain) ?? profile.siteName,
+                    if let updatedSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain) ?? profile.siteName,
                        !updatedSiteName.isEmpty {
                         resolvedSiteName = updatedSiteName
                     }
-                    if let refreshedColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain) {
-                        resolvedBrandColor = refreshedColor
-                    }
+                    resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
+                    resolvedDarkSurfaceHex = EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
                     brandMetadataRevision += 1
                 }
             }
 
             guard !Task.isCancelled else { return }
 
-            if let cachedColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain) {
-                resolvedBrandColor = cachedColor
-            } else if let extractedColor = await EditorialBrandColorExtractor.resolveBannerColor(for: normalizedDomain) {
+            if resolvedBrandHex == nil,
+               let extractedHex = await EditorialBrandColorExtractor.resolveTrueBrandHex(for: brandDomain) {
                 guard !Task.isCancelled else { return }
-                resolvedBrandColor = extractedColor
+                resolvedBrandHex = extractedHex
             }
 
             #if canImport(UIKit)
-            if resolvedWordmark == nil,
-               let mark = await PublisherWordmarkService.resolveWordmark(for: normalizedDomain) {
+            if !skipRemoteBrand,
+               let refreshedSet = await PublisherWordmarkService.resolveWordmarkSet(for: brandDomain) {
                 guard !Task.isCancelled else { return }
-                resolvedWordmark = mark
+                resolvedWordmarkSet = refreshedSet
             }
             #endif
         }
     }
 
     @ViewBuilder
-    private var mastheadMarkContent: some View {
+    private func mastheadMarkContent(for decision: EditorialMastheadDecision) -> some View {
         if isXSource {
             HStack(spacing: DesignTokens.Spacing.xs) {
                 BrandXMarkView(size: sourceType == .xArticle ? 22 : 26, style: .masthead)
@@ -182,39 +290,57 @@ struct ArticlePublicationMastheadView: View {
             }
         } else {
             #if canImport(UIKit)
-            if let wordmark = resolvedWordmark {
-                wordmarkImageView(wordmark)
+            if let wordmark = resolvedWordmarkSet?.preferredWordmark(preferDarkInk: decision.preferDarkInkWordmark) {
+                wordmarkImageView(wordmark, decision: decision)
             } else {
-                universalEditorialMark
+                universalEditorialMark(for: decision)
             }
             #else
-            universalEditorialMark
+            universalEditorialMark(for: decision)
             #endif
         }
     }
 
     #if canImport(UIKit)
     @ViewBuilder
-    private func wordmarkImageView(_ wordmark: PublisherWordmarkService.ResolvedWordmark) -> some View {
+    private func wordmarkImageView(
+        _ wordmark: PublisherWordmarkService.ResolvedWordmark,
+        decision: EditorialMastheadDecision
+    ) -> some View {
         let baseImage = Image(uiImage: wordmark.image)
             .resizable()
             .interpolation(.high)
-        if wordmark.needsWhiteTint {
+        if decision.isDarkSurface && wordmark.needsWhiteTint {
             baseImage
                 .renderingMode(.template)
                 .scaledToFit()
                 .foregroundStyle(.white)
-                .frame(maxWidth: 240, maxHeight: 28)
+                .frame(maxWidth: 250, maxHeight: 30)
+        } else if !decision.isDarkSurface && wordmark.needsDarkTintOnLight {
+            baseImage
+                .renderingMode(.template)
+                .scaledToFit()
+                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                .frame(maxWidth: 250, maxHeight: 30)
         } else {
             baseImage
                 .scaledToFit()
-                .frame(maxWidth: 240, maxHeight: 28)
+                .frame(maxWidth: 250, maxHeight: 30)
         }
     }
     #endif
 
-    private var universalEditorialMark: some View {
-        HStack(spacing: DesignTokens.Spacing.sm) {
+    private func universalEditorialMark(for decision: EditorialMastheadDecision) -> some View {
+        let titleColor: Color = {
+            if decision.isDarkSurface {
+                return .white
+            }
+            if let accentColor = DesignTokens.Colors.color(fromVerifiedHex: decision.lightAccentInkHex) {
+                return accentColor
+            }
+            return theme.primaryTextColor(for: systemColorScheme)
+        }()
+        return HStack(spacing: DesignTokens.Spacing.sm) {
             if !domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 SourceFaviconView(
                     domain: domain,
@@ -228,7 +354,7 @@ struct ArticlePublicationMastheadView: View {
             Text(displayTitle)
                 .font(.system(.title3, design: .serif, weight: .bold))
                 .tracking(0.3)
-                .foregroundStyle(.white)
+                .foregroundStyle(titleColor)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
         }
