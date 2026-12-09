@@ -13,7 +13,7 @@ private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     static func unregister(host: String) {
-        handlers.withLock { $0.removeValue(forKey: host.lowercased()) }
+        _ = handlers.withLock { $0.removeValue(forKey: host.lowercased()) }
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
@@ -299,5 +299,98 @@ struct ResilientHTTPClientTests {
         let payload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: url))
         #expect(payload == SimplePayload(ok: true, message: "healthy"))
         #expect(attempts.withLock { $0 } == 3)
+    }
+
+    @Test("Failures on /v1/extract never trip circuit breaker for /v1/reader-audio or /v1/translations on same gateway host")
+    func extractFailuresDoNotBlockAudioOrTranslationOnSameHost() async throws {
+        let host = "shared-gateway.readerpod.test"
+        let extractURL = URL(string: "https://\(host)/v1/extract")!
+        let ttsURL = URL(string: "https://\(host)/v1/reader-audio/audio/synthesize")!
+        let voicesURL = URL(string: "https://\(host)/v1/reader-audio/audio/voices?lang=zh-Hans")!
+        let transcribeURL = URL(string: "https://\(host)/v1/reader-audio/audio/transcribe")!
+        let translateURL = URL(string: "https://\(host)/v1/translations/blocks")!
+        let clock = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_765_000_000))
+        let extractAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let ttsAttempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        StubURLProtocol.register(host: host) { request in
+            let path = request.url?.path ?? ""
+            if path == "/v1/extract" {
+                extractAttempts.withLock { $0 += 1 }
+                return (
+                    makeHTTPResponse(url: request.url ?? extractURL, statusCode: 502),
+                    Data(#"{"code":"UPSTREAM_HTTP_ERROR","status":403}"#.utf8)
+                )
+            }
+            if path == "/v1/reader-audio/audio/transcribe" {
+                return (makeHTTPResponse(url: request.url ?? transcribeURL, statusCode: 503), Data())
+            }
+            if path == "/v1/reader-audio/audio/synthesize" {
+                ttsAttempts.withLock { $0 += 1 }
+                return (
+                    makeHTTPResponse(url: request.url ?? ttsURL, statusCode: 200, headers: ["Content-Type": "audio/mpeg"]),
+                    Data(repeating: 0xAA, count: 512)
+                )
+            }
+            return (
+                makeHTTPResponse(url: request.url ?? translateURL, statusCode: 200),
+                Data(#"{"ok":true,"message":"isolated"}"#.utf8)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                maxRetries: 1,
+                baseBackoffSeconds: 0.05,
+                maxBackoffSeconds: 0.5,
+                jitterFactor: 0,
+                circuitBreakerFailureThreshold: 2,
+                circuitBreakerCooldownSeconds: 30
+            ),
+            transport: makeStubSession(),
+            sleeper: { _ in },
+            nowProvider: { clock.withLock { $0 } }
+        )
+
+        // 1. Trip /v1/extract breaker via upstream 502s (e.g., publisher 403 during background healing).
+        let (_, extractResp) = try await client.data(for: URLRequest(url: extractURL))
+        #expect((extractResp as? HTTPURLResponse)?.statusCode == 502)
+        #expect(extractAttempts.withLock { $0 } == 2)
+
+        // Confirm /v1/extract itself is now circuit-broken.
+        do {
+            _ = try await client.data(for: URLRequest(url: extractURL))
+            Issue.record("Expected /v1/extract circuit breaker to be open")
+        } catch let error as ResilientHTTPClientError {
+            if case .circuitBreakerOpen(let failedHost, _) = error {
+                #expect(failedHost == host)
+            } else {
+                Issue.record("Expected circuitBreakerOpen, got \(error)")
+            }
+        }
+
+        // 2. Also trip /v1/reader-audio/audio/transcribe (heavy STT) to ensure it does not block interactive TTS.
+        let (_, sttResp) = try await client.data(for: URLRequest(url: transcribeURL))
+        #expect((sttResp as? HTTPURLResponse)?.statusCode == 503)
+
+        // 3. Voice preview / TTS synthesis on the exact same gateway host MUST remain healthy.
+        let (audioData, ttsResp) = try await client.data(for: URLRequest(url: ttsURL))
+        #expect((ttsResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(audioData.count == 512)
+        #expect(ttsAttempts.withLock { $0 } == 1)
+
+        // 4. Voices catalog and translation routes on the same gateway host MUST also remain healthy.
+        let voicesPayload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: voicesURL))
+        #expect(voicesPayload == SimplePayload(ok: true, message: "isolated"))
+
+        let translatePayload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: translateURL))
+        #expect(translatePayload == SimplePayload(ok: true, message: "isolated"))
+
+        // 5. resetCircuitBreaker(forHost:) clears all service-scoped breakers for that host.
+        client.resetCircuitBreaker(forHost: host)
+        let (_, retriedExtractResp) = try await client.data(for: URLRequest(url: extractURL))
+        #expect((retriedExtractResp as? HTTPURLResponse)?.statusCode == 502)
+        #expect(extractAttempts.withLock { $0 } == 4)
     }
 }

@@ -387,12 +387,205 @@ enum ReaderAnnotationMatcher {
     }
 }
 
+enum ReaderActiveSheet: Identifiable {
+    case folio(selectedBlock: ContentBlock?, selectedQuote: String?, initialPrompt: String?)
+    case audioPlayer, notebook, similar, editTags, appearance
+    case annotationEditor(block: ContentBlock, selectedQuote: String?)
+    case safari(URL)
+
+    var id: String {
+        switch self {
+        case .folio(let b, let q, let p): return "folio-\(b?.locatorID ?? "article")-\(q ?? "")-\(p ?? "")"
+        case .audioPlayer: return "audioPlayer"
+        case .notebook: return "notebook"
+        case .similar: return "similar"
+        case .editTags: return "editTags"
+        case .appearance: return "appearance"
+        case .annotationEditor(let b, _): return "annotationEditor-\(b.locatorID)"
+        case .safari(let url): return "safari-\(url.absoluteString)"
+        }
+    }
+}
+
+struct ReaderToastState: Equatable {
+    let icon: String
+    let message: String
+    let undoActionTitle: String?
+    let undoKind: UndoKind?
+    enum UndoKind: Equatable {
+        case restoreState
+        case restoreAnnotation(ReaderAnnotation)
+        case removeSavedItem(String)
+    }
+}
+
 /// Plain non-observed reference holder for 120Hz scroll geometry so scrolling never triggers
-/// full-view SwiftUI invalidation storms (only `centeredBlockLocatorID` changes invalidate).
+/// full-view SwiftUI invalidation storms (only anchor locator ID changes invalidate).
 final class ReaderScrollMetrics {
     var viewportHeight: CGFloat = 0
     var scrollOffsetY: CGFloat = 0
-    var blockMidYs: [String: CGFloat] = [:]
+    var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
+
+    func centeredLocatorID() -> String? {
+        guard viewportHeight > 0, !blockFrames.isEmpty else { return nil }
+        let targetY = Double(viewportHeight) * 0.45
+        let inViewport = blockFrames.filter { $0.value.midY > 0 && $0.value.midY < Double(viewportHeight) }
+        let candidates = inViewport.isEmpty ? blockFrames : inViewport
+        return candidates.min(by: { abs($0.value.midY - targetY) < abs($1.value.midY - targetY) })?.key
+    }
+
+    @MainActor
+    func translationAnchorIndex(
+        blocks: [ContentBlock],
+        fallbackLocatorID: String?
+    ) -> Int {
+        let descriptors = blocks.map { block in
+            TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: LiveTranslationCache.isTranslatableBlock(block),
+                isTranslated: false
+            )
+        }
+        return TranslationViewportPlanner.firstVisibleAnchorIndex(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            isScrolledPastTop: scrollOffsetY >= 48,
+            fallbackLocatorID: fallbackLocatorID
+        )
+    }
+
+    @MainActor
+    func hasVisibleUntranslatedProse(
+        blocks: [ContentBlock],
+        targetLanguage: SupportedLanguage,
+        fallbackLocatorID: String?
+    ) -> Bool {
+        let descriptors = LiveTranslationCache.shared.viewportDescriptors(
+            for: blocks,
+            targetLanguage: targetLanguage
+        )
+        let anchorIdx = TranslationViewportPlanner.firstVisibleAnchorIndex(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            isScrolledPastTop: scrollOffsetY >= 48,
+            fallbackLocatorID: fallbackLocatorID
+        )
+        return TranslationViewportPlanner.hasVisibleUntranslatedProse(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            anchorIndex: anchorIdx
+        )
+    }
+}
+
+struct ReaderTranslationUnavailableBanner: View {
+    let articleID: String
+    let displayBlocks: [ContentBlock]
+    let targetLanguage: SupportedLanguage
+    let isOfflineMode: Bool
+    let theme: ReaderTheme
+    let onRetry: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
+        let hasCachedTranslations = displayBlocks.contains { block in
+            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+        }
+        let isUnavailable = !isTranslating && !hasCachedTranslations
+            && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)
+        if isUnavailable {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(.orange)
+                Text("Translation unavailable")
+                    .font(.subheadline)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                Spacer()
+                Button(action: onRetry) {
+                    Text("Retry")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(isOfflineMode)
+            }
+            .padding(.horizontal, 14)
+            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+}
+
+struct ReaderUnavailableFallbackView: View {
+    let theme: ReaderTheme
+    let onOpenInSafari: () -> Void
+    let onRetry: () -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Reader View Unavailable", systemImage: "safari")
+        } description: {
+            Text("You can read the original page directly in Safari.")
+        } actions: {
+            HStack(spacing: 10) {
+                Button(action: onOpenInSafari) {
+                    Text("Open in Safari")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 44)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onRetry) {
+                    Text("Retry")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 18)
+                        .frame(minHeight: 44)
+                        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.vertical, 24)
+    }
+}
+
+struct ReaderJumpToPlayingButton: View {
+    let isAboveViewportCenter: Bool
+    let onJump: () -> Void
+
+    var body: some View {
+        Button(action: onJump) {
+            HStack(spacing: 6) {
+                Image(systemName: isAboveViewportCenter ? "arrow.up" : "arrow.down")
+                    .font(.caption.weight(.bold))
+                Text("Jump to Playing")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .readerPodGlassCapsule()
+        }
+        .buttonStyle(.plain)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+        .accessibilityLabel("Jump to playing paragraph")
+    }
 }
 
 /// Inline video block renderer (e.g. X Article embedded AmplifyVideo MP4s).

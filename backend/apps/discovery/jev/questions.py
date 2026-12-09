@@ -18,7 +18,7 @@ from typing import Any
 
 from typesafe_sdk import Choice, Noul, NoulCriteria, Score
 
-ARTICLE_INTEL_QUESTION_SET_VERSION = "article_intel_v1"
+ARTICLE_INTEL_QUESTION_SET_VERSION = "article_intel_v2"
 PAIR_DEDUP_QUESTION_SET_VERSION = "pair_dedup_v1"
 RELATED_VALUE_QUESTION_SET_VERSION = "related_v1"
 PERSONALIZED_RERANK_QUESTION_SET_VERSION = "rerank_v1"
@@ -56,6 +56,26 @@ TOPIC_CRITERIA: dict[str, str] = {
     "health-life": "Evidence-based health, medicine for lay readers, longevity, nutrition, or thoughtful living.",
     "classic-longform": "Enduring literary essays, investigative features, or timeless memoirs.",
 }
+
+CONTENT_FORMAT_CRITERIA: dict[str, str] = {
+    "standalone_essay_or_report": "A self-contained essay, news report, investigative feature, technical guide, interview, or opinion piece whose value is in the text itself.",
+    "podcast_episode": "An audio podcast episode or recorded show entry.",
+    "community_open_thread_or_ama": "An open thread, hidden open thread, AMA, subscriber chat, or reader discussion prompt whose main value lives in a comments section.",
+    "classifieds_or_job_board": "A classifieds post, job board, hiring advertisement, or open-roles listing.",
+    "housekeeping_or_announcement": "Newsletter housekeeping, meetup schedule, contest voting prompt, reader survey, or site meta-update without a standalone essay.",
+    "link_roundup_or_stub": "A short list of assorted external links, bare software version tag release note, or teaser stub missing the main content.",
+    "promotional_or_ad": "Advertising copy, product sales pitch, affiliate listicle, or sponsored landing page.",
+}
+
+NON_STANDALONE_CONTENT_FORMATS: frozenset[str] = frozenset(
+    {
+        "community_open_thread_or_ama",
+        "classifieds_or_job_board",
+        "housekeeping_or_announcement",
+        "link_roundup_or_stub",
+        "promotional_or_ad",
+    }
+)
 
 CONTENT_TYPE_CRITERIA: dict[str, str] = {
     "essay_analysis": "Original essay, deep analysis, or long-form investigative report.",
@@ -157,6 +177,17 @@ def build_article_intel_questions(
 ) -> dict[str, Noul | Choice | Score]:
     """Build the bundled single-state Article Intelligence question set (Issue #11 §4B)."""
     questions: dict[str, Noul | Choice | Score] = {
+        "content_format": Choice(
+            instructions="Which content format best describes this item?",
+            criteria=CONTENT_FORMAT_CRITERIA,
+        ),
+        "is_standalone_reading": Noul(
+            instructions="Is this item a self-contained article, essay, report, guide, or podcast episode that delivers reading value without needing a comments section?",
+            criteria=NoulCriteria(
+                true="Self-contained essay, journalism, technical guide, interview, opinion column, or podcast episode whose substance is in the piece itself — even if brief or mentioning external links.",
+                false="Comment-dependent open thread, AMA, community discussion prompt, classifieds or job board, newsletter housekeeping/meetup/voting notice, bare link roundup, or teaser stub whose content is missing or lives in comments.",
+            ),
+        ),
         "is_promotional_dominant": Noul(
             instructions="Is the primary purpose of this item advertising, sales copy, or affiliate promotion rather than informing the reader?",
             criteria=NoulCriteria(

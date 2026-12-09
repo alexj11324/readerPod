@@ -9,10 +9,19 @@ import {
   DISCOVER_CADENCE_HOURS,
   VALID_DISCOVER_SECTIONS,
   applyPublisherDiversityCap,
+  buildSectionItems,
   canonicalizeUrl,
+  classifyNonEssayDiscoverReason,
+  extractImageUrl,
+  hasQualifiedDiscoverCover,
   isDailyDiscoverRunDue,
   isDiscoverSourcePermitted,
+  isLowResOrRejectedCoverUrl,
+  isNonEssayDiscoverCandidate,
+  isPlaceholderRssDescription,
+  normalizeCoverImageUrl,
   parseApplePodcastsTopEpisodesJson,
+  parseImageDimensionsFromBytes,
   parseRssOrAtomFeed,
   parseXWorkMindRankingsHtml,
   rankRelatedArticles,
@@ -400,21 +409,18 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       async run(model, inputs, options) {
         jevCalls += 1;
         bindingCalls.push({ model, inputs, options });
-        const title = String(inputs?.state?.candidate?.title || "");
-        const high = title.toLowerCase().includes("consciousness");
+        const candidates = inputs?.state?.candidates || {};
+        const answers = {};
+        for (const [key, cand] of Object.entries(candidates)) {
+          const title = String(cand.title || "").toLowerCase();
+          const high = title.includes("consciousness");
+          answers[`rel_${key}`] = { type: "noul", noul: high ? 0.96 : 0.45 };
+          answers[`standalone_${key}`] = { type: "noul", noul: 0.94 };
+        }
         return {
           model: "jev-1.14.0",
-          answers: {
-            relevance: {
-              type: "score",
-              score: high ? 2.9 : 1.1,
-              confidence: 0.92,
-              legend: { "0": "low", "1": "mid", "2": "good", "3": "high" },
-              probabilities: { "0": 0.02, "1": 0.08, "2": 0.2, "3": 0.7 },
-            },
-            substantive: { type: "noul", noul: 0.94 },
-          },
-          usage: { input_tokens: 650, output_tokens: 10 },
+          answers,
+          usage: { input_tokens: 950, output_tokens: 0 },
         };
       },
     };
@@ -437,6 +443,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(googleCalled, false, "Google Ranking API must NEVER be called in Discover V2");
 
       // 2. When opted into Jev personalized rerank with native env.AI binding, routes via readerpod-ai-gateway
+      //    using ONE single batched shortlist request (not N separate requests)
       const jevResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
         {
@@ -451,11 +458,11 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(jevResp.status, 200);
       const jevData = await jevResp.json();
       assert.equal(jevData.ranking_engine, "jev_system_one");
-      assert.ok(jevCalls > 0);
+      assert.equal(jevCalls, 1, "Shortlist rerank must pack candidates into ONE single Jev request");
       assert.equal(bindingCalls[0].model, "typesafe/jev-1.14.0");
       assert.deepEqual(bindingCalls[0].options, { gateway: { id: "readerpod-ai-gateway" } });
       const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
-      assert.equal(ledger.calls, jevCalls);
+      assert.equal(ledger.calls, 1);
       assert.ok(ledger.estimated_cost_usd > 0 && ledger.estimated_cost_usd < 0.01);
     } finally {
       globalThis.fetch = originalFetch;
@@ -764,7 +771,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.equal(items[0].source_name, "The Record");
     assert.equal(items[0].author_name, "Alexander Martin");
     assert.equal(items[0].title, "The UK government launches its National Cyber Action Plan");
-    assert.equal(items[0].cover_image_url, "https://www.techmeme.com/261209/i18.jpg");
+    // Tiny Techmeme 124x83 preview thumbnails must be rejected so high-res og:image enrichment runs instead
+    assert.equal(items[0].cover_image_url, null);
     assert.ok(items[0].summary.startsWith("The British government is launching"));
 
     // Verify ALDaily assigns the underlying essay's domain, not aldaily.com
@@ -778,5 +786,468 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const alItems = parseRssOrAtomFeed(alXml, aldailySource);
     assert.equal(alItems.length, 1);
     assert.equal(alItems[0].source_domain, "evankindley.substack.com");
+  });
+
+  it("upgrades Guardian 140px RSS thumbnails to 1200px clean master URLs, unwraps broken Longreads Jetpack CDN, and excludes no-image articles from Discover", () => {
+    const guardianBlock = `
+      <media:content width="140" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=140&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=833f" />
+      <media:content width="460" url="https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=460&amp;quality=85&amp;auto=format&amp;fit=max&amp;s=999a" />
+    `;
+    const guardianCover = extractImageUrl(guardianBlock, []);
+    assert.equal(
+      guardianCover,
+      "https://i.guim.co.uk/img/media/fc36049038b01b422a04a8503af12536fe60e446/94_0_4018_3214/master/4018.jpg?width=1200&dpr=1&s=none&crop=none"
+    );
+
+    // Unwraps broken Longreads i0.wp.com Jetpack proxy
+    assert.equal(
+      normalizeCoverImageUrl(
+        "https://i0.wp.com/longreads.com/wp-content/uploads/2026/12/A-Year-in-Reading-Brendan.jpg?fit=1024%2C605&ssl=1"
+      ),
+      "https://longreads.com/wp-content/uploads/2026/12/A-Year-in-Reading-Brendan.jpg"
+    );
+
+    // Rejects tiny Techmeme preview thumbnails and small wordmarks
+    assert.equal(isLowResOrRejectedCoverUrl("https://www.techmeme.com/261209/i15.jpg"), true);
+    assert.equal(
+      isLowResOrRejectedCoverUrl("https://i0.wp.com/stratechery.com/wp-content/uploads/2026/10/logo.png?resize=330%2C138&ssl=1"),
+      true
+    );
+
+    // Parses PNG IHDR width/height from raw bytes
+    const pngHeader = new Uint8Array(24);
+    pngHeader.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    pngHeader.set([0x00, 0x00, 0x04, 0xb0, 0x00, 0x00, 0x01, 0xe0], 16);
+    assert.deepEqual(parseImageDimensionsFromBytes(pngHeader), { width: 1200, height: 480 });
+
+    // Strict visual gate excludes plain-text (no-cover) essays when >= 4 illustrated items exist
+    const nowMs = Date.now();
+    const mixedCatalog = [
+      ...buildSyntheticSnapshot().items.slice(0, 6),
+      {
+        id: "no-cover-pg",
+        canonical_url: "https://paulgraham.com/ace.html",
+        title: "Billionaires Build",
+        summary: "No cover artwork essay",
+        author_name: "Paul Graham",
+        author_slug: "paul-graham",
+        source_slug: "paul-graham",
+        source_name: "Paul Graham",
+        source_domain: "paulgraham.com",
+        cover_image_url: null,
+        detected_language: "en",
+        topics: ["startups", "tech"],
+        reading_time_minutes: 12,
+        word_count: 2500,
+        published_at: new Date(nowMs - 3600_000).toISOString(),
+        quality_weight: 0.99,
+      },
+    ];
+    assert.equal(hasQualifiedDiscoverCover(mixedCatalog[mixedCatalog.length - 1]), false);
+    const ranked = buildSectionItems("top_picks", mixedCatalog, {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    assert.equal(
+      ranked.some((r) => r.item.canonical_url === "https://paulgraham.com/ace.html"),
+      false,
+      "Articles without qualified high-res cover images must be excluded from Discover visual sections"
+    );
+  });
+
+  it("Layer 1 deterministically drops Open Thread 463, Hidden Open Threads, AMAs, Classifieds, Housekeeping, and Link Stubs without false positives on real essays", () => {
+    // 1. Placeholder RSS descriptions ("...", "Comments") must be recognized so <content:encoded> is used
+    assert.equal(isPlaceholderRssDescription("..."), true);
+    assert.equal(isPlaceholderRssDescription("Comments"), true);
+    assert.equal(isPlaceholderRssDescription("Read more"), true);
+    assert.equal(isPlaceholderRssDescription("A thorough investigation of modern compilers."), false);
+
+    // 2. Exact Astral Codex Ten RSS fixture (with <description><![CDATA[...]]></description>)
+    const acxSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "astral-codex-ten");
+    assert.ok(acxSource);
+    const acxXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Astral Codex Ten</title>
+          <item>
+            <title><![CDATA[Open Thread 463]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://www.astralcodexten.com/p/open-thread-463</link>
+            <dc:creator><![CDATA[Scott Alexander]]></dc:creator>
+            <pubDate>Sun, 06 Dec 2026 21:01:33 GMT</pubDate>
+            <content:encoded><![CDATA[<p>This is the weekly visible open thread. Post about anything you want, ask random questions, whatever. ACX has an unofficial subreddit, Discord, and bulletin board, and in-person meetups around the world. Most content is free, some is subscriber only; you can subscribe here. Also: 1: Our World In Data is looking for a new writer to join their team.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title><![CDATA[Hidden Open Thread 463.5]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://www.astralcodexten.com/p/hidden-open-thread-463-5</link>
+            <pubDate>Wed, 09 Dec 2026 02:00:00 GMT</pubDate>
+            <content:encoded><![CDATA[<p>Subscriber hidden open thread for comments.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title><![CDATA[Testing The Multiple Stage Fallacy]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://www.astralcodexten.com/p/testing-the-multiple-stage-fallacy</link>
+            <dc:creator><![CDATA[Scott Alexander]]></dc:creator>
+            <pubDate>Mon, 07 Dec 2026 23:50:02 GMT</pubDate>
+            <enclosure url="https://substack-post-media.s3.amazonaws.com/public/images/chart_1200x675.png" length="0" type="image/png"/>
+            <content:encoded><![CDATA[<p>In clinical trials and multi-stage screening pipelines, researchers often assume false positives compound symmetrically. Here is an empirical test across twelve published cohorts showing why the true error rate behaves differently.</p>]]></content:encoded>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsedAcx = parseRssOrAtomFeed(acxXml, acxSource, "2026-12-09T12:00:00Z");
+    assert.equal(parsedAcx.length, 1, "Open Thread 463 and Hidden Open Thread must be dropped at RSS ingestion");
+    assert.equal(parsedAcx[0].title, "Testing The Multiple Stage Fallacy");
+    assert.ok(
+      parsedAcx[0].summary.startsWith("In clinical trials and multi-stage screening"),
+      `ACX essay summary must fall back to <content:encoded> instead of '...', got: ${parsedAcx[0].summary}`
+    );
+
+    // 3. Comprehensive negative (must-drop) non-essay cases
+    const mustDrop = [
+      {
+        title: "Open Thread 463",
+        summary: "This is the weekly visible open thread. Post about anything you want, ask random questions, whatever.",
+        canonical_url: "https://www.astralcodexten.com/p/open-thread-463",
+      },
+      { title: "Hidden Open Thread", summary: "" },
+      { title: "Subscriber Open Thread #14", summary: "" },
+      { title: "Subscriber AMA Thread", summary: "Ask me anything in the comments below!" },
+      { title: "Ask Me Anything: December 2026", summary: "" },
+      { title: "Weekly Discussion Thread", summary: "" },
+      { title: "Monthly Discussion", summary: "" },
+      { title: "Thread #88", summary: "" },
+      { title: "ACX Classifieds", summary: "" },
+      { title: "Job Board: Fall 2026", summary: "" },
+      { title: "GMU assistant professor of economics advertisement", summary: "Two tenure-track slots, here is the ad." },
+      { title: "Housekeeping: New Newsletter Schedule", summary: "" },
+      { title: "Vote In The 2026 Book Review Contest", summary: "" },
+      { title: "Monday assorted links", summary: "1. Link one. 2. Link two." },
+      { title: "Reading List 12/05/2026", summary: "Links for this week." },
+      { title: "datasette-llm 0.3a0", summary: "Release: datasette-llm 0.3a0" },
+      {
+        title: "Nothing but highlights: is Power Slap the sport we deserve? – podcast",
+        canonical_url: "https://www.theguardian.com/news/audio/2026/dec/07/power-slap-podcast",
+        content_kind: "article",
+      },
+      {
+        title: "December Community Catchup",
+        summary: "Drop your questions in the comments and we will answer them all afternoon!",
+      },
+    ];
+    for (const bad of mustDrop) {
+      assert.equal(
+        isNonEssayDiscoverCandidate(bad),
+        true,
+        `Expected non-essay candidate to be dropped: ${bad.title}`
+      );
+    }
+    assert.equal(classifyNonEssayDiscoverReason({ title: "Open Thread 463" }), "community_open_thread");
+    assert.equal(classifyNonEssayDiscoverReason({ title: "ACX Classifieds" }), "classifieds_or_job_board");
+
+    // 4. False-positive protection: legitimate essays with words like "open", "thread", "classified", "AMA", "reading list"
+    const mustKeep = [
+      { title: "The Open-Source AI Revolution", summary: "Why open-weight models reshaped inference economics." },
+      { title: "Pulling the Thread on Subsea Cables", summary: "Inside the fragile fiber network beneath the oceans." },
+      { title: "A Classified History of Cold War Satellites", summary: "Declassified reconnaissance archives from 1962." },
+      { title: "The AMA's Role in Modern Medical Licensing", summary: "How physician credentialing evolved over a century." },
+      { title: "Python 3.14 Introduces a New Tail-Call Interpreter", summary: "Compiler engineering benchmarks and bytecode design." },
+      { title: "A Reading List for Understanding Quantum Computing", summary: "An annotated essay guiding readers through key textbooks." },
+      { title: "Why Software Threads Are Hard to Debug", summary: "Race conditions, lock contention, and structured concurrency." },
+      { title: "Opening a New Chapter in Fusion Energy", summary: "Magnetic confinement milestones at ITER and Commonwealth Fusion." },
+    ];
+    for (const good of mustKeep) {
+      assert.equal(
+        isNonEssayDiscoverCandidate(good),
+        false,
+        `Legitimate essay must NEVER be false-positive filtered: ${good.title}`
+      );
+    }
+  });
+
+  it("defensively hides cached Open Thread 463 and Jev-suppressed items from stale R2 snapshots across all sections and related", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildSyntheticSnapshot();
+    const nowIso = new Date().toISOString();
+    snapshot.items.unshift(
+      {
+        id: "stale-open-thread-463",
+        canonical_url: "https://www.astralcodexten.com/p/open-thread-463",
+        title: "Open Thread 463",
+        summary: "...",
+        author_name: "Scott Alexander",
+        author_slug: "scott-alexander",
+        source_slug: "astral-codex-ten",
+        source_name: "Astral Codex Ten",
+        source_domain: "astralcodexten.com",
+        cover_image_url: "https://substack-post-media.s3.amazonaws.com/public/images/hero_1200x675.png",
+        detected_language: "en",
+        topics: ["science", "psychology", "economics"],
+        reading_time_minutes: 14,
+        word_count: 3150,
+        published_at: nowIso,
+        quality_weight: 0.99,
+      },
+      {
+        id: "jev-suppressed-meta",
+        canonical_url: "https://example.com/articles/sneaky-housekeeping",
+        title: "Spring Community Check-in Notes",
+        summary: "Quick meta update about our upcoming member survey and meetup schedule.",
+        author_name: "Editor",
+        author_slug: "editor",
+        source_slug: "example",
+        source_name: "Example",
+        source_domain: "example.com",
+        cover_image_url: "https://example.com/img/checkin_1200x675.jpg",
+        detected_language: "en",
+        topics: ["science", "psychology"],
+        reading_time_minutes: 12,
+        word_count: 2400,
+        published_at: nowIso,
+        quality_weight: 0.99,
+        jev_assessed: true,
+        jev_triage_action: "suppress_from_discover",
+      }
+    );
+    snapshot.item_count = snapshot.items.length;
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    const resp = await worker.fetch(
+      new Request("https://api.readerpod.app/v1/discover/feed?topics=science,psychology"),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(resp.status, 200);
+    const feed = await resp.json();
+    const servedUrls = feed.sections.flatMap((s) => s.cards.map((c) => c.canonical_url));
+    assert.equal(
+      servedUrls.includes("https://www.astralcodexten.com/p/open-thread-463"),
+      false,
+      "Stale cached Open Thread 463 must be excluded immediately at serving time across all sections"
+    );
+    assert.equal(
+      servedUrls.includes("https://example.com/articles/sneaky-housekeeping"),
+      false,
+      "Jev-suppressed item must be excluded across all sections"
+    );
+
+    const related = rankRelatedArticles(snapshot.items, {
+      title: "Science psychology open discussion",
+      topics: ["science", "psychology"],
+      limit: 10,
+    });
+    assert.equal(
+      related.some((c) => c.canonical_url === "https://www.astralcodexten.com/p/open-thread-463"),
+      false,
+      "Related articles must also exclude Open Thread 463"
+    );
+    assert.equal(
+      related.some((c) => c.canonical_url === "https://example.com/articles/sneaky-housekeeping"),
+      false,
+      "Related articles must also exclude Jev-suppressed items"
+    );
+  });
+
+  it("audits 100% of catalog items (>24, zero arbitrary cap) via batched Jev calls, caches v2 assessments, and gates unaudited items fail-closed", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const nowIso = new Date().toISOString();
+
+    // Generate 30 RSS items (> old 24 cap) from two mocked feeds + 1 Open Thread + 1 sneaky housekeeping post
+    const makeRss = (prefix, count, includeSpecials) => {
+      const entries = [];
+      if (includeSpecials) {
+        entries.push(`
+          <item>
+            <title><![CDATA[Open Thread 463]]></title>
+            <description><![CDATA[...]]></description>
+            <link>https://${prefix}.example.org/p/open-thread-463</link>
+            <pubDate>${new Date().toUTCString()}</pubDate>
+            <content:encoded><![CDATA[<p>This is the weekly visible open thread. Post about anything you want.</p>]]></content:encoded>
+          </item>
+          <item>
+            <title><![CDATA[December Community Note]]></title>
+            <description><![CDATA[Quick scheduling note about subscriber meetups and comment guidelines for next week.]]></description>
+            <link>https://${prefix}.example.org/p/december-community-note</link>
+            <pubDate>${new Date().toUTCString()}</pubDate>
+            <media:content url="https://${prefix}.example.org/img/note_1200x675.jpg" width="1200" height="675" />
+          </item>
+        `);
+      }
+      for (let i = 1; i <= count; i += 1) {
+        entries.push(`
+          <item>
+            <title><![CDATA[${prefix} Deep Engineering Essay ${i}]]></title>
+            <description><![CDATA[Detailed analysis number ${i} examining distributed consensus, memory ordering, and production benchmarks.]]></description>
+            <link>https://${prefix}.example.org/essays/essay-${i}</link>
+            <pubDate>${new Date(Date.now() - i * 3600_000).toUTCString()}</pubDate>
+            <media:content url="https://${prefix}.example.org/img/essay-${i}_1200x675.jpg" width="1200" height="675" />
+          </item>
+        `);
+      }
+      return `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>${prefix}</title>${entries.join("")}</channel></rss>`;
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("feed-alpha")) {
+        return new Response(makeRss("alpha", 16, true), { status: 200 });
+      }
+      if (target.includes("feed-beta")) {
+        return new Response(makeRss("beta", 16, false), { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    let jevBatchCalls = 0;
+    const mockAiBinding = {
+      async run(_model, inputs) {
+        jevBatchCalls += 1;
+        const articles = inputs?.state?.articles || {};
+        const answers = {};
+        for (const [key, art] of Object.entries(articles)) {
+          const isHousekeeping = String(art.title || "").includes("Community Note");
+          answers[`${key}_content_format`] = {
+            type: "choice",
+            choice: isHousekeeping ? "housekeeping_or_announcement" : "standalone_essay_or_report",
+            confidence: 0.95,
+            probabilities: {
+              [isHousekeeping ? "housekeeping_or_announcement" : "standalone_essay_or_report"]: 0.95,
+            },
+          };
+          answers[`${key}_is_standalone_reading`] = {
+            type: "noul",
+            noul: isHousekeeping ? 0.08 : 0.94,
+          };
+          answers[`${key}_is_promotional_dominant`] = { type: "noul", noul: 0.03 };
+          answers[`${key}_is_seo_filler_or_repetitive`] = { type: "noul", noul: 0.04 };
+          answers[`${key}_has_substantive_information`] = {
+            type: "noul",
+            noul: isHousekeeping ? 0.25 : 0.91,
+          };
+          answers[`${key}_fits_canonical_topic`] = { type: "noul", noul: isHousekeeping ? 0.2 : 0.93 };
+          answers[`${key}_primary_topic`] = {
+            type: "choice",
+            choice: "engineering",
+            confidence: 0.88,
+            probabilities: { engineering: 0.88, tech: 0.24 },
+          };
+          answers[`${key}_substantive_depth_score`] = {
+            type: "score",
+            score: isHousekeeping ? 0.3 : 2.6,
+            confidence: 0.88,
+            legend: { "0": "non-standalone", "1": "brief", "2": "solid", "3": "deep" },
+            probabilities: isHousekeeping
+              ? { "0": 0.85, "1": 0.1, "2": 0.04, "3": 0.01 }
+              : { "0": 0.02, "1": 0.08, "2": 0.3, "3": 0.6 },
+          };
+        }
+        return {
+          model: "jev-1.14.0",
+          answers,
+          usage: { input_tokens: 2200, output_tokens: 0 },
+        };
+      },
+    };
+
+    const twoSources = [
+      {
+        slug: "alpha-src",
+        name: "Alpha Journal",
+        domain: "alpha.example.org",
+        feedUrl: "https://feed-alpha.example.org/rss",
+        topics: ["engineering", "tech"],
+        kind: "publisher",
+        qualityWeight: 0.94,
+        typicalReadMinutes: 10,
+      },
+      {
+        slug: "beta-src",
+        name: "Beta Review",
+        domain: "beta.example.org",
+        feedUrl: "https://feed-beta.example.org/rss",
+        topics: ["engineering", "ai"],
+        kind: "publisher",
+        qualityWeight: 0.93,
+        typicalReadMinutes: 11,
+      },
+    ];
+
+    try {
+      const snap1 = await refreshDiscoverCatalog(
+        { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+        undefined,
+        twoSources,
+        { enrichCovers: false }
+      );
+      // 32 essays + 1 sneaky Community Note = 33 items (Open Thread 463 already dropped by Layer 1!)
+      assert.equal(snap1.item_count, 33);
+      assert.equal(snap1.jev_enriched_count, 33, "ALL 33 items (> old 24 cap) must be Jev-audited in one sync");
+      assert.equal(snap1.jev_total_assessed_count, 33);
+      assert.equal(jevBatchCalls, 4, "33 items should run in ceil(33/10)=4 batched Jev calls");
+      assert.equal(
+        snap1.items.some((i) => i.title === "Open Thread 463"),
+        false,
+        "Open Thread 463 must not enter the catalog"
+      );
+      const communityNote = snap1.items.find((i) => i.title === "December Community Note");
+      assert.ok(communityNote);
+      assert.equal(communityNote.jev_triage_action, "suppress_from_discover");
+
+      // Second sync with identical URLs must reuse persisted article_intel_v2 assessments (0 extra Jev calls)
+      jevBatchCalls = 0;
+      const snap2 = await refreshDiscoverCatalog(
+        { AI: mockAiBinding, CONTENT_BUCKET: bucket },
+        undefined,
+        twoSources,
+        { enrichCovers: false }
+      );
+      assert.equal(jevBatchCalls, 0, "Persisted article_intel_v2 items must not be re-scored on next sync");
+      assert.equal(snap2.jev_total_assessed_count, 33);
+
+      // Fail-closed gating: inject an unaudited high-weight item into a catalog with >=10 Jev-audited items;
+      // Discover sections MUST hold back the unaudited item rather than letting it leak fail-open.
+      const withUnauditedLeak = [
+        ...snap1.items,
+        {
+          id: "unaudited-leak",
+          canonical_url: "https://unverified.example.org/mystery-post",
+          title: "Mystery Unaudited Post",
+          summary: "Not yet audited by Jev due to a transient failure.",
+          author_name: "Unknown",
+          author_slug: "unknown",
+          source_slug: "unverified",
+          source_name: "Unverified",
+          source_domain: "unverified.example.org",
+          cover_image_url: "https://unverified.example.org/hero_1200x675.jpg",
+          detected_language: "en",
+          topics: ["engineering", "ai"],
+          reading_time_minutes: 12,
+          word_count: 2500,
+          published_at: nowIso,
+          quality_weight: 0.99,
+          jev_assessed: false,
+        },
+      ];
+      const topPicks = buildSectionItems("top_picks", withUnauditedLeak, {
+        nowMs: Date.now(),
+        preferredTopics: new Set(),
+        profile: null,
+      });
+      assert.equal(
+        topPicks.some((e) => e.item.canonical_url === "https://unverified.example.org/mystery-post"),
+        false,
+        "Unaudited item must be held back fail-closed when Jev-audited items are available"
+      );
+      assert.equal(
+        topPicks.some((e) => e.item.title === "December Community Note"),
+        false,
+        "Jev-suppressed housekeeping post must never appear in top_picks"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

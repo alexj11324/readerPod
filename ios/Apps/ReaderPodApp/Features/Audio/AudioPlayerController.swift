@@ -862,7 +862,7 @@ public final class AudioPlayerController: NSObject {
         case .original:
             return block.plainText
         case .translated:
-            if let liveTranslated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage),
+            if let liveTranslated = LiveTranslationCache.shared.committedTranslatedText(for: block, targetLanguage: targetLanguage),
                !liveTranslated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return liveTranslated
             }

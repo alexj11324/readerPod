@@ -50,10 +50,13 @@ import {
   BLOCK_TRANSLATION_SCHEMA,
   FOLIO_QA_PROMPT_VERSION,
   FOLIO_SUMMARY_PROMPT_VERSION,
+  STREAM_BATCH_SEPARATOR,
   TRANSLATION_PROMPT_VERSION,
   buildBlockTranslationSystemInstruction,
   buildBlockTranslationUserPrompt,
   buildFolioQaSystemInstruction,
+  buildStreamTranslationSystemInstruction,
+  buildStreamTranslationUserPrompt,
   buildSummarySystemInstruction,
 } from "./prompts";
 
@@ -478,7 +481,7 @@ export async function callVertexGeminiDetailed(
 
   const data = (await resp.json()) as {
     candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
+      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
       groundingMetadata?: {
         webSearchQueries?: string[];
         groundingChunks?: Array<{
@@ -488,7 +491,11 @@ export async function callVertexGeminiDetailed(
     }>;
   };
   const candidate = data.candidates?.[0];
-  const text = candidate?.content?.parts?.map((p) => p.text ?? "").join("").trim() || "";
+  const text =
+    candidate?.content?.parts
+      ?.map((p) => (p.thought === true ? "" : (p.text ?? "")))
+      .join("")
+      .trim() || "";
   if (!text) {
     throw new Error("Vertex AI returned empty text");
   }
@@ -516,6 +523,53 @@ export async function callVertexGeminiDetailed(
     groundingQueries,
     groundingSources,
   };
+}
+
+async function callVertexGeminiStreamResponse(
+  env: Env,
+  systemInstruction: string,
+  userPrompt: string,
+  options: {
+    temperature?: number;
+    thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
+    signal?: AbortSignal;
+  } = {}
+): Promise<Response> {
+  const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
+  const gatewayId = env.CF_AIG_GATEWAY_ID || "readerpod-ai-gateway";
+  const projectId = env.CF_VERTEX_PROJECT_ID || "crucial-robot-487704-q4";
+  const region = env.CF_VERTEX_REGION || "global";
+  const token = env.CF_AIG_TOKEN || "";
+  if (!token) {
+    throw new Error("CF_AIG_TOKEN is not configured");
+  }
+
+  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/google-vertex-ai/v1/projects/${projectId}/locations/${region}/publishers/google/models/${VERTEX_MODEL}:streamGenerateContent?alt=sse`;
+  const requestBody = {
+    systemInstruction: { parts: [{ text: systemInstruction }] },
+    contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+    generationConfig: {
+      temperature: options.temperature ?? 0.15,
+      thinkingConfig: { thinkingLevel: options.thinkingLevel ?? "LOW" },
+    },
+  };
+
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      "cf-aig-authorization": `Bearer ${token}`,
+    },
+    body: JSON.stringify(requestBody),
+    signal: options.signal,
+  });
+
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    throw new Error(`Vertex AI stream HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+  }
+  return resp;
 }
 
 async function callVertexGemini(
@@ -608,6 +662,402 @@ async function translateBlocksOnce(
     }
   }
   return result;
+}
+
+export async function handleLiveBlockTranslationStream(
+  request: Request,
+  env: Env,
+  ctx?: Pick<ExecutionContext, "waitUntil">
+): Promise<Response> {
+  let body: {
+    target_lang?: string;
+    article_title?: string;
+    article_context?: string;
+    blocks?: Array<{ locator_id: string; text: string }>;
+  };
+  try {
+    body = (await request.json()) as typeof body;
+  } catch {
+    return Response.json(
+      { code: "INVALID_REQUEST", message: "Invalid JSON body" },
+      { status: 400 }
+    );
+  }
+
+  const targetLang = body.target_lang || "zh-Hans";
+  const articleTitle = (body.article_title || "").trim();
+  const articleContext = (body.article_context || "").trim();
+  const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
+
+  const encoder = new TextEncoder();
+  const upstreamAbort = new AbortController();
+  let closed = false;
+
+  const sseLine = (payload: Record<string, unknown>): Uint8Array =>
+    encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const safeEnqueue = (chunk: Uint8Array) => {
+        if (closed) return;
+        try {
+          controller.enqueue(chunk);
+        } catch {
+          closed = true;
+          upstreamAbort.abort();
+        }
+      };
+      const safeClose = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // Ignore double-close
+        }
+      };
+
+      try {
+        if (blocks.length === 0) {
+          safeEnqueue(
+            sseLine({
+              type: "done",
+              validated_count: 0,
+              cache_hits: 0,
+              cache_misses: 0,
+            })
+          );
+          safeClose();
+          return;
+        }
+
+        const bucket = env.CONTENT_BUCKET;
+        const blockKeys = new Map<string, string>();
+        const verified = new Map<string, string>();
+        const missBlocks: Array<{ locator_id: string; text: string }> = [];
+        let cacheHits = 0;
+
+        if (bucket) {
+          const lookups = await Promise.all(
+            blocks.map(async (block) => {
+              const normalizedText = normalizeCacheText(block.text);
+              const hash = await sha256Hex(`${targetLang}\n${normalizedText}`);
+              const r2Key = `cache/translations/v1/${targetLang}/${hash}.json`;
+              blockKeys.set(block.locator_id, r2Key);
+              try {
+                const cachedObj = await bucket.get(r2Key);
+                if (cachedObj) {
+                  const parsed = (await cachedObj.json()) as { translated_text?: string };
+                  const candidate = (parsed.translated_text || "").trim();
+                  if (candidate && isTranslationQualityValid(block.text, candidate, targetLang)) {
+                    return { block, cachedText: candidate };
+                  }
+                }
+              } catch {
+                // Fall through to live streaming
+              }
+              return { block, cachedText: null as string | null };
+            })
+          );
+
+          for (const entry of lookups) {
+            if (entry.cachedText) {
+              verified.set(entry.block.locator_id, entry.cachedText);
+              cacheHits += 1;
+              safeEnqueue(
+                sseLine({
+                  type: "block",
+                  locator_id: entry.block.locator_id,
+                  translated_text: entry.cachedText,
+                  cached: true,
+                })
+              );
+            } else {
+              missBlocks.push(entry.block);
+            }
+          }
+        } else {
+          missBlocks.push(...blocks);
+        }
+
+        const cacheMisses = missBlocks.length;
+        const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
+
+        if (missBlocks.length > 0 && !closed) {
+          const systemInstruction = buildStreamTranslationSystemInstruction({
+            targetLang,
+            articleTitle,
+            articleContext,
+          });
+          const userPrompt = buildStreamTranslationUserPrompt(missBlocks);
+
+          const commitSegment = (segIndex: number, rawSegment: string) => {
+            if (segIndex >= missBlocks.length) return;
+            const block = missBlocks[segIndex];
+            const cleaned = rawSegment
+              .trim()
+              .replace(/^```[a-z]*\s*/i, "")
+              .replace(/\s*```$/i, "")
+              .replace(/^<\/?source_paragraphs>\s*/i, "")
+              .replace(/\s*<\/?source_paragraphs>$/i, "")
+              .trim();
+            if (cleaned && isTranslationQualityValid(block.text, cleaned, targetLang)) {
+              verified.set(block.locator_id, cleaned);
+              newlyVerified.push({ locator_id: block.locator_id, translated_text: cleaned });
+              safeEnqueue(
+                sseLine({
+                  type: "block",
+                  locator_id: block.locator_id,
+                  translated_text: cleaned,
+                  cached: false,
+                })
+              );
+            }
+          };
+
+          try {
+            const upstreamResp = await callVertexGeminiStreamResponse(
+              env,
+              systemInstruction,
+              userPrompt,
+              { thinkingLevel: "LOW", signal: upstreamAbort.signal }
+            );
+
+            const reader = upstreamResp.body?.getReader();
+            if (reader) {
+              const decoder = new TextDecoder("utf-8");
+              let sseBuf = "";
+              let textBuf = "";
+              let segIdx = 0;
+              let lastDeltaAt = 0;
+              let lastDeltaText = "";
+              const escapedSep = STREAM_BATCH_SEPARATOR.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const sourceContainsSeparator = missBlocks.some((b) =>
+                b.text.includes(STREAM_BATCH_SEPARATOR)
+              );
+              const sepRegex = sourceContainsSeparator
+                ? new RegExp(`\\r?\\n[ \\t]*${escapedSep}[ \\t]*\\r?\\n`)
+                : new RegExp(`(?:\\r?\\n)?[ \\t]*${escapedSep}(?!%)[ \\t]*(?:\\r?\\n)?`);
+              const endSepRegex = sourceContainsSeparator
+                ? new RegExp(`\\r?\\n[ \\t]*${escapedSep}[ \\t]*(?:\\r?\\n|$)`)
+                : new RegExp(`(?:\\r?\\n)?[ \\t]*${escapedSep}(?!%)[ \\t]*(?:\\r?\\n|$)`);
+              const leadingSepRegex = new RegExp(
+                `^\\s*(?:\`\`\`[a-z]*\\s*)?(?:<source_paragraphs>\\s*)?${escapedSep}[ \\t]*(?:\\r?\\n|$)`,
+                "i"
+              );
+
+              const stripLeadingSeparator = () => {
+                if (segIdx === 0) {
+                  textBuf = textBuf.replace(leadingSepRegex, "");
+                }
+              };
+
+              const flushCompletedSegments = () => {
+                stripLeadingSeparator();
+                while (segIdx < missBlocks.length - 1) {
+                  const match = sepRegex.exec(textBuf);
+                  if (!match || match.index === undefined) break;
+                  const segment = textBuf.slice(0, match.index);
+                  textBuf = textBuf.slice(match.index + match[0].length);
+                  commitSegment(segIdx, segment);
+                  segIdx += 1;
+                  lastDeltaAt = 0;
+                  lastDeltaText = "";
+                }
+
+                // Emit throttled live token delta for the active streaming paragraph
+                if (segIdx < missBlocks.length) {
+                  const now = Date.now();
+                  // Hold back any trailing partial separator ("%", "%%", "\n%", "\n%%\r") so it never flashes in delta events
+                  const cleanPartial = textBuf
+                    .trimStart()
+                    .replace(/^```[a-z]*\s*/i, "")
+                    .replace(/\s*```$/i, "")
+                    .replace(/^<\/?source_paragraphs>\s*/i, "")
+                    .replace(/\s*<\/?source_paragraphs>$/i, "")
+                    .replace(/(?:\r?\n)?[ \t]*%{1,2}[ \t]*\r?$/, "")
+                    .replace(/(?:\r?\n[ \t]*)+$/, "")
+                    .trimStart();
+                  if (
+                    cleanPartial.length >= 4 &&
+                    cleanPartial !== lastDeltaText &&
+                    now - lastDeltaAt >= 75
+                  ) {
+                    lastDeltaAt = now;
+                    lastDeltaText = cleanPartial;
+                    safeEnqueue(
+                      sseLine({
+                        type: "delta",
+                        locator_id: missBlocks[segIdx].locator_id,
+                        translated_text: cleanPartial,
+                      })
+                    );
+                  }
+                }
+              };
+
+              const processSseFrame = (frame: string) => {
+                const lines = frame.split(/\r?\n/);
+                const dataLines: string[] = [];
+                for (const line of lines) {
+                  if (line.startsWith("data:")) {
+                    dataLines.push(line.slice(5).trim());
+                  }
+                }
+                if (dataLines.length === 0) return;
+                const jsonStr = dataLines.join("\n");
+                if (!jsonStr || jsonStr === "[DONE]") return;
+                try {
+                  const parsed = JSON.parse(jsonStr) as {
+                    candidates?: Array<{
+                      content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+                    }>;
+                  };
+                  const parts = parsed.candidates?.[0]?.content?.parts || [];
+                  let appended = false;
+                  for (const part of parts) {
+                    if (part.thought === true) continue;
+                    if (typeof part.text === "string" && part.text.length > 0) {
+                      textBuf += part.text;
+                      appended = true;
+                    }
+                  }
+                  if (appended) {
+                    flushCompletedSegments();
+                  }
+                } catch {
+                  // Ignore malformed SSE chunk
+                }
+              };
+
+              try {
+                while (!closed) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  sseBuf += decoder.decode(value, { stream: true });
+                  let frameMatch: RegExpExecArray | null;
+                  while ((frameMatch = /\r?\n\r?\n/.exec(sseBuf)) !== null) {
+                    const frame = sseBuf.slice(0, frameMatch.index);
+                    sseBuf = sseBuf.slice(frameMatch.index + frameMatch[0].length);
+                    processSseFrame(frame);
+                  }
+                }
+                sseBuf += decoder.decode();
+                if (!closed && sseBuf.trim()) {
+                  processSseFrame(sseBuf);
+                }
+
+                // Finalize any remaining segments separated by `%%` (handles trailing newline omission)
+                stripLeadingSeparator();
+                if (!closed && textBuf.trim()) {
+                  const remaining = textBuf.split(endSepRegex);
+                  for (const seg of remaining) {
+                    if (segIdx >= missBlocks.length) break;
+                    commitSegment(segIdx, seg);
+                    segIdx += 1;
+                  }
+                }
+              } finally {
+                if (closed) {
+                  await reader.cancel().catch(() => {});
+                } else {
+                  reader.releaseLock();
+                }
+              }
+            }
+          } catch {
+            // Fall through to individual retry for any unverified missBlocks when client is still connected
+          }
+
+          // Bounded individual fallback for any blocks missed or failing quality validation
+          const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
+          if (!closed && failedBlocks.length > 0) {
+            const retryTargets = failedBlocks.slice(0, 4);
+            await Promise.all(
+              retryTargets.map(async (block) => {
+                if (closed) return;
+                try {
+                  const singleMap = await translateBlocksOnce(
+                    env,
+                    targetLang,
+                    [block],
+                    articleTitle,
+                    articleContext,
+                    true
+                  );
+                  const candidate = singleMap.get(block.locator_id) || "";
+                  if (isTranslationQualityValid(block.text, candidate, targetLang)) {
+                    verified.set(block.locator_id, candidate);
+                    newlyVerified.push({ locator_id: block.locator_id, translated_text: candidate });
+                    safeEnqueue(
+                      sseLine({
+                        type: "block",
+                        locator_id: block.locator_id,
+                        translated_text: candidate,
+                        cached: false,
+                      })
+                    );
+                  }
+                } catch {
+                  // Ignore single-block retry error
+                }
+              })
+            );
+          }
+
+          if (bucket && newlyVerified.length > 0) {
+            const cachedAt = new Date().toISOString();
+            const writes = newlyVerified.map((item) => {
+              const r2Key = blockKeys.get(item.locator_id);
+              if (!r2Key) return Promise.resolve();
+              return bucket.put(
+                r2Key,
+                JSON.stringify({
+                  translated_text: item.translated_text,
+                  target_lang: targetLang,
+                  provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+                  cached_at: cachedAt,
+                }),
+                { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+              );
+            });
+            await scheduleR2Write(ctx, Promise.all(writes));
+          }
+        }
+
+        safeEnqueue(
+          sseLine({
+            type: "done",
+            validated_count: verified.size,
+            cache_hits: cacheHits,
+            cache_misses: cacheMisses,
+          })
+        );
+        safeClose();
+      } catch (err) {
+        safeEnqueue(
+          sseLine({
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          })
+        );
+        safeClose();
+      }
+    },
+    cancel() {
+      closed = true;
+      upstreamAbort.abort();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
+    },
+  });
 }
 
 export async function handleLiveBlockTranslation(
@@ -1871,6 +2321,13 @@ export default {
           { status: 503, headers: { "Cache-Control": "no-store" } }
         );
       }
+    }
+    if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "translation");
+      if (limited) return limited;
+      return handleLiveBlockTranslationStream(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);

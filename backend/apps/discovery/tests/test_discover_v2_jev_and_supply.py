@@ -50,6 +50,8 @@ from apps.discovery.service import (
 from apps.discovery.supply import (
     HttpConditionalResponse,
     find_bounded_dedup_candidates,
+    is_non_essay_discover_candidate,
+    parse_rss_candidates,
     run_daily_discover_pipeline,
     seed_discover_v2_multi_category_sources,
 )
@@ -949,3 +951,69 @@ def test_seven_day_production_equivalent_zero_background_ai_gate() -> None:
     # Verify ProviderCallLedger ONLY contains `typesafe_jev` calls (zero Gemini/TTS/STT/Ranking)
     providers = set(ProviderCallLedger.objects.values_list("provider", flat=True))
     assert providers == {"typesafe_jev"}
+
+
+def test_non_essay_open_thread_filtered_in_backend_layer1_and_jev_layer2() -> None:
+    # Layer 1 parity: Open Thread 463, Hidden Open Thread, AMAs, Classifieds, Housekeeping dropped;
+    # legitimate essays mentioning "open-source" or "thread" preserved.
+    assert is_non_essay_discover_candidate(
+        title="Open Thread 463",
+        summary="This is the weekly visible open thread. Post about anything you want.",
+        canonical_url="https://www.astralcodexten.com/p/open-thread-463",
+    )
+    assert is_non_essay_discover_candidate(title="Hidden Open Thread 463.5")
+    assert is_non_essay_discover_candidate(title="Subscriber AMA Thread")
+    assert is_non_essay_discover_candidate(title="Weekly Discussion Thread")
+    assert is_non_essay_discover_candidate(title="ACX Classifieds")
+    assert is_non_essay_discover_candidate(title="Reading List 12/05/2026")
+    assert is_non_essay_discover_candidate(title="datasette-llm 0.3a0")
+
+    assert not is_non_essay_discover_candidate(title="The Open-Source AI Revolution")
+    assert not is_non_essay_discover_candidate(title="Pulling the Thread on Subsea Cables")
+    assert not is_non_essay_discover_candidate(title="A Classified History of Cold War Satellites")
+    assert not is_non_essay_discover_candidate(title="The AMA's Role in Modern Medical Licensing")
+
+    # RSS parser strips placeholder '...' description and drops Open Thread 463 while preserving real ACX essay
+    src = DiscoverySource(
+        name="Astral Codex Ten",
+        site_domain="astralcodexten.com",
+        feed_url="https://www.astralcodexten.com/feed",
+        default_topics=["science", "psychology"],
+        language_hint="en",
+    )
+    acx_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+      <channel><title>Astral Codex Ten</title>
+        <item>
+          <title>Open Thread 463</title>
+          <link>https://www.astralcodexten.com/p/open-thread-463</link>
+          <description><![CDATA[...]]></description>
+          <content:encoded><![CDATA[<p>This is the weekly visible open thread. Post about anything you want.</p>]]></content:encoded>
+        </item>
+        <item>
+          <title>Testing The Multiple Stage Fallacy</title>
+          <link>https://www.astralcodexten.com/p/testing-the-multiple-stage-fallacy</link>
+          <description><![CDATA[...]]></description>
+          <content:encoded><![CDATA[<p>An empirical investigation into screening error rates across twelve published cohorts.</p>]]></content:encoded>
+        </item>
+      </channel>
+    </rss>"""
+    cands = parse_rss_candidates(acx_xml, src, max_items=10)
+    assert len(cands) == 1
+    assert cands[0].title == "Testing The Multiple Stage Fallacy"
+    assert cands[0].summary.startswith("An empirical investigation")
+
+    # Layer 2 parity: Jev v2 questions include content_format + is_standalone_reading and suppress Open Threads
+    qs = build_article_intel_questions(evidence_level="excerpt")
+    assert "content_format" in qs
+    assert "is_standalone_reading" in qs
+
+    open_thread_answers = _article_answers(promo=0.04, seo=0.04, substantive=0.72, depth_score=0.5)
+    open_thread_answers["content_format"] = _choice_ans(
+        "community_open_thread_or_ama",
+        {"community_open_thread_or_ama": 0.95, "standalone_essay_or_report": 0.05},
+    )
+    open_thread_answers["is_standalone_reading"] = _noul_ans(0.06)
+    triage = evaluate_article_triage(open_thread_answers, evidence_level="excerpt")
+    assert triage.triage_action == "suppress_from_discover"
+    assert any(r.startswith("non_standalone_format:") for r in triage.reasons)

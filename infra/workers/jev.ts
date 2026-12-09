@@ -25,8 +25,10 @@ export const DEFAULT_JEV_MODEL = "jev-1.14.0";
 export const JEV_INPUT_PRICE_PER_MILLION_USD = 0.042;
 export const DEFAULT_JEV_MONTHLY_BUDGET_USD = 5.0;
 export const DEFAULT_JEV_TIMEOUT_MS = 10_000;
-export const JEV_ARTICLE_INTEL_VERSION = "article_intel_v1";
-export const JEV_RERANK_VERSION = "rerank_v1";
+export const JEV_ARTICLE_INTEL_VERSION = "article_intel_v2";
+export const JEV_RERANK_VERSION = "rerank_v2";
+export const DEFAULT_JEV_ARTICLE_BATCH_SIZE = 10;
+export const DEFAULT_JEV_BATCH_CONCURRENCY = 8;
 
 export interface AiBindingLike {
   run: (
@@ -128,6 +130,7 @@ export interface JevCallOutcome {
     | "budget_exceeded"
     | "privacy_violation"
     | "rate_limited"
+    | "overloaded"
     | "upstream_error"
     | "timeout";
 }
@@ -412,18 +415,21 @@ export async function callJevSystemOne(
         };
       } catch (err) {
         lastErrorDetail = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
-        if (lastErrorDetail.includes("429") || lastErrorDetail.toLowerCase().includes("rate limit")) {
+        const lowerErr = lastErrorDetail.toLowerCase();
+        const isRateLimit = lastErrorDetail.includes("429") || lowerErr.includes("rate limit");
+        const isOverloaded = lastErrorDetail.includes("529") || lowerErr.includes("overloaded");
+        if (isRateLimit || isOverloaded) {
           if (attempt < maxRetries) {
-            await new Promise((resolve) => setTimeout(resolve, 600));
+            await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
             continue;
           }
           return {
             ok: false,
             routeMode: "cloudflare_ai_binding",
             estimatedCostUsd: 0,
-            httpStatus: 429,
+            httpStatus: isOverloaded ? 529 : 429,
             errorDetail: lastErrorDetail,
-            unavailableReason: "rate_limited",
+            unavailableReason: isOverloaded ? "overloaded" : "rate_limited",
           };
         }
         if (attempt < maxRetries) {
@@ -498,10 +504,14 @@ export async function callJevSystemOne(
       const rawErr = await resp.text().catch(() => "");
       lastErrorDetail = rawErr.slice(0, 240);
 
-      if (resp.status === 429) {
-        lastReason = "rate_limited";
+      if (resp.status === 429 || resp.status === 529) {
+        const isOverloaded = resp.status === 529;
+        lastReason = isOverloaded ? "overloaded" : "rate_limited";
         if (attempt < maxRetries) {
-          const delayMs = parseRetryAfterMs(resp.headers.get("Retry-After"));
+          const retryAfter = resp.headers.get("Retry-After");
+          const delayMs = retryAfter
+            ? parseRetryAfterMs(retryAfter)
+            : Math.min(3_000, 600 * (attempt + 1));
           await new Promise((resolve) => setTimeout(resolve, delayMs));
           continue;
         }
@@ -509,9 +519,9 @@ export async function callJevSystemOne(
           ok: false,
           routeMode: transport.mode,
           estimatedCostUsd: 0,
-          httpStatus: 429,
+          httpStatus: resp.status,
           errorDetail: lastErrorDetail,
-          unavailableReason: "rate_limited",
+          unavailableReason: lastReason,
         };
       }
 
@@ -560,13 +570,40 @@ export interface JevArticleIntelInput {
   content_kind?: string;
 }
 
+export type JevTriageAction =
+  | "pass"
+  | "downrank"
+  | "suppress_from_discover"
+  | "uncertain"
+  | "unassessed";
+
+export type JevContentFormat =
+  | "standalone_essay_or_report"
+  | "podcast_episode"
+  | "community_open_thread_or_ama"
+  | "classifieds_or_job_board"
+  | "housekeeping_or_announcement"
+  | "link_roundup_or_stub"
+  | "promotional_or_ad";
+
+export const NON_STANDALONE_JEV_FORMATS: ReadonlySet<JevContentFormat> = new Set<JevContentFormat>([
+  "community_open_thread_or_ama",
+  "classifieds_or_job_board",
+  "housekeeping_or_announcement",
+  "link_roundup_or_stub",
+  "promotional_or_ad",
+]);
+
 export interface JevArticleIntelDecision {
   ok: boolean;
   routeMode: JevRouteMode;
+  intelVersion: string;
+  contentFormat?: JevContentFormat;
+  standaloneProbability?: number;
   primaryTopic?: string;
   secondaryTopics: string[];
   compositeScore?: number;
-  triageAction: "pass" | "downrank" | "suppress_from_discover" | "uncertain";
+  triageAction: JevTriageAction;
   inputTokens: number;
   outputTokens: number;
   estimatedCostUsd: number;
@@ -574,7 +611,23 @@ export interface JevArticleIntelDecision {
   errorDetail?: string;
 }
 
-const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = {
+export const JEV_CONTENT_FORMAT_CRITERIA: Record<JevContentFormat, string> = {
+  standalone_essay_or_report:
+    "A self-contained essay, news report, investigative feature, technical guide, interview, or opinion piece whose value is in the text itself.",
+  podcast_episode: "An audio podcast episode or recorded show entry.",
+  community_open_thread_or_ama:
+    "An open thread, hidden open thread, AMA, subscriber chat, or reader discussion prompt whose main value lives in a comments section.",
+  classifieds_or_job_board:
+    "A classifieds post, job board, hiring advertisement, or open-roles listing.",
+  housekeeping_or_announcement:
+    "Newsletter housekeeping, meetup schedule, contest voting prompt, reader survey, or site meta-update without a standalone essay.",
+  link_roundup_or_stub:
+    "A short list of assorted external links, bare software version tag release note, or teaser stub missing the main content.",
+  promotional_or_ad:
+    "Advertising copy, product sales pitch, affiliate listicle, or sponsored landing page.",
+};
+
+export const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = {
   ai: "Artificial intelligence, LLMs, machine learning, AI agents, robotics, or AI policy.",
   tech: "Consumer technology, hardware, platforms, semiconductors, cybersecurity, or internet infrastructure.",
   engineering: "Programming, distributed systems, databases, software architecture, or developer tools.",
@@ -589,114 +642,131 @@ const JEV_DISCOVER_TOPIC_CRITERIA: Record<string, string> = {
 };
 
 /**
- * Single-pass bundled Jev Article Intelligence (topic + anti-slop + depth score).
- * Metadata-only items NEVER auto-suppress (max action: downrank).
+ * Centralized TypeSafe Jev Article Intelligence v2 question definitions.
+ * Follows TypeSafe System One craft: one atomic judgment per question, concrete `false` criteria,
+ * explicit `content_format` taxonomy + `is_standalone_reading` Noul so comment-dependent threads,
+ * AMAs, classifieds, housekeeping notices, and link stubs are cleanly separated from real essays.
+ *
+ * When `subjectRef` is provided (e.g. `` "`articles.a0`" ``), every question points directly to
+ * that named field so up to 10 articles can be audited in a single batched System One request.
  */
-export async function classifyDiscoverArticleWithJev(
-  env: JevEnv | undefined,
-  item: JevArticleIntelInput,
-  options?: {
-    preloadedLedger?: JevBudgetLedger;
-    skipBudgetWrite?: boolean;
-  }
-): Promise<JevArticleIntelDecision> {
-  const hasSummary = item.summary.trim().length >= 40;
-  const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
-  const outcome = await callJevSystemOne(
-    env,
-    {
-      title: item.title.slice(0, 280),
-      source: item.source_name.slice(0, 120),
-      domain: item.source_domain.slice(0, 120),
-      content_kind: item.content_kind || "article",
-      evidence_level: evidenceLevel,
-      ...(hasSummary ? { description: item.summary.slice(0, 500) } : {}),
+export function buildDiscoverArticleIntelQuestions(
+  subjectRef: string = "this item"
+): Record<string, JevQuestion> {
+  return {
+    content_format: {
+      type: "choice",
+      instructions: `Which content format best describes ${subjectRef}?`,
+      criteria: JEV_CONTENT_FORMAT_CRITERIA,
     },
-    {
-      is_promotional_dominant: {
-        type: "noul",
-        instructions:
-          "Is the primary purpose of this item advertising, sales copy, or affiliate promotion rather than informing the reader?",
-        criteria: {
-          true: "Primarily a product pitch, affiliate listicle, SEO landing page, or ad disguised as an article.",
-          false:
-            "Primarily informative reporting, essay, tutorial, opinion, or podcast — even if sponsored or self-linked.",
-        },
-      },
-      is_seo_filler_or_repetitive: {
-        type: "noul",
-        instructions:
-          "Does this item read like hollow SEO filler or repetitive clickbait with negligible substance?",
-        criteria: {
-          true: "Generic truisms, clickbait teasing, or keyword filler lacking concrete facts or argument.",
-          false: "Communicates real news, technical guide, clear opinion, or structured analysis.",
-        },
-      },
-      has_substantive_information: {
-        type: "noul",
-        instructions:
-          "Does this item provide concrete facts, original reporting, technical explanation, or reasoned argument?",
-        criteria: {
-          true: "Contains specific facts, data, technical depth, original reporting, or clear thesis.",
-          false: "Contains only vague teasing, promotional claims, or hollow boilerplate.",
-        },
-      },
-      fits_canonical_topic: {
-        type: "noul",
-        instructions: "Does this item clearly belong to one of ReaderPod's editorial reading topics?",
-        criteria: {
-          true: "Clearly fits one or more canonical editorial topics.",
-          false: "Outside editorial scope or too vague to categorize.",
-        },
-      },
-      primary_topic: {
-        type: "choice",
-        instructions: "Which single canonical topic best describes this item?",
-        criteria: JEV_DISCOVER_TOPIC_CRITERIA,
-      },
-      substantive_depth_score: {
-        type: "score",
-        instructions: "Rate the substantive information and analytical depth evidenced in the item.",
-        criteria: [
-          "Promotional shell or empty link-bait with almost no concrete information.",
-          "Brief update or light overview with limited supporting detail.",
-          "Solid reporting, clear guide, or structured analysis with concrete evidence.",
-          "Deep original investigation, technical synthesis, or enduring essay.",
-        ],
+    is_standalone_reading: {
+      type: "noul",
+      instructions: `Is ${subjectRef} a self-contained article, essay, report, guide, or podcast episode that delivers reading value without needing a comments section?`,
+      criteria: {
+        true: "Self-contained essay, journalism, technical guide, interview, opinion column, or podcast episode whose substance is in the piece itself — even if brief or mentioning external links.",
+        false:
+          "Comment-dependent open thread, AMA, community discussion prompt, classifieds or job board, newsletter housekeeping/meetup/voting notice, bare link roundup, or teaser stub whose content is missing or lives in comments.",
       },
     },
-    {
-      timeoutMs: 8_000,
-      maxRetries: 1,
-      estimatedInputTokens: 900,
-      preloadedLedger: options?.preloadedLedger,
-      skipBudgetWrite: options?.skipBudgetWrite,
-    }
-  );
+    is_promotional_dominant: {
+      type: "noul",
+      instructions: `Is the primary purpose of ${subjectRef} advertising, sales copy, or affiliate promotion rather than informing the reader?`,
+      criteria: {
+        true: "Primarily a product pitch, affiliate listicle, SEO landing page, or ad disguised as an article.",
+        false:
+          "Primarily informative reporting, essay, tutorial, opinion, or podcast — even if sponsored or linking to the author's own work.",
+      },
+    },
+    is_seo_filler_or_repetitive: {
+      type: "noul",
+      instructions: `Does ${subjectRef} read like hollow SEO filler or repetitive clickbait with negligible substance?`,
+      criteria: {
+        true: "Generic truisms, clickbait teasing, or keyword padding lacking concrete facts or argument.",
+        false: "Communicates concrete news, technical guide, clear opinion, or structured analysis.",
+      },
+    },
+    has_substantive_information: {
+      type: "noul",
+      instructions: `Does ${subjectRef} provide concrete facts, original reporting, technical explanation, or reasoned argument?`,
+      criteria: {
+        true: "Contains specific facts, data, technical depth, original reporting, or a clear thesis.",
+        false:
+          "Contains only vague teasing, community chat prompts, bare links, or boilerplate with no real takeaway.",
+      },
+    },
+    fits_canonical_topic: {
+      type: "noul",
+      instructions: `Does ${subjectRef} clearly belong to one of ReaderPod's editorial reading topics?`,
+      criteria: {
+        true: "Clearly fits one or more canonical editorial topics.",
+        false:
+          "Outside editorial scope (such as general housekeeping, open-ended community chatter, or sports waivers) or too vague to categorize.",
+      },
+    },
+    primary_topic: {
+      type: "choice",
+      instructions: `Which single canonical topic best describes ${subjectRef}?`,
+      criteria: JEV_DISCOVER_TOPIC_CRITERIA,
+    },
+    substantive_depth_score: {
+      type: "score",
+      instructions: `Rate the analytical depth and standalone reading value evidenced in ${subjectRef}.`,
+      criteria: [
+        "Community open thread, classifieds or job ad, housekeeping notice, promotional shell, or empty stub with no standalone reading value.",
+        "Brief update, link roundup, or light overview with limited supporting detail.",
+        "Solid reporting, clear technical guide, or structured analysis with concrete evidence.",
+        "Deep original investigation, technical synthesis, or enduring long-form essay.",
+      ],
+    },
+  };
+}
 
-  if (!outcome.ok || !outcome.response) {
-    return {
-      ok: false,
-      routeMode: outcome.routeMode,
-      secondaryTopics: [],
-      triageAction: "pass",
-      inputTokens: 0,
-      outputTokens: 0,
-      estimatedCostUsd: 0,
-      httpStatus: outcome.httpStatus,
-      errorDetail: outcome.errorDetail || outcome.unavailableReason,
-    };
-  }
-
-  const ans = outcome.response.answers;
+/**
+ * Pure deterministic truth table mapping Jev System One probabilities to Discover triage + score.
+ * Keeps calibrated thresholds (`0.7 / 0.3` Noul bands) visible and unit-testable in code.
+ */
+export function evaluateDiscoverArticleJevAnswers(
+  ans: Record<string, JevAnswer>,
+  options: { hasSummary: boolean }
+): {
+  contentFormat?: JevContentFormat;
+  standaloneProbability: number;
+  primaryTopic?: string;
+  secondaryTopics: string[];
+  compositeScore: number;
+  triageAction: Exclude<JevTriageAction, "unassessed">;
+} {
+  const hasSummary = options.hasSummary;
   const pPromo = ans.is_promotional_dominant?.type === "noul" ? ans.is_promotional_dominant.noul : 0;
   const pSeo =
     ans.is_seo_filler_or_repetitive?.type === "noul" ? ans.is_seo_filler_or_repetitive.noul : 0;
   const pSub =
-    ans.has_substantive_information?.type === "noul" ? ans.has_substantive_information.noul : 0.6;
-  const pFits = ans.fits_canonical_topic?.type === "noul" ? ans.fits_canonical_topic.noul : 0.7;
-  const depthRaw =
-    ans.substantive_depth_score?.type === "score" ? ans.substantive_depth_score.score : 1.8;
+    ans.has_substantive_information?.type === "noul" ? ans.has_substantive_information.noul : 0.5;
+  const pStandalone =
+    ans.is_standalone_reading?.type === "noul" ? ans.is_standalone_reading.noul : 0.5;
+  const pFits = ans.fits_canonical_topic?.type === "noul" ? ans.fits_canonical_topic.noul : 0.5;
+
+  let depthRaw = 1.5;
+  let zeroDepthProb = 0;
+  if (ans.substantive_depth_score?.type === "score") {
+    depthRaw = Math.max(0, Math.min(3, ans.substantive_depth_score.score));
+    zeroDepthProb = ans.substantive_depth_score.probabilities?.["0"] ?? 0;
+    // Guard against two-peaked score means masking level-0 dominance (TypeSafe SKILL.md)
+    if (zeroDepthProb >= 0.65) {
+      depthRaw = Math.min(depthRaw, 0.5);
+    }
+  }
+
+  let contentFormat: JevContentFormat | undefined;
+  let pFormat = 0;
+  if (ans.content_format?.type === "choice") {
+    const chosen = ans.content_format.choice as JevContentFormat;
+    if (chosen in JEV_CONTENT_FORMAT_CRITERIA) {
+      contentFormat = chosen;
+      pFormat =
+        ans.content_format.probabilities?.[chosen] ?? ans.content_format.confidence ?? 0;
+    }
+  }
 
   let primaryTopic: string | undefined;
   const secondaryTopics: string[] = [];
@@ -707,40 +777,135 @@ export async function classifyDiscoverArticleWithJev(
       for (const [k, prob] of Object.entries(ans.primary_topic.probabilities || {}).sort(
         (a, b) => b[1] - a[1]
       )) {
-        if (k !== winner && k in JEV_DISCOVER_TOPIC_CRITERIA && prob >= 0.22 && secondaryTopics.length < 2) {
+        if (
+          k !== winner &&
+          k in JEV_DISCOVER_TOPIC_CRITERIA &&
+          prob >= 0.22 &&
+          secondaryTopics.length < 2
+        ) {
           secondaryTopics.push(k);
         }
       }
     }
   }
 
+  const isNonStandaloneFormat =
+    contentFormat !== undefined && NON_STANDALONE_JEV_FORMATS.has(contentFormat);
+  const rawComposite =
+    (depthRaw / 3) * 0.35 +
+    pStandalone * 0.25 +
+    pSub * 0.2 +
+    (1 - pPromo) * 0.1 +
+    (1 - pSeo) * 0.1;
+  const formatPenalty = isNonStandaloneFormat ? 0.35 : 0;
   const compositeScore = Number(
-    Math.max(
-      0,
-      Math.min(
-        1,
-        (depthRaw / 3) * 0.45 + pSub * 0.25 + (1 - pPromo) * 0.15 + (1 - pSeo) * 0.15
-      )
-    ).toFixed(4)
+    Math.max(0, Math.min(1, rawComposite - formatPenalty)).toFixed(4)
   );
 
-  const highSlop = (pPromo >= 0.88 || pSeo >= 0.88) && pSub <= 0.25;
-  let triageAction: JevArticleIntelDecision["triageAction"] = "pass";
-  if (highSlop && hasSummary) {
+  // Calibrated 0.7 / 0.3 truth table:
+  // 1. Non-standalone community threads, AMAs, classifieds, housekeeping, and link stubs are
+  //    suppressed decisively even on metadata_only when the title/format itself is unambiguous.
+  // 2. Promotional/SEO slop suppresses with excerpt evidence (and downranks on metadata_only).
+  const strongNonStandalone =
+    (isNonStandaloneFormat && pFormat >= 0.65 && pStandalone <= 0.35) ||
+    (pStandalone <= 0.28 && (hasSummary || isNonStandaloneFormat));
+  const highSlop = (pPromo >= 0.72 || pSeo >= 0.72) && pSub <= 0.35;
+
+  let triageAction: Exclude<JevTriageAction, "unassessed"> = "pass";
+  if (strongNonStandalone) {
     triageAction = "suppress_from_discover";
-  } else if (highSlop || pPromo >= 0.65 || pSeo >= 0.65) {
+  } else if (highSlop && hasSummary) {
+    triageAction = "suppress_from_discover";
+  } else if (
+    isNonStandaloneFormat ||
+    pStandalone < 0.45 ||
+    highSlop ||
+    pPromo >= 0.6 ||
+    pSeo >= 0.6 ||
+    (hasSummary && pSub <= 0.3) ||
+    zeroDepthProb >= 0.7
+  ) {
     triageAction = "downrank";
-  } else if (pSub >= 0.35 && pSub <= 0.65 && (pPromo >= 0.45 || pSeo >= 0.45)) {
+  } else if (
+    pStandalone < 0.65 ||
+    (pSub >= 0.35 && pSub <= 0.65 && (pPromo >= 0.45 || pSeo >= 0.45))
+  ) {
     triageAction = "uncertain";
   }
 
   return {
-    ok: true,
-    routeMode: outcome.routeMode,
+    contentFormat,
+    standaloneProbability: Number(pStandalone.toFixed(4)),
     primaryTopic,
     secondaryTopics,
     compositeScore,
     triageAction,
+  };
+}
+
+/**
+ * Single-pass bundled Jev Article Intelligence v2 (content format + standalone reading +
+ * anti-slop + topic + depth score).
+ * API failures NEVER return `"pass"` — they return `ok: false, triageAction: "unassessed"`.
+ */
+export async function classifyDiscoverArticleWithJev(
+  env: JevEnv | undefined,
+  item: JevArticleIntelInput,
+  options?: {
+    preloadedLedger?: JevBudgetLedger;
+    skipBudgetWrite?: boolean;
+  }
+): Promise<JevArticleIntelDecision> {
+  const cleanSummary = item.summary.trim();
+  const hasSummary = cleanSummary.length >= 40;
+  const evidenceLevel = hasSummary ? "excerpt" : "metadata_only";
+  const outcome = await callJevSystemOne(
+    env,
+    {
+      title: item.title.slice(0, 280),
+      source: item.source_name.slice(0, 120),
+      domain: item.source_domain.slice(0, 120),
+      content_kind: item.content_kind || "article",
+      evidence_level: evidenceLevel,
+      ...(hasSummary ? { excerpt: cleanSummary.slice(0, 650) } : {}),
+    },
+    buildDiscoverArticleIntelQuestions(),
+    {
+      timeoutMs: 8_000,
+      maxRetries: 1,
+      estimatedInputTokens: 1_050,
+      preloadedLedger: options?.preloadedLedger,
+      skipBudgetWrite: options?.skipBudgetWrite,
+    }
+  );
+
+  if (!outcome.ok || !outcome.response) {
+    return {
+      ok: false,
+      routeMode: outcome.routeMode,
+      intelVersion: JEV_ARTICLE_INTEL_VERSION,
+      secondaryTopics: [],
+      triageAction: "unassessed",
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+      httpStatus: outcome.httpStatus,
+      errorDetail: outcome.errorDetail || outcome.unavailableReason,
+    };
+  }
+
+  const evaluated = evaluateDiscoverArticleJevAnswers(outcome.response.answers, { hasSummary });
+
+  return {
+    ok: true,
+    routeMode: outcome.routeMode,
+    intelVersion: JEV_ARTICLE_INTEL_VERSION,
+    contentFormat: evaluated.contentFormat,
+    standaloneProbability: evaluated.standaloneProbability,
+    primaryTopic: evaluated.primaryTopic,
+    secondaryTopics: evaluated.secondaryTopics,
+    compositeScore: evaluated.compositeScore,
+    triageAction: evaluated.triageAction,
     inputTokens: outcome.response.usage.input_tokens,
     outputTokens: outcome.response.usage.output_tokens,
     estimatedCostUsd: outcome.estimatedCostUsd,
@@ -748,18 +913,280 @@ export async function classifyDiscoverArticleWithJev(
   };
 }
 
+export interface JevArticleBatchResult {
+  decisions: JevArticleIntelDecision[];
+  requestCount: number;
+  enrichedCount: number;
+  batchUsages: JevUsage[];
+  totalCostUsd: number;
+  lastError: string | null;
+}
+
+const ARTICLE_INTEL_QUESTION_KEYS = [
+  "content_format",
+  "is_standalone_reading",
+  "is_promotional_dominant",
+  "is_seo_filler_or_repetitive",
+  "has_substantive_information",
+  "fits_canonical_topic",
+  "primary_topic",
+  "substantive_depth_score",
+] as const;
+
+/**
+ * Multi-item batched Jev Article Intelligence v2 (`cookbooks/parallel_questions.md`,
+ * `demos/content-audit.md`, `demos/airbnb-listing-search.md`).
+ *
+ * Packs up to 10 articles per single Jev System One call (`state.articles.a0..a9`, ~8K tokens —
+ * well within Jev 1.14's 64k/32k context window) and runs chunks in parallel waves of up to 8 so
+ * an entire 700+ item Discover catalog can be 100% audited in ~75 subrequests / ~2-3s / ~$0.026.
+ *
+ * Failed chunks return `ok: false, triageAction: "unassessed"` per item (NEVER silently `"pass"`).
+ */
+export async function classifyDiscoverArticleBatchWithJev(
+  env: JevEnv | undefined,
+  items: JevArticleIntelInput[],
+  options?: {
+    batchSize?: number;
+    concurrency?: number;
+    preloadedLedger?: JevBudgetLedger;
+    skipBudgetWrite?: boolean;
+  }
+): Promise<JevArticleBatchResult> {
+  const routeMode = resolveJevTransport(env).mode;
+  if (items.length === 0) {
+    return {
+      decisions: [],
+      requestCount: 0,
+      enrichedCount: 0,
+      batchUsages: [],
+      totalCostUsd: 0,
+      lastError: null,
+    };
+  }
+
+  const batchSize = Math.max(1, Math.min(10, options?.batchSize ?? DEFAULT_JEV_ARTICLE_BATCH_SIZE));
+  const concurrency = Math.max(
+    1,
+    Math.min(12, options?.concurrency ?? DEFAULT_JEV_BATCH_CONCURRENCY)
+  );
+  const preloadedLedger = options?.preloadedLedger ?? (await readJevBudgetLedger(env));
+  const capUsd = resolveJevBudgetCapUsd(env);
+
+  const makeUnassessed = (
+    httpStatus?: number,
+    errorDetail?: string
+  ): JevArticleIntelDecision => ({
+    ok: false,
+    routeMode,
+    intelVersion: JEV_ARTICLE_INTEL_VERSION,
+    secondaryTopics: [],
+    triageAction: "unassessed",
+    inputTokens: 0,
+    outputTokens: 0,
+    estimatedCostUsd: 0,
+    httpStatus,
+    errorDetail,
+  });
+
+  const decisions: JevArticleIntelDecision[] = items.map(() => makeUnassessed(undefined, "skipped"));
+  const chunks: Array<{ startIdx: number; slice: JevArticleIntelInput[] }> = [];
+  for (let start = 0; start < items.length; start += batchSize) {
+    chunks.push({ startIdx: start, slice: items.slice(start, start + batchSize) });
+  }
+
+  let requestCount = 0;
+  let enrichedCount = 0;
+  let totalCostUsd = 0;
+  let lastError: string | null = null;
+  const batchUsages: JevUsage[] = [];
+
+  for (let waveStart = 0; waveStart < chunks.length; waveStart += concurrency) {
+    // Stop cleanly before starting a wave if the shared monthly budget cap is exhausted
+    if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(2_500) > capUsd) {
+      lastError = "http_0:budget_exceeded";
+      for (let k = waveStart; k < chunks.length; k += 1) {
+        const ch = chunks[k];
+        for (let idx = 0; idx < ch.slice.length; idx += 1) {
+          decisions[ch.startIdx + idx] = makeUnassessed(undefined, "budget_exceeded");
+        }
+      }
+      break;
+    }
+
+    const wave = chunks.slice(waveStart, waveStart + concurrency);
+    const waveOutcomes = await Promise.all(
+      wave.map(async (chunk) => {
+        const articlesState: Record<string, Record<string, unknown>> = {};
+        const questions: Record<string, JevQuestion> = {};
+        const hasSummaryFlags: boolean[] = [];
+
+        for (let i = 0; i < chunk.slice.length; i += 1) {
+          const item = chunk.slice[i];
+          const key = `a${i}`;
+          const cleanSummary = item.summary.trim();
+          const hasSummary = cleanSummary.length >= 40;
+          hasSummaryFlags.push(hasSummary);
+          articlesState[key] = {
+            title: item.title.slice(0, 240),
+            source: item.source_name.slice(0, 100),
+            domain: item.source_domain.slice(0, 100),
+            content_kind: item.content_kind || "article",
+            evidence_level: hasSummary ? "excerpt" : "metadata_only",
+            ...(hasSummary ? { excerpt: cleanSummary.slice(0, 420) } : {}),
+          };
+          const perItemQuestions = buildDiscoverArticleIntelQuestions(`\`articles.${key}\``);
+          for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
+            questions[`${key}_${qKey}`] = perItemQuestions[qKey];
+          }
+        }
+
+        const estimatedInputTokens = 400 + chunk.slice.length * 850;
+        const outcome = await callJevSystemOne(
+          env,
+          { articles: articlesState },
+          questions,
+          {
+            timeoutMs: 12_000,
+            maxRetries: 1,
+            estimatedInputTokens,
+            preloadedLedger,
+            skipBudgetWrite: true,
+          }
+        );
+        return { chunk, hasSummaryFlags, outcome };
+      })
+    );
+
+    let waveAllHardFailed = true;
+    for (const { chunk, hasSummaryFlags, outcome } of waveOutcomes) {
+      requestCount += 1;
+      if (!outcome.ok || !outcome.response) {
+        const errCode = `http_${outcome.httpStatus ?? 0}:${outcome.errorDetail || outcome.unavailableReason || "unavailable"}`;
+        lastError = errCode;
+        for (let i = 0; i < chunk.slice.length; i += 1) {
+          decisions[chunk.startIdx + i] = makeUnassessed(
+            outcome.httpStatus,
+            outcome.errorDetail || outcome.unavailableReason
+          );
+        }
+        continue;
+      }
+
+      waveAllHardFailed = false;
+      batchUsages.push(outcome.response.usage);
+      totalCostUsd = Number((totalCostUsd + outcome.estimatedCostUsd).toFixed(8));
+      preloadedLedger.estimated_cost_usd = Number(
+        (preloadedLedger.estimated_cost_usd + outcome.estimatedCostUsd).toFixed(8)
+      );
+
+      const perItemInputTokens = Math.round(
+        outcome.response.usage.input_tokens / Math.max(1, chunk.slice.length)
+      );
+      const perItemOutputTokens = Math.round(
+        outcome.response.usage.output_tokens / Math.max(1, chunk.slice.length)
+      );
+      const perItemCost = Number(
+        (outcome.estimatedCostUsd / Math.max(1, chunk.slice.length)).toFixed(8)
+      );
+
+      const rawAnswers = outcome.response.answers;
+      for (let i = 0; i < chunk.slice.length; i += 1) {
+        const key = `a${i}`;
+        const itemAnswers: Record<string, JevAnswer> = {};
+        let foundAnyAnswer = false;
+        for (const qKey of ARTICLE_INTEL_QUESTION_KEYS) {
+          const ans = rawAnswers[`${key}_${qKey}`];
+          if (ans) {
+            itemAnswers[qKey] = ans;
+            foundAnyAnswer = true;
+          }
+        }
+        if (!foundAnyAnswer) {
+          decisions[chunk.startIdx + i] = makeUnassessed(
+            outcome.httpStatus,
+            "missing_item_answers_in_batch"
+          );
+          continue;
+        }
+        const evaluated = evaluateDiscoverArticleJevAnswers(itemAnswers, {
+          hasSummary: hasSummaryFlags[i],
+        });
+        enrichedCount += 1;
+        decisions[chunk.startIdx + i] = {
+          ok: true,
+          routeMode: outcome.routeMode,
+          intelVersion: JEV_ARTICLE_INTEL_VERSION,
+          contentFormat: evaluated.contentFormat,
+          standaloneProbability: evaluated.standaloneProbability,
+          primaryTopic: evaluated.primaryTopic,
+          secondaryTopics: evaluated.secondaryTopics,
+          compositeScore: evaluated.compositeScore,
+          triageAction: evaluated.triageAction,
+          inputTokens: perItemInputTokens,
+          outputTokens: perItemOutputTokens,
+          estimatedCostUsd: perItemCost,
+          httpStatus: outcome.httpStatus,
+        };
+      }
+    }
+
+    // Abort remaining waves only if EVERY request in this wave failed (e.g. outage / auth / budget)
+    if (waveAllHardFailed) {
+      for (let k = waveStart + concurrency; k < chunks.length; k += 1) {
+        const ch = chunks[k];
+        for (let idx = 0; idx < ch.slice.length; idx += 1) {
+          decisions[ch.startIdx + idx] = makeUnassessed(undefined, lastError || "wave_failed");
+        }
+      }
+      break;
+    }
+  }
+
+  if (batchUsages.length > 0 && !options?.skipBudgetWrite) {
+    await recordJevUsageBatch(env, batchUsages);
+  }
+
+  return {
+    decisions,
+    requestCount,
+    enrichedCount,
+    batchUsages,
+    totalCostUsd,
+    lastError,
+  };
+}
+
 export interface JevRerankItemInput {
   id: string;
+  canonical_url?: string;
   title: string;
   summary: string;
   source_name: string;
   topics: string[];
+  jev_assessed?: boolean;
+  jev_composite_score?: number | null;
+}
+
+export interface JevRerankResult<T extends JevRerankItemInput> {
+  ordered: T[];
+  scores?: Map<string, number>;
+  rejectedIds?: Set<string>;
+  usedJev: boolean;
+  reason?: string;
 }
 
 /**
  * Selective personalized reranking via TypeSafe Jev (disabled unless explicitly opted in via
  * `DISCOVER_JEV_PERSONALIZED_RERANK=true` and native `env.AI` binding or `TYPESAFE_API_KEY` + budget allow).
- * Receives ONLY anonymized topic preferences — NEVER user IDs or private history.
+ *
+ * Follows TypeSafe parallel-questions + rerank craft (`cookbooks/parallel_questions.md`,
+ * `cookbooks/rerank_typesafe.md`, `demos/airbnb-listing-search.md`):
+ * - Packs the entire shortlist (`c0..cN`) into ONE single System One request (8x fewer subrequests).
+ * - Asks strictly atomic `Noul` questions per candidate (`rel_c{i}` for topic relevance, plus
+ *   speculative `standalone_c{i}` for unassessed items) and combines probabilities in code.
+ * - Filters out items Jev flags as non-standalone (`standalone_c{i} <= 0.30`) rather than boosting them.
+ * - Receives ONLY anonymized topic preferences — NEVER user IDs or private history.
  */
 export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   env: JevEnv | undefined,
@@ -767,7 +1194,7 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   candidates: T[],
   maxCandidates: number = 10,
   ctx?: ExecutionContext
-): Promise<{ ordered: T[]; usedJev: boolean; reason?: string }> {
+): Promise<JevRerankResult<T>> {
   if ((env?.DISCOVER_JEV_PERSONALIZED_RERANK || "").trim().toLowerCase() !== "true") {
     return { ordered: candidates, usedJev: false, reason: "feature_disabled" };
   }
@@ -778,97 +1205,117 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   const head = candidates.slice(0, Math.min(maxCandidates, 10));
   const tail = candidates.slice(head.length);
 
-  // Read monthly budget ledger ONCE per request instead of 8x serial R2 roundtrips.
+  // Read monthly budget ledger ONCE per request.
   const now = new Date();
   const capUsd = resolveJevBudgetCapUsd(env);
   const preloadedLedger = await readJevBudgetLedger(env, now);
-  if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(800) > capUsd) {
+  const estimatedTokens = 350 + head.length * 140;
+  if (preloadedLedger.estimated_cost_usd + estimateJevCostUsd(estimatedTokens) > capUsd) {
     return { ordered: candidates, usedJev: false, reason: "budget_exceeded" };
   }
 
-  const outcomes = await Promise.all(
-    head.map((item) =>
-      callJevSystemOne(
-        env,
-        {
-          reader_topics: preferredTopics.slice(0, 8),
-          candidate: {
-            title: item.title,
-            summary: item.summary.slice(0, 400),
-            source: item.source_name,
-            topics: item.topics.slice(0, 5),
-          },
+  const candidateState: Record<string, Record<string, unknown>> = {};
+  const questions: Record<string, JevQuestion> = {};
+  for (let i = 0; i < head.length; i += 1) {
+    const key = `c${i}`;
+    const item = head[i];
+    const cleanSummary = item.summary.trim();
+    candidateState[key] = {
+      title: item.title.slice(0, 220),
+      source: item.source_name.slice(0, 80),
+      topics: item.topics.slice(0, 4),
+      ...(cleanSummary.length >= 25 ? { excerpt: cleanSummary.slice(0, 320) } : {}),
+    };
+    questions[`rel_${key}`] = {
+      type: "noul",
+      instructions: `Does \`candidates.${key}\` directly cover one or more topics in \`reader_topics\`?`,
+      criteria: {
+        true: "The item's subject matter directly covers one or more topics in `reader_topics`.",
+        false: "The item covers unrelated topics or only mentions a topic in passing.",
+      },
+    };
+    if (!item.jev_assessed) {
+      questions[`standalone_${key}`] = {
+        type: "noul",
+        instructions: `Is \`candidates.${key}\` a self-contained article, essay, report, or podcast episode rather than an open thread, AMA, classifieds post, housekeeping notice, or empty link stub?`,
+        criteria: {
+          true: "Self-contained essay, journalism, technical guide, or podcast episode readable on its own.",
+          false:
+            "Open thread, AMA, comment discussion prompt, classifieds or job board, newsletter housekeeping notice, bare link roundup, or empty teaser stub.",
         },
-        {
-          relevance: {
-            type: "score",
-            instructions: "How strongly does `candidate` match `reader_topics` with substantive reading value?",
-            criteria: [
-              "Unrelated to reader topics or shallow filler",
-              "Tangentially related to reader topics",
-              "Directly relevant to reader topics with solid substance",
-              "Strongly aligned with reader topics and deep original insight",
-            ],
-          },
-          substantive: {
-            type: "noul",
-            instructions: "Does `candidate` appear to offer substantive facts, analysis, or perspective?",
-            criteria: {
-              true: "Contains concrete reporting, technical insight, essay argument, or original perspective",
-              false: "Purely promotional, clickbait, or empty link-bait with no substantive content",
-            },
-          },
-        },
-        {
-          timeoutMs: 4_000,
-          maxRetries: 0,
-          estimatedInputTokens: 800,
-          now,
-          preloadedLedger,
-          skipBudgetWrite: true,
-        }
-      )
-    )
+      };
+    }
+  }
+
+  const outcome = await callJevSystemOne(
+    env,
+    {
+      reader_topics: preferredTopics.slice(0, 8),
+      candidates: candidateState,
+    },
+    questions,
+    {
+      timeoutMs: 4_500,
+      maxRetries: 0,
+      estimatedInputTokens: estimatedTokens,
+      now,
+      preloadedLedger,
+      skipBudgetWrite: true,
+    }
   );
 
-  let anySucceeded = false;
-  let hardStopReason: string | undefined;
-  const batchUsages: JevUsage[] = [];
+  if (!outcome.ok || !outcome.response) {
+    return {
+      ordered: candidates,
+      usedJev: false,
+      reason: outcome.unavailableReason || "jev_unavailable",
+    };
+  }
+
+  if (outcome.response.usage.input_tokens > 0 || outcome.response.usage.output_tokens > 0) {
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(recordJevUsageBatch(env, [outcome.response.usage], now).catch(() => {}));
+    } else {
+      await recordJevUsageBatch(env, [outcome.response.usage], now);
+    }
+  }
+
+  const answers = outcome.response.answers;
+  const scores = new Map<string, number>();
+  const rejectedIds = new Set<string>();
   const scored: Array<{ item: T; score: number }> = [];
+
   for (let i = 0; i < head.length; i += 1) {
+    const key = `c${i}`;
     const item = head[i];
-    const outcome = outcomes[i];
-    if (!outcome.ok || !outcome.response) {
-      if (outcome.unavailableReason === "budget_exceeded" || outcome.unavailableReason === "rate_limited") {
-        hardStopReason = outcome.unavailableReason;
-      }
-      scored.push({ item, score: 1.5 });
+    const itemKey = item.canonical_url || item.id;
+    const relAns = answers[`rel_${key}`];
+    const standaloneAns = answers[`standalone_${key}`];
+
+    const relProb = relAns?.type === "noul" ? Math.max(0, Math.min(1, relAns.noul)) : 0.5;
+    const standaloneProb =
+      standaloneAns?.type === "noul" ? Math.max(0, Math.min(1, standaloneAns.noul)) : null;
+
+    // Fail closed: reject unassessed items that Jev flags as non-standalone (e.g. Open Thread / AMA / stub)
+    if (!item.jev_assessed && standaloneProb !== null && standaloneProb <= 0.3) {
+      rejectedIds.add(itemKey);
       continue;
     }
-    anySucceeded = true;
-    batchUsages.push(outcome.response.usage);
-    const rel = outcome.response.answers.relevance;
-    const sub = outcome.response.answers.substantive;
-    const relScore = rel && rel.type === "score" ? rel.score : 1.5;
-    const subProb = sub && sub.type === "noul" ? sub.noul : 0.5;
-    scored.push({ item, score: relScore * 0.75 + subProb * 0.75 });
-  }
 
-  if (batchUsages.length > 0) {
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(recordJevUsageBatch(env, batchUsages, now).catch(() => {}));
-    } else {
-      await recordJevUsageBatch(env, batchUsages, now);
-    }
-  }
-
-  if (!anySucceeded) {
-    return { ordered: candidates, usedJev: false, reason: hardStopReason || "jev_unavailable" };
+    const qualityPrior =
+      item.jev_assessed && typeof item.jev_composite_score === "number"
+        ? item.jev_composite_score
+        : standaloneProb ?? 0.65;
+    const combinedScore = Number((relProb * 0.7 + qualityPrior * 0.3).toFixed(4));
+    scores.set(itemKey, combinedScore);
+    scored.push({ item, score: combinedScore });
   }
 
   scored.sort((a, b) => b.score - a.score);
   return {
     ordered: [...scored.map((s) => s.item), ...tail],
+    scores,
+    rejectedIds,
     usedJev: true,
   };
 }

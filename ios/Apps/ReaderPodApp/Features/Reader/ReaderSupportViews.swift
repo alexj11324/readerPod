@@ -238,10 +238,13 @@ struct ArticleReaderHeaderView: View {
     let authorProfile: AuthorEntityProfile?
     let formattedPublishDate: String
     var isSummaryExpanded: Bool = false
+    var isTranslating: Bool = false
     let onTapAuthor: () -> Void
     var onTapSummary: (() -> Void)? = nil
+    var onToggleTranslate: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var remotePortraitURL: URL? = nil
 
     private var theme: ReaderTheme { appearance.theme }
 
@@ -249,20 +252,16 @@ struct ArticleReaderHeaderView: View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onTapAuthor) {
                 HStack(spacing: 12) {
-                    let resolvedAvatarURL = AuthorAvatarCache.url(
-                        itemID: item.id,
-                        authorName: authorDisplayName
-                    ) ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
-                    if let avatarURL = resolvedAvatarURL {
-                        FixedAspectImage(url: avatarURL, height: 48, cornerRadius: 12, placeholder: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
-                        }, failure: {
-                            SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
-                        })
-                        .frame(width: 48, height: 48)
-                    } else {
-                        SourceFaviconView(domain: item.sourceDomain, fallbackTitle: authorDisplayName, size: 48, cornerRadius: 12)
-                    }
+                    let resolvedAvatarURL = remotePortraitURL
+                        ?? AuthorAvatarCache.url(itemID: item.id, authorName: authorDisplayName)
+                        ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
+                    AuthorPortraitAvatarView(
+                        authorName: authorDisplayName,
+                        domain: item.sourceDomain,
+                        avatarURL: resolvedAvatarURL,
+                        size: 48,
+                        cornerRadius: 12
+                    )
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text(authorDisplayName)
@@ -281,10 +280,27 @@ struct ArticleReaderHeaderView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
+            .task(id: "\(item.sourceDomain)|\(authorDisplayName)") {
+                guard AuthorAvatarCache.url(itemID: item.id, authorName: authorDisplayName) == nil,
+                      authorProfile?.avatarURL == nil,
+                      !item.sourceDomain.isEmpty else { return }
+                let trimmed = authorDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let authorHint = (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
+                if let remote = await AuthorDirectory.resolveRemote(
+                    domain: item.sourceDomain,
+                    sampleTitle: authorHint,
+                    xHandle: AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL),
+                    articleURL: item.canonicalURL,
+                    refresh: false
+                ), let raw = remote.avatarURL, let url = URL(string: raw) {
+                    remotePortraitURL = url
+                }
+            }
 
             VStack(spacing: 12) {
                 let translatedTitle = LiveTranslationCache.shared.translatedTitle(
                     for: item.articleID,
+                    originalTitle: item.title,
                     targetLanguage: targetLanguage
                 ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
 
@@ -307,27 +323,44 @@ struct ArticleReaderHeaderView: View {
                         .frame(maxWidth: .infinity)
                 }
 
-                if let onTapSummary {
-                    Button(action: onTapSummary) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                                .font(.footnote.weight(.semibold))
-                            Text("Summary")
-                                .font(.subheadline.weight(.medium))
-                            Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                let offersInlineTranslate = onToggleTranslate != nil
+                    && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
+                if onTapSummary != nil || offersInlineTranslate {
+                    HStack(spacing: 10) {
+                        if let onTapSummary {
+                            Button(action: onTapSummary) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.footnote.weight(.semibold))
+                                    Text("Summary")
+                                        .font(.subheadline.weight(.medium))
+                                    Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                                }
+                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
                         }
-                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+
+                        if offersInlineTranslate, let onToggleTranslate {
+                            ReaderHeaderTranslatePill(
+                                languageMode: languageMode,
+                                isTranslating: isTranslating,
+                                primaryTextColor: theme.primaryTextColor(for: systemColorScheme),
+                                secondaryTextColor: theme.secondaryTextColor(for: systemColorScheme),
+                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                                onToggleTranslate: onToggleTranslate
+                            )
+                        }
                     }
-                    .buttonStyle(.plain)
                     .padding(.top, 4)
-                    .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
                 }
             }
             .padding(.top, 20)

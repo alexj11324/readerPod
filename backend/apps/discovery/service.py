@@ -20,6 +20,7 @@ from apps.accounts.models import UserProfile
 from apps.discovery.embeddings import EMBEDDING_DIMENSIONS, format_pgvector_literal
 from apps.discovery.jev.client import JevDecisionClient
 from apps.discovery.jev.scoring import compute_discover_rank_score
+from apps.discovery.supply import is_non_essay_discover_candidate
 from apps.discovery.models import (
     ArticlePairRelation,
     CatalogItem,
@@ -621,6 +622,12 @@ class _SuppressionFilter:
             or item.triage_action == CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
             or item.canonical_duplicate_of_id is not None
             or item.rights_state == CatalogItem.RightsState.WITHDRAWN
+            or is_non_essay_discover_candidate(
+                title=item.title,
+                summary=item.summary,
+                canonical_url=item.canonical_url,
+                content_kind=item.content_kind,
+            )
         ):
             return True
         if str(item.id) in self.articles or str(item.article_id) in self.articles:

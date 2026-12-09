@@ -231,6 +231,175 @@ def _strip_html(raw: str) -> str:
     return _WS_RE.sub(" ", _HTML_TAG_RE.sub(" ", html.unescape(raw))).strip()
 
 
+_PLACEHOLDER_PUNCT_RE = re.compile(r"^[\s.…·•\-–—_]+$")
+_PLACEHOLDER_ALNUM_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]", re.I)
+_PLACEHOLDER_STUB_RE = re.compile(
+    r"^(?:comments?|read\s+more|continue\s+reading|view\s+(?:post|article|comments)|subscribe|link|permalink)$",
+    re.I,
+)
+
+_NON_ESSAY_COMMUNITY_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:hidden|subscriber(?:-only)?|paid|weekly|monthly|daily|weekend|visible|general|casual|friday|sunday|monday|saturday|midweek)\s+)*open\s+thread\b",
+        re.I,
+    ),
+    re.compile(
+        r"^(?:weekly|monthly|daily|weekend|friday|sunday|saturday|subscriber(?:-only)?|reader|community|general)\s+(?:discussion(?:\s+thread)?|thread|chat(?:\s+thread)?|check-?in|hangout|q&a|qa|mailbag|roundtable)(?:\s*(?:#?\d+|[:–—-].*))?$",
+        re.I,
+    ),
+    re.compile(r"\bdiscussion\s+thread\b", re.I),
+    re.compile(
+        r"^(?:thread\s*#\d+|weekly\s+thread|monthly\s+thread|reader\s+thread|subscriber\s+chat|office\s+hours(?:\s*(?:#?\d+|[:–—-].*))?)$",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:ask\s+me\s+anything|subscriber\s+ama|ama\s+thread|monthly\s+ama|weekly\s+ama|live\s+ama|reader\s+ama)\b",
+        re.I,
+    ),
+    re.compile(r"^ama(?:\s*[:–—#]|\s+with\b|\s+thread\b)", re.I),
+    re.compile(r"\bama\s+#?\d+\b", re.I),
+    re.compile(r"^(?:ask\s+hn|tell\s+hn|ask\s+lobsters)\s*:", re.I),
+)
+
+_NON_ESSAY_COMMUNITY_URL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"/(?:p/)?(?:hidden-)?(?:subscriber-)?open-thread(?:-\d+)?(?:/|$)", re.I),
+    re.compile(r"/(?:weekly-discussion|monthly-discussion|subscriber-chat|ama-thread)(?:[-/]\d+)?(?:/|$)", re.I),
+)
+
+_NON_ESSAY_COMMUNITY_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bthis\s+is\s+the\s+(?:(?:weekly|monthly|daily|subscriber|hidden|visible)\s+)*open\s+thread\b", re.I),
+    re.compile(r"\bpost\s+about\s+anything\s+you\s+want\b", re.I),
+    re.compile(r"\bask\s+random\s+questions\b", re.I),
+    re.compile(r"\b(?:drop|leave|post|put|share)\s+your\s+(?:questions|thoughts|links|recommendations)\s+in\s+the\s+comments\b", re.I),
+    re.compile(r"\buse\s+the\s+comments\s+(?:below\s+)?to\s+(?:discuss|chat|ask|post)\b", re.I),
+    re.compile(r"\bwelcome\s+to\s+(?:this\s+week'?s|our\s+weekly|our\s+monthly|the)\s+(?:open\s+thread|discussion\s+thread|subscriber\s+chat|ama)\b", re.I),
+)
+
+_NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:acx\s+|weekly\s+|monthly\s+|subscriber\s+|community\s+)?classifieds(?:\s*(?:#?\d+|[:–—-].*))?$", re.I),
+    re.compile(r"\bclassifieds\s+(?:thread|board|post)\b", re.I),
+    re.compile(r"^(?:job\s+board|jobs?\s+thread|who\s+is\s+hiring|who'?s\s+hiring|we'?re\s+hiring|hiring\s+thread)\b", re.I),
+    re.compile(r"\b(?:assistant|associate|full)?\s*professor\s+of\s+[\w\s]{2,40}\s+advertisement\b", re.I),
+    re.compile(r"\b(?:job|hiring|position)\s+(?:advertisement|posting|opening|announcement)\s*$", re.I),
+)
+
+_NON_ESSAY_CLASSIFIEDS_URL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"/(?:p/)?(?:classifieds|job-board|who-is-hiring)(?:[-/]\d+)?(?:/|$)", re.I),
+)
+
+_NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:one|two|three|several|\d+)\s+tenure-track\s+slots?,\s+here\s+is\s+the\s+ad\b", re.I),
+)
+
+_NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:housekeeping|site\s+housekeeping|newsletter\s+housekeeping|meta\s*:|admin\s+note|subscriber\s+(?:announcement|update|notice|housekeeping|survey|poll))\b",
+        re.I,
+    ),
+    re.compile(
+        r"^(?:vote\s+in\s+the\s+\d{4}\b|suggest\s+questions\s+for\s+the\s+\d{4}\b|call\s+for\s+(?:submissions|entries|questions|proposals)\b|meetup\s+announcement\b|\d{4}\s+(?:spring|fall|summer|winter)\s+meetups?\s+everywhere\b)",
+        re.I,
+    ),
+    re.compile(r"^(?:highlights\s+from\s+the\s+comments|best\s+comments\s+of\s+the\s+week)\b", re.I),
+)
+
+_NON_ESSAY_STUB_TITLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^(?:(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekly|monthly|daily|weekend|morning|evening)\s+)?(?:assorted\s+links|interesting\s+links|weekly\s+links|sunday\s+links|friday\s+links|link\s*post|link\s+roundup|links\s+for\s+[a-z]+\s+\d{4}|links\s+#?\d+)\b",
+        re.I,
+    ),
+    re.compile(r"^reading\s+list\s+\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?$", re.I),
+    re.compile(
+        r"^links\s+(?:for|of)\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b",
+        re.I,
+    ),
+    re.compile(r"^[a-z0-9][a-z0-9._-]{1,40}\s+v?\d+\.\d+(?:\.\d+)?(?:[ab]|rc|alpha|beta|dev)?\d*$", re.I),
+)
+
+_NON_ESSAY_PAYWALL_TEASER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:this\s+post\s+is\s+(?:for\s+)?paid\s+subscribers\s+only|to\s+read\s+the\s+rest\s+of\s+this\s+post,\s+subscribe)\b", re.I),
+)
+
+
+def is_placeholder_rss_description(raw_text: str) -> bool:
+    """Detect meaningless RSS descriptions ('...', 'Comments', 'Read more') so full content is used."""
+    trimmed = (raw_text or "").strip()
+    if not trimmed or _PLACEHOLDER_PUNCT_RE.match(trimmed):
+        return True
+    if len(_PLACEHOLDER_ALNUM_RE.findall(trimmed)) < 3:
+        return True
+    if len(trimmed) <= 24 and _PLACEHOLDER_STUB_RE.match(trimmed):
+        return True
+    return False
+
+
+def classify_non_essay_discover_reason(
+    *,
+    title: str,
+    summary: str = "",
+    canonical_url: str = "",
+    body_text: str = "",
+    content_kind: str = "article",
+) -> str | None:
+    """Layer 1 deterministic filter (parity with Cloudflare Worker discover.ts)."""
+    clean_title = (title or "").strip()
+    clean_url = (canonical_url or "").strip()
+    clean_summary = (summary or "").strip()
+    body_lead = (body_text or "").strip()[:800]
+    text_sample = body_lead if len(body_lead) >= len(clean_summary) else clean_summary
+
+    if (
+        any(p.search(clean_title) for p in _NON_ESSAY_COMMUNITY_TITLE_PATTERNS)
+        or (clean_url and any(p.search(clean_url) for p in _NON_ESSAY_COMMUNITY_URL_PATTERNS))
+        or (text_sample and any(p.search(text_sample) for p in _NON_ESSAY_COMMUNITY_BODY_PATTERNS))
+    ):
+        return "community_open_thread"
+
+    if (
+        any(p.search(clean_title) for p in _NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS)
+        or (clean_url and any(p.search(clean_url) for p in _NON_ESSAY_CLASSIFIEDS_URL_PATTERNS))
+        or (text_sample and any(p.search(text_sample) for p in _NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS))
+    ):
+        return "classifieds_or_job_board"
+
+    if any(p.search(clean_title) for p in _NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS):
+        return "housekeeping_or_meta_notice"
+
+    if (
+        any(p.search(clean_title) for p in _NON_ESSAY_STUB_TITLE_PATTERNS)
+        or (text_sample and any(p.search(text_sample) for p in _NON_ESSAY_PAYWALL_TEASER_PATTERNS))
+    ):
+        return "link_roundup_or_stub"
+
+    if content_kind != CatalogItem.ContentKind.PODCAST_EPISODE and (
+        (clean_url and re.search(r"/news/audio/", clean_url, re.I))
+        or re.search(r"\s+[–—-]\s+podcast\s*$", clean_title, re.I)
+    ):
+        return "link_roundup_or_stub"
+
+    return None
+
+
+def is_non_essay_discover_candidate(
+    *,
+    title: str,
+    summary: str = "",
+    canonical_url: str = "",
+    body_text: str = "",
+    content_kind: str = "article",
+) -> bool:
+    return (
+        classify_non_essay_discover_reason(
+            title=title,
+            summary=summary,
+            canonical_url=canonical_url,
+            body_text=body_text,
+            content_kind=content_kind,
+        )
+        is not None
+    )
+
+
 def _parse_iso_datetime(raw: str | None) -> datetime | None:
     if not raw:
         return None
@@ -372,7 +541,23 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
                 except (TypeError, ValueError):
                     continue
 
-        summary = _strip_html(raw_desc)[:320]
+        desc_text = _strip_html(raw_desc)
+        content_blocks = entry.get("content") or []
+        raw_content = ""
+        if isinstance(content_blocks, list) and content_blocks and isinstance(content_blocks[0], dict):
+            raw_content = str(content_blocks[0].get("value") or "")
+        content_text = _strip_html(raw_content)
+        usable_desc = "" if is_placeholder_rss_description(desc_text) else desc_text
+        primary_text = content_text if len(content_text) >= len(usable_desc) else usable_desc
+        summary = (usable_desc or content_text)[:320]
+        if is_non_essay_discover_candidate(
+            title=title,
+            summary=summary,
+            canonical_url=link,
+            body_text=primary_text,
+            content_kind=CatalogItem.ContentKind.ARTICLE,
+        ):
+            continue
         authors: list[str] = []
         if entry.get("author"):
             authors.append(str(entry["author"]).strip())
@@ -432,6 +617,12 @@ def parse_apple_podcasts_episodes_json(
         title = _strip_html(str(entry.get("name") or ""))
         if not url or not title:
             continue
+        if is_non_essay_discover_candidate(
+            title=title,
+            canonical_url=url,
+            content_kind=CatalogItem.ContentKind.PODCAST_EPISODE,
+        ):
+            continue
         ep_id = str(entry.get("id") or "").strip()
         artist = _strip_html(str(entry.get("artistName") or ""))
         artwork = str(entry.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None
@@ -488,6 +679,12 @@ def parse_hn_top_candidates(
         url = str(story.get("url") or "").strip()
         title = _strip_html(str(story.get("title") or ""))
         if not url or not title:
+            continue
+        if is_non_essay_discover_candidate(
+            title=title,
+            canonical_url=url,
+            content_kind=CatalogItem.ContentKind.ARTICLE,
+        ):
             continue
         ts = story.get("time")
         pub_dt = datetime.fromtimestamp(ts, tz=UTC) if isinstance(ts, (int, float)) else None
@@ -647,6 +844,14 @@ def _upsert_v2_candidate(
         safe_url = assert_safe_public_url(candidate.url)
         canonical_url, url_hash = canonicalize_url(safe_url)
     except (UnsafeURLError, ValueError):
+        return None, False
+
+    if is_non_essay_discover_candidate(
+        title=candidate.title,
+        summary=candidate.summary,
+        canonical_url=canonical_url,
+        content_kind=candidate.content_kind,
+    ):
         return None, False
 
     domain = normalize_domain(urlsplit(canonical_url).hostname or source.site_domain)

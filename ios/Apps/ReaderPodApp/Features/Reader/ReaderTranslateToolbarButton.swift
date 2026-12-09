@@ -216,8 +216,9 @@ public struct ReaderTranslateToolbarButton: View {
                 }
             } label: {
                 if isTranslating {
-                    ProgressView()
-                        .controlSize(.small)
+                    Image(systemName: "stop.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
                 } else {
                     Image(systemName: "translate")
                         .font(.subheadline.weight(.medium))
@@ -226,7 +227,11 @@ public struct ReaderTranslateToolbarButton: View {
             } primaryAction: {
                 onToggleTranslate()
             }
-            .accessibilityLabel(isTranslated ? "Show original text" : "Translate article")
+            .accessibilityLabel(
+                isTranslating
+                    ? "Stop translating"
+                    : (isTranslated ? "Turn off translation" : "Translate article")
+            )
         }
     }
 
@@ -241,5 +246,87 @@ public struct ReaderTranslateToolbarButton: View {
                 Text(title)
             }
         }
+    }
+}
+
+/// Inline in-article header pill placed beside `Summary` right above the opening paragraph.
+/// Shows real-time translation progress and lets the reader stop/cancel translation immediately on tap.
+public struct ReaderHeaderTranslatePill: View {
+    public let languageMode: ReaderLanguageMode
+    public let isTranslating: Bool
+    public let primaryTextColor: Color
+    public let secondaryTextColor: Color
+    public let surfaceColor: Color
+    public let onToggleTranslate: () -> Void
+
+    public init(
+        languageMode: ReaderLanguageMode,
+        isTranslating: Bool,
+        primaryTextColor: Color,
+        secondaryTextColor: Color,
+        surfaceColor: Color,
+        onToggleTranslate: @escaping () -> Void
+    ) {
+        self.languageMode = languageMode
+        self.isTranslating = isTranslating
+        self.primaryTextColor = primaryTextColor
+        self.secondaryTextColor = secondaryTextColor
+        self.surfaceColor = surfaceColor
+        self.onToggleTranslate = onToggleTranslate
+    }
+
+    private var isActive: Bool { isTranslating || languageMode != .original }
+
+    public var body: some View {
+        Button(action: onToggleTranslate) {
+            HStack(spacing: 6) {
+                if isTranslating {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Color(uiColor: .systemBlue))
+                    Text("Translating")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Image(systemName: "stop.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                } else if languageMode != .original {
+                    Image(systemName: "translate")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: .systemBlue))
+                    Text(languageMode == .bilingual ? "Bilingual" : "Translated")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(secondaryTextColor)
+                } else {
+                    Image(systemName: "translate")
+                        .font(.footnote.weight(.semibold))
+                    Text("Translate")
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .foregroundStyle(isActive ? Color(uiColor: .systemBlue) : primaryTextColor)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(
+                isActive ? Color(uiColor: .systemBlue).opacity(0.14) : surfaceColor,
+                in: Capsule()
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            isTranslating
+                ? "Stop translating"
+                : (languageMode != .original ? "Turn off translation" : "Translate article")
+        )
+        .accessibilityIdentifier("reader.header.translate")
     }
 }

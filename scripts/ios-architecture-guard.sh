@@ -807,11 +807,31 @@ for scan_root in folio_scan_roots:
                     i,
                     f"Legacy CoReader/coReader symbol is forbidden under ios/; use canonical 'Folio' naming: {line.strip()}"
                 )
+
+# Rule 52: Viewport Translation Top-Anchor & Visible Spinner Guard
+# Prevents skipping opening/top-half paragraphs when centeredBlockLocatorID sits at 45% midline
+# and prevents prematurely hiding the toolbar spinner while visible paragraphs are still untranslated.
+if os.path.exists(article_reader_view):
+    reader_src = open(article_reader_view, encoding="utf-8").read()
+    if re.search(r'priorityLocatorID:\s*centeredBlockLocatorID', reader_src):
+        emit(
+            "READER_TRANSLATION_TOP_ANCHOR_REQUIRED",
+            article_reader_view,
+            1,
+            "Never pass centeredBlockLocatorID (45% midline) as priorityLocatorID to requestArticleTranslation; resolve the top-visible block via TranslationViewportPlanner.firstVisibleAnchorIndex so opening/top-half paragraphs are never skipped."
+        )
+    if "hasVisibleUntranslatedProse" not in reader_src:
+        emit(
+            "READER_TRANSLATION_VISIBLE_SPINNER_REQUIRED",
+            article_reader_view,
+            1,
+            "ArticleReaderView must drive ReaderTranslateToolbarButton.isTranslating from TranslationViewportPlanner.hasVisibleUntranslatedProse (never whole-article hasAnyTranslatedBlock)."
+        )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (51 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (52 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

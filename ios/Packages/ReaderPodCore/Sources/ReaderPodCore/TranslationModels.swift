@@ -242,6 +242,22 @@ public struct TranslationViewportBlockDescriptor: Equatable, Sendable {
     }
 }
 
+public struct ReaderBlockVerticalFrame: Equatable, Sendable {
+    public let locatorID: String
+    public let minY: Double
+    public let maxY: Double
+
+    public var midY: Double {
+        (minY + maxY) * 0.5
+    }
+
+    public init(locatorID: String, minY: Double, maxY: Double) {
+        self.locatorID = locatorID
+        self.minY = minY
+        self.maxY = maxY
+    }
+}
+
 public struct TranslationViewportPlan: Equatable, Sendable {
     public let locatorIDsToTranslate: [String]
     public let hasVisibleUntranslated: Bool
@@ -264,6 +280,81 @@ public enum TranslationViewportPlanner {
     public static let refillWatermark = 8
     /// Maximum untranslated prose blocks queued per viewport translation cycle.
     public static let maxBlocksPerCycle = 14
+    /// Minimum visible points below the top viewport edge for a partially scrolled-out block
+    /// to count as still visible on screen (~1 line of prose).
+    public static let visibleTopEdgeThreshold: Double = 24.0
+
+    public static func isFrameVisible(
+        _ frame: ReaderBlockVerticalFrame,
+        viewportHeight: Double,
+        topEdgeThreshold: Double = TranslationViewportPlanner.visibleTopEdgeThreshold
+    ) -> Bool {
+        guard viewportHeight > 0 else { return false }
+        return frame.minY < viewportHeight && (frame.minY >= 0 || frame.maxY > topEdgeThreshold)
+    }
+
+    /// Resolves the lowest-index translatable block currently visible in the viewport so translation
+    /// starts at the top visible paragraph (never skipping opening/top-half paragraphs above the 45% midline)
+    /// while still excluding off-screen blocks above `y = 0` (preventing above-viewport CLS).
+    public static func firstVisibleAnchorIndex(
+        blocks: [TranslationViewportBlockDescriptor],
+        frames: [String: ReaderBlockVerticalFrame],
+        viewportHeight: Double,
+        isScrolledPastTop: Bool,
+        fallbackLocatorID: String? = nil
+    ) -> Int {
+        guard !blocks.isEmpty else { return 0 }
+        if !isScrolledPastTop {
+            return blocks.firstIndex(where: \.isTranslatable) ?? 0
+        }
+        if viewportHeight > 0, !frames.isEmpty {
+            for (idx, block) in blocks.enumerated() where block.isTranslatable {
+                if let frame = frames[block.locatorID],
+                   isFrameVisible(frame, viewportHeight: viewportHeight) {
+                    return idx
+                }
+            }
+        }
+        if let fallbackLocatorID,
+           let idx = blocks.firstIndex(where: { $0.locatorID == fallbackLocatorID }) {
+            return idx
+        }
+        return blocks.firstIndex(where: \.isTranslatable) ?? 0
+    }
+
+    /// Returns `true` when at least one currently visible translatable block still lacks a translation.
+    /// Drives the toolbar buffering spinner strictly from on-screen blocks rather than off-screen lookahead.
+    public static func hasVisibleUntranslatedProse(
+        blocks: [TranslationViewportBlockDescriptor],
+        frames: [String: ReaderBlockVerticalFrame],
+        viewportHeight: Double,
+        anchorIndex: Int
+    ) -> Bool {
+        guard !blocks.isEmpty else { return false }
+        if viewportHeight > 0, !frames.isEmpty {
+            let visibleTranslatable = blocks.filter { block in
+                guard block.isTranslatable, let frame = frames[block.locatorID] else { return false }
+                return isFrameVisible(frame, viewportHeight: viewportHeight)
+            }
+            if !visibleTranslatable.isEmpty {
+                return visibleTranslatable.contains { !$0.isTranslated }
+            }
+        }
+        let start = min(max(0, anchorIndex), blocks.count - 1)
+        let fallbackVisible = blocks[start...].filter(\.isTranslatable).prefix(3)
+        return fallbackVisible.contains { !$0.isTranslated }
+    }
+
+    /// Deterministic content-addressed cache key for article titles so updating a title
+    /// (e.g. Discover RSS headline -> full extracted HTML `<title>`) never reuses a stale translation.
+    public static func titleCacheLocatorID(articleID: String, originalTitle: String? = nil) -> String {
+        guard let trimmed = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return "title::\(articleID)"
+        }
+        let fingerprint = LocatorBuilder.blockLocator(position: 0, plainText: trimmed)
+        return "title::\(articleID)::\(fingerprint)"
+    }
 
     public static func plan(
         blocks: [TranslationViewportBlockDescriptor],

@@ -1,15 +1,19 @@
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { isBlocklistedDomain } from "./extract";
 import {
-  classifyDiscoverArticleWithJev,
+  DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+  DEFAULT_JEV_BATCH_CONCURRENCY,
+  JEV_ARTICLE_INTEL_VERSION,
+  classifyDiscoverArticleBatchWithJev,
   isJevConfigured,
   readJevBudgetLedger,
   recordJevUsageBatch,
   rerankCandidatesWithJev,
   resolveJevTransport,
+  type JevContentFormat,
   type JevEnv,
   type JevRouteMode,
-  type JevUsage,
+  type JevTriageAction,
 } from "./jev";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv {
@@ -95,6 +99,10 @@ export interface DiscoverCatalogArticle {
   source_name: string;
   source_domain: string;
   cover_image_url: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
+  cover_image_probed?: boolean;
   detected_language: string;
   topics: string[];
   reading_time_minutes: number;
@@ -109,8 +117,11 @@ export interface DiscoverCatalogArticle {
   duration_seconds?: number | null;
   external_bookmarks?: number | null;
   jev_assessed?: boolean;
+  jev_intel_version?: string;
+  jev_content_format?: JevContentFormat;
+  jev_standalone_prob?: number | null;
   jev_composite_score?: number | null;
-  jev_triage_action?: "pass" | "downrank" | "suppress_from_discover" | "uncertain";
+  jev_triage_action?: JevTriageAction;
 }
 
 export interface DiscoverCatalogSnapshot {
@@ -127,6 +138,8 @@ export interface DiscoverCatalogSnapshot {
   podcast_item_count?: number;
   jev_route_mode?: JevRouteMode;
   jev_enriched_count?: number;
+  jev_total_assessed_count?: number;
+  jev_batch_request_count?: number;
   jev_last_error?: string | null;
   items: DiscoverCatalogArticle[];
 }
@@ -144,6 +157,9 @@ export interface DiscoverCard {
   source_name: string;
   source_domain: string;
   cover_image_url: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
   detected_language: string;
   topics: string[];
   reading_time_minutes: number;
@@ -875,54 +891,435 @@ function extractAtomLink(block: string): string {
   return decodeHtmlEntities(plainLink).trim();
 }
 
-function extractImageUrl(block: string, htmlBodies: string[]): string | null {
-  const candidates: string[] = [];
+const MIN_DISCOVER_COVER_WIDTH = 320;
+const MIN_DISCOVER_COVER_HEIGHT = 180;
+const TECHMEME_TINY_THUMB_RE = /^https?:\/\/(?:www\.)?techmeme\.com\/\d{6}\/i\d+\.(?:jpg|jpeg|png|gif)(?:[?#].*)?$/i;
 
-  const mediaPatterns = [
-    /<media:content\b[^>]*\burl\s*=\s*["']([^"']+)["'][^>]*>/gi,
-    /<media:thumbnail\b[^>]*\burl\s*=\s*["']([^"']+)["'][^>]*>/gi,
-    /<enclosure\b[^>]*\btype\s*=\s*["']image\/[^"']*["'][^>]*\burl\s*=\s*["']([^"']+)["'][^>]*>/gi,
-    /<enclosure\b[^>]*\burl\s*=\s*["']([^"']+)["'][^>]*\btype\s*=\s*["']image\/[^"']*["'][^>]*>/gi,
-  ];
-  for (const pattern of mediaPatterns) {
-    let m: RegExpExecArray | null;
-    while ((m = pattern.exec(block)) !== null) {
-      if (m[1]) candidates.push(decodeHtmlEntities(m[1]).trim());
+function parseUrlDimensionHints(urlStr: string): { width: number | null; height: number | null } {
+  try {
+    const parsed = new URL(urlStr);
+    let width: number | null = null;
+    let height: number | null = null;
+    const wParam = parsed.searchParams.get("width") || parsed.searchParams.get("w");
+    const hParam = parsed.searchParams.get("height") || parsed.searchParams.get("h");
+    if (wParam && /^\d+$/.test(wParam)) width = Number.parseInt(wParam, 10);
+    if (hParam && /^\d+$/.test(hParam)) height = Number.parseInt(hParam, 10);
+
+    const resizeOrFit = parsed.searchParams.get("resize") || parsed.searchParams.get("fit");
+    if (resizeOrFit) {
+      const m = /^(\d+)[,x](\d+)$/i.exec(resizeOrFit.trim());
+      if (m) {
+        width = width ?? Number.parseInt(m[1], 10);
+        height = height ?? Number.parseInt(m[2], 10);
+      }
+    }
+
+    // Match filename hints such as `_2000x1260.jpeg`, `-1024x632.png`, `/600x600bb.png`
+    const pathMatch = /(?:[_/-])(\d{2,4})x(\d{2,4})(?:[a-z]*)\.(?:jpe?g|png|webp|gif)$/i.exec(parsed.pathname);
+    if (pathMatch) {
+      width = width ?? Number.parseInt(pathMatch[1], 10);
+      height = height ?? Number.parseInt(pathMatch[2], 10);
+    }
+
+    return { width, height };
+  } catch {
+    return { width: null, height: null };
+  }
+}
+
+export function normalizeCoverImageUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  let candidate = decodeHtmlEntities(rawUrl).trim();
+  if (!candidate) return null;
+  if (candidate.startsWith("//")) {
+    candidate = `https:${candidate}`;
+  }
+  if (candidate.startsWith("http://")) {
+    candidate = `https://${candidate.slice("http://".length)}`;
+  }
+  if (!candidate.startsWith("https://")) return null;
+
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+
+    // The Guardian RSS serves signed 140px thumbnails first (`?width=140...&s=...`).
+    // Guardian's i.guim.co.uk master image CDN serves crisp 1200px clean artwork with `width=1200&dpr=1&s=none&crop=none`.
+    if (host === "i.guim.co.uk" && parsed.pathname.includes("/img/media/")) {
+      const clean = new URL(`${parsed.origin}${parsed.pathname}`);
+      clean.searchParams.set("width", "1200");
+      clean.searchParams.set("dpr", "1");
+      clean.searchParams.set("s", "none");
+      clean.searchParams.set("crop", "none");
+      return clean.toString();
+    }
+
+    // WordPress Jetpack CDN proxies for longreads.com (`i0.wp.com/longreads.com/...`) 404 on resize params;
+    // unwrap directly to the canonical origin asset.
+    if (/^i[0-2]\.wp\.com$/i.test(host) && parsed.pathname.startsWith("/longreads.com/")) {
+      return `https://${parsed.pathname.slice(1)}`;
+    }
+
+    // X / Twitter media: ensure crisp large format rather than `:thumb` or `name=small`
+    if (host === "pbs.twimg.com" && parsed.pathname.startsWith("/media/")) {
+      parsed.pathname = parsed.pathname.replace(/:(thumb|small|medium)$/i, "");
+      if (!parsed.searchParams.get("name") || /^(thumb|small)$/i.test(parsed.searchParams.get("name") || "")) {
+        parsed.searchParams.set("name", "large");
+      }
+      return parsed.toString();
+    }
+
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function isLowResOrRejectedCoverUrl(
+  rawUrl: string | null | undefined,
+  declaredWidth?: number | null,
+  declaredHeight?: number | null
+): boolean {
+  if (!rawUrl) return true;
+  const candidate = rawUrl.trim();
+  if (!candidate.startsWith("http://") && !candidate.startsWith("https://")) return true;
+  const lower = candidate.toLowerCase();
+  if (
+    lower.includes("pixel") ||
+    lower.includes("tracker") ||
+    lower.includes("1x1") ||
+    lower.includes("favicon") ||
+    lower.includes("doubleclick") ||
+    lower.includes("/img/pml") ||
+    lower.endsWith("pml.png") ||
+    lower.endsWith(".ico") ||
+    lower.endsWith(".svg") ||
+    lower.includes("gravatar.com/avatar") ||
+    TECHMEME_TINY_THUMB_RE.test(candidate)
+  ) {
+    return true;
+  }
+
+  const hinted = parseUrlDimensionHints(candidate);
+  const effectiveW = declaredWidth ?? hinted.width;
+  const effectiveH = declaredHeight ?? hinted.height;
+  if (effectiveW !== null && effectiveW > 0 && effectiveW < MIN_DISCOVER_COVER_WIDTH) {
+    return true;
+  }
+  if (effectiveH !== null && effectiveH > 0 && effectiveH < MIN_DISCOVER_COVER_HEIGHT) {
+    return true;
+  }
+  return false;
+}
+
+export function parseImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
+  if (!bytes || bytes.length < 24) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at bytes 16..24
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    const width = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+    const height = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+    if (width > 0 && height > 0 && width < 20000 && height < 20000) {
+      return { width, height };
+    }
+    return null;
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+    const width = bytes[6] | (bytes[7] << 8);
+    const height = bytes[8] | (bytes[9] << 8);
+    if (width > 0 && height > 0) return { width, height };
+    return null;
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunk === "VP8X" && bytes.length >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8 " && bytes.length >= 30) {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8L" && bytes.length >= 25) {
+      const b0 = bytes[21];
+      const b1 = bytes[22];
+      const b2 = bytes[23];
+      const b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    }
+    return null;
+  }
+
+  // JPEG: FF D8 ... SOF0/SOF1/SOF2
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] !== 0xff) break;
+      while (i < bytes.length && bytes[i] === 0xff) i += 1;
+      if (i >= bytes.length) break;
+      const marker = bytes[i];
+      i += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (i + 1 >= bytes.length) break;
+      const segLen = (bytes[i] << 8) | bytes[i + 1];
+      if (segLen < 2 || i + segLen > bytes.length) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (i + 7 < bytes.length) {
+          const height = (bytes[i + 3] << 8) | bytes[i + 4];
+          const width = (bytes[i + 5] << 8) | bytes[i + 6];
+          if (width > 0 && height > 0) return { width, height };
+        }
+        break;
+      }
+      i += segLen;
+    }
+  }
+
+  return null;
+}
+
+export function extractImageUrl(block: string, htmlBodies: string[]): string | null {
+  interface ImageCandidate {
+    url: string;
+    score: number;
+    declaredWidth: number | null;
+    declaredHeight: number | null;
+  }
+  const candidates: ImageCandidate[] = [];
+
+  const pushTag = (rawTag: string, rawUrl: string | undefined, priorityBonus: number) => {
+    if (!rawUrl) return;
+    const normalized = normalizeCoverImageUrl(rawUrl);
+    if (!normalized) return;
+    const wAttr = /\bwidth\s*=\s*["']?(\d{1,5})["']?/i.exec(rawTag);
+    const hAttr = /\bheight\s*=\s*["']?(\d{1,5})["']?/i.exec(rawTag);
+    const declaredWidth = wAttr ? Number.parseInt(wAttr[1], 10) : null;
+    const declaredHeight = hAttr ? Number.parseInt(hAttr[1], 10) : null;
+    // Guardian i.guim.co.uk URLs are normalized to width=1200 even when the RSS attribute says width="140"
+    const isUpgradedGuardian = /^https:\/\/i\.guim\.co\.uk\/img\/media\//i.test(normalized);
+    const effectiveW = isUpgradedGuardian ? 1200 : declaredWidth;
+    const effectiveH = isUpgradedGuardian ? null : declaredHeight;
+
+    if (isLowResOrRejectedCoverUrl(normalized, effectiveW, effectiveH)) {
+      return;
+    }
+    const urlHints = parseUrlDimensionHints(normalized);
+    const widthRank = Math.min(2400, effectiveW ?? urlHints.width ?? 640);
+    candidates.push({
+      url: normalized,
+      score: widthRank + priorityBonus,
+      declaredWidth: effectiveW,
+      declaredHeight: effectiveH,
+    });
+  };
+
+  const mediaTagRegex = /<(?:media:content|media:thumbnail|enclosure)\b[^>]*>/gi;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = mediaTagRegex.exec(block)) !== null) {
+    const tag = tagMatch[0];
+    if (/^<enclosure\b/i.test(tag) && !/\btype\s*=\s*["']image\//i.test(tag)) {
+      continue;
+    }
+    const urlMatch = /\burl\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (urlMatch?.[1]) {
+      const bonus = /^<media:content\b/i.test(tag) ? 200 : 120;
+      pushTag(tag, urlMatch[1], bonus);
     }
   }
 
   for (const rawHtml of htmlBodies) {
     if (!rawHtml) continue;
     const decoded = decodeHtmlEntities(rawHtml);
-    const imgRegex = /<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    const imgTagRegex = /<img\b[^>]*>/gi;
     let m: RegExpExecArray | null;
-    while ((m = imgRegex.exec(decoded)) !== null) {
-      if (m[1]) candidates.push(decodeHtmlEntities(m[1]).trim());
+    while ((m = imgTagRegex.exec(decoded)) !== null) {
+      const tag = m[0];
+      const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(tag);
+      if (srcMatch?.[1]) {
+        pushTag(tag, srcMatch[1], 0);
+      }
     }
   }
 
-  for (const candidate of candidates) {
-    if (!candidate.startsWith("http://") && !candidate.startsWith("https://")) continue;
-    const lower = candidate.toLowerCase();
-    if (
-      lower.includes("pixel") ||
-      lower.includes("tracker") ||
-      lower.includes("1x1") ||
-      lower.includes("favicon") ||
-      lower.includes("doubleclick") ||
-      lower.includes("/img/pml") ||
-      lower.endsWith("pml.png") ||
-      lower.endsWith(".ico")
-    ) {
-      continue;
-    }
-    // Upgrade plain http:// image URLs to https:// so iOS App Transport Security (ATS) does not block cover art.
-    if (candidate.startsWith("http://")) {
-      return `https://${candidate.slice("http://".length)}`;
-    }
-    return candidate;
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].url;
+}
+
+export function hasQualifiedDiscoverCover(item: DiscoverCatalogArticle): boolean {
+  const normalized = normalizeCoverImageUrl(item.cover_image_url);
+  if (!normalized) return false;
+  if (isLowResOrRejectedCoverUrl(normalized, item.cover_image_width, item.cover_image_height)) {
+    return false;
   }
-  return null;
+  return true;
+}
+
+async function fetchOgImageFromArticlePage(
+  articleUrl: string
+): Promise<{ url: string; width: number | null; height: number | null } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3_000);
+  try {
+    const resp = await fetch(articleUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": BROWSER_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct && !ct.includes("text/html") && !ct.includes("application/xhtml")) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    const reader = resp.body?.getReader();
+    let html = "";
+    if (reader) {
+      const decoder = new TextDecoder();
+      let total = 0;
+      while (total < 65_536) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        total += value.byteLength;
+        html += decoder.decode(value, { stream: true });
+        if (html.includes("</head>")) break;
+      }
+      await reader.cancel().catch(() => {});
+    } else {
+      html = (await resp.text()).slice(0, 65_536);
+    }
+
+    const extractMeta = (names: string[]): string | null => {
+      const metaRegex = /<meta\b[^>]*>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = metaRegex.exec(html)) !== null) {
+        const tag = m[0];
+        const keyMatch = /\b(?:property|name)\s*=\s*["']([^"']+)["']/i.exec(tag);
+        if (!keyMatch?.[1]) continue;
+        const key = keyMatch[1].toLowerCase().trim();
+        if (!names.includes(key)) continue;
+        const contentMatch = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(tag);
+        if (contentMatch?.[1]) return decodeHtmlEntities(contentMatch[1]).trim();
+      }
+      return null;
+    };
+
+    const rawImg = extractMeta(["og:image:secure_url", "og:image", "twitter:image", "twitter:image:src"]);
+    if (!rawImg) return null;
+    let absUrl: string;
+    try {
+      absUrl = new URL(rawImg, resp.url || articleUrl).toString();
+    } catch {
+      return null;
+    }
+    const normalized = normalizeCoverImageUrl(absUrl);
+    if (!normalized) return null;
+    const rawW = extractMeta(["og:image:width"]);
+    const rawH = extractMeta(["og:image:height"]);
+    const width = rawW && /^\d+$/.test(rawW) ? Number.parseInt(rawW, 10) : null;
+    const height = rawH && /^\d+$/.test(rawH) ? Number.parseInt(rawH, 10) : null;
+    if (isLowResOrRejectedCoverUrl(normalized, width, height)) return null;
+    return { url: normalized, width, height };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeCoverImageDimensions(
+  imageUrl: string
+): Promise<{ ok: boolean; width: number | null; height: number | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2_500);
+  try {
+    const resp = await fetch(imageUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": BROWSER_USER_AGENT,
+        Accept: "image/*,*/*;q=0.8",
+        Range: "bytes=0-65535",
+      },
+    });
+    if (!resp.ok && resp.status !== 206) {
+      await resp.body?.cancel().catch(() => {});
+      return { ok: false, width: null, height: null };
+    }
+    const ct = (resp.headers.get("content-type") || "").toLowerCase();
+    if (ct && !ct.startsWith("image/")) {
+      await resp.body?.cancel().catch(() => {});
+      return { ok: false, width: null, height: null };
+    }
+    const reader = resp.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    if (reader) {
+      while (total < 65_536) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+      await reader.cancel().catch(() => {});
+    } else {
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      chunks.push(buf.slice(0, 65_536));
+      total = chunks[0].byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    const dims = parseImageDimensionsFromBytes(merged);
+    if (dims && (dims.width < MIN_DISCOVER_COVER_WIDTH || dims.height < MIN_DISCOVER_COVER_HEIGHT)) {
+      return { ok: false, width: dims.width, height: dims.height };
+    }
+    return { ok: true, width: dims?.width ?? null, height: dims?.height ?? null };
+  } catch {
+    return { ok: true, width: null, height: null };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const LINK_AGGREGATOR_SLUGS = new Set([
@@ -1123,6 +1520,164 @@ export function parseApplePodcastsTopEpisodesJson(
   return items;
 }
 
+/**
+ * Detect meaningless RSS `<description>` placeholders (such as Substack's `"..."` or Lobsters' `"Comments"`)
+ * so ingestion falls back to `<content:encoded>` instead of masking body prose from both readers and Jev.
+ */
+export function isPlaceholderRssDescription(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return true;
+  if (/^[\s.…·•\-–—_]+$/.test(trimmed)) return true;
+  const alnumCount = (trimmed.match(/[a-z0-9\u4e00-\u9fff]/gi) || []).length;
+  if (alnumCount < 3) return true;
+  if (
+    trimmed.length <= 24 &&
+    /^(?:comments?|read\s+more|continue\s+reading|view\s+(?:post|article|comments)|subscribe|link|permalink)$/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type NonEssayDiscoverReason =
+  | "community_open_thread"
+  | "classifieds_or_job_board"
+  | "housekeeping_or_meta_notice"
+  | "link_roundup_or_stub";
+
+const NON_ESSAY_COMMUNITY_TITLE_PATTERNS: readonly RegExp[] = [
+  // Open Threads / Hidden Open Threads / Subscriber Open Threads (never matches "Open-Source" or "Pulling the Thread")
+  /\b(?:(?:hidden|subscriber(?:-only)?|paid|weekly|monthly|daily|weekend|visible|general|casual|friday|sunday|monday|saturday|midweek)\s+)*open\s+thread\b/i,
+  // Recurring community discussion / chat / mailbag / check-in threads
+  /^(?:weekly|monthly|daily|weekend|friday|sunday|saturday|subscriber(?:-only)?|reader|community|general)\s+(?:discussion(?:\s+thread)?|thread|chat(?:\s+thread)?|check-?in|hangout|q&a|qa|mailbag|roundtable)(?:\s*(?:#?\d+|[:–—-].*))?$/i,
+  /\bdiscussion\s+thread\b/i,
+  /^(?:thread\s*#\d+|weekly\s+thread|monthly\s+thread|reader\s+thread|subscriber\s+chat|office\s+hours(?:\s*(?:#?\d+|[:–—-].*))?)$/i,
+  // AMAs (avoids false positives like "The AMA's Role in Medical Licensing")
+  /\b(?:ask\s+me\s+anything|subscriber\s+ama|ama\s+thread|monthly\s+ama|weekly\s+ama|live\s+ama|reader\s+ama)\b/i,
+  /^ama(?:\s*[:–—#]|\s+with\b|\s+thread\b)/i,
+  /\bama\s+#?\d+\b/i,
+  // Hacker News / Lobsters pure discussion self-posts
+  /^(?:ask\s+hn|tell\s+hn|ask\s+lobsters)\s*:/i,
+];
+
+const NON_ESSAY_COMMUNITY_URL_PATTERNS: readonly RegExp[] = [
+  /\/(?:p\/)?(?:hidden-)?(?:subscriber-)?open-thread(?:-\d+)?(?:\/|$)/i,
+  /\/(?:weekly-discussion|monthly-discussion|subscriber-chat|ama-thread)(?:[-/]\d+)?(?:\/|$)/i,
+];
+
+const NON_ESSAY_COMMUNITY_BODY_PATTERNS: readonly RegExp[] = [
+  /\bthis\s+is\s+the\s+(?:(?:weekly|monthly|daily|subscriber|hidden|visible)\s+)*open\s+thread\b/i,
+  /\bpost\s+about\s+anything\s+you\s+want\b/i,
+  /\bask\s+random\s+questions\b/i,
+  /\b(?:drop|leave|post|put|share)\s+your\s+(?:questions|thoughts|links|recommendations)\s+in\s+the\s+comments\b/i,
+  /\buse\s+the\s+comments\s+(?:below\s+)?to\s+(?:discuss|chat|ask|post)\b/i,
+  /\bwelcome\s+to\s+(?:this\s+week'?s|our\s+weekly|our\s+monthly|the)\s+(?:open\s+thread|discussion\s+thread|subscriber\s+chat|ama)\b/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:acx\s+|weekly\s+|monthly\s+|subscriber\s+|community\s+)?classifieds(?:\s*(?:#?\d+|[:–—-].*))?$/i,
+  /\bclassifieds\s+(?:thread|board|post)\b/i,
+  /^(?:job\s+board|jobs?\s+thread|who\s+is\s+hiring|who'?s\s+hiring|we'?re\s+hiring|hiring\s+thread)\b/i,
+  /\b(?:assistant|associate|full)?\s*professor\s+of\s+[\w\s]{2,40}\s+advertisement\b/i,
+  /\b(?:job|hiring|position)\s+(?:advertisement|posting|opening|announcement)\s*$/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_URL_PATTERNS: readonly RegExp[] = [
+  /\/(?:p\/)?(?:classifieds|job-board|who-is-hiring)(?:[-/]\d+)?(?:\/|$)/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS: readonly RegExp[] = [
+  /^(?:one|two|three|several|\d+)\s+tenure-track\s+slots?,\s+here\s+is\s+the\s+ad\b/i,
+];
+
+const NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:housekeeping|site\s+housekeeping|newsletter\s+housekeeping|meta\s*:|admin\s+note|subscriber\s+(?:announcement|update|notice|housekeeping|survey|poll))\b/i,
+  /^(?:vote\s+in\s+the\s+\d{4}\b|suggest\s+questions\s+for\s+the\s+\d{4}\b|call\s+for\s+(?:submissions|entries|questions|proposals)\b|meetup\s+announcement\b|\d{4}\s+(?:spring|fall|summer|winter)\s+meetups?\s+everywhere\b)/i,
+  /^(?:highlights\s+from\s+the\s+comments|best\s+comments\s+of\s+the\s+week)\b/i,
+];
+
+const NON_ESSAY_STUB_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekly|monthly|daily|weekend|morning|evening)\s+)?(?:assorted\s+links|interesting\s+links|weekly\s+links|sunday\s+links|friday\s+links|link\s*post|link\s+roundup|links\s+for\s+[a-z]+\s+\d{4}|links\s+#?\d+)\b/i,
+  /^reading\s+list\s+\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?$/i,
+  /^links\s+(?:for|of)\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b/i,
+  // Bare package semver release tags (e.g. "datasette-llm 0.3a0", "datasette 1.0a48")
+  /^[a-z0-9][a-z0-9._-]{1,40}\s+v?\d+\.\d+(?:\.\d+)?(?:[ab]|rc|alpha|beta|dev)?\d*$/i,
+];
+
+const NON_ESSAY_PAYWALL_TEASER_PATTERNS: readonly RegExp[] = [
+  /^(?:this\s+post\s+is\s+(?:for\s+)?paid\s+subscribers\s+only|to\s+read\s+the\s+rest\s+of\s+this\s+post,\s+subscribe)\b/i,
+];
+
+/**
+ * Layer 1 deterministic pre-filter for comment-dependent threads, classifieds, housekeeping notices,
+ * link roundups, bare release stubs, and article-typed audio stubs.
+ * Designed for high precision: never rejects legitimate essays containing words like "open-source",
+ * "thread", "classified", or "AMA" in normal prose.
+ */
+export function classifyNonEssayDiscoverReason(candidate: {
+  title: string;
+  summary?: string | null;
+  canonical_url?: string | null;
+  body_text?: string | null;
+  content_kind?: string | null;
+}): NonEssayDiscoverReason | null {
+  const title = (candidate.title || "").trim();
+  const url = (candidate.canonical_url || "").trim();
+  const summary = (candidate.summary || "").trim();
+  const bodyLead = (candidate.body_text || "").trim().slice(0, 800);
+  const textSample = bodyLead.length >= summary.length ? bodyLead : summary;
+
+  if (
+    NON_ESSAY_COMMUNITY_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (url && NON_ESSAY_COMMUNITY_URL_PATTERNS.some((re) => re.test(url))) ||
+    (textSample && NON_ESSAY_COMMUNITY_BODY_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "community_open_thread";
+  }
+
+  if (
+    NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (url && NON_ESSAY_CLASSIFIEDS_URL_PATTERNS.some((re) => re.test(url))) ||
+    (textSample && NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "classifieds_or_job_board";
+  }
+
+  if (NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS.some((re) => re.test(title))) {
+    return "housekeeping_or_meta_notice";
+  }
+
+  if (
+    NON_ESSAY_STUB_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (textSample && NON_ESSAY_PAYWALL_TEASER_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "link_roundup_or_stub";
+  }
+
+  // Guardian Long Read publishes duplicate audio-only stubs (`/news/audio/...` titled "... – podcast")
+  // alongside the real text long-read essay; drop those article-typed audio stubs while keeping real podcast_episode entries.
+  if (
+    candidate.content_kind !== "podcast_episode" &&
+    ((url && /\/news\/audio\//i.test(url)) || /\s+[–—-]\s+podcast\s*$/i.test(title))
+  ) {
+    return "link_roundup_or_stub";
+  }
+
+  return null;
+}
+
+export function isNonEssayDiscoverCandidate(candidate: {
+  title: string;
+  summary?: string | null;
+  canonical_url?: string | null;
+  body_text?: string | null;
+  content_kind?: string | null;
+}): boolean {
+  return classifyNonEssayDiscoverReason(candidate) !== null;
+}
+
 export function parseRssOrAtomFeed(
   xml: string,
   source: DiscoverSourceDef,
@@ -1180,20 +1735,41 @@ export function parseRssOrAtomFeed(
 
     const contentText = stripHtmlTags(rawContent);
     const descText = stripHtmlTags(rawDesc);
-    const primaryText = contentText.length >= descText.length ? contentText : descText;
+    const usableDesc = isPlaceholderRssDescription(descText) ? "" : descText;
+    const primaryText = contentText.length >= usableDesc.length ? contentText : usableDesc;
 
-    let summary = techmemeCleanSummary || descText || contentText;
+    let summary = techmemeCleanSummary || usableDesc || contentText;
     if (summary.length > 260) {
       summary = `${summary.slice(0, 257).replace(/\s+\S*$/, "").trimEnd()}...`;
     }
     // Honest metadata rule (Issue #11 §3B): omit summary when publisher provided none — never fabricate filler or call Gemini.
 
+    // Layer 1 deterministic pre-filter: drop comment-dependent open threads, AMAs, classifieds,
+    // housekeeping notices, pure link roundups, and release/audio stubs before they enter R2 or consume Jev budget.
+    if (
+      isNonEssayDiscoverCandidate({
+        title,
+        summary,
+        canonical_url: canonicalUrl,
+        body_text: primaryText,
+        content_kind: "article",
+      })
+    ) {
+      continue;
+    }
+
     const wordsInFeed = primaryText ? primaryText.split(/\s+/).filter(Boolean).length : 0;
+    const hasFullContentBody = contentText.length >= 120 && contentText.length > usableDesc.length;
     const readingTimeMinutes =
       wordsInFeed >= 220
         ? Math.max(2, Math.min(45, Math.round(wordsInFeed / 225)))
-        : source.typicalReadMinutes;
-    const wordCount = wordsInFeed >= 220 ? wordsInFeed : readingTimeMinutes * 225;
+        : hasFullContentBody && wordsInFeed >= 20
+          ? Math.max(1, Math.round(wordsInFeed / 225))
+          : source.typicalReadMinutes;
+    const wordCount =
+      wordsInFeed >= 220 || (hasFullContentBody && wordsInFeed >= 20)
+        ? wordsInFeed
+        : readingTimeMinutes * 225;
 
     let rawAuthor = extractTagContent(block, ["dc:creator"]);
     if (!rawAuthor) {
@@ -1335,7 +1911,7 @@ export function parseXWorkMindRankingsHtml(
     const canonicalUrl = `https://x.com/${handle}/status/${statusId}`;
     const title = titleById.get(statusId) || `X Article by @${handle}`;
     const bookmarks = bookmarksById.get(statusId) ?? null;
-    const coverImageUrl = coverById.get(statusId) ?? null;
+    const coverImageUrl = normalizeCoverImageUrl(coverById.get(statusId) ?? null);
 
     results.push({
       id: stableArticleId(canonicalUrl),
@@ -1438,10 +2014,20 @@ async function fetchHackerNewsTopSource(
       } catch {
         // fallback to source domain
       }
+      const cleanTitle = stripHtmlTags(st.title);
+      if (
+        isNonEssayDiscoverCandidate({
+          title: cleanTitle,
+          canonical_url: canonical,
+          content_kind: "article",
+        })
+      ) {
+        continue;
+      }
       items.push({
         id: stableArticleId(canonical),
         canonical_url: canonical,
-        title: stripHtmlTags(st.title),
+        title: cleanTitle,
         summary: "",
         author_name: st.by || "Hacker News",
         author_slug: slugify(st.by || "hacker-news"),
@@ -1560,7 +2146,7 @@ export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
   sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
-  options?: { dailyRunDate?: string; force?: boolean }
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
     const nowIso = new Date().toISOString();
@@ -1616,6 +2202,9 @@ export async function refreshDiscoverCatalog(
     }
     const priorByUrl = new Map<string, DiscoverCatalogArticle>();
     for (const oldItem of priorItems) {
+      if (isNonEssayDiscoverCandidate(oldItem)) {
+        continue;
+      }
       priorByUrl.set(oldItem.canonical_url, oldItem);
       if (!refreshedSourceSlugs.has(oldItem.source_slug)) {
         byUrl.set(oldItem.canonical_url, oldItem);
@@ -1643,21 +2232,52 @@ export async function refreshDiscoverCatalog(
             item.canonical_url,
             env.EXTRACTION_DOMAIN_BLOCKLIST,
             env.EXTRACTION_BLOCKLIST_EXTRA
-          )
+          ) ||
+          isNonEssayDiscoverCandidate(item)
         ) {
           continue;
         }
-        // Preserve previously persisted Jev assessment so existing URLs are NEVER re-scored
+        // Preserve previously persisted Jev assessment ONLY when assessed under the current question-set version
+        // (`JEV_ARTICLE_INTEL_VERSION`), so schema upgrades cleanly re-audit cached items once and never re-score duplicates.
         const priorAssessed = priorByUrl.get(item.canonical_url);
-        const mergedItem: DiscoverCatalogArticle = priorAssessed?.jev_assessed
+        const canReusePriorJev =
+          priorAssessed?.jev_assessed === true &&
+          priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
+          priorAssessed.jev_triage_action !== "unassessed";
+        const normalizedIncomingCover = normalizeCoverImageUrl(item.cover_image_url);
+        const priorCover = normalizeCoverImageUrl(priorAssessed?.cover_image_url);
+        const retainedCover =
+          normalizedIncomingCover ??
+          (priorCover && !isLowResOrRejectedCoverUrl(priorCover, priorAssessed?.cover_image_width, priorAssessed?.cover_image_height)
+            ? priorCover
+            : null);
+        const sameCoverAsPrior = Boolean(retainedCover && priorCover && retainedCover === priorCover);
+        const coverDimensions = sameCoverAsPrior
+          ? {
+              cover_image_width: priorAssessed?.cover_image_width ?? null,
+              cover_image_height: priorAssessed?.cover_image_height ?? null,
+              cover_image_aspect_ratio: priorAssessed?.cover_image_aspect_ratio ?? null,
+              cover_image_probed: priorAssessed?.cover_image_probed ?? false,
+            }
+          : {};
+        const mergedItem: DiscoverCatalogArticle = canReusePriorJev && priorAssessed
           ? {
               ...item,
+              cover_image_url: retainedCover,
+              ...coverDimensions,
               topics: priorAssessed.topics.length > 0 ? priorAssessed.topics : item.topics,
               jev_assessed: true,
+              jev_intel_version: priorAssessed.jev_intel_version,
+              jev_content_format: priorAssessed.jev_content_format,
+              jev_standalone_prob: priorAssessed.jev_standalone_prob ?? null,
               jev_composite_score: priorAssessed.jev_composite_score,
               jev_triage_action: priorAssessed.jev_triage_action,
             }
-          : item;
+          : {
+              ...item,
+              cover_image_url: retainedCover,
+              ...coverDimensions,
+            };
         const existing = byUrl.get(item.canonical_url);
         if (!existing || mergedItem.quality_weight > existing.quality_weight) {
           byUrl.set(item.canonical_url, mergedItem);
@@ -1672,60 +2292,121 @@ export async function refreshDiscoverCatalog(
       .sort((a, b) => sortTimestamp(b) - sortTimestamp(a))
       .slice(0, MAX_CATALOG_ITEMS);
 
-    // Bounded TypeSafe Jev Article Intelligence pass via native Cloudflare env.AI binding
-    // Enriches up to 24 unassessed items per refresh in parallel batches of 6 (preserving idempotency via `jev_assessed`).
+    // Bounded cover enrichment & dimension probing on full catalog refreshes (skipped for small synthetic test subsets)
+    const shouldEnrichCovers =
+      options?.enrichCovers === true ||
+      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && permittedSources.length >= 4);
+    if (shouldEnrichCovers && items.length > 0) {
+      // Phase A: Rescue missing high-res og:image for up to 18 recent items (e.g. unwrapped Techmeme / HN / Longreads)
+      const missingCoverPool = items
+        .filter((it) => !it.cover_image_url && !it.cover_image_probed && it.content_kind !== "podcast_episode")
+        .slice(0, 18);
+      for (let i = 0; i < missingCoverPool.length; i += 6) {
+        const batch = missingCoverPool.slice(i, i + 6);
+        const ogResults = await Promise.all(batch.map((it) => fetchOgImageFromArticlePage(it.canonical_url)));
+        for (let j = 0; j < batch.length; j += 1) {
+          const og = ogResults[j];
+          if (og?.url) {
+            batch[j].cover_image_url = og.url;
+            if (og.width && og.height) {
+              batch[j].cover_image_width = og.width;
+              batch[j].cover_image_height = og.height;
+              batch[j].cover_image_aspect_ratio = Number((og.width / og.height).toFixed(3));
+            }
+          } else {
+            batch[j].cover_image_probed = true;
+          }
+        }
+      }
+
+      // Phase B: Verify reachability & natural pixel dimensions for up to 36 unprobed covers
+      const probePool = items
+        .filter((it) => Boolean(it.cover_image_url) && !it.cover_image_probed)
+        .slice(0, 36);
+      for (let i = 0; i < probePool.length; i += 6) {
+        const batch = probePool.slice(i, i + 6);
+        const probeResults = await Promise.all(
+          batch.map((it) => probeCoverImageDimensions(it.cover_image_url!))
+        );
+        for (let j = 0; j < batch.length; j += 1) {
+          const probed = probeResults[j];
+          batch[j].cover_image_probed = true;
+          if (!probed.ok) {
+            batch[j].cover_image_url = null;
+            batch[j].cover_image_width = null;
+            batch[j].cover_image_height = null;
+            batch[j].cover_image_aspect_ratio = null;
+          } else if (probed.width && probed.height) {
+            batch[j].cover_image_width = probed.width;
+            batch[j].cover_image_height = probed.height;
+            batch[j].cover_image_aspect_ratio = Number((probed.width / probed.height).toFixed(3));
+          }
+        }
+      }
+    }
+
+    // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
+    // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
+    // (~75 requests in waves of 8 for a 750-item cold catalog, ~$0.026 total; daily incremental syncs only
+    // audit newly discovered URLs thanks to R2 `jev_assessed` + `jev_intel_version` persistence).
     const jevRouteMode = resolveJevTransport(env).mode;
     let jevEnrichedCount = 0;
+    let jevBatchRequestCount = 0;
     let jevLastError: string | null = null;
     if (isJevConfigured(env) && items.length > 0) {
-      // Sample across diverse sources (including XWorkMind, Podcasts, RSS) so enrichment covers the whole catalog
-      const unassessedAll = items.filter((it) => !it.jev_assessed);
-      const selected: DiscoverCatalogArticle[] = [];
-      const perSourcePicked = new Map<string, number>();
-      for (const item of unassessedAll) {
-        if (selected.length >= 24) break;
-        const cnt = perSourcePicked.get(item.source_slug) ?? 0;
-        if (cnt >= 3) continue;
-        perSourcePicked.set(item.source_slug, cnt + 1);
-        selected.push(item);
-      }
-      const preloadedLedger = await readJevBudgetLedger(env);
-      const batchUsages: JevUsage[] = [];
-      for (let i = 0; i < selected.length; i += 6) {
-        const batch = selected.slice(i, i + 6);
-        const decisions = await Promise.all(
-          batch.map((item) =>
-            classifyDiscoverArticleWithJev(
-              env,
-              {
-                title: item.title,
-                summary: item.summary,
-                source_name: item.source_name,
-                source_domain: item.source_domain,
-                content_kind: item.content_kind,
-              },
-              { preloadedLedger, skipBudgetWrite: true }
-            )
-          )
+      const nowMsForPriority = Date.now();
+      const emptyTopics = new Set<string>();
+      const unassessedAll = items
+        .filter(
+          (it) =>
+            !it.jev_assessed ||
+            it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
+            it.jev_triage_action === "unassessed"
+        )
+        // Prioritize highest-visibility illustrated candidates in wave 1 so top Discover slots are
+        // always audited first even if an external outage or monthly budget cap stops a later wave.
+        .sort((a, b) => {
+          const coverDiff =
+            (hasQualifiedDiscoverCover(b) ? 1 : 0) - (hasQualifiedDiscoverCover(a) ? 1 : 0);
+          if (coverDiff !== 0) return coverDiff;
+          return (
+            scoreArticleHybrid(b, nowMsForPriority, emptyTopics, null, 14) -
+            scoreArticleHybrid(a, nowMsForPriority, emptyTopics, null, 14)
+          );
+        });
+
+      if (unassessedAll.length > 0) {
+        const preloadedLedger = await readJevBudgetLedger(env);
+        const batchResult = await classifyDiscoverArticleBatchWithJev(
+          env,
+          unassessedAll.map((item) => ({
+            title: item.title,
+            summary: item.summary,
+            source_name: item.source_name,
+            source_domain: item.source_domain,
+            content_kind: item.content_kind,
+          })),
+          {
+            batchSize: DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+            concurrency: DEFAULT_JEV_BATCH_CONCURRENCY,
+            preloadedLedger,
+            skipBudgetWrite: true,
+          }
         );
-        let fatalErr = false;
-        for (let j = 0; j < batch.length; j += 1) {
-          const item = batch[j];
-          const decision = decisions[j];
-          if (!decision.ok) {
-            jevLastError = `http_${decision.httpStatus ?? 0}:${decision.errorDetail || "unavailable"}`;
-            fatalErr = true;
+
+        jevBatchRequestCount = batchResult.requestCount;
+        jevLastError = batchResult.lastError;
+        for (let idx = 0; idx < unassessedAll.length; idx += 1) {
+          const item = unassessedAll[idx];
+          const decision = batchResult.decisions[idx];
+          if (!decision?.ok || decision.triageAction === "unassessed") {
             continue;
           }
           jevEnrichedCount += 1;
-          batchUsages.push({
-            input_tokens: decision.inputTokens,
-            output_tokens: decision.outputTokens,
-          });
-          preloadedLedger.estimated_cost_usd = Number(
-            (preloadedLedger.estimated_cost_usd + decision.estimatedCostUsd).toFixed(8)
-          );
           item.jev_assessed = true;
+          item.jev_intel_version = decision.intelVersion;
+          item.jev_content_format = decision.contentFormat;
+          item.jev_standalone_prob = decision.standaloneProbability ?? null;
           item.jev_composite_score = decision.compositeScore ?? null;
           item.jev_triage_action = decision.triageAction;
           if (decision.primaryTopic) {
@@ -1737,13 +2418,16 @@ export async function refreshDiscoverCatalog(
             item.topics = Array.from(new Set(mergedTopics)).slice(0, 5);
           }
         }
-        if (fatalErr) break;
-      }
-      if (batchUsages.length > 0) {
-        await recordJevUsageBatch(env, batchUsages);
+
+        if (batchResult.batchUsages.length > 0) {
+          await recordJevUsageBatch(env, batchResult.batchUsages);
+        }
       }
     }
 
+    const jevTotalAssessedCount = items.filter(
+      (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+    ).length;
     const xworkmindItemCount = items.filter((it) => it.source_slug === "xworkmind-overseas").length;
     const podcastItemCount = items.filter((it) => it.content_kind === "podcast_episode").length;
 
@@ -1761,6 +2445,8 @@ export async function refreshDiscoverCatalog(
       podcast_item_count: podcastItemCount,
       jev_route_mode: jevRouteMode,
       jev_enriched_count: jevEnrichedCount,
+      jev_total_assessed_count: jevTotalAssessedCount,
+      jev_batch_request_count: jevBatchRequestCount,
       jev_last_error: jevLastError,
       items,
     };
@@ -1788,6 +2474,8 @@ export async function refreshDiscoverCatalog(
               podcast_item_count: podcastItemCount,
               jev_route_mode: jevRouteMode,
               jev_enriched_count: jevEnrichedCount,
+              jev_total_assessed_count: jevTotalAssessedCount,
+              jev_batch_request_count: jevBatchRequestCount,
               jev_last_error: jevLastError,
               zero_background_ai: {
                 translation_calls: 0,
@@ -1987,7 +2675,10 @@ function scoreArticleHybrid(
 ): number {
   const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
   const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
-  const freshness = Math.exp(-ageDays / halfLifeDays);
+  const rawFreshness = Math.exp(-ageDays / halfLifeDays);
+  // Items without an honest publisher `published_at` timestamp (e.g. ranking scrapes) cap at 0.75
+  // freshness so they cannot artificially outrank freshly published dated essays.
+  const freshness = item.published_at ? rawFreshness : Math.min(0.75, rawFreshness);
 
   let topicBoost = 0;
   for (const topic of item.topics) {
@@ -2005,11 +2696,21 @@ function scoreArticleHybrid(
     : 0;
 
   const mediaBonus = item.cover_image_url ? 0.08 : 0;
-  const effectiveQuality =
-    typeof item.jev_composite_score === "number"
-      ? item.jev_composite_score * 0.65 + item.quality_weight * 0.35
-      : item.quality_weight;
-  const downrankFactor = item.jev_triage_action === "downrank" ? 0.55 : 1.0;
+  const isJevVerified =
+    item.jev_assessed === true &&
+    typeof item.jev_composite_score === "number" &&
+    item.jev_triage_action !== "unassessed";
+  // Fix unassessed score inversion: unassessed items get a conservative scaled prior (`quality_weight * 0.72`)
+  // so Jev-verified substantive articles reliably outrank unassessed candidates while preserving source order.
+  const effectiveQuality = isJevVerified
+    ? item.jev_composite_score! * 0.72 + item.quality_weight * 0.28
+    : item.quality_weight * 0.72;
+  const downrankFactor =
+    item.jev_triage_action === "downrank"
+      ? 0.45
+      : item.jev_triage_action === "uncertain"
+        ? 0.82
+        : 1.0;
   const rawScore =
     (effectiveQuality * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus) *
     downrankFactor;
@@ -2023,6 +2724,18 @@ function toDiscoverCard(
   reasonLabel: string,
   savedSet: Set<string>
 ): DiscoverCard {
+  const normalizedCover = normalizeCoverImageUrl(item.cover_image_url);
+  const effectiveCover =
+    normalizedCover && !isLowResOrRejectedCoverUrl(normalizedCover, item.cover_image_width, item.cover_image_height)
+      ? normalizedCover
+      : null;
+  const inferredHints = effectiveCover ? parseUrlDimensionHints(effectiveCover) : { width: null, height: null };
+  const coverW = item.cover_image_width ?? inferredHints.width ?? null;
+  const coverH = item.cover_image_height ?? inferredHints.height ?? null;
+  const coverRatio =
+    item.cover_image_aspect_ratio ??
+    (coverW && coverH && coverH > 0 ? Number((coverW / coverH).toFixed(3)) : null);
+
   return {
     id: item.id,
     article_id: item.id,
@@ -2035,7 +2748,10 @@ function toDiscoverCard(
     author_name: item.author_name,
     source_name: item.source_name,
     source_domain: item.source_domain,
-    cover_image_url: item.cover_image_url,
+    cover_image_url: effectiveCover,
+    ...(coverW ? { cover_image_width: coverW } : {}),
+    ...(coverH ? { cover_image_height: coverH } : {}),
+    ...(coverRatio ? { cover_image_aspect_ratio: coverRatio } : {}),
     detected_language: item.detected_language,
     topics: item.topics,
     reading_time_minutes: item.reading_time_minutes,
@@ -2072,12 +2788,25 @@ export function buildSectionItems(
   }
 ): Array<{ item: DiscoverCatalogArticle; score: number; reasonType: string; reasonLabel: string }> {
   const dismissed = new Set(options.profile?.dismissed_urls || []);
-  const eligible = catalogItems.filter(
+  const baseEligible = catalogItems.filter(
     (item) =>
       item.jev_triage_action !== "suppress_from_discover" &&
+      !isNonEssayDiscoverCandidate(item) &&
       !dismissed.has(item.canonical_url) &&
       !(options.excludeUrls?.has(item.canonical_url) ?? false)
   );
+  // Fail-closed Discover Jev gate: once the catalog has sufficient Jev-audited items (>= 10),
+  // gate Discover sections to Jev-audited items so unaudited items never silently leak onto the feed.
+  // Falls back gracefully only when Jev is unconfigured or in small synthetic test snapshots.
+  const jevAuditedEligible = baseEligible.filter(
+    (item) => item.jev_assessed === true && item.jev_triage_action !== "unassessed"
+  );
+  const auditGated = jevAuditedEligible.length >= 10 ? jevAuditedEligible : baseEligible;
+
+  // Strict Discover visual-quality gate: exclude articles with missing, broken, or tiny (<320px) cover images
+  // whenever the catalog has sufficient illustrated editorial candidates.
+  const illustratedEligible = auditGated.filter((item) => hasQualifiedDiscoverCover(item));
+  const eligible = illustratedEligible.length >= 4 ? illustratedEligible : auditGated;
 
   let filtered: DiscoverCatalogArticle[] = eligible;
   let halfLifeDays = 10;
@@ -2085,11 +2814,14 @@ export function buildSectionItems(
   let reasonLabel = "Editorial pick";
 
   switch (section) {
-    case "top_picks":
+    case "top_picks": {
+      const cleanTop = eligible.filter((i) => i.jev_triage_action !== "downrank");
+      filtered = cleanTop.length >= 6 ? cleanTop : eligible;
       halfLifeDays = 14;
       reasonType = "editorial_pick";
       reasonLabel = "Top editorial pick";
       break;
+    }
     case "for_you": {
       if (options.preferredTopics.size > 0) {
         const topicMatched = eligible.filter((i) =>
@@ -2108,7 +2840,9 @@ export function buildSectionItems(
       break;
     }
     case "deep_reads": {
-      const textEligible = eligible.filter((i) => !isVideoOnlyUrl(i.canonical_url));
+      const textEligible = eligible.filter(
+        (i) => !isVideoOnlyUrl(i.canonical_url) && i.content_kind !== "podcast_episode"
+      );
       const pool = textEligible.length > 0 ? textEligible : eligible;
       const longForm = pool.filter((i) => i.reading_time_minutes >= 10);
       filtered = longForm.length >= 4 ? longForm : pool;
@@ -2118,7 +2852,9 @@ export function buildSectionItems(
       break;
     }
     case "five_min_reads": {
-      const textEligible = eligible.filter((i) => !isVideoOnlyUrl(i.canonical_url));
+      const textEligible = eligible.filter(
+        (i) => !isVideoOnlyUrl(i.canonical_url) && i.content_kind !== "podcast_episode"
+      );
       const pool = textEligible.length > 0 ? textEligible : eligible;
       const shortForm = pool.filter((i) => i.reading_time_minutes <= 6);
       filtered =
@@ -2232,7 +2968,12 @@ export function rankRelatedArticles(
 
   const nowMs = Date.now();
   const scored = catalogItems
-    .filter((item) => !queryCanonical || item.canonical_url !== queryCanonical)
+    .filter(
+      (item) =>
+        item.jev_triage_action !== "suppress_from_discover" &&
+        !isNonEssayDiscoverCandidate(item) &&
+        (!queryCanonical || item.canonical_url !== queryCanonical)
+    )
     .map((item) => {
       const itemTokens = tokenizeForSimilarity(`${item.title} ${item.summary} ${item.topics.join(" ")}`);
       let overlap = 0;
@@ -2336,8 +3077,9 @@ export async function handleDiscoverFeed(
 
   // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.
   // Optional selective personalized rerank via TypeSafe Jev runs ONLY when opted in,
-  // budgeted, and user has explicit topics — using the full qualified catalog (never restricted to Top Picks).
-  let jevRankOrder: Map<string, number> | null = null;
+  // budgeted, and user has explicit topics — using a SINGLE batched System One request for the shortlist.
+  let jevScoreMap: Map<string, number> | null = null;
+  let jevRejectedUrls: Set<string> | null = null;
   if (snapshot.items.length > 0 && preferredTopics.size > 0) {
     const rawForYouPool = buildSectionItems("for_you", snapshot.items, {
       nowMs,
@@ -2365,10 +3107,8 @@ export async function handleDiscoverFeed(
     );
     if (rerankRes.usedJev) {
       rankingEngine = "jev_system_one";
-      jevRankOrder = new Map<string, number>();
-      rerankRes.ordered.forEach((it, idx) => {
-        jevRankOrder!.set(it.canonical_url, idx);
-      });
+      jevScoreMap = rerankRes.scores ?? new Map<string, number>();
+      jevRejectedUrls = rerankRes.rejectedIds ?? new Set<string>();
     }
   }
 
@@ -2398,13 +3138,19 @@ export async function handleDiscoverFeed(
             .sort((a, b) => b.score - a.score)
         : scoredRaw;
     const scored =
-      slug === "for_you" && jevRankOrder
+      slug === "for_you" && jevScoreMap
         ? scoredWithExploration
+            .filter((entry) => !jevRejectedUrls?.has(entry.item.canonical_url))
             .map((entry) => {
-              const rankIdx = jevRankOrder!.get(entry.item.canonical_url);
+              const jevScore = jevScoreMap!.get(entry.item.canonical_url);
+              // Score-backed boost (never a blind positive floor for low-relevance items)
               const jevBoost =
-                rankIdx !== undefined ? Math.max(0.1, 1.2 - rankIdx * 0.12) : 0;
-              return { ...entry, score: Number((entry.score + jevBoost).toFixed(4)) };
+                jevScore !== undefined && jevScore >= 0.45
+                  ? Number(((jevScore - 0.35) * 1.4).toFixed(4))
+                  : jevScore !== undefined
+                    ? -0.25
+                    : 0;
+              return { ...entry, score: Number(Math.max(0.01, entry.score + jevBoost).toFixed(4)) };
             })
             .sort((a, b) => b.score - a.score)
         : scoredWithExploration;
@@ -2479,6 +3225,14 @@ export async function handleDiscoverFeed(
       podcast_item_count: snapshot.podcast_item_count ?? 0,
       jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
       jev_enriched_count: snapshot.jev_enriched_count ?? 0,
+      jev_total_assessed_count:
+        snapshot.jev_total_assessed_count ??
+        snapshot.items.filter(
+          (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+        ).length,
+      ...(snapshot.jev_batch_request_count !== undefined
+        ? { jev_batch_request_count: snapshot.jev_batch_request_count }
+        : {}),
       ...(snapshot.jev_last_error ? { jev_last_error: snapshot.jev_last_error } : {}),
       available_topics: availableTopics,
       sections,

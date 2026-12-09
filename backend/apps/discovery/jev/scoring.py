@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from apps.discovery.jev.questions import CANONICAL_TOPICS
+from apps.discovery.jev.questions import (
+    CANONICAL_TOPICS,
+    CONTENT_FORMAT_CRITERIA,
+    NON_STANDALONE_CONTENT_FORMATS,
+)
 
 
 @dataclass(frozen=True)
@@ -146,6 +150,14 @@ def evaluate_article_triage(
     p_promo = _noul(answers, "is_promotional_dominant", default=0.0)
     p_seo = _noul(answers, "is_seo_filler_or_repetitive", default=0.0)
     p_substantive = _noul(answers, "has_substantive_information", default=0.5)
+    has_standalone_answer = "is_standalone_reading" in answers
+    p_standalone = _noul(answers, "is_standalone_reading", default=1.0) if has_standalone_answer else 1.0
+    content_format_raw, content_format_conf, content_format_probs = _choice(answers, "content_format")
+    content_format = content_format_raw if content_format_raw in CONTENT_FORMAT_CRITERIA else ""
+    p_content_format = (
+        content_format_probs.get(content_format, content_format_conf) if content_format else 0.0
+    )
+    is_non_standalone_format = content_format in NON_STANDALONE_CONTENT_FORMATS
     p_mismatch = (
         _noul(answers, "headline_body_mismatch", default=0.0)
         if evidence_level in {"excerpt", "full_text"}
@@ -186,6 +198,10 @@ def evaluate_article_triage(
         + ((1.0 - p_promo) * weights.non_promo_weight)
         + ((1.0 - p_seo) * weights.non_seo_weight)
     )
+    if is_non_standalone_format:
+        composite -= 0.35
+    elif has_standalone_answer and p_standalone < 0.45:
+        composite -= (1.0 - p_standalone) * 0.30
     if p_mismatch >= thresholds.mismatch_downrank_min:
         composite -= weights.mismatch_penalty
     if p_noise >= thresholds.noise_downrank_min:
@@ -195,11 +211,18 @@ def evaluate_article_triage(
     reasons: list[str] = []
     # Truth Table
     has_body_evidence = evidence_level in {"excerpt", "full_text"}
+    strong_non_standalone = (
+        (is_non_standalone_format and p_content_format >= 0.65 and p_standalone <= 0.35)
+        or (has_standalone_answer and p_standalone <= 0.28 and (has_body_evidence or is_non_standalone_format))
+    )
     high_slop_signal = (
         p_promo >= thresholds.promo_suppress_min or p_seo >= thresholds.seo_suppress_min
     ) and p_substantive <= thresholds.substantive_suppress_max
 
-    if high_slop_signal and has_body_evidence and thresholds.auto_suppress_enabled:
+    if strong_non_standalone and thresholds.auto_suppress_enabled:
+        reasons.append(f"non_standalone_format:{content_format or 'low_standalone_prob'}")
+        triage_action = "suppress_from_discover"
+    elif high_slop_signal and has_body_evidence and thresholds.auto_suppress_enabled:
         if p_promo >= thresholds.promo_suppress_min:
             reasons.append("promotional_dominant_high_confidence")
         if p_seo >= thresholds.seo_suppress_min:
@@ -210,11 +233,15 @@ def evaluate_article_triage(
         reasons.append("slop_signal_metadata_only_downranked")
         triage_action = "downrank"
     elif (
-        p_promo >= thresholds.promo_downrank_min
+        is_non_standalone_format
+        or (has_standalone_answer and p_standalone < 0.45)
+        or p_promo >= thresholds.promo_downrank_min
         or p_seo >= thresholds.seo_downrank_min
         or p_mismatch >= thresholds.mismatch_downrank_min
         or p_noise >= thresholds.noise_downrank_min
     ):
+        if is_non_standalone_format or (has_standalone_answer and p_standalone < 0.45):
+            reasons.append("non_standalone_signal")
         if p_promo >= thresholds.promo_downrank_min:
             reasons.append("promotional_signal")
         if p_seo >= thresholds.seo_downrank_min:
