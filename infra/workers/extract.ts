@@ -38,6 +38,7 @@ import {
   normalizePublisherDomain,
   seedOrEnqueuePublisherBrandFromExtract,
 } from "./publisher-brand";
+import { admitEdgeExtractionFallback, type CostGuardEnv } from "./cost-budget-guard";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   isPrivateOrBlockedHost,
@@ -71,7 +72,7 @@ export type ExtractorProvider =
   | "apify_crawler"
   | "paywall_allowlist_policy";
 
-export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv {
+export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv {
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
@@ -4274,7 +4275,16 @@ export async function handleWebExtract(
       // Stage 2b: Cloudflare Browser Run (bounded dynamic rendering)
       if (isThinExtraction(bestResult)) {
         const browserRunUrl = (env?.CF_BROWSER_RUN_URL || "").trim();
-        if (!browserRunUrl) {
+        const browserGate = browserRunUrl
+          ? admitEdgeExtractionFallback(env, {
+              skuId: "cloudflare:browser_run",
+              isDiscoverContext,
+              allowPaidExtractionFallback:
+                (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true",
+              endpoint: browserRunUrl,
+            })
+          : { allowed: false };
+        if (!browserRunUrl || !browserGate.allowed) {
           skippedProviders.push("cf_browser_run");
         } else {
           const browserResult = await fetchCfBrowserRunFallback(
@@ -4286,7 +4296,7 @@ export async function handleWebExtract(
         }
       }
 
-      // Stage 3: Paid Cloud Fallback — fail-closed by default (NEVER auto-escalate on free failure)
+      // Stage 3: Paid Cloud Fallback — fail-closed by default via Gate D Edge budget guard
       const allowPaidCloudFallback =
         !isDiscoverContext &&
         (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true";
@@ -4296,7 +4306,14 @@ export async function handleWebExtract(
           skippedProviders.push("exa_contents", "firecrawl", "apify_crawler");
         } else {
           const exaKey = (env?.EXA_API_KEY || "").trim();
-          if (!exaKey) {
+          const exaGate = exaKey
+            ? admitEdgeExtractionFallback(env, {
+                skuId: "exa:search",
+                isDiscoverContext,
+                allowPaidExtractionFallback: allowPaidCloudFallback,
+              })
+            : { allowed: false };
+          if (!exaKey || !exaGate.allowed) {
             skippedProviders.push("exa_contents");
           } else {
             const exaResult = await fetchExaContentsFallback(effectiveUrl, exaKey);
@@ -4305,7 +4322,16 @@ export async function handleWebExtract(
 
           if (isThinExtraction(bestResult)) {
             const firecrawlKey = (env?.FIRECRAWL_API_KEY || "").trim();
-            if (!firecrawlKey || alreadyUsedFirecrawlInResolver) {
+            const firecrawlGate =
+              firecrawlKey && !alreadyUsedFirecrawlInResolver
+                ? admitEdgeExtractionFallback(env, {
+                    skuId: "firecrawl:cloud",
+                    isDiscoverContext,
+                    allowPaidExtractionFallback: allowPaidCloudFallback,
+                    endpoint: "https://api.firecrawl.dev/v1/scrape",
+                  })
+                : { allowed: false };
+            if (!firecrawlKey || alreadyUsedFirecrawlInResolver || !firecrawlGate.allowed) {
               skippedProviders.push("firecrawl");
             } else {
               const firecrawlResult = await fetchFirecrawlFallback(effectiveUrl, firecrawlKey);
@@ -4315,7 +4341,14 @@ export async function handleWebExtract(
 
           if (isThinExtraction(bestResult)) {
             const apifyToken = (env?.APIFY_API_TOKEN || "").trim();
-            if (!apifyToken) {
+            const apifyGate = apifyToken
+              ? admitEdgeExtractionFallback(env, {
+                  skuId: "apify:actor",
+                  isDiscoverContext,
+                  allowPaidExtractionFallback: allowPaidCloudFallback,
+                })
+              : { allowed: false };
+            if (!apifyToken || !apifyGate.allowed) {
               skippedProviders.push("apify_crawler");
             } else {
               const apifyResult = await fetchApifyCrawlerFallback(effectiveUrl, env!);

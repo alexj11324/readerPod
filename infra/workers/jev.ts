@@ -18,6 +18,12 @@
  *   private content to TypeSafe.
  */
 
+import {
+  admitEdgeJevCall,
+  MICROUSD_PER_USD,
+  type CostGuardEnv,
+} from "./cost-budget-guard";
+
 export const DEFAULT_JEV_BASE_URL = "https://api.typesafe.ai";
 export const DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace";
 export const DEFAULT_CF_AIG_GATEWAY_ID = "readerpod-ai-gateway";
@@ -38,7 +44,7 @@ export interface AiBindingLike {
   ) => Promise<unknown>;
 }
 
-export interface JevEnv {
+export interface JevEnv extends CostGuardEnv {
   AI?: AiBindingLike;
   CONTENT_BUCKET?: R2Bucket;
   CF_ACCOUNT_ID?: string;
@@ -368,12 +374,20 @@ export async function callJevSystemOne(
   const now = options?.now ?? new Date();
   const capUsd = resolveJevBudgetCapUsd(env);
   const ledger = options?.preloadedLedger ?? (await readJevBudgetLedger(env, now));
-  const projectedCost = estimateJevCostUsd(options?.estimatedInputTokens ?? 1_200);
-  if (ledger.estimated_cost_usd + projectedCost > capUsd) {
+  const estInputTokens = options?.estimatedInputTokens ?? 1_200;
+  const projectedCost = estimateJevCostUsd(estInputTokens);
+  const jevAdmission = admitEdgeJevCall(env, {
+    estimatedInputTokens: estInputTokens,
+    currentMonthSpendMicroUsd: Math.round(ledger.estimated_cost_usd * MICROUSD_PER_USD),
+    monthlyCapMicroUsd: Math.round(capUsd * MICROUSD_PER_USD),
+    nowMs: now.getTime(),
+  });
+  if (!jevAdmission.allowed || ledger.estimated_cost_usd + projectedCost > capUsd) {
     return {
       ok: false,
       routeMode: transport.mode,
       estimatedCostUsd: 0,
+      errorDetail: jevAdmission.reason ?? "budget_exceeded",
       unavailableReason: "budget_exceeded",
     };
   }
