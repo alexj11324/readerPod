@@ -16,8 +16,6 @@ struct InlineArticleSummaryCard: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage("readerpod.lang.folioSummaryLanguageMode.v1")
-    private var folioSummaryLanguageModeRaw: String = FolioSummaryLanguageMode.myLanguage.storageValue
 
     private let articleLanguage: ArticleLanguageCode
     private let languagePreferences: LanguagePreferences
@@ -48,66 +46,18 @@ struct InlineArticleSummaryCard: View {
         }
     }
 
-    private var effectiveSummaryLanguageMode: FolioSummaryLanguageMode {
-        FolioSummaryLanguageMode(storageValue: folioSummaryLanguageModeRaw)
-    }
-
     private var targetLanguage: SupportedLanguage {
-        switch effectiveSummaryLanguageMode {
-        case .myLanguage:
-            return languagePreferences.preferredReadingLanguage
-        case .matchArticle:
-            return LanguagePreferences.supportedLanguage(for: articleLanguage) ?? languagePreferences.preferredReadingLanguage
-        case .pinned(let language):
-            return language
-        }
-    }
-
-    private var compactLanguageLabel: String {
-        switch effectiveSummaryLanguageMode {
-        case .myLanguage, .matchArticle:
-            return "Auto"
-        case .pinned(.en):
-            return "English"
-        case .pinned(.zhHans):
-            return "简体中文"
-        case .pinned(let lang):
-            return lang.displayName
-        }
+        languagePreferences.preferredReadingLanguage
     }
 
     private var isChineseOutput: Bool {
         targetLanguage == .zhHans
     }
 
-    private func selectSummaryLanguageMode(_ mode: FolioSummaryLanguageMode) {
-        folioSummaryLanguageModeRaw = mode.storageValue
-        languagePreferences.folioSummaryLanguageMode = mode
-    }
-
-    @ViewBuilder
-    private func summaryLanguageMenuItem(title: String, mode: FolioSummaryLanguageMode) -> some View {
-        let isSelected: Bool = {
-            if mode == .myLanguage {
-                return effectiveSummaryLanguageMode == .myLanguage || effectiveSummaryLanguageMode == .matchArticle
-            }
-            return effectiveSummaryLanguageMode == mode
-        }()
-        Button {
-            selectSummaryLanguageMode(mode)
-        } label: {
-            if isSelected {
-                Label(title, systemImage: "checkmark")
-            } else {
-                Text(title)
-            }
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Image(systemName: "sparkles")
+                Image(systemName: "text.alignleft")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
@@ -117,29 +67,6 @@ struct InlineArticleSummaryCard: View {
                     .foregroundStyle(.secondary)
 
                 Spacer(minLength: 8)
-
-                Menu {
-                    summaryLanguageMenuItem(title: "Auto", mode: .myLanguage)
-                    summaryLanguageMenuItem(title: "English", mode: .pinned(.en))
-                    summaryLanguageMenuItem(title: "简体中文", mode: .pinned(.zhHans))
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "globe")
-                            .font(.caption2.weight(.semibold))
-                        Text(compactLanguageLabel)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .padding(.vertical, -12)
-                .accessibilityLabel("Summary language: \(compactLanguageLabel)")
-                .accessibilityIdentifier("reader.summary.languageMenu")
 
                 Button(action: onCollapse) {
                     Image(systemName: "xmark")
@@ -202,11 +129,6 @@ struct InlineArticleSummaryCard: View {
         )
         .task(id: ArticleAISummaryCache.cacheKey(for: item, language: targetLanguage)) {
             loadSummary(force: false)
-        }
-        .onChange(of: languagePreferences.folioSummaryLanguageMode) { _, newMode in
-            if folioSummaryLanguageModeRaw != newMode.storageValue {
-                folioSummaryLanguageModeRaw = newMode.storageValue
-            }
         }
         .onDisappear {
             activeRequestID = nil

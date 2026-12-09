@@ -301,7 +301,7 @@ public struct TranscriptReaderView: View {
                     Button {
                         activeSheet = .folio
                     } label: {
-                        Label("Ask Folio", systemImage: "sparkles")
+                        Label("Ask Folio", systemImage: "bubble.left")
                     }
 
                     Button {

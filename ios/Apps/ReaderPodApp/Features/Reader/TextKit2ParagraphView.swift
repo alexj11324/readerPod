@@ -354,7 +354,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 }
 
                 if let onAsk = onAskFolioSelection {
-                    actions.append(UIAction(title: "Ask", image: UIImage(systemName: "sparkles")) { _ in
+                    actions.append(UIAction(title: "Ask", image: UIImage(systemName: "bubble.left")) { _ in
                         onAsk(quote)
                     })
                 }
