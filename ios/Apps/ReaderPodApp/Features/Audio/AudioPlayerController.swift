@@ -666,21 +666,33 @@ public final class AudioPlayerController: NSObject {
                 audioData = nil
             }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
-            if let audioData, let player = try? AVAudioPlayer(data: audioData) {
-                self.configureAudioSession()
-                self.previewAudioPlayer = player
-                if player.play() {
-                    self.previewState = .playing(voice.id)
-                    try? await Task.sleep(for: .seconds(player.duration + 0.2))
-                    if !Task.isCancelled, self.previewState == .playing(voice.id) {
+            if let audioData {
+                do {
+                    self.configureAudioSession()
+                    let player = try AVAudioPlayer(data: audioData)
+                    self.previewAudioPlayer = player
+                    if player.play() {
+                        self.previewState = .playing(voice.id)
+                        try? await Task.sleep(for: .seconds(player.duration + 0.2))
+                        if !Task.isCancelled, self.previewState == .playing(voice.id) {
+                            self.previewAudioPlayer = nil
+                            self.previewState = .idle
+                        }
+                    } else {
+                        Self.logger.warning("AVAudioPlayer.play() returned false for voice preview \(voice.id, privacy: .public)")
                         self.previewAudioPlayer = nil
-                        self.previewState = .idle
+                        self.previewState = .failed(
+                            voice.id,
+                            "Unable to play preview for \(voice.displayName). Please try again."
+                        )
                     }
-                } else {
+                } catch {
+                    Self.logger.warning("AVAudioPlayer decode failed for voice preview \(voice.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    self.previewAudioCache.removeValue(forKey: voice.id)
                     self.previewAudioPlayer = nil
                     self.previewState = .failed(
                         voice.id,
-                        "Unable to play preview for \(voice.displayName). Please try again."
+                        "Unable to load preview for \(voice.displayName). Check your connection and try again."
                     )
                 }
             } else if !Task.isCancelled, self.previewState == .loading(voice.id) {
@@ -1531,7 +1543,7 @@ public final class AudioPlayerController: NSObject {
         let url = LiveServicesManager.apiBaseURL.appendingPathComponent("reader-audio/audio/synthesize")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 25
+        request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: String] = [
             "text": String(text.prefix(3800)),
@@ -1541,13 +1553,42 @@ public final class AudioPlayerController: NSObject {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         do {
             let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  data.count > 256 else {
+            guard let http = response as? HTTPURLResponse else {
+                Self.logger.warning("Cloud TTS invalid HTTP response for voice \(voice.id, privacy: .public)")
+                LiveServicesManager.track("tts_synthesis_failed", properties: [
+                    "voice_id": voice.id,
+                    "provider": voice.provider.rawValue,
+                    "reason": "invalid_http_response"
+                ])
+                return nil
+            }
+            guard (200...299).contains(http.statusCode), data.count > 256 else {
+                Self.logger.warning(
+                    "Cloud TTS failed for voice \(voice.id, privacy: .public): status=\(http.statusCode), bytes=\(data.count)"
+                )
+                LiveServicesManager.track("tts_synthesis_failed", properties: [
+                    "voice_id": voice.id,
+                    "provider": voice.provider.rawValue,
+                    "status_code": http.statusCode,
+                    "byte_count": data.count,
+                    "reason": "http_or_empty_audio"
+                ])
                 return nil
             }
             return data
+        } catch is CancellationError {
+            return nil
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return nil
         } catch {
+            Self.logger.warning(
+                "Cloud TTS request error for voice \(voice.id, privacy: .public): \(String(describing: error), privacy: .public)"
+            )
+            LiveServicesManager.track("tts_synthesis_failed", properties: [
+                "voice_id": voice.id,
+                "provider": voice.provider.rawValue,
+                "reason": String(describing: error)
+            ])
             return nil
         }
     }
