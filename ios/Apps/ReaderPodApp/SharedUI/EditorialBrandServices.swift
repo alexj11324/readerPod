@@ -111,8 +111,14 @@ public enum EditorialBrandMetadataCache {
         }
     }
 
+    private struct CacheState: Sendable {
+        var entries: [String: Entry] = [:]
+        var isDiskLoaded: Bool = false
+        var isDiskLoading: Bool = false
+    }
+
     private static let maxEntries = 250
-    private static let lock = OSAllocatedUnfairLock<[String: Entry]?>(initialState: nil)
+    private static let lock = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
 
     private static var cacheFileURL: URL? {
         FileManager.default
@@ -121,34 +127,72 @@ public enum EditorialBrandMetadataCache {
             .appendingPathComponent("readerpod_pub_brand_meta_v2.json")
     }
 
-    private static func loadLocked(_ state: inout [String: Entry]?) -> [String: Entry] {
-        if let loaded = state {
-            return loaded
+    /// Asynchronously hydrates the persistent brand metadata JSON cache off MainActor.
+    /// Safe to invoke eagerly at app startup and lazily on first memory lookup.
+    public nonisolated static func preloadFromDiskAsync() {
+        let shouldStart = lock.withLock { state -> Bool in
+            guard !state.isDiskLoaded, !state.isDiskLoading else { return false }
+            state.isDiskLoading = true
+            return true
         }
-        guard let url = cacheFileURL,
-              let data = try? Data(contentsOf: url),
-              var decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
-            state = [:]
-            return [:]
-        }
-        // Self-heal any legacy cache entries saved under subdomain aliases before canonicalization
-        // (e.g. `mp.weixin.qq.com` previously rolled up to `qq.com` Tencent QQ by Brandfetch).
-        let legacyPoisonedKeys = decoded.keys.filter { key in
-            EditorialMastheadPolicy.canonicalBrandDomain(for: key) != key
-                || EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: key)
-        }
-        if !legacyPoisonedKeys.isEmpty {
-            for key in legacyPoisonedKeys {
-                decoded.removeValue(forKey: key)
+        guard shouldStart else { return }
+        let fileURL = cacheFileURL
+        // detached-justification: hydrate publication brand metadata JSON from Caches/ off MainActor.
+        Task.detached(priority: .utility) {
+            var decoded: [String: Entry] = [:]
+            var needsRepersist = false
+            if let fileURL,
+               let data = try? Data(contentsOf: fileURL),
+               var loaded = try? JSONDecoder().decode([String: Entry].self, from: data) {
+                // Self-heal any legacy cache entries saved under subdomain aliases before canonicalization.
+                let legacyPoisonedKeys = loaded.keys.filter { key in
+                    EditorialMastheadPolicy.canonicalBrandDomain(for: key) != key
+                        || EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: key)
+                }
+                if !legacyPoisonedKeys.isEmpty {
+                    for key in legacyPoisonedKeys {
+                        loaded.removeValue(forKey: key)
+                    }
+                    needsRepersist = true
+                }
+                decoded = loaded
             }
-            persistAsync(decoded)
+
+            let snapshotToPersist: [String: Entry]? = lock.withLock { state in
+                let hadEarlyMutations = !state.entries.isEmpty
+                var merged = decoded
+                for (domain, inMemoryEntry) in state.entries {
+                    if let diskEntry = merged[domain], diskEntry.updatedAt > inMemoryEntry.updatedAt {
+                        continue
+                    }
+                    merged[domain] = inMemoryEntry
+                }
+                state.entries = merged
+                state.isDiskLoaded = true
+                state.isDiskLoading = false
+                return (needsRepersist || hadEarlyMutations) ? merged : nil
+            }
+
+            if let snapshotToPersist {
+                persistAsync(snapshotToPersist)
+            }
         }
-        state = decoded
-        return decoded
+    }
+
+    private static func readEntryMemoryOnly(for domain: String) -> Entry? {
+        let (entry, needsPreload) = lock.withLock { state -> (Entry?, Bool) in
+            let needs = !state.isDiskLoaded && !state.isDiskLoading
+            return (state.entries[domain], needs)
+        }
+        if needsPreload {
+            preloadFromDiskAsync()
+        }
+        return entry
     }
 
     private static func persistAsync(_ snapshot: [String: Entry]) {
         guard let url = cacheFileURL else { return }
+        // detached-justification: persist publication brand metadata JSON atomically off MainActor.
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: url, options: .atomic)
@@ -312,10 +356,12 @@ public enum EditorialBrandMetadataCache {
             let snapshot: [String: Entry]?
             let colorChanged: Bool
             let logoChanged: Bool
+            let needsPreload: Bool
         }
 
         let result: MutationResult = lock.withLock { state in
-            var dict = loadLocked(&state)
+            let needsPreload = !state.isDiskLoaded && !state.isDiskLoading
+            var dict = state.entries
             var existing = dict[domain] ?? Entry()
             var changed = false
             var colorChanged = false
@@ -364,7 +410,7 @@ public enum EditorialBrandMetadataCache {
             }
 
             guard changed else {
-                return MutationResult(snapshot: nil, colorChanged: false, logoChanged: false)
+                return MutationResult(snapshot: nil, colorChanged: false, logoChanged: false, needsPreload: needsPreload)
             }
             existing.updatedAt = Date().timeIntervalSince1970
             dict[domain] = existing
@@ -378,19 +424,27 @@ public enum EditorialBrandMetadataCache {
                     dict.removeValue(forKey: key)
                 }
             }
-            state = dict
-            return MutationResult(snapshot: dict, colorChanged: colorChanged, logoChanged: logoChanged)
+            state.entries = dict
+            return MutationResult(
+                snapshot: state.isDiskLoaded ? dict : nil,
+                colorChanged: colorChanged,
+                logoChanged: logoChanged,
+                needsPreload: needsPreload
+            )
         }
 
+        if result.needsPreload {
+            preloadFromDiskAsync()
+        }
+        if result.colorChanged {
+            EditorialBrandColorExtractor.invalidateColorCache(for: domain)
+        }
+        if result.logoChanged {
+            #if canImport(UIKit)
+            PublisherWordmarkService.invalidateWordmarkCache(for: domain)
+            #endif
+        }
         if let snapshot = result.snapshot {
-            if result.colorChanged {
-                EditorialBrandColorExtractor.invalidateColorCache(for: domain)
-            }
-            if result.logoChanged {
-                #if canImport(UIKit)
-                PublisherWordmarkService.invalidateWordmarkCache(for: domain)
-                #endif
-            }
             persistAsync(snapshot)
         }
     }
@@ -398,34 +452,26 @@ public enum EditorialBrandMetadataCache {
     public nonisolated static func siteName(for rawDomain: String) -> String? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        return lock.withLock { state in
-            loadLocked(&state)[domain]?.siteName
-        }
+        return readEntryMemoryOnly(for: domain)?.siteName
     }
 
     public nonisolated static func themeColorHex(for rawDomain: String) -> String? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        return lock.withLock { state in
-            loadLocked(&state)[domain]?.themeColorHex
-        }
+        return readEntryMemoryOnly(for: domain)?.themeColorHex
     }
 
     public nonisolated static func darkSurfaceColorHex(for rawDomain: String) -> String? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        return lock.withLock { state in
-            loadLocked(&state)[domain]?.darkSurfaceColorHex
-        }
+        return readEntryMemoryOnly(for: domain)?.darkSurfaceColorHex
     }
 
     /// Permanent Cloudflare R2 raster wordmark URL (`logo_light_url`) safe for `UIImage` rendering.
     public nonisolated static func logoLightURL(for rawDomain: String) -> URL? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        let raw = lock.withLock { state in
-            loadLocked(&state)[domain]?.logoLightURL
-        }
+        let raw = readEntryMemoryOnly(for: domain)?.logoLightURL
         return normalizedRasterAssetURL(raw)
     }
 
@@ -433,9 +479,7 @@ public enum EditorialBrandMetadataCache {
     public nonisolated static func logoDarkURL(for rawDomain: String) -> URL? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        let raw = lock.withLock { state in
-            loadLocked(&state)[domain]?.logoDarkURL
-        }
+        let raw = readEntryMemoryOnly(for: domain)?.logoDarkURL
         return normalizedRasterAssetURL(raw)
     }
 
@@ -443,9 +487,7 @@ public enum EditorialBrandMetadataCache {
     public nonisolated static func logoLightSVGURL(for rawDomain: String) -> URL? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        let raw = lock.withLock { state in
-            loadLocked(&state)[domain]?.logoLightSVGURL
-        }
+        let raw = readEntryMemoryOnly(for: domain)?.logoLightSVGURL
         guard let normalized = normalizedRemoteURLString(raw) else { return nil }
         return URL(string: normalized)
     }
@@ -454,18 +496,14 @@ public enum EditorialBrandMetadataCache {
     public nonisolated static func iconURL(for rawDomain: String) -> URL? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        let raw = lock.withLock { state in
-            loadLocked(&state)[domain]?.iconURL
-        }
+        let raw = readEntryMemoryOnly(for: domain)?.iconURL
         return normalizedRasterAssetURL(raw)
     }
 
     public nonisolated static func brandColorSource(for rawDomain: String) -> String? {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
-        return lock.withLock { state in
-            loadLocked(&state)[domain]?.brandColorSource
-        }
+        return readEntryMemoryOnly(for: domain)?.brandColorSource
     }
 
     /// Returns `true` when this domain already holds permanent R2 brand metadata (from Discover
@@ -475,16 +513,14 @@ public enum EditorialBrandMetadataCache {
     public nonisolated static func hasPermanentBrandMetadata(for rawDomain: String) -> Bool {
         let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return false }
-        return lock.withLock { state in
-            guard let entry = loadLocked(&state)[domain] else { return false }
-            if entry.logoLightURL != nil || entry.logoDarkURL != nil || entry.iconURL != nil {
-                return true
-            }
-            if isAuthoritativeCloudColorSource(entry.brandColorSource) || entry.brandColorSource == "none" {
-                return true
-            }
-            return false
+        guard let entry = readEntryMemoryOnly(for: domain) else { return false }
+        if entry.logoLightURL != nil || entry.logoDarkURL != nil || entry.iconURL != nil {
+            return true
         }
+        if isAuthoritativeCloudColorSource(entry.brandColorSource) || entry.brandColorSource == "none" {
+            return true
+        }
+        return false
     }
 }
 
@@ -715,11 +751,11 @@ public enum PublisherWordmarkService {
         }
         let darkURL = EditorialBrandMetadataCache.logoDarkURL(for: domain)
         let lightURL = EditorialBrandMetadataCache.logoLightURL(for: domain)
-        let cachedDark = darkURL.flatMap { RemoteImageCache.shared.cachedImage(for: $0) }
+        let cachedDark = darkURL.flatMap { RemoteImageCache.shared.memoryImage(for: $0) }
         let cachedLight: UIImage? = {
             guard let lightURL else { return nil }
             if lightURL == darkURL { return cachedDark }
-            return RemoteImageCache.shared.cachedImage(for: lightURL)
+            return RemoteImageCache.shared.memoryImage(for: lightURL)
         }()
         let built = buildWordmarkSet(darkVariantImage: cachedDark, lightVariantImage: cachedLight)
         if !built.isEmpty {
@@ -835,6 +871,7 @@ public enum PublisherWordmarkService {
         }
         guard !domainsToWarm.isEmpty else { return }
 
+        // detached-justification: background pre-warming of R2 wordmark & icon assets off MainActor.
         Task.detached(priority: .utility) {
             let maxConcurrent = 4
             await withTaskGroup(of: Void.self) { group in

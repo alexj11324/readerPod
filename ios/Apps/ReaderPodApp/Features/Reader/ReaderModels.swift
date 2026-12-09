@@ -2030,3 +2030,175 @@ public enum ArticleTranslationHelper {
     ]
 }
 
+// MARK: - Privacy-Safe Reader Open & Avatar Reliability Tracker (Issue #30)
+
+/// Tracks a single Reader open lifecycle (`reader_open` -> `reader_content_ready` [`data_ready` / `ui_ready`]
+/// or `reader_load_failed` / `reader_open_cancelled`) with a monotonic `ContinuousClock` timer and opaque
+/// `operation_id`. Emits zero per-frame, per-block, or per-scroll-tick events.
+@MainActor
+final class ReaderOpenTelemetryTracker {
+    private var activeTimer: ReliabilityOperationTimer?
+    private var activeSourceType: ReliabilitySourceType = .unknown
+    private var activeCacheHit: ReliabilityCacheHit = .unknown
+    private var didRecordAvatarForOperationID: String?
+
+    func beginOpen(
+        item: LibraryItemViewModel,
+        startedWithPlaceholder: Bool,
+        isOffline: Bool
+    ) {
+        if activeTimer != nil {
+            cancelIfPending(isOffline: isOffline)
+        }
+        let timer = ReliabilityOperationTimer()
+        let isEmailNewsletter = item.id.hasPrefix("gmail-")
+            || item.id.hasPrefix("fwd-")
+            || item.canonicalURL.hasPrefix("readerpod-mail://")
+        let sourceType = ReliabilitySourceType(
+            sourceType: item.sourceType,
+            isNewsletter: isEmailNewsletter,
+            isRSS: item.savedVia == .rss
+        )
+        let cacheHit: ReliabilityCacheHit = startedWithPlaceholder ? .network : .disk
+        activeTimer = timer
+        activeSourceType = sourceType
+        activeCacheHit = cacheHit
+
+        LiveServicesManager.reliabilityTelemetry.recordReaderOpen(
+            operationID: timer.operationID,
+            sourceType: sourceType,
+            cacheHit: cacheHit,
+            networkState: ReliabilityNetworkState(isOffline: isOffline)
+        )
+    }
+
+    func completeAfterExtraction(
+        item: LibraryItemViewModel,
+        blocks: [ContentBlock],
+        hasPlaceholderOnly: Bool,
+        isOffline: Bool
+    ) async {
+        guard let timer = activeTimer else { return }
+        let sourceType = activeSourceType
+        let cacheHit = activeCacheHit
+        let networkState = ReliabilityNetworkState(isOffline: isOffline)
+        let completeness = classifyBodyCompleteness(
+            item: item,
+            blocks: blocks,
+            hasPlaceholderOnly: hasPlaceholderOnly
+        )
+
+        if item.accessState == .fetchFailed || completeness == .empty || completeness == .placeholder {
+            activeTimer = nil
+            let errCategory: ReliabilityErrorCategory = isOffline
+                ? .offline
+                : (item.accessState == .paywallPreview ? .paywall : .extractionEmpty)
+            LiveServicesManager.reliabilityTelemetry.recordReaderLoadFailed(
+                operationID: timer.operationID,
+                sourceType: sourceType,
+                bodyCompleteness: completeness,
+                errorCategory: errCategory,
+                durationMS: timer.elapsedMilliseconds(),
+                networkState: networkState
+            )
+            return
+        }
+
+        // 1. Data-ready milestone immediately after extraction/cache validation completes.
+        LiveServicesManager.reliabilityTelemetry.recordReaderContentReady(
+            operationID: timer.operationID,
+            sourceType: sourceType,
+            bodyCompleteness: completeness,
+            readyStage: .dataReady,
+            cacheHit: cacheHit,
+            durationMS: timer.elapsedMilliseconds(),
+            blockCount: blocks.count,
+            networkState: networkState
+        )
+
+        // 2. Yield to next MainActor turn so SwiftUI commits the readable content frame before marking ui_ready.
+        await Task.yield()
+        guard !Task.isCancelled else {
+            cancelIfPending(isOffline: isOffline)
+            return
+        }
+        guard activeTimer?.operationID == timer.operationID else { return }
+        activeTimer = nil
+        LiveServicesManager.reliabilityTelemetry.recordReaderContentReady(
+            operationID: timer.operationID,
+            sourceType: sourceType,
+            bodyCompleteness: completeness,
+            readyStage: .uiReady,
+            cacheHit: cacheHit,
+            durationMS: timer.elapsedMilliseconds(),
+            blockCount: blocks.count,
+            networkState: networkState
+        )
+    }
+
+    func cancelIfPending(isOffline: Bool) {
+        guard let timer = activeTimer else { return }
+        activeTimer = nil
+        LiveServicesManager.reliabilityTelemetry.recordReaderOpenCancelled(
+            operationID: timer.operationID,
+            sourceType: activeSourceType,
+            durationMS: timer.elapsedMilliseconds(),
+            networkState: ReliabilityNetworkState(isOffline: isOffline)
+        )
+    }
+
+    func recordAvatarResolution(
+        hasAvatarURL: Bool,
+        isCached: Bool,
+        isPersonalSite: Bool,
+        isOffline: Bool
+    ) {
+        let opID = activeTimer?.operationID ?? UUID().uuidString.lowercased()
+        guard didRecordAvatarForOperationID != opID else { return }
+        didRecordAvatarForOperationID = opID
+        let source: ReliabilityAvatarResolutionSource
+        if hasAvatarURL {
+            source = isCached ? .cachedPortrait : .verifiedPortrait
+        } else {
+            source = isPersonalSite ? .faviconFallback : .monogramFallback
+        }
+        LiveServicesManager.reliabilityTelemetry.recordAuthorAvatarResolved(
+            operationID: opID,
+            resolutionSource: source,
+            result: hasAvatarURL ? .success : .fallback,
+            cacheHit: isCached ? .memory : .network,
+            durationMS: activeTimer?.elapsedMilliseconds() ?? 0,
+            networkState: ReliabilityNetworkState(isOffline: isOffline)
+        )
+    }
+
+    private func classifyBodyCompleteness(
+        item: LibraryItemViewModel,
+        blocks: [ContentBlock],
+        hasPlaceholderOnly: Bool
+    ) -> ReliabilityBodyCompleteness {
+        if item.accessState == .paywallPreview {
+            return .paywallPreview
+        }
+        if blocks.isEmpty {
+            return .empty
+        }
+        if hasPlaceholderOnly {
+            if blocks.count == 1 && blocks.first?.locatorID == "blk_0001_summary" {
+                return .summaryOnly
+            }
+            return .placeholder
+        }
+        let proseBlocks = blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let totalChars = proseBlocks.reduce(0) { $0 + $1.plainText.count }
+        if item.accessState == .partialExtraction || (proseBlocks.count < 2 && totalChars < 240) {
+            return .partial
+        }
+        return .full
+    }
+}
+
+

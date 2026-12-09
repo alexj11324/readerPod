@@ -2384,7 +2384,21 @@ public final class ReaderPodAppStore {
         urlString: String,
         title: String? = nil
     ) async -> Result<FeedSubscriptionItem, Error> {
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            networkState: networkState
+        )
         guard let inputURL = normalizedWebURL(from: urlString) else {
+            LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                errorCategory: .invalidInput,
+                durationMS: timer.elapsedMilliseconds(),
+                networkState: networkState
+            )
             return .failure(RSSFeedFetcherError.invalidURL)
         }
         do {
@@ -2436,9 +2450,29 @@ public final class ReaderPodAppStore {
                     _ = try? await apiClient.subscribeFeed(feedURL: normalizedFeedURL)
                 }
             }
+            LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                durationMS: timer.elapsedMilliseconds(),
+                itemsAdded: inserted,
+                networkState: ReliabilityNetworkState(isOffline: isOfflineMode)
+            )
             let updatedSub = subscriptions.first(where: { $0.id == subscription.id }) ?? subscription
             return .success(updatedSub)
         } catch {
+            let errCategory: ReliabilityErrorCategory = {
+                if let rssErr = error as? RSSFeedFetcherError, case .httpError(let code) = rssErr {
+                    return .fromHTTPStatus(code)
+                }
+                return ReliabilityErrorCategory.classify(error)
+            }()
+            LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                errorCategory: errCategory,
+                durationMS: timer.elapsedMilliseconds(),
+                networkState: ReliabilityNetworkState(isOffline: isOfflineMode)
+            )
             return .failure(error)
         }
     }
@@ -2496,8 +2530,22 @@ public final class ReaderPodAppStore {
     }
 
     public func subscribeFeed(urlString: String, title: String? = nil) -> Bool {
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            networkState: networkState
+        )
         guard let url = normalizedWebURL(from: urlString),
               let host = url.host?.lowercased() else {
+            LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                errorCategory: .invalidInput,
+                durationMS: timer.elapsedMilliseconds(),
+                networkState: networkState
+            )
             bannerMessage = "Enter a valid feed URL."
             return false
         }
@@ -2524,12 +2572,21 @@ public final class ReaderPodAppStore {
         let usedHostAsTitle = (customTitle == nil || customTitle?.isEmpty == true || customTitle?.caseInsensitiveCompare(host) == .orderedSame || customTitle?.caseInsensitiveCompare(cleanHost) == .orderedSame)
         Task { [weak self] in
             guard let self else { return }
+            let countBefore = self.items.count
             await self.fetchAndIngestFeed(
                 subscriptionID: subscriptionID,
                 feedURL: normalizedFeedURL,
                 fallbackDomain: cleanHost,
                 fallbackTitle: resolvedTitle,
                 allowTitleUpdate: usedHostAsTitle
+            )
+            let addedCount = max(0, self.items.count - countBefore)
+            LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                durationMS: timer.elapsedMilliseconds(),
+                itemsAdded: addedCount,
+                networkState: ReliabilityNetworkState(isOffline: self.isOfflineMode)
             )
             if let apiClient = self.apiClient {
                 _ = try? await apiClient.subscribeFeed(feedURL: normalizedFeedURL)

@@ -712,7 +712,7 @@ public final class AudioPlayerController: NSObject {
                         "voice_id": voice.id,
                         "provider": voice.provider.rawValue,
                         "context": "voice_preview",
-                        "reason": String(describing: error)
+                        "error_category": ReliabilityErrorCategory.classify(error).rawValue
                     ])
                     if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                         self.previewState = .failed(
@@ -1595,7 +1595,7 @@ public final class AudioPlayerController: NSObject {
                     "provider": voice.provider.rawValue,
                     "attempt": attempt,
                     "char_count": text.count,
-                    "reason": String(describing: error)
+                    "error_category": ReliabilityErrorCategory.classify(error).rawValue
                 ])
                 // At most 1 bounded same-voice retry on transient failure; NEVER silently degrade
                 // to a different voice or Apple local AVSpeechSynthesizer.

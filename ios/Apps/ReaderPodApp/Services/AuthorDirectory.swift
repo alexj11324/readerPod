@@ -621,7 +621,7 @@ public enum AuthorDirectory {
             LiveServicesManager.trackAuthorFeedLoadFailed(
                 domain: normalized,
                 author: authorLabel,
-                reason: "author_resolve_network_error:\(error.localizedDescription)"
+                reason: "author_resolve_\(ReliabilityErrorCategory.classify(error).rawValue)"
             )
             return profile(forAuthorID: cleanedAuthorID, authorName: cleanedAuthorHint, domain: normalized)
         }

@@ -171,6 +171,169 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         }
     }
 
+    // MARK: - Following List Scroll & Memory/CPU/Storage Footprint (Issue #30)
+
+    @MainActor
+    func testFollowingListScrollAndResourcePerformance() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--acceptance-screen", "subscriptions"]
+        app.launch()
+
+        let scrollContainer = resolveIdentifiedScrollContainer(
+            in: app,
+            identifier: "subscriptions.scrollView"
+        )
+        XCTAssertTrue(
+            scrollContainer.waitForExistence(timeout: 8),
+            "Following (SubscriptionsView) scroll container must exist before measuring scroll and resource metrics."
+        )
+
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+
+        measure(
+            metrics: [
+                XCTOSSignpostMetric.scrollingAndDecelerationMetric,
+                XCTMemoryMetric(application: app),
+                XCTCPUMetric(application: app),
+                XCTStorageMetric(application: app)
+            ],
+            options: options
+        ) {
+            MainActor.assumeIsolated {
+                scrollContainer.swipeUp(velocity: .fast)
+                scrollContainer.swipeDown(velocity: .fast)
+            }
+        }
+    }
+
+    // MARK: - Add Feeds & Writers Vertical + Horizontal LazyHStack Carousel Performance (Issue #30)
+
+    @MainActor
+    func testDiscoverWritersCarouselScrollAndResourcePerformance() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--acceptance-screen", "discover_writers"]
+        app.launch()
+
+        let verticalContainer = resolveIdentifiedScrollContainer(
+            in: app,
+            identifier: "discover.writers.scrollView"
+        )
+        XCTAssertTrue(
+            verticalContainer.waitForExistence(timeout: 8),
+            "Discover Writers vertical scroll container must exist before measuring carousel hitches."
+        )
+
+        let primaryCarousel = resolveDiscoverWritersCarousel(
+            in: app,
+            verticalContainer: verticalContainer
+        )
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+
+        measure(
+            metrics: [
+                XCTOSSignpostMetric.scrollingAndDecelerationMetric,
+                XCTMemoryMetric(application: app),
+                XCTCPUMetric(application: app)
+            ],
+            options: options
+        ) {
+            MainActor.assumeIsolated {
+                if primaryCarousel.exists {
+                    primaryCarousel.swipeLeft(velocity: .fast)
+                    primaryCarousel.swipeRight(velocity: .fast)
+                }
+                verticalContainer.swipeUp(velocity: .fast)
+                verticalContainer.swipeDown(velocity: .fast)
+            }
+        }
+    }
+
+    // MARK: - Following -> FeedDetail Push & Interactive Swipe-Back Performance (Issue #30)
+
+    @MainActor
+    func testFollowingToFeedDetailNavigationPerformance() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--acceptance-screen", "subscriptions"]
+        app.launch()
+
+        let firstFeedRow = resolveFirstFollowingRowButton(in: app)
+        XCTAssertTrue(
+            firstFeedRow.waitForExistence(timeout: 8),
+            "First Following feed row must exist before measuring Following -> FeedDetail navigation."
+        )
+
+        let feedDetailMarker = app.buttons["feed.detail.followButton"].firstMatch
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+
+        measure(
+            metrics: [
+                XCTOSSignpostMetric.navigationTransitionMetric,
+                XCTMemoryMetric(application: app)
+            ],
+            options: options
+        ) {
+            MainActor.assumeIsolated {
+                XCTAssertTrue(
+                    firstFeedRow.waitForExistence(timeout: 8),
+                    "First Following feed row must be visible at the start of each navigation iteration."
+                )
+                firstFeedRow.tap()
+
+                XCTAssertTrue(
+                    feedDetailMarker.waitForExistence(timeout: 8),
+                    "FeedDetailView must appear after tapping a Following feed row."
+                )
+
+                performLeftEdgeInteractiveSwipeBack(in: app)
+
+                XCTAssertEqual(
+                    waitForElementToDisappear(feedDetailMarker, timeout: 6),
+                    .completed,
+                    "FeedDetailView must pop cleanly after interactive left-edge swipe-back."
+                )
+                XCTAssertTrue(
+                    firstFeedRow.waitForExistence(timeout: 8),
+                    "SubscriptionsView must remain responsive and visible after swipe-back."
+                )
+            }
+        }
+    }
+
+    // MARK: - Long-Form Reader Memory, CPU & Disk Storage Footprint (Issue #30)
+
+    @MainActor
+    func testReaderMemoryCPUAndStorageFootprintPerformance() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
+        app.launch()
+
+        let scrollContainer = resolveScrollContainer(in: app)
+        XCTAssertTrue(
+            scrollContainer.waitForExistence(timeout: 8),
+            "Reader scroll container must exist before measuring memory, CPU, and storage metrics."
+        )
+
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+
+        measure(
+            metrics: [
+                XCTMemoryMetric(application: app),
+                XCTCPUMetric(application: app),
+                XCTStorageMetric(application: app)
+            ],
+            options: options
+        ) {
+            MainActor.assumeIsolated {
+                scrollContainer.swipeUp(velocity: .fast)
+                scrollContainer.swipeDown(velocity: .fast)
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     @MainActor
@@ -184,6 +347,46 @@ final class ReaderPodPerformanceUITests: XCTestCase {
             return scrollView
         }
         return app.tables.firstMatch
+    }
+
+    @MainActor
+    private func resolveIdentifiedScrollContainer(
+        in app: XCUIApplication,
+        identifier: String
+    ) -> XCUIElement {
+        let identified = app.scrollViews[identifier].firstMatch
+        if identified.waitForExistence(timeout: 4) {
+            return identified
+        }
+        return resolveScrollContainer(in: app)
+    }
+
+    @MainActor
+    private func resolveDiscoverWritersCarousel(
+        in app: XCUIApplication,
+        verticalContainer: XCUIElement
+    ) -> XCUIElement {
+        let popularCarousel = app.scrollViews["discover.writers.carousel.Popular on ReaderPod"].firstMatch
+        if popularCarousel.waitForExistence(timeout: 3) {
+            return popularCarousel
+        }
+        return verticalContainer.scrollViews.firstMatch
+    }
+
+    @MainActor
+    private func resolveFirstFollowingRowButton(in app: XCUIApplication) -> XCUIElement {
+        let identified = app.buttons["subscriptions.row.sub-1"].firstMatch
+        if identified.waitForExistence(timeout: 4) {
+            return identified
+        }
+        return app.buttons.matching(
+            NSPredicate(
+                format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@ OR label CONTAINS[c] %@",
+                "Simon Willison",
+                "Stratechery",
+                "Quanta"
+            )
+        ).firstMatch
     }
 
     @MainActor

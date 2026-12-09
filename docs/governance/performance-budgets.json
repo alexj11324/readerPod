@@ -1,0 +1,458 @@
+{
+  "schema_version": "1.0.0",
+  "issue": "#30",
+  "parent_issue": "#28",
+  "related_issues": ["#29", "#31", "#32", "#47", "#48", "#49", "#12"],
+  "owner": "ios-performance",
+  "updated_at": "2026-12-09",
+  "baseline_update_policy": {
+    "requires_pr_review": true,
+    "requires_physical_device_trace_for_release": true,
+    "auto_reset_forbidden": true,
+    "notes": "Thresholds may never be weakened or auto-reset to pass CI. Baseline revisions require a PR linking reproducible xcresult/Instruments traces and commit SHA."
+  },
+  "apple_metric_definitions": {
+    "frame_budget_60hz_ms": {
+      "value": 16.67,
+      "main_thread_commit_target_ms": 10.0,
+      "unit": "ms",
+      "apple_reference": "https://developer.apple.com/documentation/xcode/performance-and-metrics",
+      "notes": "Full display frame interval at 60Hz (1000 / 60). Not an aggregate CPU budget for background tasks."
+    },
+    "frame_budget_120hz_ms": {
+      "value": 8.33,
+      "main_thread_commit_target_ms": 5.0,
+      "unit": "ms",
+      "apple_reference": "https://developer.apple.com/documentation/xcode/performance-and-metrics",
+      "notes": "Full ProMotion display frame interval at 120Hz (1000 / 120). Interactive scroll and swipe-back run at 120fps."
+    },
+    "hitch_time_ratio": {
+      "unit": "ms/s",
+      "forbidden_units": ["%", "percent", "fps", "frames"],
+      "apple_api": [
+        "XCTOSSignpostMetric.scrollingAndDecelerationMetric",
+        "XCTOSSignpostMetric.navigationTransitionMetric",
+        "MXAnimationMetric.scrollHitchTimeRatio"
+      ],
+      "notes": "Milliseconds of hitch time per second of animation/scrolling per Apple XCTest and Instruments Animation Hitches definition. Never mix with Xcode Organizer percentage charts."
+    },
+    "cold_launch": {
+      "unit": "ms",
+      "apple_api": [
+        "XCTApplicationLaunchMetric",
+        "MXAppLaunchMetric.histogrammedTimeToFirstDraw"
+      ]
+    },
+    "memory_peak": {
+      "unit": "MB",
+      "apple_api": [
+        "XCTMemoryMetric",
+        "MXMemoryMetric.peakMemoryUsage"
+      ]
+    },
+    "cpu_time": {
+      "unit": "ms",
+      "apple_api": [
+        "XCTCPUMetric",
+        "MXCPUMetric.cumulativeCPUTime"
+      ]
+    },
+    "disk_writes": {
+      "unit": "bytes",
+      "apple_api": [
+        "XCTStorageMetric",
+        "MXDiskIOMetric.cumulativeLogicalWrites"
+      ]
+    },
+    "network_requests": {
+      "unit": "count",
+      "apple_api": [
+        "Instruments Network / HTTP Traffic"
+      ]
+    }
+  },
+  "environments": {
+    "simulator_ci_smoke": {
+      "status": "ACTIVE_SMOKE_ONLY",
+      "enforcement_level": "pr_smoke",
+      "not_a_substitute_for_physical_device_release_gate": true,
+      "runner": "macos-26 iOS Simulator",
+      "suite": "ios/UITests/ReaderPodPerformanceUITests.swift",
+      "notes": "Simulator XCTMetric runs detect catastrophic launch stalls, sync I/O regressions, memory leaks, and excessive disk writes on PRs, but NEVER satisfy physical-device 60Hz/120Hz ProMotion frame/energy acceptance.",
+      "metrics": {
+        "cold_launch_ms": {
+          "apple_api": "XCTApplicationLaunchMetric",
+          "unit": "ms",
+          "target": 1200,
+          "warning": 2000,
+          "hard_fail": 3500,
+          "max_relative_regression_pct": 25,
+          "min_samples": 3,
+          "statistical_rule": "mean_and_p95"
+        },
+        "scroll_hitch_time_ratio_ms_per_s": {
+          "apple_api": "XCTOSSignpostMetric.scrollingAndDecelerationMetric",
+          "unit": "ms/s",
+          "target": 5.0,
+          "warning": 10.0,
+          "hard_fail": 15.0,
+          "max_relative_regression_pct": 30,
+          "min_samples": 3,
+          "statistical_rule": "p95"
+        },
+        "navigation_hitch_time_ratio_ms_per_s": {
+          "apple_api": "XCTOSSignpostMetric.navigationTransitionMetric",
+          "unit": "ms/s",
+          "target": 5.0,
+          "warning": 10.0,
+          "hard_fail": 15.0,
+          "max_relative_regression_pct": 30,
+          "min_samples": 3,
+          "statistical_rule": "p95"
+        },
+        "peak_memory_mb": {
+          "apple_api": "XCTMemoryMetric",
+          "unit": "MB",
+          "target": 220,
+          "warning": 320,
+          "hard_fail": 420,
+          "max_relative_regression_pct": 20,
+          "min_samples": 3,
+          "statistical_rule": "peak"
+        },
+        "cpu_time_ms_per_flow": {
+          "apple_api": "XCTCPUMetric",
+          "unit": "ms",
+          "target": 600,
+          "warning": 1200,
+          "hard_fail": 2500,
+          "max_relative_regression_pct": 25,
+          "min_samples": 3,
+          "statistical_rule": "mean_and_p95"
+        },
+        "disk_write_bytes_per_flow": {
+          "apple_api": "XCTStorageMetric",
+          "unit": "bytes",
+          "target": 1048576,
+          "warning": 4194304,
+          "hard_fail": 10485760,
+          "max_relative_regression_pct": 30,
+          "min_samples": 3,
+          "statistical_rule": "max"
+        },
+        "network_requests_per_flow": {
+          "apple_api": "URLSession / Instruments HTTP Traffic",
+          "unit": "count",
+          "target": 3,
+          "warning": 6,
+          "hard_fail": 12,
+          "max_relative_regression_pct": 25,
+          "min_samples": 1,
+          "statistical_rule": "max"
+        }
+      }
+    },
+    "physical_device_release_gate": {
+      "status": "BLOCKED_NO_PHYSICAL_DEVICE",
+      "enforcement_level": "release_blocking",
+      "blocked_reason": "No physical iPhone/iPad is attached in the remote CI/devbox environment. Physical-device baselines (Instruments Animation Hitches, Time Profiler, SwiftUI, Allocations, Network, Energy Log, and XCTest on pinned iPhone hardware) with commit SHA, app version/build, OS version, device model, and display refresh rate must be captured on real hardware before release sign-off.",
+      "required_evidence_fields": [
+        "commit_sha",
+        "app_version",
+        "app_build",
+        "device_model",
+        "os_version",
+        "display_refresh_hz",
+        "captured_at_utc",
+        "xcresult_path",
+        "instruments_trace_path",
+        "sample_count"
+      ],
+      "baseline_capture": null,
+      "required_flows": [
+        {
+          "id": "cold_launch_to_queue",
+          "description": "Cold launch to interactive Queue list (first draw + interactive frame)",
+          "uitest": "ReaderPodPerformanceUITests/testApplicationColdLaunchPerformance"
+        },
+        {
+          "id": "queue_scroll_deceleration",
+          "description": "Fast scroll & deceleration on Queue list",
+          "uitest": "ReaderPodPerformanceUITests/testQueueScrollAndDecelerationPerformance"
+        },
+        {
+          "id": "following_list_scroll_and_filter",
+          "description": "Following (SubscriptionsView) fast scroll, filter chips, memory/CPU/storage footprint",
+          "uitest": "ReaderPodPerformanceUITests/testFollowingListScrollAndResourcePerformance"
+        },
+        {
+          "id": "discover_writers_vertical_and_horizontal_carousel",
+          "description": "Add Feeds & Writers (DiscoverWritersView) vertical scroll + horizontal category LazyHStack carousels",
+          "uitest": "ReaderPodPerformanceUITests/testDiscoverWritersCarouselScrollAndResourcePerformance"
+        },
+        {
+          "id": "following_to_feed_detail_swipe_back",
+          "description": "Following -> FeedDetailView push + interactive left-edge swipe-back",
+          "uitest": "ReaderPodPerformanceUITests/testFollowingToFeedDetailNavigationPerformance"
+        },
+        {
+          "id": "reader_longform_scroll_and_bilingual",
+          "description": "Long-form Reader scroll & deceleration + memory/CPU/storage footprint (original & bilingual)",
+          "uitest": "ReaderPodPerformanceUITests/testReaderScrollAndDecelerationPerformance"
+        },
+        {
+          "id": "reader_resource_footprint",
+          "description": "Long-form Reader memory peak, CPU time, and logical disk writes during scroll",
+          "uitest": "ReaderPodPerformanceUITests/testReaderMemoryCPUAndStorageFootprintPerformance"
+        },
+        {
+          "id": "queue_to_reader_and_swipe_back",
+          "description": "Queue -> ArticleReaderView push and interactive swipe-back",
+          "uitest": "ReaderPodPerformanceUITests/testQueueToReaderPushAndInteractiveSwipeBackPerformance"
+        },
+        {
+          "id": "reader_to_author_and_swipe_back",
+          "description": "ArticleReaderView -> AuthorDetailView push and interactive swipe-back",
+          "uitest": "ReaderPodPerformanceUITests/testReaderToAuthorPushAndInteractiveSwipeBackPerformance"
+        }
+      ],
+      "metrics": {
+        "frame_commit_60hz_ms": {
+          "apple_api": "Instruments Animation Hitches / Core Animation Commit",
+          "unit": "ms",
+          "target": 10.0,
+          "warning": 14.0,
+          "hard_fail": 16.67,
+          "max_relative_regression_pct": 15,
+          "min_samples": 30,
+          "statistical_rule": "p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "frame_commit_120hz_ms": {
+          "apple_api": "Instruments Animation Hitches / Core Animation Commit (ProMotion)",
+          "unit": "ms",
+          "target": 5.0,
+          "warning": 7.0,
+          "hard_fail": 8.33,
+          "max_relative_regression_pct": 15,
+          "min_samples": 30,
+          "statistical_rule": "p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "scroll_hitch_time_ratio_ms_per_s": {
+          "apple_api": "XCTOSSignpostMetric.scrollingAndDecelerationMetric",
+          "unit": "ms/s",
+          "target": 5.0,
+          "warning": 8.0,
+          "hard_fail": 10.0,
+          "max_relative_regression_pct": 20,
+          "min_samples": 5,
+          "statistical_rule": "p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "navigation_hitch_time_ratio_ms_per_s": {
+          "apple_api": "XCTOSSignpostMetric.navigationTransitionMetric",
+          "unit": "ms/s",
+          "target": 5.0,
+          "warning": 8.0,
+          "hard_fail": 10.0,
+          "max_relative_regression_pct": 20,
+          "min_samples": 5,
+          "statistical_rule": "p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "cold_launch_ms": {
+          "apple_api": "XCTApplicationLaunchMetric",
+          "unit": "ms",
+          "target": 400,
+          "warning": 800,
+          "hard_fail": 1200,
+          "max_relative_regression_pct": 15,
+          "min_samples": 5,
+          "statistical_rule": "p50_and_p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "reader_open_p95_ms": {
+          "apple_api": "ContinuousClock (tap -> reader_content_ready ui_ready)",
+          "unit": "ms",
+          "target": 350,
+          "warning": 700,
+          "hard_fail": 1500,
+          "max_relative_regression_pct": 20,
+          "min_samples": 10,
+          "statistical_rule": "p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "peak_memory_mb": {
+          "apple_api": "XCTMemoryMetric / Instruments Allocations",
+          "unit": "MB",
+          "target": 180,
+          "warning": 260,
+          "hard_fail": 350,
+          "max_relative_regression_pct": 15,
+          "min_samples": 5,
+          "statistical_rule": "peak",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "cpu_time_ms_per_flow": {
+          "apple_api": "XCTCPUMetric / Instruments Time Profiler",
+          "unit": "ms",
+          "target": 300,
+          "warning": 700,
+          "hard_fail": 1500,
+          "max_relative_regression_pct": 20,
+          "min_samples": 5,
+          "statistical_rule": "p95",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "disk_write_bytes_per_flow": {
+          "apple_api": "XCTStorageMetric",
+          "unit": "bytes",
+          "target": 1048576,
+          "warning": 4194304,
+          "hard_fail": 10485760,
+          "max_relative_regression_pct": 25,
+          "min_samples": 5,
+          "statistical_rule": "max",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        },
+        "network_requests_per_flow": {
+          "apple_api": "Instruments Network / HTTP Traffic",
+          "unit": "count",
+          "target": 3,
+          "warning": 6,
+          "hard_fail": 12,
+          "max_relative_regression_pct": 20,
+          "min_samples": 3,
+          "statistical_rule": "max",
+          "baseline_status": "BLOCKED_NO_PHYSICAL_DEVICE"
+        }
+      }
+    }
+  },
+  "production_metrickit_slos": {
+    "granularity": "daily_device_aggregate",
+    "never_use_as_per_pr_gate": true,
+    "min_sample_count_for_alerting": 30,
+    "metrics": {
+      "crash_free_session_rate_pct": {
+        "unit": "%",
+        "min_acceptable": 99.8,
+        "gate_script": "scripts/release-crash-gate.sh"
+      },
+      "scroll_hitch_time_ratio_ms_per_s": {
+        "apple_api": "MXAnimationMetric.scrollHitchTimeRatio",
+        "unit": "ms/s",
+        "target": 5.0,
+        "warning": 8.0,
+        "hard_fail": 10.0
+      },
+      "hang_duration_ms": {
+        "apple_api": "MXHangDiagnostic / MXAppResponsivenessMetric",
+        "unit": "ms",
+        "target": 250,
+        "warning": 500,
+        "hard_fail": 1000
+      },
+      "peak_memory_mb": {
+        "apple_api": "MXMemoryMetric.peakMemoryUsage",
+        "unit": "MB",
+        "target": 200,
+        "warning": 280,
+        "hard_fail": 380
+      },
+      "disk_write_exception_mb": {
+        "apple_api": "MXDiskWriteExceptionDiagnostic",
+        "unit": "MB",
+        "target": 0,
+        "warning": 1024,
+        "hard_fail": 2048
+      }
+    },
+    "ios27_async_api_note": "iOS 18-26 uses MXMetricManagerSubscriber delegate callbacks. Evaluate iOS 27 async MXMetricManager payload streams behind #available(iOS 27.0, *) once Xcode 27 SDK stabilizes while preserving iOS 18+ fallback."
+  },
+  "telemetry_dashboard_contract": {
+    "sdk": "PostHog (existing SDK reused via LiveServicesManager; zero new analytics SDK)",
+    "session_replay_policy": "DISABLED_BY_DEFAULT_FOR_PRIVATE_READING",
+    "production_dashboard_status": "SCHEMA_AND_CLIENT_READY_PENDING_LIVE_INGESTION",
+    "events": [
+      "reader_open",
+      "reader_content_ready",
+      "reader_load_failed",
+      "reader_open_cancelled",
+      "feed_refresh_completed",
+      "article_image_load_completed",
+      "article_image_load_failed",
+      "source_add_started",
+      "source_add_completed",
+      "source_add_failed",
+      "author_avatar_resolved"
+    ],
+    "grouping_dimensions": [
+      "app_version",
+      "app_build",
+      "os_version",
+      "device_class",
+      "source_type",
+      "cache_hit",
+      "network_state"
+    ],
+    "forbidden_pii_fields": [
+      "article_body",
+      "article_title",
+      "raw_url",
+      "query_string",
+      "email",
+      "sender",
+      "highlight_quote",
+      "note_body",
+      "folio_prompt",
+      "auth_token",
+      "raw_error_string",
+      "stack_trace"
+    ]
+  },
+  "hot_path_remediations": [
+    {
+      "id": "HP-1",
+      "file": "ios/Apps/ReaderPodApp/Features/Subscriptions/DiscoverWritersAndFeedDetailView.swift",
+      "symbol": "DiscoverWritersView.categoryCarousel",
+      "change": "Converted eager HStack inside horizontal ScrollView to LazyHStack and O(1) precomputed followed-subscription lookup set.",
+      "status": "IMPLEMENTED_PENDING_PHYSICAL_DEVICE_TRACE"
+    },
+    {
+      "id": "HP-2",
+      "file": "ios/Apps/ReaderPodApp/Features/Subscriptions/DiscoverWritersAndFeedDetailView.swift",
+      "symbol": "FeedDetailView.derivedSnapshot",
+      "change": "Eliminated up to 8x repeated O(N log N) filter/sort scans of store.items inside body and filteredPreviewEntries via single-pass memoized snapshot keyed by (feedURL, itemsCount, itemsHeadTail, previewCount) with stable row identity.",
+      "status": "IMPLEMENTED_PENDING_PHYSICAL_DEVICE_TRACE"
+    },
+    {
+      "id": "HP-3",
+      "file": "ios/Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift",
+      "symbol": "SubscriptionsView.subscriptionMetricsCache",
+      "change": "Precomputed per-subscription latestItemDate, unreadCount, kind, and subtitle once into a memoized dictionary instead of scanning store.items inside sort comparators and every row.",
+      "status": "IMPLEMENTED_PENDING_PHYSICAL_DEVICE_TRACE"
+    },
+    {
+      "id": "HP-4",
+      "file": "ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift",
+      "symbol": "RemoteImageCache.cachedImage / CachedRemoteImage.init / decodeDownsampledImage",
+      "change": "Made RemoteImageCache.cachedImage(for:) and CachedRemoteImage.init strictly memory-only (NSCache), removed synchronous URL.resourceValues / Data(contentsOf:) / UIImage(data:) from the main thread, and moved disk reads + ImageIO CGImageSourceCreateThumbnailAtIndex downsampling strictly off MainActor.",
+      "status": "IMPLEMENTED_PENDING_PHYSICAL_DEVICE_TRACE"
+    },
+    {
+      "id": "HP-5",
+      "file": "ios/Apps/ReaderPodApp/SharedUI/EditorialBrandServices.swift",
+      "symbol": "EditorialBrandMetadataCache / PublisherWordmarkService.cachedWordmarkSet",
+      "change": "Moved readerpod_pub_brand_meta_v2.json disk hydration off the main thread via async background preload and ensured PublisherWordmarkService synchronous cache reads stay strictly memory-only.",
+      "status": "IMPLEMENTED_PENDING_PHYSICAL_DEVICE_TRACE"
+    }
+  ],
+  "image_pipeline_candidate_evaluation": {
+    "current_pipeline": "Single unified RemoteImageCache (NSCache memory LRU + persistent disk LRU + in-flight deduplication + ImageIO CGImageSourceCreateThumbnailAtIndex off-main-thread downsampling)",
+    "candidate_library": "kean/Nuke (MIT)",
+    "decision": "KEEP_SINGLE_NATIVE_PIPELINE_FOR_NOW",
+    "rationale": "Avoids introducing a second image pipeline or external dependency while eliminating main-thread disk I/O and full-resolution decode spikes via native Apple ImageIO + NSCache. Re-evaluate Nuke only if real-device Instruments Time Profiler/Allocations traces show remaining decode or prefetch bottlenecks."
+  }
+}

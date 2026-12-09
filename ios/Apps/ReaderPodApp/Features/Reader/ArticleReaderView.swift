@@ -59,6 +59,7 @@ public struct ArticleReaderView: View {
     @State private var authorAvatarRefreshToken: Int = 0
     @State private var cachedAuthorProfile: AuthorEntityProfile? = nil
     @State private var cachedAuthorAvatarURL: URL? = nil
+    @State private var openTracker = ReaderOpenTelemetryTracker()
 
     private struct EndScrollSnapshot: Equatable {
         let isNearEnd: Bool
@@ -593,6 +594,7 @@ public struct ArticleReaderView: View {
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
                 if !isShowingAuthorDetail && pushedSimilarArticle == nil {
+                    openTracker.cancelIfPending(isOffline: store.isOfflineMode)
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedSimilarArticle != nil)
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
                     if activeFullScreenMedia == nil { activeSheet = nil }
@@ -712,6 +714,7 @@ public struct ArticleReaderView: View {
                             cachedAuthorAvatarURL = resolvedURL
                             authorAvatarRefreshToken += 1
                         }
+                        openTracker.recordAvatarResolution(hasAvatarURL: true, isCached: false, isPersonalSite: cachedAuthorProfile?.isPersonalSite == true, isOffline: store.isOfflineMode)
                         refreshAuthorIdentityState()
                     }
                 )
@@ -1125,13 +1128,17 @@ public struct ArticleReaderView: View {
     private func runContentExtraction(taskKey: String, forceResetAnchors: Bool) async {
         hasCompletedExtractionCheck = false
         let startedWithPlaceholder = forceResetAnchors || displayBlocks.isEmpty || hasPlaceholderOnlyBlocks
+        openTracker.beginOpen(item: liveItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
         if startedWithPlaceholder { isExtractingContent = true }
         if store.items.contains(where: { $0.id == liveItem.id }) {
             await store.ensureExtractedIfPlaceholder(for: liveItem.id)
         } else {
             previewItem = await store.extractPreviewItem(liveItem)
         }
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            openTracker.cancelIfPending(isOffline: store.isOfflineMode)
+            return
+        }
         isExtractingContent = false
         hasCompletedExtractionCheck = true
         completedExtractionTaskKey = taskKey
@@ -1141,7 +1148,9 @@ public struct ArticleReaderView: View {
             centeredBlockLocatorID = nil
             firstVisibleBlockLocatorID = nil
         }
-        if !displayBlocks.isEmpty { applyInitialTranslationMode() }
+        let resolvedBlocks = displayBlocks
+        if !resolvedBlocks.isEmpty { applyInitialTranslationMode() }
+        await openTracker.completeAfterExtraction(item: liveItem, blocks: resolvedBlocks, hasPlaceholderOnly: hasPlaceholderOnlyBlocks, isOffline: store.isOfflineMode)
         if languageMode == .bilingual || languageMode == .fullTranslation {
             await requestLiveTranslationsIfNeeded()
         }
@@ -1187,4 +1196,3 @@ public struct ArticleReaderView: View {
         }
     }
 }
-

@@ -69,10 +69,17 @@ struct ReaderPodApp: App {
     init() {
         LiveServicesManager.configureIfNeeded()
         MetricKitDiagnosticsMonitor.shared.start()
+        EditorialBrandMetadataCache.preloadFromDiskAsync()
         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("reader_bilingual") {
+        let launchArgs = ProcessInfo.processInfo.arguments
+        if launchArgs.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
+        }
+        if launchArgs.contains("--acceptance-screen"),
+           (launchArgs.contains("subscriptions") || launchArgs.contains("discover_writers")),
+           initialStore.subscriptions.isEmpty {
+            initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
         }
         #endif
         _store = State(initialValue: initialStore)
@@ -1042,6 +1049,10 @@ private struct AdaptiveRootView: View {
         case "subscriptions":
             NavigationStack {
                 SubscriptionsView(store: store)
+            }
+        case "discover_writers":
+            NavigationStack {
+                DiscoverWritersView(store: store, onToast: { _ in })
             }
         case "save_link":
             NavigationStack {

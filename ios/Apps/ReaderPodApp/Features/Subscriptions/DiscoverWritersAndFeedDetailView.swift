@@ -63,6 +63,8 @@ struct DiscoverWritersView: View {
     }
 
     var body: some View {
+        let followedFeedURLs = Set(store.subscriptions.map { FeedURLMatcher.normalize($0.feedURL) })
+        let followedTitles = Set(store.subscriptions.map { $0.title.lowercased() })
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 22) {
@@ -76,7 +78,14 @@ struct DiscoverWritersView: View {
                         if !matchingWriters.isEmpty {
                             LazyVStack(spacing: 14) {
                                 ForEach(matchingWriters) { writer in
-                                    writerListRow(writer)
+                                    writerListRow(
+                                        writer,
+                                        isFollowed: isFollowed(
+                                            writer,
+                                            followedFeedURLs: followedFeedURLs,
+                                            followedTitles: followedTitles
+                                        )
+                                    )
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -90,13 +99,18 @@ struct DiscoverWritersView: View {
                     } else {
                         // Horizontal category carousels (Figma 32:1454)
                         ForEach(WriterCategory.allCases) { category in
-                            categoryCarousel(for: category)
+                            categoryCarousel(
+                                for: category,
+                                followedFeedURLs: followedFeedURLs,
+                                followedTitles: followedTitles
+                            )
                         }
                     }
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 72)
             }
+            .accessibilityIdentifier("discover.writers.scrollView")
             .readerPodSoftScrollEdges()
             .scrollDismissesKeyboard(.interactively)
             .background(surfaceBackground.ignoresSafeArea())
@@ -146,7 +160,11 @@ struct DiscoverWritersView: View {
         }
     }
 
-    private func categoryCarousel(for category: WriterCategory) -> some View {
+    private func categoryCarousel(
+        for category: WriterCategory,
+        followedFeedURLs: Set<String>,
+        followedTitles: Set<String>
+    ) -> some View {
         let writers = DiscoverWritersCatalog.writers(in: category)
         return VStack(alignment: .leading, spacing: 12) {
             NavigationLink {
@@ -173,9 +191,13 @@ struct DiscoverWritersView: View {
             .buttonStyle(.plain)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
+                LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(writers, id: \.id) { writer in
-                        let followed = isFollowed(writer)
+                        let followed = isFollowed(
+                            writer,
+                            followedFeedURLs: followedFeedURLs,
+                            followedTitles: followedTitles
+                        )
                         VStack(spacing: 8) {
                             NavigationLink {
                                 FeedDetailView(
@@ -229,6 +251,7 @@ struct DiscoverWritersView: View {
                 }
                 .padding(.horizontal, 16)
             }
+            .accessibilityIdentifier("discover.writers.carousel.\(category.rawValue)")
             .readerPodSoftScrollEdges()
         }
     }
@@ -307,9 +330,8 @@ struct DiscoverWritersView: View {
         }
     }
 
-    private func writerListRow(_ writer: SuggestedWriter) -> some View {
-        let followed = isFollowed(writer)
-        return HStack(spacing: 12) {
+    private func writerListRow(_ writer: SuggestedWriter, isFollowed followed: Bool) -> some View {
+        HStack(spacing: 12) {
             NavigationLink {
                 FeedDetailView(
                     store: store,
@@ -319,22 +341,10 @@ struct DiscoverWritersView: View {
                 )
             } label: {
                 HStack(spacing: 12) {
-                    SourceFaviconView(
-                        domain: writer.domain,
-                        fallbackTitle: writer.name,
-                        size: 44,
-                        cornerRadius: 11,
-                        isCircular: true
-                    )
+                    SourceFaviconView(domain: writer.domain, fallbackTitle: writer.name, size: 44, cornerRadius: 11, isCircular: true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(writer.name)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Text(writer.domain)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        Text(writer.name).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(1)
+                        Text(writer.domain).font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
             }
@@ -342,12 +352,8 @@ struct DiscoverWritersView: View {
 
             Spacer(minLength: 8)
 
-            Button {
-                toggleFollow(writer)
-            } label: {
-                SoftBlueFollowPill(isFollowing: followed)
-            }
-            .buttonStyle(.plain)
+            Button { toggleFollow(writer) } label: { SoftBlueFollowPill(isFollowing: followed) }
+                .buttonStyle(.plain)
         }
     }
 
@@ -365,13 +371,16 @@ struct DiscoverWritersView: View {
         if let byFeedURL = store.subscriptions.first(where: { FeedURLMatcher.normalize($0.feedURL) == normalizedFeed }) {
             return byFeedURL
         }
-        return store.subscriptions.first {
-            $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
-        }
+        return store.subscriptions.first { $0.title.caseInsensitiveCompare(writer.name) == .orderedSame }
     }
 
-    private func isFollowed(_ writer: SuggestedWriter) -> Bool {
-        matchingSubscription(for: writer) != nil
+    private func isFollowed(
+        _ writer: SuggestedWriter,
+        followedFeedURLs: Set<String>,
+        followedTitles: Set<String>
+    ) -> Bool {
+        followedFeedURLs.contains(FeedURLMatcher.normalize(writer.feedURL))
+            || followedTitles.contains(writer.name.lowercased())
     }
 
     private func toggleFollow(_ writer: SuggestedWriter) {
@@ -652,6 +661,28 @@ struct FeedDetailView: View {
     @State private var resolvedFeedTitle: String?
     @State private var isResolvingFollow: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var derivedSnapshot: DerivedFeedSnapshot? = nil
+
+    private struct PreviewEntryRow: Identifiable, Equatable {
+        let id: String
+        let index: Int
+        let entry: RSSFeedEntry
+    }
+
+    private struct DerivedFeedKey: Equatable {
+        let feedURL: String
+        let itemsCount: Int
+        let firstItemID: String?
+        let lastItemID: String?
+        let previewCount: Int
+        let firstPreviewLink: String?
+    }
+
+    private struct DerivedFeedSnapshot {
+        let key: DerivedFeedKey
+        let matchingItems: [LibraryItemViewModel]
+        let filteredPreviewEntries: [PreviewEntryRow]
+    }
 
     init(
         store: ReaderPodAppStore,
@@ -690,14 +721,10 @@ struct FeedDetailView: View {
         case .subscription(let sub):
             return store.subscriptions.first { $0.id == sub.id }
         case .suggested(let writer):
-            return store.subscriptions.first {
-                $0.title.caseInsensitiveCompare(writer.name) == .orderedSame
-            }
+            return store.subscriptions.first { $0.title.caseInsensitiveCompare(writer.name) == .orderedSame }
         case .customURL(let domain, _):
             let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
-            guard !cleanDomain.isEmpty, !AuthorIdentityMatcher.isSharedHostingDomain(cleanDomain) else {
-                return nil
-            }
+            guard !cleanDomain.isEmpty, !AuthorIdentityMatcher.isSharedHostingDomain(cleanDomain) else { return nil }
             return store.subscriptions.first {
                 !FeedURLMatcher.isMultiAuthorFeedURL($0.feedURL)
                     && FeedURLMatcher.normalizeDomain($0.siteDomain) == cleanDomain
@@ -705,26 +732,44 @@ struct FeedDetailView: View {
         }
     }
 
-    private var isFollowing: Bool {
-        activeSubscription != nil
+    private var isFollowing: Bool { activeSubscription != nil }
+
+    private var currentDerivedKey: DerivedFeedKey {
+        DerivedFeedKey(
+            feedURL: effectiveFeedURL,
+            itemsCount: store.items.count,
+            firstItemID: store.items.first?.id,
+            lastItemID: store.items.last?.id,
+            previewCount: previewEntries.count,
+            firstPreviewLink: previewEntries.first?.link
+        )
     }
 
-    private var matchingItems: [LibraryItemViewModel] {
+    private var resolvedDerivedSnapshot: DerivedFeedSnapshot {
+        let key = currentDerivedKey
+        if let cached = derivedSnapshot, cached.key == key {
+            return cached
+        }
+        return computeDerivedSnapshot(for: key)
+    }
+
+    private func rebuildDerivedSnapshotIfNeeded() {
+        let key = currentDerivedKey
+        guard derivedSnapshot?.key != key else { return }
+        derivedSnapshot = computeDerivedSnapshot(for: key)
+    }
+
+    /// Computes matched library items and deduplicated preview rows in a single pass.
+    private func computeDerivedSnapshot(for key: DerivedFeedKey) -> DerivedFeedSnapshot {
         let targetDomain = FeedURLMatcher.normalizeDomain(target.domain)
         let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(
-            domain: target.domain,
-            feedURL: target.feedURL,
-            title: targetTitle
-        )
+        let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(domain: target.domain, feedURL: target.feedURL, title: targetTitle)
         let slug = FeedURLMatcher.authorSlug(from: target.feedURL)
         let targetNames: Set<String> = targetTitle.isEmpty ? [] : [targetTitle]
 
-        return store.items.filter { item in
+        let matched = store.items.filter { item in
             let itemCanonical = item.canonicalURL.lowercased()
-            if let slug, !itemCanonical.isEmpty, itemCanonical.contains(slug) {
-                return true
-            }
+            if let slug, !itemCanonical.isEmpty, itemCanonical.contains(slug) { return true }
             return AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: targetNames,
                 targetDomain: targetDomain,
@@ -736,23 +781,25 @@ struct FeedDetailView: View {
             )
         }
         .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
-    }
 
-    private var filteredPreviewEntries: [RSSFeedEntry] {
-        let existingURLs = Set(matchingItems.map { FeedURLMatcher.normalize($0.canonicalURL) })
-        let existingTitles = Set(matchingItems.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        return previewEntries.filter { entry in
+        let existingURLs = Set(matched.map { FeedURLMatcher.normalize($0.canonicalURL) })
+        let existingTitles = Set(matched.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let sortedPreviews = previewEntries.filter { entry in
             let normLink = FeedURLMatcher.normalize(entry.link)
             let normTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !normLink.isEmpty && existingURLs.contains(normLink) {
-                return false
-            }
-            if !normTitle.isEmpty && existingTitles.contains(normTitle) {
-                return false
-            }
+            if !normLink.isEmpty && existingURLs.contains(normLink) { return false }
+            if !normTitle.isEmpty && existingTitles.contains(normTitle) { return false }
             return true
         }
         .sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+
+        var seenRowIDs = Set<String>()
+        let rows: [PreviewEntryRow] = sortedPreviews.enumerated().map { idx, entry in
+            let baseID = entry.link.isEmpty ? "preview-\(target.domain)-\(entry.title)-\(idx)" : entry.link
+            let uniqueID = seenRowIDs.insert(baseID).inserted ? baseID : "\(baseID)#\(idx)"
+            return PreviewEntryRow(id: uniqueID, index: idx, entry: entry)
+        }
+        return DerivedFeedSnapshot(key: key, matchingItems: matched, filteredPreviewEntries: rows)
     }
 
     private var activeSubscriptionError: String? {
@@ -765,35 +812,24 @@ struct FeedDetailView: View {
         return code
     }
 
-    private var unifiedFeedError: String? {
-        activeSubscriptionError ?? previewErrorMessage
-    }
+    private var unifiedFeedError: String? { activeSubscriptionError ?? previewErrorMessage }
 
     var body: some View {
+        let snapshot = resolvedDerivedSnapshot
+        let matchedItems = snapshot.matchingItems
+        let visiblePreviews = snapshot.filteredPreviewEntries
+
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
                 VStack(spacing: 18) {
                     let isPersonalSite = AuthorDirectory.curatedSeedProfile(forDomain: target.domain)?.isPersonalSite == true
-                    SourceFaviconView(
-                        domain: target.domain,
-                        fallbackTitle: target.title,
-                        size: 88,
-                        cornerRadius: 22,
-                        isCircular: isPersonalSite
-                    )
-                    .padding(.top, 24)
+                    SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 88, cornerRadius: 22, isCircular: isPersonalSite)
+                        .padding(.top, 24)
 
                     VStack(spacing: 4) {
-                        Text(effectiveTitle)
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .multilineTextAlignment(.center)
-
+                        Text(effectiveTitle).font(.system(size: 24, weight: .bold)).foregroundStyle(.primary).multilineTextAlignment(.center)
                         if !target.domain.isEmpty {
-                            Text(target.domain)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            Text(target.domain).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
 
@@ -802,9 +838,7 @@ struct FeedDetailView: View {
                             store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
                             showLocalToast("Unfollowed \(effectiveTitle)") { store.restoreSubscription(sub) }
                         } else if case .customURL = target {
-                            Task { @MainActor in
-                                await followCustomFeedWithDiscovery()
-                            }
+                            Task { @MainActor in await followCustomFeedWithDiscovery() }
                         } else if store.subscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
                             showLocalToast("Following \(effectiveTitle)")
                         } else {
@@ -828,23 +862,18 @@ struct FeedDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isResolvingFollow)
+                    .accessibilityIdentifier("feed.detail.followButton")
 
                     if let feedError = unifiedFeedError, !isLoadingPreview {
                         let isRetrying = isRetryingFeed || isLoadingPreview
                         HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text(feedError)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                            Text(feedError).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                             Button {
                                 Task {
                                     isRetryingFeed = true
                                     defer { isRetryingFeed = false }
-                                    if let sub = activeSubscription {
-                                        _ = await store.refreshRSSFeed(id: sub.id)
-                                    }
+                                    if let sub = activeSubscription { _ = await store.refreshRSSFeed(id: sub.id) }
                                     await loadLiveFeedPreview()
                                 }
                             } label: {
@@ -866,25 +895,16 @@ struct FeedDetailView: View {
                         .padding(.horizontal, 16)
                     }
 
-                    if !matchingItems.isEmpty {
+                    if !matchedItems.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("Recent Articles")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 12)
+                            Text("Recent Articles").font(.system(size: 16, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 12)
 
                             LazyVStack(spacing: 14) {
-                                ForEach(matchingItems) { item in
+                                ForEach(matchedItems) { item in
                                     let highlightCount = store.annotationCount(for: item.id)
-                                    Button {
-                                        openLibraryItem(item)
-                                    } label: {
-                                        LibraryRowView(
-                                            item: item,
-                                            previewStyle: store.previewStyle,
-                                            highlightCount: highlightCount
-                                        )
-                                        .contentShape(Rectangle())
+                                    Button { openLibraryItem(item) } label: {
+                                        LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: highlightCount)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
@@ -897,52 +917,30 @@ struct FeedDetailView: View {
                     if isLoadingPreview {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text("Loading latest feed entries…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            Text("Loading latest feed entries…").font(.subheadline).foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 16)
-                    } else if !filteredPreviewEntries.isEmpty {
+                    } else if !visiblePreviews.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text(matchingItems.isEmpty ? "Latest from Feed" : "More from Feed")
+                            Text(matchedItems.isEmpty ? "Latest from Feed" : "More from Feed")
                                 .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.secondary)
                                 .padding(.top, 12)
 
                             LazyVStack(spacing: 14) {
-                                ForEach(Array(filteredPreviewEntries.enumerated()), id: \.offset) { idx, entry in
-                                    let isSaved = isPreviewEntrySaved(entry, index: idx)
+                                ForEach(visiblePreviews) { row in
+                                    let entry = row.entry
+                                    let isSaved = isPreviewEntrySaved(entry, index: row.index)
                                     HStack(alignment: .top, spacing: 8) {
-                                        Button {
-                                            openPreviewEntry(entry, index: idx)
-                                        } label: {
+                                        Button { openPreviewEntry(entry, index: row.index) } label: {
                                             HStack(alignment: .top, spacing: 12) {
-                                                SourceFaviconView(
-                                                    domain: target.domain,
-                                                    fallbackTitle: target.title,
-                                                    size: 40,
-                                                    cornerRadius: 10,
-                                                    isCircular: isPersonalSite
-                                                )
+                                                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 40, cornerRadius: 10, isCircular: isPersonalSite)
                                                 VStack(alignment: .leading, spacing: 4) {
-                                                    Text(entry.title)
-                                                        .font(.system(size: 16, weight: .semibold))
-                                                        .foregroundStyle(.primary)
-                                                        .lineLimit(2)
-                                                        .multilineTextAlignment(.leading)
-
+                                                    Text(entry.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
                                                     if !entry.summary.isEmpty {
-                                                        Text(entry.summary)
-                                                            .font(.footnote)
-                                                            .foregroundStyle(.secondary)
-                                                            .lineLimit(2)
-                                                            .multilineTextAlignment(.leading)
+                                                        Text(entry.summary).font(.footnote).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
                                                     }
-
-                                                    Text(previewMetadataLine(for: entry))
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
-                                                        .lineLimit(1)
+                                                    Text(previewMetadataLine(for: entry)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                                 }
                                                 .frame(maxWidth: .infinity, alignment: .leading)
                                             }
@@ -951,9 +949,7 @@ struct FeedDetailView: View {
                                         }
                                         .buttonStyle(.plain)
 
-                                        Button {
-                                            quickSavePreviewEntry(entry, index: idx)
-                                        } label: {
+                                        Button { quickSavePreviewEntry(entry, index: row.index) } label: {
                                             Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundStyle(isSaved ? .primary : .secondary)
@@ -968,14 +964,10 @@ struct FeedDetailView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 16)
-                    } else if matchingItems.isEmpty && unifiedFeedError == nil {
+                    } else if matchedItems.isEmpty && unifiedFeedError == nil {
                         VStack(spacing: 12) {
-                            Text("No articles from \(target.title) in your library yet.")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            Text("New posts from this feed will appear in your Inbox when they publish.")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            Text("No articles from \(target.title) in your library yet.").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                            Text("New posts from this feed will appear in your Inbox when they publish.").font(.subheadline).foregroundStyle(.secondary)
                         }
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 36)
@@ -985,11 +977,10 @@ struct FeedDetailView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.bottom, 72)
             }
+            .accessibilityIdentifier("feed.detail.scrollView")
             .readerPodSoftScrollEdges()
             .refreshable {
-                if let sub = activeSubscription {
-                    _ = await store.refreshRSSFeed(id: sub.id)
-                }
+                if let sub = activeSubscription { _ = await store.refreshRSSFeed(id: sub.id) }
                 await loadLiveFeedPreview()
             }
             .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
@@ -1019,26 +1010,19 @@ struct FeedDetailView: View {
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
-                TranscriptReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
+                TranscriptReaderView(item: item, store: store).toolbarVisibility(.hidden, for: .tabBar)
             } else {
-                ArticleReaderView(item: item, store: store)
-                    .toolbarVisibility(.hidden, for: .tabBar)
+                ArticleReaderView(item: item, store: store).toolbarVisibility(.hidden, for: .tabBar)
             }
         }
-        .task(id: target.feedURL) {
-            await loadLiveFeedPreview()
-        }
+        .onAppear { rebuildDerivedSnapshotIfNeeded() }
+        .onChange(of: currentDerivedKey) { _, _ in rebuildDerivedSnapshotIfNeeded() }
+        .task(id: target.feedURL) { await loadLiveFeedPreview() }
         .alert(
             "Unable to Follow Feed",
-            isPresented: Binding(
-                get: { feedErrorAlertMessage != nil },
-                set: { if !$0 { feedErrorAlertMessage = nil } }
-            )
+            isPresented: Binding(get: { feedErrorAlertMessage != nil }, set: { if !$0 { feedErrorAlertMessage = nil } })
         ) {
-            Button("OK", role: .cancel) {
-                feedErrorAlertMessage = nil
-            }
+            Button("OK", role: .cancel) { feedErrorAlertMessage = nil }
         } message: {
             Text(feedErrorAlertMessage ?? "")
         }
@@ -1063,19 +1047,52 @@ struct FeedDetailView: View {
     @MainActor
     private func loadLiveFeedPreview() async {
         let feedURL = effectiveFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !feedURL.isEmpty else { return }
+        guard !feedURL.isEmpty, !isLoadingPreview else { return }
+        let timer = ReliabilityOperationTimer()
         isLoadingPreview = true
         previewErrorMessage = nil
         defer { isLoadingPreview = false }
         do {
             let (parsed, discovered) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: feedURL, maxEntries: 15)
+            guard !Task.isCancelled else { return }
             resolvedFeedURL = discovered.absoluteString
             if let title = parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 resolvedFeedTitle = title
             }
             previewEntries = parsed.entries
+            rebuildDerivedSnapshotIfNeeded()
+            LiveServicesManager.reliabilityTelemetry.recordFeedRefreshCompleted(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                result: .success,
+                durationMS: timer.elapsedMilliseconds(),
+                feedCount: 1,
+                failedCount: 0,
+                itemsAdded: parsed.entries.count,
+                cacheHit: .network,
+                networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode)
+            )
         } catch {
+            guard !Task.isCancelled else { return }
             previewErrorMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
+            let errCategory: ReliabilityErrorCategory = {
+                if let rssErr = error as? RSSFeedFetcherError, case .httpError(let code) = rssErr {
+                    return .fromHTTPStatus(code)
+                }
+                return ReliabilityErrorCategory.classify(error)
+            }()
+            LiveServicesManager.reliabilityTelemetry.recordFeedRefreshCompleted(
+                operationID: timer.operationID,
+                sourceType: .rss,
+                result: .failure,
+                errorCategory: errCategory,
+                durationMS: timer.elapsedMilliseconds(),
+                feedCount: 1,
+                failedCount: 1,
+                itemsAdded: 0,
+                cacheHit: .network,
+                networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode)
+            )
         }
     }
 

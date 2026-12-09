@@ -36,10 +36,29 @@ public struct SubscriptionsView: View {
     @State private var feedErrorAlertMessage: String?
     @State private var canRetryFeedRefresh: Bool = false
     @State private var pendingUnfollowSubscription: FeedSubscriptionItem? = nil
+    @State private var cachedRowMetricsKey: SubscriptionMetricsCacheKey? = nil
+    @State private var cachedRowMetrics: [String: SubscriptionRowMetrics] = [:]
+    @State private var metricsRefreshToken: Int = 0
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
         self.usesSplitDetailSelection = usesSplitDetailSelection
+    }
+
+    private struct SubscriptionRowMetrics: Equatable {
+        let latestItemDate: Date?
+        let unreadCount: Int
+        let kind: FeedKindFilter
+        let isCircularAvatar: Bool
+        let subtitle: String
+    }
+
+    private struct SubscriptionMetricsCacheKey: Equatable {
+        let subscriptionSignature: [String]
+        let itemsCount: Int
+        let firstItemID: String?
+        let lastItemID: String?
+        let refreshToken: Int
     }
 
     private enum FeedKindFilter: String, CaseIterable, Identifiable {
@@ -112,10 +131,34 @@ public struct SubscriptionsView: View {
         }
     }
 
-    private var filteredFollowing: [FeedSubscriptionItem] {
+    private var currentMetricsCacheKey: SubscriptionMetricsCacheKey {
+        SubscriptionMetricsCacheKey(
+            subscriptionSignature: cleanSubscriptions.map { "\($0.id)|\($0.status.rawValue)|\($0.consecutiveFailures)" },
+            itemsCount: store.items.count,
+            firstItemID: store.items.first?.id,
+            lastItemID: store.items.last?.id,
+            refreshToken: metricsRefreshToken
+        )
+    }
+
+    private func resolvedMetricsBySubscriptionID(
+        for subscriptions: [FeedSubscriptionItem],
+        key: SubscriptionMetricsCacheKey
+    ) -> [String: SubscriptionRowMetrics] {
+        if cachedRowMetricsKey == key {
+            return cachedRowMetrics
+        }
+        return computeMetricsBySubscriptionID(for: subscriptions)
+    }
+
+    private func filteredSubscriptions(
+        from subscriptions: [FeedSubscriptionItem],
+        metricsByID: [String: SubscriptionRowMetrics]
+    ) -> [FeedSubscriptionItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matching = cleanSubscriptions.filter { sub in
-            if let activeFilter, inferKind(for: sub) != activeFilter {
+        let matching = subscriptions.filter { sub in
+            let kind = metricsByID[sub.id]?.kind ?? inferKind(for: sub)
+            if let activeFilter, kind != activeFilter {
                 return false
             }
             guard !query.isEmpty else { return true }
@@ -124,8 +167,8 @@ public struct SubscriptionsView: View {
                 || sub.feedURL.lowercased().contains(query)
         }
         return matching.sorted { lhs, rhs in
-            let lhsDate = latestItemDate(for: lhs) ?? .distantPast
-            let rhsDate = latestItemDate(for: rhs) ?? .distantPast
+            let lhsDate = metricsByID[lhs.id]?.latestItemDate ?? .distantPast
+            let rhsDate = metricsByID[rhs.id]?.latestItemDate ?? .distantPast
             if lhsDate != rhsDate {
                 return lhsDate > rhsDate
             }
@@ -134,11 +177,17 @@ public struct SubscriptionsView: View {
     }
 
     public var body: some View {
+        let subscriptions = cleanSubscriptions
+        let metricsKey = currentMetricsCacheKey
+        let metricsByID = resolvedMetricsBySubscriptionID(for: subscriptions, key: metricsKey)
+        let visibleFollowing = filteredSubscriptions(from: subscriptions, metricsByID: metricsByID)
+        let visibleGmailSenders = filteredGmailSenders
+
         ZStack(alignment: .bottom) {
             surfaceBackground.ignoresSafeArea()
 
             ScrollView(.vertical) {
-                if !hasAnyFollowingSources {
+                if subscriptions.isEmpty && followedGmailSenders.isEmpty {
                     ContentUnavailableView {
                         Label("Not Following Anything Yet", systemImage: "dot.radiowaves.up.forward")
                     } description: {
@@ -155,7 +204,7 @@ public struct SubscriptionsView: View {
                         // Horizontal filter chips
                         filterChipsBar
 
-                        if filteredFollowing.isEmpty && filteredGmailSenders.isEmpty {
+                        if visibleFollowing.isEmpty && visibleGmailSenders.isEmpty {
                             ContentUnavailableView {
                                 Label(
                                     searchText.isEmpty ? "No Matching Feeds" : "No Results",
@@ -187,9 +236,10 @@ public struct SubscriptionsView: View {
                             }
                             .padding(.top, 48)
                         } else {
-                            if !filteredFollowing.isEmpty {
+                            if !visibleFollowing.isEmpty {
                                 LazyVStack(spacing: 16) {
-                                    ForEach(filteredFollowing) { subscription in
+                                    ForEach(visibleFollowing) { subscription in
+                                        let rowMetrics = metricsByID[subscription.id]
                                         HStack(spacing: 12) {
                                             NavigationLink {
                                                 FeedDetailView(
@@ -201,12 +251,13 @@ public struct SubscriptionsView: View {
                                             } label: {
                                                 FollowingFeedLinkContent(
                                                     subscription: subscription,
-                                                    subtitle: rowSubtitle(for: subscription),
-                                                    unreadCount: unreadCount(for: subscription),
-                                                    isCircularAvatar: AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
+                                                    subtitle: rowMetrics?.subtitle ?? inferKind(for: subscription).singularSubtitle,
+                                                    unreadCount: rowMetrics?.unreadCount ?? 0,
+                                                    isCircularAvatar: rowMetrics?.isCircularAvatar ?? false
                                                 )
                                             }
                                             .buttonStyle(.plain)
+                                            .accessibilityIdentifier("subscriptions.row.\(subscription.id)")
 
                                             Button {
                                                 pendingUnfollowSubscription = subscription
@@ -229,8 +280,11 @@ public struct SubscriptionsView: View {
                                 .padding(.top, 4)
                             }
 
-                            if !filteredGmailSenders.isEmpty {
-                                gmailNewslettersSection
+                            if !visibleGmailSenders.isEmpty {
+                                gmailNewslettersSection(
+                                    senders: visibleGmailSenders,
+                                    hasFollowingAbove: !visibleFollowing.isEmpty
+                                )
                             }
                         }
                     }
@@ -238,6 +292,7 @@ public struct SubscriptionsView: View {
                     .padding(.bottom, 72)
                 }
             }
+            .accessibilityIdentifier("subscriptions.scrollView")
             .readerPodSoftScrollEdges()
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
@@ -325,6 +380,7 @@ public struct SubscriptionsView: View {
                         .font(.body.weight(.semibold))
                 }
                 .accessibilityLabel("Add newsletters or feeds")
+                .accessibilityIdentifier("subscriptions.addButton")
             }
         }
         .navigationDestination(isPresented: $isPushingDiscoverWriters) {
@@ -370,6 +426,11 @@ public struct SubscriptionsView: View {
         .onAppear {
             sanitizeSeededFeedsIfNeeded()
             gmailHealth = IntegrationsService.gmailConnectionHealth
+            metricsRefreshToken &+= 1
+            rebuildMetricsCache()
+        }
+        .onChange(of: currentMetricsCacheKey) { _, _ in
+            rebuildMetricsCache()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
             gmailHealth = IntegrationsService.gmailConnectionHealth
@@ -451,7 +512,7 @@ public struct SubscriptionsView: View {
 
     // MARK: - Gmail Newsletters Section (Unified Following Visibility)
 
-    private var gmailNewslettersSection: some View {
+    private func gmailNewslettersSection(senders: [String], hasFollowingAbove: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Gmail Newsletters")
@@ -471,7 +532,7 @@ public struct SubscriptionsView: View {
             }
 
             LazyVStack(spacing: 14) {
-                ForEach(filteredGmailSenders, id: \.self) { senderEmail in
+                ForEach(senders, id: \.self) { senderEmail in
                     let domain = senderEmail.split(separator: "@").last.map(String.init) ?? senderEmail
                     let displayName = senderEmail.split(separator: "@").first.map(String.init) ?? senderEmail
                     Button {
@@ -507,7 +568,7 @@ public struct SubscriptionsView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, filteredFollowing.isEmpty ? 4 : 12)
+        .padding(.top, hasFollowingAbove ? 12 : 4)
     }
 
     @MainActor
@@ -516,11 +577,34 @@ public struct SubscriptionsView: View {
             showToast("Already refreshing feeds…")
             return
         }
+        let timer = ReliabilityOperationTimer()
+        let activeFeedCount = store.subscriptions.filter { $0.status != .paused }.count
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
         let added = await store.refreshAllRSSFeeds()
         let newlyFailed = store.subscriptions.filter { sub in
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
         }
+        let result: ReliabilityResult = {
+            if newlyFailed.isEmpty { return .success }
+            return newlyFailed.count < max(1, activeFeedCount) ? .partial : .failure
+        }()
+        let errorCategory: ReliabilityErrorCategory = newlyFailed.isEmpty
+            ? .none
+            : (store.isOfflineMode ? .offline : .network)
+        LiveServicesManager.reliabilityTelemetry.recordFeedRefreshCompleted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            result: result,
+            errorCategory: errorCategory,
+            durationMS: timer.elapsedMilliseconds(),
+            feedCount: activeFeedCount,
+            failedCount: newlyFailed.count,
+            itemsAdded: added,
+            cacheHit: .network,
+            networkState: ReliabilityNetworkState(isOffline: store.isOfflineMode)
+        )
+        metricsRefreshToken &+= 1
+        rebuildMetricsCache()
         if added > 0 {
             showToast("\(added) new \(added == 1 ? "article" : "articles") added")
         }
@@ -593,51 +677,77 @@ public struct SubscriptionsView: View {
         return .rssFeeds
     }
 
-    private func rowSubtitle(for subscription: FeedSubscriptionItem) -> String {
-        let kindLabel = inferKind(for: subscription).singularSubtitle
-        if subscription.status == .error || subscription.consecutiveFailures > 0 {
-            return "\(kindLabel) · Couldn't refresh"
-        }
-        guard let latestDate = latestItemDate(for: subscription) else {
-            return kindLabel
-        }
-        return "\(kindLabel) · \(EditorialDateFormatter.shortLabel(for: latestDate))"
+    private func rebuildMetricsCache() {
+        let key = currentMetricsCacheKey
+        cachedRowMetrics = computeMetricsBySubscriptionID(for: cleanSubscriptions)
+        cachedRowMetricsKey = key
     }
 
-    private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
-        let subDomain = AuthorIdentityMatcher.normalizedDomain(from: subscription.siteDomain)
-        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let feedLower = subscription.feedURL.lowercased()
-        let isMultiAuthorFeed = feedLower.contains("/author/")
-            || feedLower.contains("/authors/")
-            || feedLower.contains("/profile/")
-            || feedLower.contains("/column/")
-            || AuthorIdentityMatcher.isSharedHostingDomain(subDomain)
-        let targetNames: Set<String> = subTitle.isEmpty ? [] : [subTitle]
+    /// Precomputes latest item date, unread count, kind, and formatted subtitle for every subscription
+    /// once per list/library change so sorting and row rendering perform strictly O(1) dictionary lookups.
+    private func computeMetricsBySubscriptionID(
+        for subscriptions: [FeedSubscriptionItem]
+    ) -> [String: SubscriptionRowMetrics] {
+        guard !subscriptions.isEmpty else { return [:] }
+        let items = store.items
+        var result: [String: SubscriptionRowMetrics] = Dictionary(minimumCapacity: subscriptions.count)
 
-        return store.items.filter { item in
-            AuthorIdentityMatcher.matchesArticle(
-                targetAuthorNames: targetNames,
-                targetDomain: subDomain,
-                isMultiAuthorHost: isMultiAuthorFeed,
-                itemAuthors: item.authors,
-                itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain,
-                itemCanonicalURL: item.canonicalURL
+        for subscription in subscriptions {
+            let subDomain = AuthorIdentityMatcher.normalizedDomain(from: subscription.siteDomain)
+            let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let feedLower = subscription.feedURL.lowercased()
+            let isMultiAuthorFeed = feedLower.contains("/author/")
+                || feedLower.contains("/authors/")
+                || feedLower.contains("/profile/")
+                || feedLower.contains("/column/")
+                || AuthorIdentityMatcher.isSharedHostingDomain(subDomain)
+            let targetNames: Set<String> = subTitle.isEmpty ? [] : [subTitle]
+
+            var latestDate: Date? = nil
+            var unread = 0
+            for item in items {
+                guard AuthorIdentityMatcher.matchesArticle(
+                    targetAuthorNames: targetNames,
+                    targetDomain: subDomain,
+                    isMultiAuthorHost: isMultiAuthorFeed,
+                    itemAuthors: item.authors,
+                    itemAuthorsDisplay: item.authorsDisplay,
+                    itemDomain: item.sourceDomain,
+                    itemCanonicalURL: item.canonicalURL
+                ) else {
+                    continue
+                }
+                let itemDate = item.publishedAt ?? item.savedAt
+                if let existing = latestDate {
+                    if itemDate > existing { latestDate = itemDate }
+                } else {
+                    latestDate = itemDate
+                }
+                if item.progressRatio < 0.95 && item.state != .archive {
+                    unread += 1
+                }
+            }
+
+            let kind = inferKind(for: subscription)
+            let subtitle: String
+            if subscription.status == .error || subscription.consecutiveFailures > 0 {
+                subtitle = "\(kind.singularSubtitle) · Couldn't refresh"
+            } else if let latestDate {
+                subtitle = "\(kind.singularSubtitle) · \(EditorialDateFormatter.shortLabel(for: latestDate))"
+            } else {
+                subtitle = kind.singularSubtitle
+            }
+
+            let isCircular = AuthorDirectory.curatedSeedProfile(forDomain: subscription.siteDomain)?.isPersonalSite == true
+            result[subscription.id] = SubscriptionRowMetrics(
+                latestItemDate: latestDate,
+                unreadCount: unread,
+                kind: kind,
+                isCircularAvatar: isCircular,
+                subtitle: subtitle
             )
         }
-    }
-
-    private func latestItemDate(for subscription: FeedSubscriptionItem) -> Date? {
-        matchingItems(for: subscription)
-            .map { $0.publishedAt ?? $0.savedAt }
-            .max()
-    }
-
-    private func unreadCount(for subscription: FeedSubscriptionItem) -> Int {
-        matchingItems(for: subscription)
-            .filter { $0.progressRatio < 0.95 && $0.state != .archive }
-            .count
+        return result
     }
 
     private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {
