@@ -15,6 +15,10 @@ import {
   type ApifyEnv,
 } from "./apify";
 import { classifyArticleTopics, type ClassifyEnv } from "./classify";
+import {
+  normalizePublisherDomain,
+  seedOrEnqueuePublisherBrandFromExtract,
+} from "./publisher-brand";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 
 const EXTRACT_R2_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -43,6 +47,8 @@ export type ExtractorProvider =
 export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv {
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
+  PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
+  CF_AIG_FIRECRAWL_PROVIDER?: string;
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
   FIRECRAWL_LOCAL_URL?: string;
@@ -3653,6 +3659,33 @@ async function hydrateExtractAuthorMetadata(
   };
 }
 
+function scheduleExtractPublisherBrandHook(
+  payload: Pick<WebExtractResponse, "theme_color" | "site_name">,
+  effectiveUrl: string,
+  env?: ExtractEnv,
+  ctx?: ExecutionContext
+): Promise<void> {
+  if (!env?.CONTENT_BUCKET) return Promise.resolve();
+  const domain = normalizePublisherDomain(null, effectiveUrl);
+  if (!domain) return Promise.resolve();
+
+  const task = seedOrEnqueuePublisherBrandFromExtract(
+    env,
+    {
+      domain,
+      themeColorHex: payload.theme_color ?? null,
+      siteName: payload.site_name ?? null,
+    },
+    ctx
+  ).catch(() => {});
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+    return Promise.resolve();
+  }
+  return task;
+}
+
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
@@ -3730,6 +3763,12 @@ export async function handleWebExtract(
                 cachedPayload,
                 cachedPayload.canonical_url || effectiveUrl,
                 request.url,
+                env,
+                ctx
+              );
+              await scheduleExtractPublisherBrandHook(
+                hydratedCached,
+                cachedPayload.canonical_url || effectiveUrl,
                 env,
                 ctx
               );
@@ -4038,6 +4077,10 @@ export async function handleWebExtract(
         })
       );
     }
+
+    // Lazy Publisher Brand Registry V2 hook (ADR-0021 Path B): seed Layer 0 first-party theme_color/site_name
+    // and enqueue async logo/brand enrichment without adding latency to `/v1/extract`.
+    await scheduleExtractPublisherBrandHook(finalPayload, effectiveUrl, env, ctx);
 
     return Response.json(finalPayload, {
       status: 200,

@@ -12,7 +12,8 @@ import UIKit
 ///
 /// Rendering hierarchy (zero hardcoded publisher whitelists):
 /// 1. X Posts / X Articles: real official `BrandX` asset (`BrandXMarkView`) on obsidian black — never fake text `X`/`𝕏`.
-/// 2. Official Brandfetch Logo API horizontal wordmark (`cdn.brandfetch.io/.../theme/light/fallback/404/logo.png`) when configured.
+/// 2. Permanent Cloudflare R2 horizontal wordmark PNG (hydrated on Frame 0 from Discover or via
+///    `PublisherBrandRegistryClient`; rasterized once at the Edge from SVG via `@resvg/resvg-wasm`).
 /// 3. Universal publication icon (`SourceFaviconView`) + first-party `og:site_name` (or clean domain) in editorial serif.
 struct ArticlePublicationMastheadView: View {
     let domain: String
@@ -23,8 +24,9 @@ struct ArticlePublicationMastheadView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var resolvedBrandColor: Color?
     @State private var resolvedSiteName: String?
+    @State private var brandMetadataRevision: Int = 0
     #if canImport(UIKit)
-    @State private var resolvedWordmark: BrandfetchLogoService.ResolvedWordmark?
+    @State private var resolvedWordmark: PublisherWordmarkService.ResolvedWordmark?
     #endif
 
     static func resolvedTitle(for item: LibraryItemViewModel) -> String {
@@ -64,7 +66,7 @@ struct ArticlePublicationMastheadView: View {
         #if canImport(UIKit)
         let isXSource = sourceType == .xPost || sourceType == .xArticle
         self._resolvedWordmark = State(
-            initialValue: isXSource ? nil : BrandfetchLogoService.cachedWordmark(for: normalizedDomain)
+            initialValue: isXSource ? nil : PublisherWordmarkService.cachedWordmark(for: normalizedDomain)
         )
         #endif
     }
@@ -100,7 +102,7 @@ struct ArticlePublicationMastheadView: View {
         .background(alignment: .bottom) {
             activeBannerColor
                 .frame(height: 460)
-                .animation(.easeOut(duration: 0.25), value: resolvedBrandColor != nil)
+                .animation(.easeOut(duration: 0.25), value: resolvedBrandColor)
         }
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -112,22 +114,57 @@ struct ArticlePublicationMastheadView: View {
         .accessibilityIdentifier("reader.publicationMasthead")
         .task(id: "\(domain)|\(sourceType.rawValue)|\(publicationTitle)") {
             let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
-            if let siteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain) {
-                resolvedSiteName = siteName
-            }
-            if !isXSource {
-                if let cachedColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain) {
-                    resolvedBrandColor = cachedColor
-                } else if let extractedColor = await EditorialBrandColorExtractor.resolveBannerColor(for: normalizedDomain) {
-                    resolvedBrandColor = extractedColor
-                }
+            resolvedSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+            if isXSource {
+                resolvedBrandColor = nil
                 #if canImport(UIKit)
-                if resolvedWordmark == nil,
-                   let mark = await BrandfetchLogoService.resolveWordmark(for: normalizedDomain) {
-                    resolvedWordmark = mark
-                }
+                resolvedWordmark = nil
                 #endif
+                return
             }
+            guard !normalizedDomain.isEmpty, normalizedDomain.contains(".") else { return }
+
+            resolvedBrandColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain)
+            #if canImport(UIKit)
+            resolvedWordmark = PublisherWordmarkService.cachedWordmark(for: normalizedDomain)
+            #endif
+
+            if !EditorialBrandMetadataCache.hasPermanentBrandMetadata(for: normalizedDomain) {
+                let localThemeHex = EditorialBrandMetadataCache.themeColorHex(for: normalizedDomain)
+                let localSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+                if let profile = await PublisherBrandRegistryClient.resolve(
+                    domain: normalizedDomain,
+                    themeColorHint: localThemeHex,
+                    siteNameHint: localSiteName
+                ) {
+                    guard !Task.isCancelled else { return }
+                    if let updatedSiteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain) ?? profile.siteName,
+                       !updatedSiteName.isEmpty {
+                        resolvedSiteName = updatedSiteName
+                    }
+                    if let refreshedColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain) {
+                        resolvedBrandColor = refreshedColor
+                    }
+                    brandMetadataRevision += 1
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+
+            if let cachedColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain) {
+                resolvedBrandColor = cachedColor
+            } else if let extractedColor = await EditorialBrandColorExtractor.resolveBannerColor(for: normalizedDomain) {
+                guard !Task.isCancelled else { return }
+                resolvedBrandColor = extractedColor
+            }
+
+            #if canImport(UIKit)
+            if resolvedWordmark == nil,
+               let mark = await PublisherWordmarkService.resolveWordmark(for: normalizedDomain) {
+                guard !Task.isCancelled else { return }
+                resolvedWordmark = mark
+            }
+            #endif
         }
     }
 
@@ -158,7 +195,7 @@ struct ArticlePublicationMastheadView: View {
 
     #if canImport(UIKit)
     @ViewBuilder
-    private func wordmarkImageView(_ wordmark: BrandfetchLogoService.ResolvedWordmark) -> some View {
+    private func wordmarkImageView(_ wordmark: PublisherWordmarkService.ResolvedWordmark) -> some View {
         let baseImage = Image(uiImage: wordmark.image)
             .resizable()
             .interpolation(.high)
@@ -186,6 +223,7 @@ struct ArticlePublicationMastheadView: View {
                     cornerRadius: 5,
                     preferSiteIconOnly: true
                 )
+                .id(brandMetadataRevision)
             }
             Text(displayTitle)
                 .font(.system(.title3, design: .serif, weight: .bold))

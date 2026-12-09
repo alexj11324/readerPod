@@ -7,6 +7,14 @@ import {
   normalizeRegistryDomain,
   resolvePublicAvatarUrl,
 } from "./author-registry";
+import {
+  enqueuePublisherBrandEnrichJob,
+  isPublisherBrandEnrichmentConfigured,
+  lookupPublisherBrandBatch,
+  needsPublisherBrandEnrichment,
+  normalizePublisherDomain,
+  resolvePublisherBrandSummaryForCard,
+} from "./publisher-brand";
 import { isBlocklistedDomain } from "./extract";
 import {
   DEFAULT_JEV_ARTICLE_BATCH_SIZE,
@@ -28,6 +36,9 @@ export interface DiscoverEnv extends PostHogEnv, JevEnv {
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
+  PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
+  CF_AIG_FIRECRAWL_PROVIDER?: string;
+  FIRECRAWL_API_KEY?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
   CF_VERTEX_PROJECT_ID?: string;
@@ -111,6 +122,11 @@ export interface DiscoverCatalogArticle {
   source_slug: string;
   source_name: string;
   source_domain: string;
+  publisher_site_name?: string | null;
+  publisher_brand_color?: string | null;
+  publisher_logo_url?: string | null;
+  publisher_logo_svg_url?: string | null;
+  publisher_icon_url?: string | null;
   cover_image_url: string | null;
   cover_image_width?: number | null;
   cover_image_height?: number | null;
@@ -176,6 +192,11 @@ export interface DiscoverCard {
   author_avatar_url?: string | null;
   source_name: string;
   source_domain: string;
+  publisher_site_name?: string | null;
+  publisher_brand_color?: string | null;
+  publisher_logo_url?: string | null;
+  publisher_logo_svg_url?: string | null;
+  publisher_icon_url?: string | null;
   cover_image_url: string | null;
   cover_image_width?: number | null;
   cover_image_height?: number | null;
@@ -2466,6 +2487,71 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    // Publisher Brand Registry V2 proactive pre-build (ADR-0021 Path A):
+    // Immediately after Jev triage, collect unique source_domains across Discover-eligible / JEV-vetted
+    // items (`jev_triage_action !== "suppress_from_discover"`), hydrate existing R2 brand assets onto
+    // catalog items, and enqueue `kind: "publisher_brand_enrich"` for domains missing logo or chromatic color.
+    if (items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
+      const vettedDomains = new Map<string, string | null>();
+      for (const it of items) {
+        if (it.jev_triage_action === "suppress_from_discover") continue;
+        const dom = normalizePublisherDomain(it.source_domain);
+        if (!dom) continue;
+        if (!vettedDomains.has(dom)) {
+          vettedDomains.set(dom, it.source_name?.trim() || null);
+        }
+      }
+
+      if (vettedDomains.size > 0) {
+        const domainList = Array.from(vettedDomains.keys());
+        const brandBatch = env.CONTENT_BUCKET
+          ? await lookupPublisherBrandBatch(env, domainList)
+          : new Map();
+
+        for (const it of items) {
+          if (it.jev_triage_action === "suppress_from_discover") continue;
+          const dom = normalizePublisherDomain(it.source_domain);
+          if (!dom) continue;
+          const brandRec = brandBatch.get(dom);
+          if (brandRec) {
+            const summary = resolvePublisherBrandSummaryForCard(brandRec, null, env);
+            it.publisher_site_name = summary.publisher_site_name;
+            it.publisher_brand_color = summary.publisher_brand_color;
+            it.publisher_logo_url = summary.publisher_logo_url;
+            it.publisher_logo_svg_url = summary.publisher_logo_svg_url;
+            it.publisher_icon_url = summary.publisher_icon_url;
+          }
+        }
+
+        if (env.IMPORT_QUEUE && isPublisherBrandEnrichmentConfigured(env)) {
+          const domainsToEnqueue = domainList.filter((dom) =>
+            needsPublisherBrandEnrichment(brandBatch.get(dom))
+          );
+
+          if (domainsToEnqueue.length > 0) {
+            const enqueueBrandAll = Promise.all(
+              domainsToEnqueue.map((dom) =>
+                enqueuePublisherBrandEnrichJob(
+                  env,
+                  {
+                    domain: dom,
+                    siteName: vettedDomains.get(dom) ?? null,
+                    trigger: "discover_refresh",
+                  },
+                  ctx
+                ).catch(() => {})
+              )
+            );
+            if (ctx && typeof ctx.waitUntil === "function") {
+              ctx.waitUntil(enqueueBrandAll);
+            } else {
+              await enqueueBrandAll;
+            }
+          }
+        }
+      }
+    }
+
     // Author Registry V2 pre-enrichment during Discover refresh (metadata/avatar/bibliography only;
     // preserves Discover V2 zero-background-translation/summary/TTS/STT/paid-search invariants).
     if (items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
@@ -2958,6 +3044,84 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
   }
 }
 
+export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
+  cards: DiscoverCard[],
+  env: DiscoverEnv,
+  requestUrl: string,
+  ctx?: ExecutionContext,
+  options: { enqueueMissing?: boolean; maxEnqueue?: number } = {}
+): Promise<void> {
+  if (cards.length === 0) return;
+
+  const domainSiteNames = new Map<string, string | null>();
+  for (const card of cards) {
+    const dom = normalizePublisherDomain(card.source_domain);
+    if (!dom) continue;
+    if (!domainSiteNames.has(dom)) {
+      domainSiteNames.set(dom, card.source_name?.trim() || null);
+    }
+  }
+  if (domainSiteNames.size === 0) return;
+
+  const brandMap = env.CONTENT_BUCKET
+    ? await lookupPublisherBrandBatch(env, Array.from(domainSiteNames.keys()))
+    : new Map();
+
+  const pendingBrandDomains: Array<{ domain: string; siteName: string | null }> = [];
+  const seenPending = new Set<string>();
+  const maxEnqueue = options.maxEnqueue ?? 12;
+
+  for (const card of cards) {
+    const dom = normalizePublisherDomain(card.source_domain);
+    if (!dom) continue;
+    const brandRec = brandMap.get(dom);
+    if (brandRec) {
+      const summary = resolvePublisherBrandSummaryForCard(brandRec, requestUrl, env);
+      card.publisher_site_name = summary.publisher_site_name;
+      card.publisher_brand_color = summary.publisher_brand_color;
+      card.publisher_logo_url = summary.publisher_logo_url;
+      card.publisher_logo_svg_url = summary.publisher_logo_svg_url;
+      card.publisher_icon_url = summary.publisher_icon_url;
+    }
+
+    if (
+      options.enqueueMissing &&
+      env.IMPORT_QUEUE &&
+      isPublisherBrandEnrichmentConfigured(env) &&
+      pendingBrandDomains.length < maxEnqueue &&
+      !seenPending.has(dom) &&
+      needsPublisherBrandEnrichment(brandRec)
+    ) {
+      seenPending.add(dom);
+      pendingBrandDomains.push({
+        domain: dom,
+        siteName: domainSiteNames.get(dom) ?? null,
+      });
+    }
+  }
+
+  if (pendingBrandDomains.length > 0 && env.IMPORT_QUEUE) {
+    const enqueueTask = Promise.all(
+      pendingBrandDomains.map((entry) =>
+        enqueuePublisherBrandEnrichJob(
+          env,
+          {
+            domain: entry.domain,
+            siteName: entry.siteName,
+            trigger: "discover_feed",
+          },
+          ctx
+        ).catch(() => {})
+      )
+    );
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(enqueueTask);
+    } else {
+      await enqueueTask;
+    }
+  }
+}
+
 function toDiscoverCard(
   item: DiscoverCatalogArticle,
   score: number,
@@ -2998,6 +3162,21 @@ function toDiscoverCard(
     author_avatar_url: item.author_avatar_url ?? null,
     source_name: item.source_name,
     source_domain: item.source_domain,
+    ...(item.publisher_site_name !== undefined
+      ? { publisher_site_name: item.publisher_site_name }
+      : {}),
+    ...(item.publisher_brand_color !== undefined
+      ? { publisher_brand_color: item.publisher_brand_color }
+      : {}),
+    ...(item.publisher_logo_url !== undefined
+      ? { publisher_logo_url: item.publisher_logo_url }
+      : {}),
+    ...(item.publisher_logo_svg_url !== undefined
+      ? { publisher_logo_svg_url: item.publisher_logo_svg_url }
+      : {}),
+    ...(item.publisher_icon_url !== undefined
+      ? { publisher_icon_url: item.publisher_icon_url }
+      : {}),
     cover_image_url: effectiveCover,
     ...(coverW ? { cover_image_width: coverW } : {}),
     ...(coverH ? { cover_image_height: coverH } : {}),
@@ -3432,12 +3611,18 @@ export async function handleDiscoverFeed(
     });
   }
 
-  // Fast R2-only Author Registry hydration across all visible Discover cards (<100ms, non-blocking enqueue)
+  // Fast R2-only Author & Publisher Brand Registry hydration across all visible Discover cards (<100ms, non-blocking enqueue)
   const allVisibleCards = sections.flatMap((sec) => sec.cards);
-  await hydrateDiscoverCardsWithAuthorRegistry(allVisibleCards, env, request.url, ctx, {
-    enqueueMissing: true,
-    maxEnqueue: 8,
-  });
+  await Promise.all([
+    hydrateDiscoverCardsWithAuthorRegistry(allVisibleCards, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 8,
+    }),
+    hydrateDiscoverCardsWithPublisherBrandRegistry(allVisibleCards, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 12,
+    }),
+  ]);
 
   const availableTopics = Array.from(
     new Set(snapshot.items.flatMap((item) => item.topics))
@@ -3552,10 +3737,16 @@ export async function handleDiscoverSectionPage(
   const cards = pageItems.map((entry) =>
     toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
   );
-  await hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
-    enqueueMissing: true,
-    maxEnqueue: 6,
-  });
+  await Promise.all([
+    hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 6,
+    }),
+    hydrateDiscoverCardsWithPublisherBrandRegistry(cards, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 8,
+    }),
+  ]);
 
   return Response.json(
     {
@@ -3701,9 +3892,14 @@ export async function handleDiscoverRelated(
     topics,
     limit,
   });
-  await hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
-    enqueueMissing: false,
-  });
+  await Promise.all([
+    hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
+      enqueueMissing: false,
+    }),
+    hydrateDiscoverCardsWithPublisherBrandRegistry(relatedCards, env, request.url, ctx, {
+      enqueueMissing: false,
+    }),
+  ]);
 
   return Response.json(
     {

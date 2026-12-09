@@ -162,10 +162,28 @@ class AuthorProfileAdmin(admin.ModelAdmin):
 
 @admin.register(PublisherProfile)
 class PublisherProfileAdmin(admin.ModelAdmin):
-    list_display = ("display_name", "domain", "is_multi_author", "rsshub_namespace", "verified_at")
-    list_filter = ("is_multi_author",)
-    search_fields = ("display_name", "domain", "rsshub_namespace")
-    readonly_fields = ("created_at", "updated_at")
+    list_display = (
+        "display_name",
+        "domain",
+        "brand_color_hex",
+        "brand_color_source",
+        "logo_source",
+        "is_multi_author",
+        "rsshub_namespace",
+        "firecrawl_attempted_at",
+        "verified_at",
+    )
+    list_filter = ("is_multi_author", "brand_color_source", "logo_source")
+    search_fields = (
+        "display_name",
+        "domain",
+        "rsshub_namespace",
+        "brand_color_hex",
+        "brand_color_source",
+        "logo_source",
+        "brand_industry",
+    )
+    readonly_fields = ("created_at", "updated_at", "firecrawl_attempted_at")
 
 
 @admin.register(AuthorIdentity)
