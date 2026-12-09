@@ -373,7 +373,10 @@ const TRACKING_QUERY_PARAMS = new Set<string>([
 const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
 const NON_ARTICLE_DIRECTORY_PATH_RE =
-  /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register)(?:\/|$)/i;
+  /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register|landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|our-leadership|honors-program|honours-program|prospective-majors|change-of-major|change-major|change-major-procedures|academic-programs|degree-programs)(?:\/|$)/i;
+const ACADEMIC_RESEARCH_AREA_PATH_RE = /(?:^|\/)research\/[a-z0-9-]+$/i;
+const ACADEMIC_WORK_URL_PATH_RE = /(?:^|\/)(?:article|doi|stable|pii)\/[^/]+/i;
+const ACADEMIC_PAPER_SEGMENT_RE = /(?:^|\/)(?:article|articles|doi|papers?|stable|pii)(?:\/|$)/i;
 const BARE_SECTION_INDEX_PATH_RE =
   /^\/(?:issues|articles|essays|posts|books|newsletters|podcasts|audio|videos|research|news|opinion|features|magazine|archive|archives|writing|blog|reviews|fiction|poetry|culture|politics|science|business|world|sport|lifestyle)\/?$/i;
 const CHROME_SUBDOMAIN_RE =
@@ -412,12 +415,21 @@ const BOILERPLATE_TEXT_RE =
   /^(?:skip to|accept cookies|we use cookies|sign up(?:\s+for)?|subscribe(?:\s+(?:now|today|to))?|already a subscriber|log\s*in|sign\s*in|share on|follow us|copyright\s*©|all rights reserved|manage\s+(?:cookies|preferences|subscription)|your\s+privacy\s+choices)/i;
 const CHROME_TITLE_PATTERNS: readonly RegExp[] = [
   /^(?:browse|explore|view|see|shop)\s+(?:all\s+)?(?:issues?|books?|genres?|imprints?|topics?|categories|collections?|catalog|archives?|articles?|reading\s+lists?|programs?|courses?|departments?)$/i,
+  /^(?:view|see|browse)\s+all(?:\s+[^?!]{1,60})?$/i,
   /^(?:accessibility|privacy|cookie|editorial|diversity|inclusion|nondiscrimination)\s+(?:statement|policy|notice|guidelines)$/i,
   /^(?:(?:ecommerce|e-commerce|online|customer|reader|subscriber|member|technical|billing|account)\s+)?(?:order\s+)?(?:support|help|help\s+center|faqs?|service|portal)$/i,
   /^(?:press|media|publicity|rights|permissions|sales|advertising|marketing|academic|faculty|student|alumni|research)\s*(?:&|and|\/)\s*(?:publicity|media|press|permissions|rights|inquiries|events|resources|services|support)$/i,
   /^contact\s+(?:us|me|our\s+\w+|the\s+(?:editors?|newsroom|team|press)|support|press|media|editorial|sales|publicity|permissions|customer\s+(?:service|support)|[a-z0-9]{2,6})$/i,
   /^\d{1,3}\s+years?\s+of\s+(?:the\s+)?[a-z0-9&.\-]{2,16}$/i,
   /^(?:research|program|department|faculty|course|degree|academic|curriculum|graduate|undergraduate)\s+(?:overview|directory|areas?|programs?|courses?|requirements?|handbook|resources?|guide)$/i,
+  /^code\s+of\s+(?:ethics|conduct)$/i,
+  /^(?:our\s+)?leadership(?:\s+team)?$/i,
+  /^author\s+events?$/i,
+  /^(?:honors|honours)\s+program(?:\s+(?:overview|requirements?|application|guidelines|handbook))?$/i,
+  /^prospective\s+(?:majors?|minors?|students?|undergraduates?|graduates?)$/i,
+  /^change\s+(?:of\s+)?major(?:\s+(?:procedures?|process|form|requirements?|guidelines?|policy|info|information))?$/i,
+  /^(?:undergraduate|graduate)\s+(?:studies|research)(?:\s+(?:overview|opportunities|program|programs|requirements?|handbook|guide|resources?|advising|courses?|information|procedures?))?$/i,
+  /^(?:opinion|news|world|sport|sports|culture|business|politics|lifestyle|science|tech|technology|editorial|latest|all|featured)\s+videos?$/i,
 ];
 
 // Protocol / platform adapters sanctioned by AGENTS.md D9 §3 (ZERO editorial newspapers/magazines)
@@ -460,6 +472,9 @@ const SOCIAL_SHARE_HOSTS_OR_PATHS_RE =
 const NON_ARTICLE_TITLES = new Set<string>([
   "about",
   "about me",
+  "about the author",
+  "about this site",
+  "about us",
   "accessibility",
   "accessibility statement",
   "admissions",
@@ -472,6 +487,7 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "archive",
   "archives",
   "articles",
+  "author events",
   "back",
   "back to top",
   "blog",
@@ -483,7 +499,10 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "careers",
   "catalog",
   "categories",
+  "change of major",
+  "change of major procedures",
   "click here",
+  "code of ethics",
   "collections",
   "contact",
   "contact me",
@@ -508,12 +527,17 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "genres",
   "graduate",
   "graduate program",
+  "graduate research",
+  "graduate studies",
   "help",
   "home",
+  "honors program",
+  "honours program",
   "imprints",
   "issues",
   "jobs",
   "latest",
+  "leadership",
   "learn more",
   "load more",
   "log in",
@@ -531,8 +555,10 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "next page",
   "older",
   "older posts",
+  "opinion videos",
   "order now",
   "order support",
+  "our leadership",
   "our team",
   "people",
   "permissions",
@@ -547,6 +573,7 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "privacy",
   "privacy policy",
   "programs",
+  "prospective majors",
   "read more",
   "reading list",
   "reading lists",
@@ -559,6 +586,7 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "rights and permissions",
   "rss",
   "search",
+  "see all",
   "see more",
   "share",
   "shop",
@@ -584,7 +612,12 @@ const NON_ARTICLE_TITLES = new Set<string>([
   "topics",
   "undergraduate",
   "undergraduate program",
+  "undergraduate research",
+  "undergraduate research opportunities",
+  "undergraduate studies",
+  "undergraduate studies overview",
   "videos",
+  "view all",
   "work with us",
   "writing",
 ]);
@@ -1289,15 +1322,33 @@ function isChromeOrHelpdeskHost(rawHost: string): boolean {
   return HELPDESK_SAAS_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
 }
 
-function isChromeOrBoilerplateTitle(title: string): boolean {
+function isChromeOrBoilerplateTitle(
+  title: string,
+  options?: { url?: string; publishedAt?: string | null }
+): boolean {
   const clean = title.trim();
   if (!clean) return true;
-  const lower = clean.toLowerCase();
+  const stripped = clean.replace(/[.!:;—–-]+$/g, "").trim();
+  if (!stripped) return true;
+  const lower = stripped.toLowerCase();
   if (NON_ARTICLE_TITLES.has(lower)) return true;
-  if (PAGINATION_LABEL_RE.test(clean)) return true;
-  if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(clean)) return true;
-  if (BOILERPLATE_TEXT_RE.test(clean)) return true;
-  return CHROME_TITLE_PATTERNS.some((re) => re.test(clean));
+  if (PAGINATION_LABEL_RE.test(stripped)) return true;
+  if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(stripped)) return true;
+  if (BOILERPLATE_TEXT_RE.test(stripped)) return true;
+  if (CHROME_TITLE_PATTERNS.some((re) => re.test(stripped))) return true;
+
+  // Reject undated short corporate "About <org>" pages (<= 5 words when URL has no date segment)
+  if (options && /^about\s+/i.test(stripped) && !/[?!]/.test(clean)) {
+    const words = stripped.split(/\s+/).filter(Boolean);
+    const hasDate =
+      Boolean(options.publishedAt && options.publishedAt.trim()) ||
+      Boolean(options.url && hasDatedArticleUrl(options.url));
+    if (words.length >= 2 && words.length <= 5 && !hasDate) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function isPureTaxonomyLabel(title: string): boolean {
@@ -1364,17 +1415,31 @@ function hasDatedArticleUrl(url: string): boolean {
   }
 }
 
+function isUndatedAcademicResearchAreaPath(
+  cleanPath: string,
+  rawUrl: string,
+  publishedAt: string | null
+): boolean {
+  if (publishedAt) return false;
+  if (!ACADEMIC_RESEARCH_AREA_PATH_RE.test(cleanPath)) return false;
+  if (hasDatedArticleUrl(rawUrl) || /\/(?:19|20)\d{2}(?:\/|$|-)/.test(cleanPath)) return false;
+  if (ACADEMIC_PAPER_SEGMENT_RE.test(cleanPath)) return false;
+  return true;
+}
+
 function hasDatedOrDeepArticleSlug(url: string): boolean {
   if (hasDatedArticleUrl(url)) return true;
   try {
     const pathname = new URL(url).pathname.replace(/\/+$/, "");
+    if (NON_ARTICLE_DIRECTORY_PATH_RE.test(pathname)) return false;
+    if (ACADEMIC_WORK_URL_PATH_RE.test(pathname)) return true;
     const segs = pathname.split("/").filter(Boolean);
     const leaf = segs[segs.length - 1] || "";
     const cleanLeaf = leaf.replace(/\.[a-z0-9]{1,5}$/i, "");
     const hyphenWords = cleanLeaf
       .split(/[-_]+/)
       .filter((w) => w.length >= 2 && /[a-z0-9]/i.test(w));
-    return hyphenWords.length >= 3;
+    return hyphenWords.length >= 4;
   } catch {
     return false;
   }
@@ -1469,10 +1534,19 @@ export function isCleanAuthorWorkItem(
   if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
   if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
 
+  const cleanPublishedAt =
+    typeof article.published_at === "string" && article.published_at.trim()
+      ? article.published_at.trim()
+      : null;
+  const cleanSummary =
+    typeof article.summary === "string" && article.summary.trim()
+      ? article.summary.trim()
+      : null;
+
   const inferredKind = classifyFirecrawlContentKind(
     rawUrl,
     rawTitle,
-    article.summary ?? null,
+    cleanSummary,
     article.audio_url ?? null
   );
   const rawKind = (article.content_kind || "").trim().toLowerCase();
@@ -1491,10 +1565,13 @@ export function isCleanAuthorWorkItem(
   ) {
     if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
     if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
+    if (isUndatedAcademicResearchAreaPath(cleanPath, rawUrl, cleanPublishedAt)) return false;
   }
 
-  if (isChromeOrBoilerplateTitle(rawTitle)) return false;
-  if (isCvOrBookstoreTitle(rawTitle, parsed, article.published_at ?? null)) return false;
+  if (isChromeOrBoilerplateTitle(rawTitle, { url: rawUrl, publishedAt: cleanPublishedAt })) {
+    return false;
+  }
+  if (isCvOrBookstoreTitle(rawTitle, parsed, cleanPublishedAt)) return false;
 
   const authorName = options?.authorName?.trim() || "";
   if (authorName && isBookReviewAboutAuthor(rawTitle, authorName)) {
@@ -1504,12 +1581,13 @@ export function isCleanAuthorWorkItem(
   const isPersonalSite = Boolean(options?.isPersonalSite);
   if (
     !isPersonalSite &&
-    isPureTaxonomyLabel(rawTitle) &&
-    !article.published_at &&
-    effectiveKind !== "podcast" &&
-    effectiveKind !== "video" &&
-    effectiveKind !== "x_article" &&
-    !hasDatedArticleUrl(rawUrl)
+    !hasGenuineMultiAuthorWorkSignal({
+      title: rawTitle,
+      url: rawUrl,
+      publishedAt: cleanPublishedAt,
+      summary: cleanSummary,
+      contentKind: effectiveKind,
+    })
   ) {
     return false;
   }
@@ -1890,19 +1968,6 @@ export function parseArchivePageMarkdownAndLinks(input: {
         },
         { authorName: input.authorName, isPersonalSite }
       )
-    ) {
-      continue;
-    }
-
-    if (
-      !isPersonalSite &&
-      !hasGenuineMultiAuthorWorkSignal({
-        title: titleCandidate,
-        url: absHref,
-        publishedAt,
-        summary,
-        contentKind,
-      })
     ) {
       continue;
     }

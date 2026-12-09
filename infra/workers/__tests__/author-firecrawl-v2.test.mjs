@@ -1213,6 +1213,168 @@ describe("Firecrawl Cloud v2 Strategy A — Search Credit Cap, Cross-Web Discove
     }
   });
 
+  it("isCleanAuthorWorkItem strictly rejects live-observed mega-menu, corporate, and academic-department junk while passing real news, podcasts, academic papers, and personal essays", () => {
+    const liveJunkItems = [
+      { title: "US politics", url: "https://daily-news.example/us-news/us-politics" },
+      { title: "Midterms 2026", url: "https://daily-news.example/us-news/midterms-2026" },
+      { title: "Climate crisis", url: "https://daily-news.example/environment/climate-crisis" },
+      { title: "Middle East", url: "https://daily-news.example/world/middleeast" },
+      { title: "US immigration", url: "https://daily-news.example/us-news/us-immigration" },
+      { title: "The Filter", url: "https://daily-news.example/thefilter" },
+      { title: "View all Opinion", url: "https://daily-news.example/commentisfree" },
+      { title: "Opinion videos", url: "https://daily-news.example/commentisfree/video" },
+      { title: "Opinion videos", url: "https://daily-news.example/videos/opinion" },
+      { title: "Author Events", url: "https://book-publisher.example/landing-page/author-events" },
+      { title: "Author Events", url: "https://book-publisher.example/info/author-events" },
+      {
+        title: "About Hachette Book Group",
+        url: "https://book-publisher.example/landing-page/about-hachette-book-group",
+      },
+      {
+        title: "About Hachette Book Group",
+        url: "https://book-publisher.example/company/about-hachette-book-group",
+        summary: "Corporate overview of Hachette Book Group and its imprints.",
+      },
+      {
+        title: "Privacy Policy.",
+        url: "https://book-publisher.example/legal-notice",
+        summary: "Read our privacy policy.",
+      },
+      { title: "Our Leadership", url: "https://book-publisher.example/leadership" },
+      { title: "Our Leadership", url: "https://book-publisher.example/company/our-leadership" },
+      { title: "Code of Ethics", url: "https://book-publisher.example/code-of-ethics" },
+      { title: "Code of Ethics", url: "https://book-publisher.example/company/code-of-ethics" },
+      {
+        title: "Social Movements",
+        url: "https://soc.ucsb.edu/research/social-movements",
+        summary: "Faculty working on social movements.",
+      },
+      {
+        title: "Undergraduate Studies Overview",
+        url: "https://soc.ucsb.edu/undergraduate-studies/overview",
+      },
+      {
+        title: "Undergraduate Studies Overview",
+        url: "https://soc.ucsb.edu/info/undergraduate-studies-overview",
+      },
+      {
+        title: "Prospective Majors",
+        url: "https://soc.ucsb.edu/undergraduate-studies/prospective-majors",
+      },
+      {
+        title: "Change Of Major Procedures",
+        url: "https://soc.ucsb.edu/undergraduate-studies/change-major-procedures",
+      },
+      {
+        title: "Change Of Major Procedures",
+        url: "https://soc.ucsb.edu/dept/change-major-procedures",
+      },
+      {
+        title: "Undergraduate Research Opportunities",
+        url: "https://soc.ucsb.edu/undergraduate-studies/undergraduate-research-opportunities",
+      },
+      {
+        title: "Undergraduate Research Opportunities",
+        url: "https://soc.ucsb.edu/info/undergraduate-research-opportunities",
+      },
+      { title: "Honors Program", url: "https://soc.ucsb.edu/undergraduate-studies/honors-program" },
+      { title: "Honors Program", url: "https://soc.ucsb.edu/info/honors-program" },
+      {
+        title: "Conversation Analysis",
+        url: "https://soc.ucsb.edu/research/conversation-analysis",
+        summary: "Departmental research area in conversation analysis.",
+      },
+      {
+        title: "Global Studies",
+        url: "https://soc.ucsb.edu/research/global-studies",
+        summary: "Departmental research area in global studies.",
+      },
+    ];
+
+    for (const junk of liveJunkItems) {
+      assert.equal(
+        isCleanAuthorWorkItem(junk, { authorName: "Oliver Bullough", isPersonalSite: false }),
+        false,
+        `isCleanAuthorWorkItem must reject live junk: ${junk.title} (${junk.url})`
+      );
+    }
+
+    // Legitimate multi-author works MUST pass cleanly
+    const validMultiAuthorWorks = [
+      {
+        title: "Inside the Shadow Economy of Offshore Shell Companies",
+        url: "https://daily-news.example/world/2026/nov/12/inside-the-shadow-economy-offshore-shells",
+        published_at: "2026-11-12T00:00:00.000Z",
+      },
+      {
+        title: "About Time",
+        url: "https://daily-news.example/culture/2026/may/04/about-time",
+        published_at: "2026-05-04T00:00:00.000Z",
+      },
+      {
+        title: "The other Post Office scandal – podcast",
+        url: "https://daily-news.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+      },
+      {
+        title: "Moneyland and Kleptocracy with Oliver Bullough",
+        url: "https://podcasts.apple.com/us/podcast/longform/id100?i=5001",
+      },
+      {
+        title: "Bound by Creativity",
+        url: "https://journals.sagepub.com/doi/10.1177/00031224211022800",
+      },
+      {
+        title: "Aesthetic Judgment",
+        url: "https://www.sciencedirect.com/science/article/pii/S0304422X20301234",
+      },
+      {
+        title: "Creative Visions",
+        url: "https://www.jstor.org/stable/43998123",
+      },
+      {
+        title: "How Sociologists Study Contemporary Art Markets and Valuation",
+        url: "https://academic-press.example/journals/sociology-art-markets",
+      },
+      {
+        title: "Dated Research Findings on Platform Labor",
+        url: "https://soc.ucsb.edu/research/platform-labor-2026",
+        published_at: "2026-06-01T00:00:00.000Z",
+      },
+      {
+        title: "Interview on Offshore Finance",
+        url: "https://www.youtube.com/watch?v=abc123xyz",
+      },
+      {
+        title: "Longform thread on kleptocracy",
+        url: "https://x.com/oliverbullough/status/1900000000000000001",
+      },
+    ];
+
+    for (const valid of validMultiAuthorWorks) {
+      assert.equal(
+        isCleanAuthorWorkItem(valid, { authorName: "Oliver Bullough", isPersonalSite: false }),
+        true,
+        `isCleanAuthorWorkItem must keep genuine multi-author work: ${valid.title} (${valid.url})`
+      );
+    }
+
+    // Personal-site short essays MUST still pass cleanly
+    assert.equal(
+      isCleanAuthorWorkItem(
+        { title: "Beating the Averages", url: "https://essays-personal.example/avg.html" },
+        { authorName: "Paul Graham", isPersonalSite: true }
+      ),
+      true
+    );
+    assert.equal(
+      isCleanAuthorWorkItem(
+        { title: "Superlinear Returns", url: "https://essays-personal.example/superlinear.html" },
+        { authorName: "Paul Graham", isPersonalSite: true }
+      ),
+      true
+    );
+  });
+
   it("static D9 guard: author-firecrawl.ts has ZERO Exa, ZERO Firecrawl Local, ZERO hardcoded editorial domains, and ZERO Worker anti-patterns", () => {
     const src = fs.readFileSync(path.join(WORKERS_DIR, "author-firecrawl.ts"), "utf8");
     const banned = [

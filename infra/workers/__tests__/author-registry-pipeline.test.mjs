@@ -518,8 +518,8 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
                 feed_url: "https://example-news.org/author/jane/rss",
                 same_as: ["https://janereporter.com"],
                 articles: [
-                  { title: "Story A", url: "https://example-news.org/story-a" },
-                  { title: "Story B", url: "https://example-news.org/story-b" },
+                  { title: "Story A", url: "https://example-news.org/2026/story-a" },
+                  { title: "Story B", url: "https://example-news.org/2026/story-b" },
                 ],
               },
             },
@@ -541,7 +541,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
           return Response.json({
             status: "completed",
             data: [
-              { json: { articles: [{ title: "Story C", url: "https://example-news.org/story-c" }] } },
+              { json: { articles: [{ title: "Story C", url: "https://example-news.org/2026/story-c" }] } },
             ],
           });
         }
@@ -552,7 +552,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
           return Response.json({
             status: "completed",
             data: [
-              { json: { articles: [{ title: "Story D", url: "https://example-news.org/story-d" }] } },
+              { json: { articles: [{ title: "Story D", url: "https://example-news.org/2026/story-d" }] } },
             ],
           });
         }
@@ -880,7 +880,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Author of Moneyland.",
         same_as: [],
-        articles: [{ title: "Oliver Story", url: "https://multi-outlet.example/oliver-1" }],
+        articles: [{ title: "Oliver Story", url: "https://multi-outlet.example/2026/oliver-1" }],
         article_count: 1,
         source: "firecrawl_scrape",
         enrichment_layer: "firecrawl",
@@ -910,7 +910,7 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
         rsshub_route: null,
         bio: "Sociologist at UCSB.",
         same_as: [],
-        articles: [{ title: "Hannah Story", url: "https://multi-outlet.example/hannah-1" }],
+        articles: [{ title: "Hannah Story", url: "https://multi-outlet.example/2026/hannah-1" }],
         article_count: 1,
         source: "html_avatar_img",
         enrichment_layer: "native_signals",

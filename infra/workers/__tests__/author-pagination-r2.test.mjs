@@ -18,6 +18,7 @@ import {
 } from "../author-registry.ts";
 import {
   extractPaginationLinksFromHtml,
+  fetchIncrementalArchivePage,
   handleAuthorArticlesPage,
   handleAuthorById,
   handleAuthorResolve,
@@ -1334,5 +1335,248 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("fetchIncrementalArchivePage filters raw HTML mega-menu/nav/aside/menu junk and falls back to 1-credit Firecrawl on multi-author ?page=2", async () => {
+    const originalFetch = globalThis.fetch;
+    const firecrawlRequests = [];
+    const navOnlyHtml = `<!doctype html><html><head>
+      <link rel="next" href="https://daily-news.example/profile/oliverbullough?page=3" />
+    </head><body>
+      <header>
+        <nav>
+          <a href="/us-news/us-politics">US politics</a>
+          <a href="/us-news/midterms-2026">Midterms 2026</a>
+          <a href="/environment/climate-crisis">Climate crisis</a>
+        </nav>
+      </header>
+      <menu>
+        <a href="/world/middleeast">Middle East</a>
+        <a href="/us-news/us-immigration">US immigration</a>
+      </menu>
+      <aside>
+        <a href="/thefilter">The Filter</a>
+        <a href="/commentisfree">View all Opinion</a>
+        <a href="/commentisfree/video">Opinion videos</a>
+      </aside>
+      <div class="mega-menu">
+        <a href="/us-news/us-politics">US politics</a>
+        <a href="/us-news/midterms-2026">Midterms 2026</a>
+        <a href="/environment/climate-crisis">Climate crisis</a>
+        <a href="/world/middleeast">Middle East</a>
+        <a href="/us-news/us-immigration">US immigration</a>
+        <a href="/thefilter">The Filter</a>
+        <a href="/commentisfree">View all Opinion</a>
+        <a href="/commentisfree/video">Opinion videos</a>
+      </div>
+      <main><!-- JS-hydrated article list --></main>
+    </body></html>`;
+
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://daily-news.example/profile/oliverbullough?page=2") {
+          return new Response(navOnlyHtml, {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
+          const body = JSON.parse(String(init?.body || "{}"));
+          firecrawlRequests.push(body);
+          return Response.json({
+            success: true,
+            data: {
+              markdown: [
+                "# Oliver Bullough",
+                "",
+                "## [How Illicit Capital Shaped Modern Offshore Havens](https://daily-news.example/world/2026/oct/20/how-illicit-capital-shaped-offshore-havens)",
+                "Oct 20, 2026 — Deep investigation into offshore legal wrappers.",
+                "",
+                "## [Why Beneficial Ownership Registers Keep Failing](https://daily-news.example/world/2026/oct/12/why-beneficial-ownership-registers-keep-failing)",
+                "Oct 12, 2026 — Tracking shell companies across European registries.",
+                "",
+                "## [Following Dirty Money Through London Property](https://daily-news.example/world/2026/oct/03/following-dirty-money-through-london-property)",
+                "Oct 3, 2026 — How anonymous trusts buy luxury real estate.",
+                "",
+                "- [US politics](https://daily-news.example/us-news/us-politics)",
+                "- [View all Opinion](https://daily-news.example/commentisfree)",
+                "",
+                "[Next page](https://daily-news.example/profile/oliverbullough?page=3)",
+              ].join("\n"),
+              links: ["https://daily-news.example/profile/oliverbullough?page=3"],
+              metadata: {
+                sourceURL: "https://daily-news.example/profile/oliverbullough?page=2",
+              },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      // 1. With Firecrawl configured: nav-only raw HTML must NOT count as success -> falls back to 1-credit Firecrawl!
+      const withFc = await fetchIncrementalArchivePage(
+        "https://daily-news.example/profile/oliverbullough?page=2",
+        {
+          authorId: "11111111-2222-5333-8444-555555555555",
+          authorName: "Oliver Bullough",
+          domain: "daily-news.example",
+          isPersonalSite: false,
+        },
+        { FIRECRAWL_API_KEY: "fc-page2-fallback-key" }
+      );
+
+      assert.equal(withFc.method, "firecrawl");
+      assert.equal(firecrawlRequests.length, 1, "Must spend exactly 1 Firecrawl scrape credit");
+      assert.deepEqual(firecrawlRequests[0].formats, ["markdown", "links"]);
+      assert.equal(firecrawlRequests[0].onlyMainContent, true);
+      assert.deepEqual(
+        withFc.articles.map((a) => a.title),
+        [
+          "How Illicit Capital Shaped Modern Offshore Havens",
+          "Why Beneficial Ownership Registers Keep Failing",
+          "Following Dirty Money Through London Property",
+        ]
+      );
+      assert.deepEqual(withFc.discoveredNextUrls, [
+        "https://daily-news.example/profile/oliverbullough?page=3",
+      ]);
+
+      // 2. Without Firecrawl configured: must NEVER fall back to chrome-inclusive raw HTML or leak nav links!
+      const withoutFc = await fetchIncrementalArchivePage(
+        "https://daily-news.example/profile/oliverbullough?page=2",
+        {
+          authorId: "11111111-2222-5333-8444-555555555555",
+          authorName: "Oliver Bullough",
+          domain: "daily-news.example",
+          isPersonalSite: false,
+        },
+        {}
+      );
+      assert.equal(withoutFc.method, "html");
+      assert.deepEqual(withoutFc.articles, [], "Must return 0 articles instead of injecting navbar junk");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("auto-heals live-observed nav/corporate/academic junk from R2 and immediately advances to unseen archive page when cursor exceeds healed count", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "daily-news.example",
+      authorName: "Hannah Wohl",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+
+    const cleanArticles = Array.from({ length: 18 }, (_, i) =>
+      makeSampleArticle(i + 1, {
+        title: `Sociological Field Study #${i + 1}: Art Markets and Creativity`,
+        url: `https://daily-news.example/culture/2026/nov/${String((i % 27) + 1).padStart(2, "0")}/study-${i + 1}`,
+        source_name: "Daily News",
+      })
+    );
+    const livePoisonedEntries = [
+      { title: "US politics", url: "https://daily-news.example/us-news/us-politics", published_at: null, summary: null },
+      { title: "Midterms 2026", url: "https://daily-news.example/us-news/midterms-2026", published_at: null, summary: null },
+      { title: "Climate crisis", url: "https://daily-news.example/environment/climate-crisis", published_at: null, summary: null },
+      { title: "Middle East", url: "https://daily-news.example/world/middleeast", published_at: null, summary: null },
+      { title: "US immigration", url: "https://daily-news.example/us-news/us-immigration", published_at: null, summary: null },
+      { title: "The Filter", url: "https://daily-news.example/thefilter", published_at: null, summary: null },
+      { title: "View all Opinion", url: "https://daily-news.example/commentisfree", published_at: null, summary: null },
+      { title: "Opinion videos", url: "https://daily-news.example/commentisfree/video", published_at: null, summary: null },
+      { title: "Author Events", url: "https://book-publisher.example/landing-page/author-events", published_at: null, summary: null },
+      { title: "About Hachette Book Group", url: "https://book-publisher.example/landing-page/about-hachette-book-group", published_at: null, summary: null },
+      { title: "Privacy Policy.", url: "https://book-publisher.example/legal-notice", published_at: null, summary: null },
+      { title: "Our Leadership", url: "https://book-publisher.example/leadership", published_at: null, summary: null },
+      { title: "Code of Ethics", url: "https://book-publisher.example/code-of-ethics", published_at: null, summary: null },
+      { title: "Social Movements", url: "https://soc.ucsb.edu/research/social-movements", published_at: null, summary: null },
+      { title: "Undergraduate Studies Overview", url: "https://soc.ucsb.edu/undergraduate-studies/overview", published_at: null, summary: null },
+      { title: "Prospective Majors", url: "https://soc.ucsb.edu/undergraduate-studies/prospective-majors", published_at: null, summary: null },
+      { title: "Change Of Major Procedures", url: "https://soc.ucsb.edu/undergraduate-studies/change-major-procedures", published_at: null, summary: null },
+      { title: "Undergraduate Research Opportunities", url: "https://soc.ucsb.edu/undergraduate-studies/undergraduate-research-opportunities", published_at: null, summary: null },
+      { title: "Honors Program", url: "https://soc.ucsb.edu/undergraduate-studies/honors-program", published_at: null, summary: null },
+      { title: "Conversation Analysis", url: "https://soc.ucsb.edu/research/conversation-analysis", published_at: null, summary: null },
+      { title: "Global Studies", url: "https://soc.ucsb.edu/research/global-studies", published_at: null, summary: null },
+    ];
+
+    const poisonedRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "daily-news.example",
+      display_name: "Hannah Wohl",
+      normalized_name: "hannah wohl",
+      is_personal_site: false,
+      avatar_source_url: "https://daily-news.example/hannah.jpg",
+      avatar_r2_key: null,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://daily-news.example/profile/hannah-wohl",
+      rsshub_route: null,
+      bio: "Sociologist studying art markets.",
+      same_as: [],
+      articles: [...cleanArticles, ...livePoisonedEntries],
+      article_count: cleanArticles.length + livePoisonedEntries.length,
+      fetched_page_urls: ["https://daily-news.example/profile/hannah-wohl"],
+      next_archive_urls: ["https://daily-news.example/profile/hannah-wohl?page=2"],
+      source: "json_ld_author_image",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const healRes = healAuthorRegistryRecord(poisonedRecord);
+    assert.equal(healRes.droppedCount, livePoisonedEntries.length);
+    assert.equal(healRes.record.articles.length, 18);
+    assert.equal(healRes.record.article_count, 18);
+
+    await bucket.put(authorRegistryByIdKey(authorId), JSON.stringify(poisonedRecord));
+
+    const fetchedPages = [];
+    const resp = await handleAuthorArticlesPage(
+      new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=18&limit=20&kind=all`),
+      authorId,
+      undefined,
+      { CONTENT_BUCKET: bucket },
+      {
+        pageFetcher: async (pageUrl) => {
+          fetchedPages.push(pageUrl);
+          return {
+            pageUrl,
+            finalUrl: pageUrl,
+            articles: [
+              {
+                title: "How Collectors Decide What Counts as Contemporary Art",
+                url: "https://daily-news.example/culture/2026/oct/10/how-collectors-decide-contemporary-art",
+                published_at: "2026-10-10T00:00:00Z",
+                source_domain: "daily-news.example",
+                source_name: "Daily News",
+                content_kind: "article",
+              },
+              {
+                title: "US politics",
+                url: "https://daily-news.example/us-news/us-politics",
+                published_at: null,
+                summary: null,
+              },
+            ],
+            discoveredNextUrls: [],
+            method: "firecrawl",
+          };
+        },
+      }
+    );
+
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    assert.deepEqual(fetchedPages, ["https://daily-news.example/profile/hannah-wohl?page=2"]);
+    assert.equal(data.fetched_new_count, 1);
+    assert.equal(data.returned_count, 1);
+    assert.equal(data.article_count, 19);
+    assert.equal(data.articles[0].title, "How Collectors Decide What Counts as Contemporary Art");
   });
 });

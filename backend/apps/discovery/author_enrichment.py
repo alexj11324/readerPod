@@ -128,7 +128,29 @@ _NON_ARTICLE_DIRECTORY_PATH_RE = re.compile(
     r"checkout|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|"
     r"catalog|catalogue|membership|accessibility|accessibility-statement|events?|faculty|"
     r"departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|"
-    r"research-areas?|people|staff|sitemap|faqs?)(?:/|$)",
+    r"landing-pages?|undergraduate-studies|graduate-studies|code-of-ethics|leadership|"
+    r"honors-programs?|prospective-majors?|change-of-major|change-major|academic-programs?|"
+    r"degree-programs?|research-areas?|people|staff|sitemap|faqs?)(?:/|$)",
+    re.IGNORECASE,
+)
+_DEPARTMENT_RESEARCH_AREA_PATH_RE = re.compile(
+    r"(?:^|/)research/[a-z0-9-]+$",
+    re.IGNORECASE,
+)
+_DATED_URL_PATH_RE = re.compile(
+    r"(?:/(?:19|20)\d{2}(?:/|$)|\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b)"
+)
+_ACADEMIC_WORK_PATH_RE = re.compile(
+    r"(?:^|/)(?:article|doi|stable|pii)/[^/]+",
+    re.IGNORECASE,
+)
+_RESEARCH_ACADEMIC_EXEMPT_PATH_RE = re.compile(
+    r"(?:^|/)(?:article|doi|papers?)/",
+    re.IGNORECASE,
+)
+_TRAILING_CHROME_PUNCT_RE = re.compile(r"[\s.!:;—–-]+$")
+_UNDATED_ABOUT_ORG_TITLE_RE = re.compile(
+    r"^about\s+[a-z0-9&'.-]+(?:\s+[a-z0-9&'.-]+){0,3}$",
     re.IGNORECASE,
 )
 _BARE_INDEX_SECTION_PATH_RE = re.compile(
@@ -195,6 +217,8 @@ _NON_ARTICLE_TITLES = frozenset(
     {
         "about",
         "about me",
+        "about the author",
+        "about us",
         "academics",
         "accessibility",
         "accessibility statement",
@@ -206,6 +230,7 @@ _NON_ARTICLE_TITLES = frozenset(
         "archive",
         "archives",
         "articles",
+        "author events",
         "back",
         "back to top",
         "blog",
@@ -216,6 +241,8 @@ _NON_ARTICLE_TITLES = frozenset(
         "catalog",
         "catalogue",
         "categories",
+        "change of major",
+        "code of ethics",
         "collections",
         "contact",
         "contact us",
@@ -236,12 +263,15 @@ _NON_ARTICLE_TITLES = frozenset(
         "follow",
         "genres",
         "graduate",
+        "graduate studies",
         "help",
         "help center",
         "home",
+        "honors program",
         "imprints",
         "issues",
         "latest",
+        "leadership",
         "learn more",
         "load more",
         "log in",
@@ -257,7 +287,9 @@ _NON_ARTICLE_TITLES = frozenset(
         "next page",
         "older",
         "older posts",
+        "opinion videos",
         "order support",
+        "our leadership",
         "people",
         "permissions",
         "podcast",
@@ -271,6 +303,7 @@ _NON_ARTICLE_TITLES = frozenset(
         "privacy",
         "privacy policy",
         "programs",
+        "prospective majors",
         "publicity",
         "read more",
         "reading list",
@@ -304,6 +337,8 @@ _NON_ARTICLE_TITLES = frozenset(
         "terms of service",
         "topics",
         "undergraduate",
+        "undergraduate research",
+        "undergraduate studies",
         "videos",
         "writing",
     }
@@ -312,13 +347,23 @@ _BOILERPLATE_TITLE_RE = re.compile(
     r"^(?:"
     r"(?:subscribe|sign\s+(?:up|in)|log\s+in|register|join|donate|support\s+us)"
     r"(?:\s+(?:now|today|here|free|for\s+free|to\s+\S+(?:\s+\S+){0,3}))?|"
-    r"browse(?:\s+all)?(?:\s+\S+){0,3}|"
+    r"(?:browse|view|see)\s+all(?:\s+\S+){0,4}|"
+    r"browse(?:\s+\S+){0,3}|"
     r"reading\s+lists?|"
     r"all\s+(?:issues|articles|posts|books|genres|imprints|collections|topics|categories|authors|contributors)|"
     r"accessibility(?:\s+statement|\s+policy)?|"
     r"privacy(?:\s+policy|\s+notice)?|"
     r"terms(?:\s+of\s+(?:service|use))?|"
     r"cookie(?:\s+policy|\s+settings|\s+preferences)?|"
+    r"(?:our\s+)?leadership(?:\s+team)?|"
+    r"(?:our\s+)?code\s+of\s+ethics|"
+    r"author\s+events?|"
+    r"honors?\s+programs?(?:\s+(?:overview|requirements?|handbook|admissions?|application))?|"
+    r"prospective\s+(?:majors?|students?)(?:\s+(?:overview|info|information|guide))?|"
+    r"change\s+of\s+major(?:\s+(?:procedures?|process|forms?|requirements?|guidelines?|policy|request))?|"
+    r"(?:undergraduate|graduate)\s+(?:studies|research)"
+    r"(?:\s+(?:overview|opportunities|programs?|requirements?|handbook|resources?|guide|advising|information|info))?|"
+    r"(?:opinion|news|culture|world|politics|sport|sports|business|lifestyle|latest)\s+videos?|"
     r"(?:rights\s+(?:&|and)\s+permissions|permissions\s+(?:&|and)\s+rights)|"
     r"(?:press\s+(?:&|and)\s+publicity|publicity\s+(?:&|and)\s+press|media\s+kit|press\s+(?:room|kit|inquiries|releases?))|"
     r"(?:(?:e-?commerce\s+)?order\s+support|customer\s+(?:support|service)|help\s+(?:center|desk))|"
@@ -326,7 +371,7 @@ _BOILERPLATE_TITLE_RE = re.compile(
     r"research\s+overview|"
     r"(?:faculty|staff|people)(?:\s+directory|\s+profiles?|\s+list)?|"
     r"department(?:al)?\s+(?:overview|directory|news|events)|"
-    r"(?:academic|undergraduate|graduate)\s+programs?|"
+    r"(?:academic|undergraduate|graduate|degree)\s+programs?|"
     r"course\s+(?:catalog|offerings|schedule)|"
     r"submission\s+guidelines|"
     r"editorial\s+masthead|"
@@ -1589,19 +1634,81 @@ def _is_retail_bookstore_catalog_url(url: str) -> bool:
     return False
 
 
-def _is_chrome_or_boilerplate_title(title: str) -> bool:
+def _has_dated_article_url(url: str) -> bool:
+    """Return True when the URL path carries an explicit publication year/date segment."""
+    if not url:
+        return False
+    path = urlsplit(url).path.rstrip("/")
+    return bool(_DATED_URL_PATH_RE.search(path))
+
+
+def _has_academic_article_path(url: str) -> bool:
+    """Return True when the URL path uses standard academic article/DOI/JSTOR/PII routing."""
+    if not url:
+        return False
+    return bool(_ACADEMIC_WORK_PATH_RE.search(urlsplit(url).path))
+
+
+def _is_undated_department_research_area_url(
+    url: str,
+    *,
+    published_at: str | None = None,
+) -> bool:
+    """Reject undated department research-area URLs like /research/global-studies."""
+    if published_at or not url:
+        return False
+    path = urlsplit(url).path.rstrip("/")
+    if not _DEPARTMENT_RESEARCH_AREA_PATH_RE.search(path):
+        return False
+    if _has_dated_article_url(url):
+        return False
+    if _RESEARCH_ACADEMIC_EXEMPT_PATH_RE.search(path):
+        return False
+    return True
+
+
+def _has_dated_or_deep_article_slug(url: str) -> bool:
+    """Require >= 4 hyphenated words in leaf slug OR explicit date path OR academic article/DOI path."""
+    if _has_dated_article_url(url) or _has_academic_article_path(url):
+        return True
+    path = urlsplit(url).path.rstrip("/")
+    leaf = path.rsplit("/", 1)[-1] if "/" in path else path
+    leaf = re.sub(r"\.[a-z0-9]{1,5}$", "", leaf, flags=re.IGNORECASE)
+    slug_parts = [
+        p
+        for p in re.split(r"[-_]+", leaf)
+        if len(p) >= 2 and re.search(r"[a-z0-9]", p, re.IGNORECASE)
+    ]
+    return len(slug_parts) >= 4
+
+
+def _is_chrome_or_boilerplate_title(
+    title: str,
+    *,
+    url: str = "",
+    published_at: str | None = None,
+) -> bool:
     """Reject site chrome, CTA, legal, storefront, promo, CV/book-list, and academic-directory link labels."""
     clean = re.sub(r"\s+", " ", (title or "")).strip()
     if not clean:
         return True
-    lower = clean.lower()
+    normalized = _TRAILING_CHROME_PUNCT_RE.sub("", clean).strip()
+    if not normalized:
+        return True
+    lower = normalized.lower()
     if (
         lower in _NON_ARTICLE_TITLES
         or "| contributor" in lower
         or bool(re.search(r"\bcontributors?\s+index\b", lower))
-        or bool(_PAGINATION_LABEL_RE.match(clean))
-        or bool(_BOILERPLATE_TITLE_RE.match(clean))
-        or bool(_CV_OR_BOOK_LIST_TITLE_RE.search(clean))
+        or bool(_PAGINATION_LABEL_RE.match(normalized))
+        or bool(_BOILERPLATE_TITLE_RE.match(normalized))
+        or bool(_CV_OR_BOOK_LIST_TITLE_RE.search(normalized))
+    ):
+        return True
+    if (
+        not published_at
+        and (not url or not _has_dated_article_url(url))
+        and bool(_UNDATED_ABOUT_ORG_TITLE_RE.match(normalized))
     ):
         return True
     return False
@@ -1688,8 +1795,7 @@ def _has_genuine_article_work_signal(
     if content_kind in {"podcast", "video", "x_article"}:
         return True
 
-    path = urlsplit(url).path.rstrip("/")
-    has_dated_path = bool(re.search(r"/20\d{2}(?:/|$)", path))
+    has_dated_path = _has_dated_article_url(url)
 
     # Pure undated category/taxonomy labels (e.g. "Biography & Memoir", "Mind, Body, Spirit",
     # "Gender and Sexuality", "Race, Ethnicity, Nation") are navigation chrome unless dated.
@@ -1706,13 +1812,8 @@ def _has_genuine_article_work_signal(
     if len(words) >= 4:
         return True
 
-    # Dated (/20xx/) or deep article URL slug (>= 3 hyphenated words in leaf slug)
-    if has_dated_path:
-        return True
-    leaf = path.rsplit("/", 1)[-1] if "/" in path else path
-    leaf = re.sub(r"\.[a-z0-9]{1,5}$", "", leaf, flags=re.IGNORECASE)
-    slug_parts = [p for p in leaf.split("-") if p and re.search(r"[a-z0-9]", p, re.IGNORECASE)]
-    return len(slug_parts) >= 3
+    # Dated (/20xx/), academic (/article/, /doi/, /stable/, /pii/), or deep article URL slug (>= 4 words)
+    return _has_dated_or_deep_article_slug(url)
 
 
 def _profile_slug_matches_author(slug: str, author_name: str) -> bool:
@@ -1939,23 +2040,25 @@ def parse_firecrawl_archive_markdown_and_links(
             if is_personal_site
             else (cjk_len < 8 and len(title) < 10)
         )
-        if (
-            too_short
-            or len(title) > 200
-            or _is_chrome_or_boilerplate_title(title)
-            or _is_book_review_about_author(title, author_name)
-        ):
-            continue
-
-        audio_url = abs_href if _AUDIO_EXT_RE.search(abs_href) else ""
-        content_kind = classify_firecrawl_content_kind(abs_href, title=title, audio_url=audio_url)
-        if content_kind not in {"podcast", "video", "x_article"} and _NON_ARTICLE_DIRECTORY_PATH_RE.search(h_path):
+        if too_short or len(title) > 200 or _is_book_review_about_author(title, author_name):
             continue
 
         raw_trailing = (markdown or "")[tok["end"] : tok["end"] + 260]
         break_match = _TRAILING_CARD_BREAK_RE.search(raw_trailing)
         trailing = raw_trailing[: break_match.start()] if break_match else raw_trailing
         published_at = _extract_date_from_url_or_text(abs_href, f"{' '.join(extra_lines)}\n{trailing}")
+
+        if _is_chrome_or_boilerplate_title(title, url=abs_href, published_at=published_at):
+            continue
+
+        audio_url = abs_href if _AUDIO_EXT_RE.search(abs_href) else ""
+        content_kind = classify_firecrawl_content_kind(abs_href, title=title, audio_url=audio_url)
+        if content_kind not in {"podcast", "video", "x_article"} and (
+            _NON_ARTICLE_DIRECTORY_PATH_RE.search(h_path)
+            or _is_undated_department_research_area_url(abs_href, published_at=published_at)
+        ):
+            continue
+
         summary = ""
         for extra in extra_lines:
             if len(extra) >= 24:
@@ -2551,13 +2654,14 @@ def _merge_firecrawl_structured(
             continue
         url = str(raw_art.get("url") or "").strip()
         title = str(raw_art.get("title") or "").strip()
+        raw_published = raw_art.get("published_at")
         if (
             url.startswith(("http://", "https://"))
             and title
             and not _is_chrome_or_helpdesk_host(url)
             and not _is_static_asset_or_document_url(url)
             and not _is_retail_bookstore_catalog_url(url)
-            and not _is_chrome_or_boilerplate_title(title)
+            and not _is_chrome_or_boilerplate_title(title, url=url, published_at=raw_published)
         ):
             item_domain = normalize_domain(url)
             audio_url = str(raw_art.get("audio_url") or "").strip() or (
@@ -2569,12 +2673,21 @@ def _merge_firecrawl_structured(
                 summary=str(raw_art.get("summary") or ""),
                 audio_url=audio_url,
             )
+            art_path = urlsplit(url).path.rstrip("/")
+            if content_kind not in {"podcast", "video", "x_article"} and (
+                not art_path
+                or art_path == "/"
+                or _BARE_INDEX_SECTION_PATH_RE.match(art_path)
+                or _NON_ARTICLE_DIRECTORY_PATH_RE.search(art_path)
+                or _is_undated_department_research_area_url(url, published_at=raw_published)
+            ):
+                continue
             incoming_articles.append(
                 {
                     "title": title,
                     "url": url,
                     "summary": str(raw_art.get("summary") or "").strip(),
-                    "published_at": raw_art.get("published_at"),
+                    "published_at": raw_published,
                     "cover_image_url": str(raw_art.get("cover_image_url") or "").strip(),
                     "source_domain": item_domain,
                     "source_name": str(raw_art.get("source_name") or item_domain).strip(),
@@ -2861,10 +2974,13 @@ def run_layer2_firecrawl(
                     summary=r_summary,
                     audio_url=audio_url,
                 )
-                if content_kind not in {"podcast", "video", "x_article"} and _NON_ARTICLE_DIRECTORY_PATH_RE.search(r_path):
+                if content_kind not in {"podcast", "video", "x_article"} and (
+                    _NON_ARTICLE_DIRECTORY_PATH_RE.search(r_path)
+                    or _is_undated_department_research_area_url(r_url, published_at=r_published)
+                ):
                     continue
                 if (
-                    _is_chrome_or_boilerplate_title(r_title)
+                    _is_chrome_or_boilerplate_title(r_title, url=r_url, published_at=r_published)
                     or _is_book_review_about_author(r_title, effective_name)
                 ):
                     continue

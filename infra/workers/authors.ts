@@ -1721,14 +1721,18 @@ function extractArticlesFromHtml(
   html: string,
   pageUrl: string,
   domain: string,
-  sourceName: string | null
+  sourceName: string | null,
+  options?: { isPersonalSite?: boolean }
 ): ResolvedAuthorArticle[] {
   const withoutChrome = html
     .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, " ")
     .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, " ")
-    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ");
+    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, " ")
+    .replace(/<menu\b[^>]*>[\s\S]*?<\/menu>/gi, " ");
   const mainArticles = extractArticlesFromHtmlChunk(withoutChrome, pageUrl, domain, sourceName);
   if (mainArticles.length >= 3) return mainArticles;
+  if (options?.isPersonalSite === false) return mainArticles;
   return extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName);
 }
 
@@ -3794,7 +3798,8 @@ async function enrichMultiAuthorWriter(
       profilePage.html,
       profilePage.finalUrl,
       domain,
-      domain
+      domain,
+      { isPersonalSite: false }
     );
     for (const a of profileArticles) appendArticle(a);
   }
@@ -4653,21 +4658,40 @@ export async function fetchIncrementalArchivePage(
       }
     }
 
-    const extracted = extractArticlesFromHtml(
+    const cleanOptions = {
+      authorName: context.authorName,
+      isPersonalSite: context.isPersonalSite,
+    };
+    const rawHtmlArticles = extractArticlesFromHtml(
       rawText,
       finalUrl,
       pageDomain,
-      context.isPersonalSite ? context.authorName : pageDomain
-    ).map(normalizeRegistryArticle);
+      context.isPersonalSite ? context.authorName : pageDomain,
+      { isPersonalSite: context.isPersonalSite }
+    );
+    const cleanHtmlArticles = rawHtmlArticles
+      .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))
+      .map(normalizeRegistryArticle);
     const discoveredNextUrls = extractPaginationLinksFromHtml(rawText, finalUrl, pageDomain);
-    if (extracted.length === 0) {
+    if (
+      cleanHtmlArticles.length === 0 ||
+      (!context.isPersonalSite && cleanHtmlArticles.length < 3)
+    ) {
       const fcFallback = await tryFirecrawlFallback(finalUrl);
-      if (fcFallback) return fcFallback;
+      if (fcFallback) {
+        return {
+          ...fcFallback,
+          discoveredNextUrls:
+            fcFallback.discoveredNextUrls.length > 0
+              ? fcFallback.discoveredNextUrls
+              : discoveredNextUrls,
+        };
+      }
     }
     return {
       pageUrl: cleanUrl,
       finalUrl,
-      articles: extracted,
+      articles: cleanHtmlArticles,
       discoveredNextUrls,
       method: "html",
     };
@@ -4789,9 +4813,6 @@ export async function handleAuthorArticlesPage(
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
 
   if (!needsMoreFromArchives) {
-    if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
-      await saveAuthorRegistryRecord(env, record, { ctx });
-    }
     const slice = cachedFiltered.slice(offset, offset + limit);
     const hasMoreInCache = cachedFiltered.length > offset + slice.length;
     const hasUnseenArchives =

@@ -15,6 +15,9 @@ from apps.discovery.author_enrichment import (
     TARGET_INITIAL_ARTICLES,
     AuthorAcquisitionResult,
     FirecrawlCloudAuthorClient,
+    _has_dated_or_deep_article_slug,
+    _is_chrome_or_boilerplate_title,
+    _is_undated_department_research_area_url,
     canonicalize_firecrawl_url,
     classify_firecrawl_content_kind,
     fetch_next_author_archive_pages_via_firecrawl,
@@ -840,6 +843,244 @@ def test_classify_firecrawl_content_kind_publisher_audio_and_podcast_titles():
         )
         == "video"
     )
+
+
+def test_wave5_rejects_live_nav_corporate_and_academic_department_junk_while_keeping_real_works():
+    # Direct unit assertions on tightened slug/title/research-area helpers
+    assert _has_dated_or_deep_article_slug("https://dept.univ.example/undergraduate-studies/change-major-procedures") is False
+    assert _has_dated_or_deep_article_slug("https://book-store.example/landing-page/author-events") is False
+    assert _has_dated_or_deep_article_slug("https://example-daily.org/us-news/us-midterms-2026") is False
+    assert _has_dated_or_deep_article_slug("https://example-daily.org/investigations/how-dark-money-pipelines-work") is True
+    assert _has_dated_or_deep_article_slug("https://example-daily.org/world/2026/nov/18/short") is True
+    assert _has_dated_or_deep_article_slug("https://journals.example.org/doi/10.1177/00031224211000001") is True
+    assert _has_dated_or_deep_article_slug("https://academic.example.edu/soc/article/551234") is True
+    assert _has_dated_or_deep_article_slug("https://archive.example.org/stable/2095674") is True
+    assert _has_dated_or_deep_article_slug("https://science.example.org/science/article/pii/S0304422X21000123") is True
+
+    assert _is_chrome_or_boilerplate_title("Privacy Policy.") is True
+    assert _is_chrome_or_boilerplate_title("Code of Ethics.") is True
+    assert _is_chrome_or_boilerplate_title("About Hachette Book Group", url="https://book-store.example/company/about-hachette-book-group") is True
+    assert (
+        _is_chrome_or_boilerplate_title(
+            "About Time for Reform",
+            url="https://example-daily.org/commentisfree/2026/nov/12/about-time-for-reform",
+        )
+        is False
+    )
+
+    assert _is_undated_department_research_area_url("https://dept.univ.example/research/social-movements") is True
+    assert _is_undated_department_research_area_url("https://dept.univ.example/research/global-studies") is True
+    assert _is_undated_department_research_area_url("https://lab.example.org/research/2026-04-12-art-valuation-models") is False
+    assert _is_undated_department_research_area_url("https://dept.univ.example/research/papers/creative-judgment-study") is False
+
+    live_junk_items = [
+        ("US politics", "https://example-daily.org/us-news/us-politics"),
+        ("Midterms 2026", "https://example-daily.org/us-news/us-midterms-2026"),
+        ("Climate crisis", "https://example-daily.org/environment/climate-crisis"),
+        ("Middle East", "https://example-daily.org/world/middle-east"),
+        ("US immigration", "https://example-daily.org/us-news/us-immigration"),
+        ("The Filter", "https://example-daily.org/thefilter/the-filter"),
+        ("View all Opinion", "https://example-daily.org/commentisfree/all"),
+        ("Opinion videos", "https://example-daily.org/video/opinion-videos"),
+        ("Author Events", "https://book-store.example/landing-page/author-events"),
+        ("About Hachette Book Group", "https://book-store.example/company/about-hachette-book-group"),
+        ("Privacy Policy.", "https://book-store.example/legal-notice/privacy-policy-notice"),
+        ("Our Leadership", "https://book-store.example/leadership/our-leadership"),
+        ("Code of Ethics", "https://book-store.example/code-of-ethics"),
+        ("Undergraduate Studies Overview", "https://dept.univ.example/undergraduate-studies/overview"),
+        ("Prospective Majors", "https://dept.univ.example/undergraduate-studies/prospective-majors"),
+        ("Change Of Major Procedures", "https://dept.univ.example/undergraduate-studies/change-major-procedures"),
+        ("Change Of Major Procedures", "https://dept.univ.example/info/change-major-procedures"),
+        ("Undergraduate Research Opportunities", "https://dept.univ.example/info/undergraduate-research"),
+        ("Graduate Studies", "https://dept.univ.example/graduate-studies/overview"),
+        ("Honors Program", "https://dept.univ.example/honors-program"),
+        ("Social Movements", "https://dept.univ.example/research/social-movements"),
+        ("Global Studies", "https://dept.univ.example/research/global-studies"),
+        ("Department Form Guide", "https://dept.univ.example/info/student-form-guide"),
+    ]
+
+    markdown_lines = [
+        "# Hannah Wohl | Example Daily",
+        "",
+        "![Hannah Wohl](https://cdn.example-daily.org/portraits/hannah-wohl.jpg)",
+        "",
+        *[f"- [{title}]({url})" for title, url in live_junk_items],
+        "",
+        # Real articles, podcasts, and academic papers that MUST pass
+        "## [How Offshore Shell Networks Evade Sanctions Enforcement](https://example-daily.org/world/2026/nov/18/sanctions-shell-networks)",
+        "Nov 18, 2026 — Deep investigation into illicit finance.",
+        "",
+        "## [About Time for Reform](https://example-daily.org/commentisfree/2026/nov/12/about-time-for-reform)",
+        "",
+        "## [Dark Money](https://example-daily.org/investigations/how-dark-money-pipelines-work)",
+        "",
+        "## [The other Post Office scandal – podcast](https://example-daily.org/news/audio/2026/sep/25/the-other-post-office-scandal-podcast)",
+        "",
+        "- [Sociology of Art Markets Episode](https://podcasts.apple.com/us/podcast/art-markets/id777?i=12)",
+        "- [Creative Consensus](https://journals.example.org/doi/10.1177/00031224211000001)",
+        "- [Aesthetic Markets](https://academic.example.edu/soc/article/551234)",
+        "- [Valuation Norms](https://archive.example.org/stable/2095674)",
+        "- [Cultural Taste](https://science.example.org/science/article/pii/S0304422X21000123)",
+        "- [How Algorithmic Pricing Shapes Contemporary Art Markets](https://lab.example.org/research/2026-04-12-art-valuation-models)",
+        "- [Creative Judgment in Contemporary Visual Art Worlds](https://dept.univ.example/research/papers/creative-judgment-study)",
+    ]
+
+    parsed = parse_firecrawl_archive_markdown_and_links(
+        page_url="https://example-daily.org/profile/hannah-wohl",
+        markdown="\n".join(markdown_lines),
+        links=[],
+        metadata={"title": "Hannah Wohl | Example Daily"},
+        author_name="Hannah Wohl",
+        is_personal_site=False,
+    )
+
+    by_title = {a["title"]: a for a in parsed["articles"]}
+    for junk_title, _ in live_junk_items:
+        assert junk_title not in by_title, f"Wave 5 junk leaked from markdown: {junk_title!r}"
+
+    expected_valid = {
+        "How Offshore Shell Networks Evade Sanctions Enforcement",
+        "About Time for Reform",
+        "Dark Money",
+        "The other Post Office scandal – podcast",
+        "Sociology of Art Markets Episode",
+        "Creative Consensus",
+        "Aesthetic Markets",
+        "Valuation Norms",
+        "Cultural Taste",
+        "How Algorithmic Pricing Shapes Contemporary Art Markets",
+        "Creative Judgment in Contemporary Visual Art Worlds",
+    }
+    assert set(by_title) == expected_valid
+    assert by_title["The other Post Office scandal – podcast"]["content_kind"] == "podcast"
+    assert by_title["Sociology of Art Markets Episode"]["content_kind"] == "podcast"
+    assert by_title["Creative Consensus"]["content_kind"] == "article"
+
+    # Verify /v2/search also rejects undated department research-area, corporate, and nav junk even with descriptions
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if url_str == "https://api.firecrawl.dev/v2/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "web": [
+                            {
+                                "url": "https://dept.univ.example/research/social-movements",
+                                "title": "Social Movements",
+                                "description": "Department research area in social movements.",
+                            },
+                            {
+                                "url": "https://dept.univ.example/research/global-studies",
+                                "title": "Global Studies",
+                                "description": "Interdisciplinary research cluster.",
+                            },
+                            {
+                                "url": "https://book-store.example/company/about-hachette-book-group",
+                                "title": "About Hachette Book Group",
+                                "description": "Corporate overview and mission statement.",
+                            },
+                            {
+                                "url": "https://book-store.example/legal-notice/privacy-policy-notice",
+                                "title": "Privacy Policy.",
+                                "description": "Website privacy notice.",
+                            },
+                            {
+                                "url": "https://book-store.example/landing-page/author-events",
+                                "title": "Author Events",
+                                "description": "Upcoming bookstore appearances.",
+                            },
+                            {
+                                "url": "https://book-store.example/code-of-ethics",
+                                "title": "Code of Ethics",
+                                "description": "Corporate ethics standards.",
+                            },
+                            {
+                                "url": "https://book-store.example/leadership/our-leadership",
+                                "title": "Our Leadership",
+                                "description": "Executive leadership directory.",
+                            },
+                            {
+                                "url": "https://dept.univ.example/undergraduate-studies/change-major-procedures",
+                                "title": "Change Of Major Procedures",
+                                "description": "How students switch academic majors.",
+                            },
+                            {
+                                "url": "https://dept.univ.example/undergraduate-studies/prospective-majors",
+                                "title": "Prospective Majors",
+                                "description": "Information for prospective undergraduate majors.",
+                            },
+                            {
+                                "url": "https://dept.univ.example/honors-program",
+                                "title": "Honors Program",
+                                "description": "Senior thesis honors requirements.",
+                            },
+                            {
+                                "url": "https://example-daily.org/commentisfree/all",
+                                "title": "View all Opinion",
+                                "description": "All opinion columns.",
+                            },
+                            {
+                                "url": "https://example-daily.org/video/opinion-videos",
+                                "title": "Opinion videos",
+                                "description": "Video commentary hub.",
+                            },
+                            {
+                                "url": "https://example-daily.org/us-news/us-politics",
+                                "title": "US politics",
+                                "description": "",
+                            },
+                            {
+                                "url": "https://example-daily.org/us-news/us-midterms-2026",
+                                "title": "Midterms 2026",
+                                "description": "",
+                            },
+                            {
+                                "url": "https://example-daily.org/environment/climate-crisis",
+                                "title": "Climate crisis",
+                                "description": "",
+                            },
+                            {
+                                "url": "https://journals.example.org/doi/10.1177/00031224211000001",
+                                "title": "Creative Consensus",
+                                "description": "Peer-reviewed study of artistic evaluation.",
+                            },
+                            {
+                                "url": "https://other-daily.example/news/audio/2026/sep/25/dirty-money-podcast",
+                                "title": "Inside Dirty Money – podcast",
+                                "description": "Audio episode.",
+                            },
+                        ],
+                        "news": [],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc = FirecrawlCloudAuthorClient(
+        api_key="fc-wave5-test",
+        cf_aig_token="",
+        cf_aig_firecrawl_provider="",
+        http_client=mock_client,
+    )
+    res = run_layer2_firecrawl(
+        layer1=AuthorAcquisitionResult(
+            display_name="Hannah Wohl",
+            domain="example-daily.org",
+            is_multi_author_signal=True,
+        ),
+        author_name="Hannah Wohl",
+        domain="example-daily.org",
+        firecrawl_client=fc,
+    )
+    search_by_title = {a["title"]: a for a in res.articles}
+    assert set(search_by_title) == {
+        "Creative Consensus",
+        "Inside Dirty Money – podcast",
+    }
+    assert search_by_title["Inside Dirty Money – podcast"]["content_kind"] == "podcast"
 
 
 def test_author_enrichment_static_d9_and_v2_guards():
