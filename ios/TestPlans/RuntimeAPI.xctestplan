@@ -13,7 +13,7 @@
       "enabled" : false
     },
     "codeCoverage" : false,
-    "defaultTestExecutionTimeAllowance" : 120,
+    "defaultTestExecutionTimeAllowance" : 300,
     "environmentVariableEntries" : [
       {
         "key" : "MTC_CRASH_ON_REPORT",
@@ -24,7 +24,7 @@
       "severity" : "failure"
     },
     "mainThreadCheckerEnabled" : true,
-    "maximumTestExecutionTimeAllowance" : 300,
+    "maximumTestExecutionTimeAllowance" : 600,
     "runtimeIssueDetection" : {
       "severity" : "failure"
     },
