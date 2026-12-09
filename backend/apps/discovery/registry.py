@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 from django.conf import settings
@@ -31,6 +31,14 @@ from apps.library.models import CanonicalArticle
 _WHITESPACE_RE = re.compile(r"\s+")
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9._-]+")
 DEFAULT_STALE_AFTER_HOURS = 24
+DEFAULT_AUTHOR_PAGE_SIZE = 20
+MAX_AUTHOR_PAGE_SIZE = 50
+MAX_PERSISTED_AUTHOR_ARTICLES = 200
+MAX_FETCHED_PAGE_URLS = 500
+MAX_NEXT_ARCHIVE_URLS = 100
+CANONICAL_CONTENT_KIND_ORDER = ("article", "podcast", "newsletter", "x_article", "video")
+VALID_AUTHOR_CONTENT_KINDS = frozenset(CANONICAL_CONTENT_KIND_ORDER)
+_TRACKING_QUERY_PARAMS = frozenset({"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s"})
 
 
 def normalize_author_name(name: str) -> str:
@@ -113,6 +121,93 @@ def _dedupe_urls(urls: Iterable[str] | None) -> list[str]:
 
 def _merge_url_lists(existing: list[str] | None, incoming: list[str]) -> list[str]:
     return _dedupe_urls([*(existing or []), *incoming])
+
+
+def normalize_content_kind(
+    raw: str | None,
+    *,
+    url: str = "",
+    audio_url: str = "",
+) -> str:
+    """Normalize an AuthorArticle content_kind to the shared 5-value enum."""
+    cleaned = str(raw or "").strip().lower()
+    if cleaned == "podcast_episode":
+        cleaned = "podcast"
+    elif cleaned == "x_post":
+        cleaned = "x_article"
+    if cleaned in VALID_AUTHOR_CONTENT_KINDS:
+        return cleaned
+
+    if (audio_url or "").strip().startswith(("http://", "https://")):
+        return "podcast"
+
+    host = normalize_domain(url)
+    if host in {"x.com", "twitter.com"} or host.endswith((".x.com", ".twitter.com")):
+        return "x_article"
+    if host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
+        return "video"
+    if host == "podcasts.apple.com" or host.endswith(".podcasts.apple.com"):
+        return "podcast"
+    return "article"
+
+
+def normalize_archive_page_url(url: str | None) -> str:
+    """Canonicalize an archive/pagination URL while preserving meaningful pagination params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return ""
+    port = parsed.port
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    path = parsed.path.rstrip("/") or "/"
+    filtered_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    filtered_params.sort(key=lambda pair: (pair[0].lower(), pair[1]))
+    query = urlencode(filtered_params)
+    return urlunsplit((scheme, netloc, "" if path == "/" and not query else path, query, ""))
+
+
+def merge_pagination_ledgers(
+    *,
+    existing_fetched: Iterable[str] | None = None,
+    incoming_fetched: Iterable[str] | None = None,
+    existing_next: Iterable[str] | None = None,
+    incoming_next: Iterable[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Merge fetched_page_urls and next_archive_urls guaranteeing already-fetched URLs are never queued again."""
+    fetched: list[str] = []
+    fetched_set: set[str] = set()
+    for raw in (*(existing_fetched or ()), *(incoming_fetched or ())):
+        norm = normalize_archive_page_url(raw)
+        if norm and norm not in fetched_set:
+            fetched_set.add(norm)
+            fetched.append(norm)
+            if len(fetched) >= MAX_FETCHED_PAGE_URLS:
+                break
+
+    next_urls: list[str] = []
+    next_set: set[str] = set()
+    for raw in (*(existing_next or ()), *(incoming_next or ())):
+        norm = normalize_archive_page_url(raw)
+        if norm and norm not in fetched_set and norm not in next_set:
+            next_set.add(norm)
+            next_urls.append(norm)
+            if len(next_urls) >= MAX_NEXT_ARCHIVE_URLS:
+                break
+
+    return fetched, next_urls
 
 
 def _merge_social_handles(
@@ -417,6 +512,8 @@ def _apply_author_updates(
     enrichment_status: str = "",
     last_enriched_at: datetime | None = None,
     article_count: int | None = None,
+    fetched_page_urls: Iterable[str] | None = None,
+    next_archive_urls: Iterable[str] | None = None,
     mark_conflict: bool | None = None,
 ) -> AuthorProfile:
     changed = False
@@ -473,6 +570,20 @@ def _apply_author_updates(
     if article_count is not None and article_count >= 0 and author.article_count != article_count:
         author.article_count = article_count
         changed = True
+
+    if fetched_page_urls is not None or next_archive_urls is not None:
+        merged_fetched, merged_next = merge_pagination_ledgers(
+            existing_fetched=author.fetched_page_urls,
+            incoming_fetched=fetched_page_urls,
+            existing_next=author.next_archive_urls,
+            incoming_next=next_archive_urls,
+        )
+        if merged_fetched != (author.fetched_page_urls or []):
+            author.fetched_page_urls = merged_fetched
+            changed = True
+        if merged_next != (author.next_archive_urls or []):
+            author.next_archive_urls = merged_next
+            changed = True
 
     if mark_conflict is True and not author.identity_conflict:
         author.identity_conflict = True
@@ -572,7 +683,7 @@ def upsert_author_articles(
     articles: Iterable[dict[str, Any]],
     *,
     acquisition_layer: str = "rsshub",
-    max_articles: int = 50,
+    max_articles: int = MAX_PERSISTED_AUTHOR_ARTICLES,
 ) -> list[AuthorArticle]:
     """Deduplicate, SSRF-validate, and persist AuthorArticle rows for an author.
 
@@ -598,11 +709,21 @@ def upsert_author_articles(
             continue
         seen_hashes.add(url_hash)
 
-        source_domain = normalize_domain(raw.get("source_domain") or canonical_url)
+        # source_domain ALWAYS reflects the article's OWN domain from canonical_url
+        source_domain = normalize_domain(canonical_url) or normalize_domain(raw.get("source_domain"))
+        source_name = str(raw.get("source_name") or "").strip()[:255]
         summary = str(raw.get("summary") or "").strip()[:1000]
         cover_image_url = str(raw.get("cover_image_url") or "").strip()
         if cover_image_url and not cover_image_url.startswith(("http://", "https://")):
             cover_image_url = ""
+        audio_url = str(raw.get("audio_url") or "").strip()
+        if audio_url and not audio_url.startswith(("http://", "https://")):
+            audio_url = ""
+        content_kind = normalize_content_kind(
+            raw.get("content_kind"),
+            url=canonical_url,
+            audio_url=audio_url,
+        )
         published_at = _parse_optional_datetime(raw.get("published_at"))
         raw_rt = raw.get("reading_time_minutes")
         reading_time_minutes = max(1, int(raw_rt)) if isinstance(raw_rt, int) and raw_rt > 0 else 5
@@ -615,6 +736,9 @@ def upsert_author_articles(
                 "title": title[:500],
                 "summary": summary,
                 "source_domain": source_domain,
+                "source_name": source_name,
+                "content_kind": content_kind,
+                "audio_url": audio_url,
                 "cover_image_url": cover_image_url,
                 "published_at": published_at,
                 "reading_time_minutes": reading_time_minutes,
@@ -644,9 +768,14 @@ def upsert_author_articles(
             "canonical_url": entry["canonical_url"],
             "title": entry["title"],
             "source_domain": entry["source_domain"],
+            "content_kind": entry["content_kind"],
             "reading_time_minutes": entry["reading_time_minutes"],
             "acquisition_layer": entry["acquisition_layer"],
         }
+        if entry["source_name"]:
+            defaults["source_name"] = entry["source_name"]
+        if entry["audio_url"]:
+            defaults["audio_url"] = entry["audio_url"]
         if entry["summary"]:
             defaults["summary"] = entry["summary"]
         if entry["cover_image_url"]:
@@ -705,6 +834,8 @@ def resolve_or_upsert_author(
     enrichment_status: str = "",
     last_enriched_at: datetime | None = None,
     article_count: int | None = None,
+    fetched_page_urls: Iterable[str] | None = None,
+    next_archive_urls: Iterable[str] | None = None,
     verified_at: datetime | None = None,
 ) -> AuthorResolutionResult:
     """Resolve or upsert an AuthorProfile with deterministic Author Registry V2 disambiguation.
@@ -729,6 +860,10 @@ def resolve_or_upsert_author(
     norm_domain = normalize_domain(primary_domain or personal_website or profile_url)
     norm_same_as = _dedupe_urls(same_as_urls)
     clean_handles = _merge_social_handles(None, social_handles)
+    init_fetched_urls, init_next_urls = merge_pagination_ledgers(
+        incoming_fetched=fetched_page_urls,
+        incoming_next=next_archive_urls,
+    )
 
     update_kwargs: dict[str, Any] = {
         "display_name": clean_display_name,
@@ -748,6 +883,8 @@ def resolve_or_upsert_author(
         "enrichment_status": (enrichment_status or "").strip(),
         "last_enriched_at": last_enriched_at,
         "article_count": article_count,
+        "fetched_page_urls": fetched_page_urls,
+        "next_archive_urls": next_archive_urls,
         "verified_at": verified_at,
     }
 
@@ -885,6 +1022,8 @@ def resolve_or_upsert_author(
                 "enrichment_status": update_kwargs["enrichment_status"] or "pending",
                 "last_enriched_at": last_enriched_at,
                 "article_count": max(0, article_count) if article_count is not None else 0,
+                "fetched_page_urls": init_fetched_urls,
+                "next_archive_urls": init_next_urls,
                 "identity_conflict": True,
                 "verified_at": verified_at,
             }
@@ -948,6 +1087,8 @@ def resolve_or_upsert_author(
             "enrichment_status": update_kwargs["enrichment_status"] or "pending",
             "last_enriched_at": last_enriched_at,
             "article_count": max(0, article_count) if article_count is not None else 0,
+            "fetched_page_urls": init_fetched_urls,
+            "next_archive_urls": init_next_urls,
             "identity_conflict": True,
             "verified_at": verified_at,
         }
@@ -985,6 +1126,8 @@ def resolve_or_upsert_author(
         "enrichment_status": update_kwargs["enrichment_status"] or "pending",
         "last_enriched_at": last_enriched_at,
         "article_count": max(0, article_count) if article_count is not None else 0,
+        "fetched_page_urls": init_fetched_urls,
+        "next_archive_urls": init_next_urls,
         "identity_conflict": False,
         "verified_at": verified_at,
     }
@@ -1000,14 +1143,59 @@ def resolve_or_upsert_author(
     )
 
 
+def serialize_author_article(row: AuthorArticle) -> dict[str, Any]:
+    """Serialize an AuthorArticle with true per-item source_domain, content_kind, and audio_url."""
+    own_domain = normalize_domain(row.canonical_url) or normalize_domain(row.source_domain)
+    return {
+        "title": row.title,
+        "url": row.canonical_url,
+        "published_at": row.published_at.isoformat() if row.published_at else None,
+        "summary": row.summary or None,
+        "cover_image_url": row.cover_image_url or None,
+        "reading_time_minutes": row.reading_time_minutes,
+        "source_domain": own_domain or None,
+        "source_name": row.source_name or own_domain or None,
+        "content_kind": normalize_content_kind(
+            row.content_kind,
+            url=row.canonical_url,
+            audio_url=row.audio_url,
+        ),
+        "audio_url": row.audio_url or None,
+        "acquisition_layer": row.acquisition_layer,
+    }
+
+
+def compute_author_article_facets(author: AuthorProfile) -> tuple[list[str], list[str]]:
+    """Return distinct (content_kinds, source_domains) across ALL persisted works for an author."""
+    rows = (
+        AuthorArticle.objects.filter(author=author)
+        .order_by(F("published_at").desc(nulls_last=True), "-created_at", "id")
+        .values_list("content_kind", "canonical_url", "source_domain", "audio_url")
+    )
+    kind_set: set[str] = set()
+    domains: list[str] = []
+    domain_set: set[str] = set()
+    for raw_kind, canonical_url, raw_domain, raw_audio in rows:
+        kind_set.add(
+            normalize_content_kind(raw_kind, url=canonical_url or "", audio_url=raw_audio or "")
+        )
+        own_domain = normalize_domain(canonical_url) or normalize_domain(raw_domain)
+        if own_domain and own_domain not in domain_set:
+            domain_set.add(own_domain)
+            domains.append(own_domain)
+
+    ordered_kinds = [k for k in CANONICAL_CONTENT_KIND_ORDER if k in kind_set]
+    return ordered_kinds, domains
+
+
 def serialize_author_registry_payload(
     author: AuthorProfile,
     *,
     requested_domain: str = "",
     stale_after_hours: int = DEFAULT_STALE_AFTER_HOURS,
-    max_articles: int = 30,
+    max_articles: int = DEFAULT_AUTHOR_PAGE_SIZE,
 ) -> dict[str, Any]:
-    """Serialize an AuthorProfile + AuthorArticles into the canonical 19-key wire contract."""
+    """Serialize an AuthorProfile + first-page AuthorArticles into the canonical wire contract."""
     norm_requested_domain = normalize_domain(requested_domain)
     effective_domain = author.primary_domain or norm_requested_domain
     is_personal = is_author_personal_site(author, effective_domain)
@@ -1025,23 +1213,20 @@ def serialize_author_registry_payload(
             effective_feed_url = ident.feed_url.strip()
 
     db_article_count = AuthorArticle.objects.filter(author=author).count()
+    page_size = max(1, min(MAX_AUTHOR_PAGE_SIZE, int(max_articles)))
     article_rows = list(
         AuthorArticle.objects.filter(author=author)
-        .order_by(F("published_at").desc(nulls_last=True), "-created_at")[:max_articles]
+        .order_by(F("published_at").desc(nulls_last=True), "-created_at", "id")[:page_size]
     )
-    serialized_articles = [
-        {
-            "title": row.title,
-            "url": row.canonical_url,
-            "published_at": row.published_at.isoformat() if row.published_at else None,
-            "summary": row.summary or None,
-            "source_name": row.source_domain or None,
-            "cover_image_url": row.cover_image_url or None,
-            "reading_time_minutes": row.reading_time_minutes,
-            "acquisition_layer": row.acquisition_layer,
-        }
-        for row in article_rows
-    ]
+    serialized_articles = [serialize_author_article(row) for row in article_rows]
+
+    content_kinds, source_domains = compute_author_article_facets(author)
+    _, unseen_next_archives = merge_pagination_ledgers(
+        existing_fetched=author.fetched_page_urls,
+        existing_next=author.next_archive_urls,
+    )
+    has_more = (db_article_count > len(serialized_articles)) or (len(unseen_next_archives) > 0)
+    next_cursor = str(len(serialized_articles)) if has_more else None
 
     avatar_url = resolve_author_avatar_url(author)
     avatar_source = (author.avatar_source or "").strip()
@@ -1075,12 +1260,64 @@ def serialize_author_registry_payload(
         "same_as": list(author.same_as_urls or []),
         "articles": serialized_articles,
         "article_count": max(author.article_count, db_article_count, len(serialized_articles)),
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "content_kinds": content_kinds,
+        "source_domains": source_domains,
         "source": source_value,
         "enrichment_layer": author.enrichment_layer or "pending",
         "enrichment_status": author.enrichment_status or "pending",
         "stale_while_revalidate": is_stale,
         "cached_at": cached_dt.isoformat() if cached_dt else None,
         "identity_conflict": bool(author.identity_conflict),
+    }
+
+
+def get_author_articles_page(
+    author: AuthorProfile,
+    *,
+    cursor: int = 0,
+    limit: int = DEFAULT_AUTHOR_PAGE_SIZE,
+    kind: str = "all",
+) -> dict[str, Any]:
+    """Return a cursor-paginated slice of persisted AuthorArticle works with facets."""
+    offset = max(0, int(cursor))
+    page_limit = max(1, min(MAX_AUTHOR_PAGE_SIZE, int(limit)))
+    normalized_kind = (kind or "all").strip().lower() or "all"
+    if normalized_kind != "all" and normalized_kind not in VALID_AUTHOR_CONTENT_KINDS:
+        raise ValueError(f"Unsupported content kind filter: {kind!r}")
+
+    base_qs = AuthorArticle.objects.filter(author=author)
+    filtered_qs = base_qs if normalized_kind == "all" else base_qs.filter(content_kind=normalized_kind)
+    ordered_qs = filtered_qs.order_by(F("published_at").desc(nulls_last=True), "-created_at", "id")
+
+    all_total = base_qs.count()
+    filtered_total = all_total if normalized_kind == "all" else filtered_qs.count()
+    rows = list(ordered_qs[offset : offset + page_limit])
+    serialized = [serialize_author_article(row) for row in rows]
+
+    content_kinds, source_domains = compute_author_article_facets(author)
+    _, unseen_next_archives = merge_pagination_ledgers(
+        existing_fetched=author.fetched_page_urls,
+        existing_next=author.next_archive_urls,
+    )
+    has_more_in_db = (offset + len(serialized)) < filtered_total
+    has_unseen_archives = normalized_kind != "podcast" and len(unseen_next_archives) > 0
+    has_more = has_more_in_db or has_unseen_archives
+    next_cursor = str(offset + len(serialized)) if has_more else None
+
+    return {
+        "author_id": str(author.id),
+        "articles": serialized,
+        "article_count": max(author.article_count, all_total),
+        "returned_count": len(serialized),
+        "cursor": str(offset),
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+        "fetched_new_count": 0,
+        "served_from_cache": True,
+        "content_kinds": content_kinds,
+        "source_domains": source_domains,
     }
 
 
@@ -1107,6 +1344,10 @@ def build_unmatched_author_payload(
         "same_as": [],
         "articles": [],
         "article_count": 0,
+        "has_more": False,
+        "next_cursor": None,
+        "content_kinds": [],
+        "source_domains": [],
         "source": "multi_author_publication" if multi else "none",
         "enrichment_layer": "pending",
         "enrichment_status": "pending",
@@ -1126,7 +1367,7 @@ def get_author_registry_payload(
     profile_slug: str = "",
     same_as_urls: Iterable[str] | None = None,
     stale_after_hours: int = DEFAULT_STALE_AFTER_HOURS,
-    max_articles: int = 30,
+    max_articles: int = DEFAULT_AUTHOR_PAGE_SIZE,
 ) -> dict[str, Any] | None:
     """Resolve an author from the Author Registry SSOT and return the exact 19-key wire payload.
 

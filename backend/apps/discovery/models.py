@@ -442,6 +442,8 @@ class AuthorProfile(models.Model):
     enrichment_status = models.CharField(max_length=32, default="pending", db_index=True)
     last_enriched_at = models.DateTimeField(null=True, blank=True, db_index=True)
     article_count = models.PositiveIntegerField(default=0)
+    fetched_page_urls = models.JSONField(default=list, blank=True)
+    next_archive_urls = models.JSONField(default=list, blank=True)
     verified_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -529,6 +531,13 @@ class AuthorIdentity(models.Model):
 class AuthorArticle(models.Model):
     """Zone A canonical bibliography entry persisted in the Author Registry SSOT."""
 
+    class ContentKind(models.TextChoices):
+        ARTICLE = "article", "Article"
+        PODCAST = "podcast", "Podcast"
+        NEWSLETTER = "newsletter", "Newsletter"
+        X_ARTICLE = "x_article", "X Article"
+        VIDEO = "video", "Video"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     author = models.ForeignKey(
         AuthorProfile, on_delete=models.CASCADE, related_name="articles"
@@ -538,6 +547,14 @@ class AuthorArticle(models.Model):
     title = models.TextField()
     summary = models.TextField(blank=True, default="")
     source_domain = models.CharField(max_length=255, db_index=True)
+    source_name = models.CharField(max_length=255, blank=True, default="")
+    content_kind = models.CharField(
+        max_length=24,
+        choices=ContentKind.choices,
+        default=ContentKind.ARTICLE,
+        db_index=True,
+    )
+    audio_url = models.TextField(blank=True, default="")
     cover_image_url = models.TextField(blank=True, default="")
     published_at = models.DateTimeField(null=True, blank=True, db_index=True)
     reading_time_minutes = models.PositiveIntegerField(default=5)
@@ -572,6 +589,10 @@ class AuthorArticle(models.Model):
             models.Index(
                 fields=["author", "-published_at"],
                 name="idx_author_article_pub",
+            ),
+            models.Index(
+                fields=["author", "content_kind", "-published_at"],
+                name="idx_author_art_kind_pub",
             ),
         ]
 

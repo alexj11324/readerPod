@@ -24,12 +24,37 @@ export const AUTHOR_AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
 export const AUTHOR_AVATAR_CACHE_CONTROL = "public, max-age=604800, immutable";
 export const AUTHOR_ENRICH_DEDUP_TTL_MS = 15 * 60 * 1000; // 15 minutes
 export const AUTHOR_ENRICH_MAX_ATTEMPTS = 3;
+export const DEFAULT_AUTHOR_PAGE_SIZE = 20;
+export const MAX_AUTHOR_PAGE_SIZE = 50;
+export const MAX_PERSISTED_AUTHOR_ARTICLES = 200;
+export const MAX_FETCHED_PAGE_URLS = 500;
+export const MAX_NEXT_ARCHIVE_URLS = 100;
 
 const AVATAR_FETCH_TIMEOUT_MS = 3_500;
 const DJANGO_SYNC_TIMEOUT_MS = 4_500;
+const ITUNES_PODCAST_SEARCH_TIMEOUT_MS = 3_500;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const VALID_AVATAR_KEY_RE = /^[a-f0-9]{64}\.(?:jpg|png|webp|gif|avif)$/;
 const UUID_V5_NAMESPACE_PREFIX = "readerpod:author:v2:";
+const TRACKING_QUERY_PARAMS = new Set<string>([
+  "fbclid",
+  "gclid",
+  "mc_cid",
+  "mc_eid",
+  "ref",
+  "s",
+]);
+
+export type AuthorContentKind = "article" | "podcast" | "newsletter" | "x_article" | "video";
+export type AuthorContentKindFilter = "all" | AuthorContentKind;
+export const CANONICAL_CONTENT_KIND_ORDER: readonly AuthorContentKind[] = [
+  "article",
+  "podcast",
+  "newsletter",
+  "x_article",
+  "video",
+];
+const VALID_CONTENT_KIND_SET = new Set<string>(CANONICAL_CONTENT_KIND_ORDER);
 
 export type AuthorEnrichmentLayer =
   | "registry_cache"
@@ -53,8 +78,12 @@ export interface RegistryAuthorArticle {
   url: string;
   published_at?: string | null;
   summary?: string | null;
-  source_name?: string | null;
   cover_image_url?: string | null;
+  reading_time_minutes?: number | null;
+  source_domain?: string | null;
+  source_name?: string | null;
+  content_kind?: AuthorContentKind;
+  audio_url?: string | null;
 }
 
 export interface AuthorRegistryRecord {
@@ -76,6 +105,8 @@ export interface AuthorRegistryRecord {
   same_as: string[];
   articles: RegistryAuthorArticle[];
   article_count: number;
+  fetched_page_urls?: string[];
+  next_archive_urls?: string[];
   source: string;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -233,6 +264,275 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
   } catch {
     return null;
   }
+}
+
+export function normalizeAuthorContentKind(
+  raw: string | null | undefined,
+  options?: { url?: string | null; audioUrl?: string | null }
+): AuthorContentKind {
+  let cleaned = (raw || "").trim().toLowerCase();
+  if (cleaned === "podcast_episode") cleaned = "podcast";
+  if (cleaned === "x_post") cleaned = "x_article";
+  if (VALID_CONTENT_KIND_SET.has(cleaned)) {
+    return cleaned as AuthorContentKind;
+  }
+
+  const audio = (options?.audioUrl || "").trim();
+  if (audio.startsWith("http://") || audio.startsWith("https://")) {
+    return "podcast";
+  }
+
+  const host = normalizeRegistryDomain(options?.url);
+  if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) {
+    return "x_article";
+  }
+  if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be") {
+    return "video";
+  }
+  if (host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com")) {
+    return "podcast";
+  }
+  return "article";
+}
+
+export function parseAuthorContentKindFilter(
+  raw: string | null | undefined
+): AuthorContentKindFilter | null {
+  const cleaned = (raw || "all").trim().toLowerCase() || "all";
+  if (cleaned === "all") return "all";
+  if (VALID_CONTENT_KIND_SET.has(cleaned)) {
+    return cleaned as AuthorContentKind;
+  }
+  return null;
+}
+
+/**
+ * Extracts an article's OWN domain from `articleUrl` (never forcing an author's initial domain).
+ */
+export function extractArticleOwnDomain(
+  articleUrl: string | null | undefined,
+  fallbackDomain?: string | null
+): string | null {
+  const fromUrl = normalizeRegistryDomain(articleUrl);
+  if (fromUrl) return fromUrl;
+  const fromFallback = normalizeRegistryDomain(fallbackDomain);
+  return fromFallback || null;
+}
+
+/**
+ * Canonicalizes an archive/pagination or article URL while preserving meaningful query params
+ * (such as `page`, `cursor`, `offset`, `p`) and stripping tracking params (`utm_*`, `fbclid`, etc.).
+ */
+export function normalizeArchivePageUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+    if (!host) return null;
+    const scheme = parsed.protocol.toLowerCase();
+    const isDefaultPort =
+      !parsed.port ||
+      (scheme === "http:" && parsed.port === "80") ||
+      (scheme === "https:" && parsed.port === "443");
+    const netloc = isDefaultPort ? host : `${host}:${parsed.port}`;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+
+    const keptParams: Array<[string, string]> = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      const lowerKey = k.toLowerCase();
+      if (lowerKey.startsWith("utm_") || TRACKING_QUERY_PARAMS.has(lowerKey)) {
+        continue;
+      }
+      if (!v.trim()) continue;
+      keptParams.push([k, v]);
+    }
+    keptParams.sort((a, b) => {
+      const keyCmp = a[0].toLowerCase().localeCompare(b[0].toLowerCase());
+      return keyCmp !== 0 ? keyCmp : a[1].localeCompare(b[1]);
+    });
+
+    const queryStr = keptParams.length > 0 ? `?${new URLSearchParams(keptParams).toString()}` : "";
+    const pathPart = cleanPath || (queryStr ? "/" : "");
+    return `${scheme}//${netloc}${pathPart}${queryStr}`;
+  } catch {
+    return null;
+  }
+}
+
+export function canonicalizeArticleUrlForDedup(rawUrl: string | null | undefined): string | null {
+  const normalized = normalizeArchivePageUrl(rawUrl);
+  return normalized ? normalized.toLowerCase() : null;
+}
+
+export function normalizeRegistryArticle(article: RegistryAuthorArticle): RegistryAuthorArticle {
+  const ownDomain = extractArticleOwnDomain(article.url, article.source_domain);
+  const cleanAudioUrl =
+    typeof article.audio_url === "string" &&
+    (article.audio_url.trim().startsWith("http://") || article.audio_url.trim().startsWith("https://"))
+      ? article.audio_url.trim()
+      : null;
+  const cleanCoverUrl =
+    typeof article.cover_image_url === "string" &&
+    (article.cover_image_url.trim().startsWith("http://") ||
+      article.cover_image_url.trim().startsWith("https://"))
+      ? article.cover_image_url.trim()
+      : null;
+  const cleanReadMins =
+    typeof article.reading_time_minutes === "number" &&
+    Number.isFinite(article.reading_time_minutes) &&
+    article.reading_time_minutes > 0
+      ? Math.max(1, Math.min(240, Math.round(article.reading_time_minutes)))
+      : null;
+  const cleanSummary =
+    typeof article.summary === "string" && article.summary.trim() ? article.summary.trim() : null;
+  const cleanSourceName =
+    typeof article.source_name === "string" && article.source_name.trim()
+      ? article.source_name.trim()
+      : ownDomain;
+
+  return {
+    title: article.title.trim(),
+    url: article.url.trim(),
+    published_at: article.published_at ?? null,
+    summary: cleanSummary,
+    cover_image_url: cleanCoverUrl,
+    reading_time_minutes: cleanReadMins,
+    source_domain: ownDomain,
+    source_name: cleanSourceName,
+    content_kind: normalizeAuthorContentKind(article.content_kind, {
+      url: article.url,
+      audioUrl: cleanAudioUrl,
+    }),
+    audio_url: cleanAudioUrl,
+  };
+}
+
+export function computeAuthorArticleFacets(
+  articles: ReadonlyArray<RegistryAuthorArticle>
+): { contentKinds: AuthorContentKind[]; sourceDomains: string[] } {
+  const kindSet = new Set<AuthorContentKind>();
+  const domainSet = new Set<string>();
+  const sourceDomains: string[] = [];
+
+  for (const raw of articles) {
+    const kind = normalizeAuthorContentKind(raw.content_kind, {
+      url: raw.url,
+      audioUrl: raw.audio_url,
+    });
+    kindSet.add(kind);
+    const domain = extractArticleOwnDomain(raw.url, raw.source_domain);
+    if (domain && !domainSet.has(domain)) {
+      domainSet.add(domain);
+      sourceDomains.push(domain);
+    }
+  }
+
+  const contentKinds = CANONICAL_CONTENT_KIND_ORDER.filter((k) => kindSet.has(k));
+  return { contentKinds, sourceDomains };
+}
+
+/**
+ * Merges `fetched_page_urls` and `next_archive_urls` guaranteeing zero re-fetching:
+ * any URL in `fetchedPageUrls` is strictly evicted from `nextArchiveUrls`.
+ */
+export function mergePaginationLedgers(input: {
+  existingFetched?: ReadonlyArray<string> | null;
+  incomingFetched?: ReadonlyArray<string> | null;
+  existingNext?: ReadonlyArray<string> | null;
+  incomingNext?: ReadonlyArray<string> | null;
+}): { fetchedPageUrls: string[]; nextArchiveUrls: string[] } {
+  const fetchedPageUrls: string[] = [];
+  const fetchedSet = new Set<string>();
+  for (const list of [input.existingFetched, input.incomingFetched]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const canon = normalizeArchivePageUrl(raw);
+      if (!canon || fetchedSet.has(canon)) continue;
+      fetchedSet.add(canon);
+      fetchedPageUrls.push(canon);
+      if (fetchedPageUrls.length >= MAX_FETCHED_PAGE_URLS) break;
+    }
+    if (fetchedPageUrls.length >= MAX_FETCHED_PAGE_URLS) break;
+  }
+
+  const nextArchiveUrls: string[] = [];
+  const nextSet = new Set<string>();
+  for (const list of [input.existingNext, input.incomingNext]) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const canon = normalizeArchivePageUrl(raw);
+      if (!canon || fetchedSet.has(canon) || nextSet.has(canon)) continue;
+      nextSet.add(canon);
+      nextArchiveUrls.push(canon);
+      if (nextArchiveUrls.length >= MAX_NEXT_ARCHIVE_URLS) break;
+    }
+    if (nextArchiveUrls.length >= MAX_NEXT_ARCHIVE_URLS) break;
+  }
+
+  return { fetchedPageUrls, nextArchiveUrls };
+}
+
+/**
+ * Deduplicates incoming articles against existing articles by canonical URL SHA-256 hash
+ * (and normalized title), preserving existing item indices for cursor pagination stability
+ * and appending genuinely new works up to `maxCount` (default 200).
+ */
+export async function deduplicateAndMergeArticles(
+  existing: ReadonlyArray<RegistryAuthorArticle>,
+  incoming: ReadonlyArray<RegistryAuthorArticle>,
+  maxCount: number = MAX_PERSISTED_AUTHOR_ARTICLES
+): Promise<{ merged: RegistryAuthorArticle[]; addedCount: number }> {
+  const cap = Math.max(1, Math.min(MAX_PERSISTED_AUTHOR_ARTICLES, maxCount));
+  const merged: RegistryAuthorArticle[] = [];
+  const indexByHash = new Map<string, number>();
+  const seenTitles = new Set<string>();
+
+  for (const raw of existing) {
+    if (merged.length >= cap) break;
+    const norm = normalizeRegistryArticle(raw);
+    const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
+    if (!canonUrl || !norm.title) continue;
+    const urlHash = await sha256Hex(canonUrl);
+    if (indexByHash.has(urlHash)) continue;
+    indexByHash.set(urlHash, merged.length);
+    seenTitles.add(norm.title.toLowerCase());
+    merged.push(norm);
+  }
+
+  let addedCount = 0;
+  for (const raw of incoming) {
+    const norm = normalizeRegistryArticle(raw);
+    const canonUrl = canonicalizeArticleUrlForDedup(norm.url);
+    if (!canonUrl || !norm.title) continue;
+    const urlHash = await sha256Hex(canonUrl);
+    const existingIdx = indexByHash.get(urlHash);
+    if (existingIdx !== undefined) {
+      const prev = merged[existingIdx];
+      merged[existingIdx] = {
+        ...prev,
+        published_at: prev.published_at ?? norm.published_at,
+        summary: prev.summary ?? norm.summary,
+        cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
+        reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
+        audio_url: prev.audio_url ?? norm.audio_url,
+      };
+      continue;
+    }
+
+    const titleKey = norm.title.toLowerCase();
+    if (seenTitles.has(titleKey)) continue;
+    if (merged.length >= cap) break;
+
+    indexByHash.set(urlHash, merged.length);
+    seenTitles.add(titleKey);
+    merged.push(norm);
+    addedCount += 1;
+  }
+
+  return { merged, addedCount };
 }
 
 export function authorRegistryByIdKey(authorId: string): string {
@@ -637,7 +937,22 @@ export async function saveAuthorRegistryRecord(
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return;
 
-  const serialized = JSON.stringify(record);
+  const normalizedArticles = (Array.isArray(record.articles) ? record.articles : [])
+    .slice(0, MAX_PERSISTED_AUTHOR_ARTICLES)
+    .map(normalizeRegistryArticle);
+  const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
+    existingFetched: record.fetched_page_urls,
+    existingNext: record.next_archive_urls,
+  });
+  const normalizedRecord: AuthorRegistryRecord = {
+    ...record,
+    articles: normalizedArticles,
+    article_count: Math.max(record.article_count || 0, normalizedArticles.length),
+    fetched_page_urls: fetchedPageUrls,
+    next_archive_urls: nextArchiveUrls,
+  };
+
+  const serialized = JSON.stringify(normalizedRecord);
   const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
   const writes: Array<Promise<unknown>> = [];
 
@@ -1129,6 +1444,14 @@ export function scheduleDjangoAuthorSync(
   const backendOrigin = (env?.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
   if (!hasContainer && !backendOrigin) return;
 
+  const normalizedArticles = (Array.isArray(record.articles) ? record.articles : [])
+    .slice(0, MAX_PERSISTED_AUTHOR_ARTICLES)
+    .map(normalizeRegistryArticle);
+  const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
+    existingFetched: record.fetched_page_urls,
+    existingNext: record.next_archive_urls,
+  });
+
   const workerSecret = (env?.WORKER_SHARED_SECRET || env?.INTERNAL_WORKER_SECRET || "").trim();
   const payload = {
     author_id: record.author_id,
@@ -1146,8 +1469,10 @@ export function scheduleDjangoAuthorSync(
     rsshub_route: record.rsshub_route,
     bio: record.bio,
     same_as: record.same_as,
-    articles: record.articles,
-    article_count: record.article_count,
+    articles: normalizedArticles,
+    article_count: Math.max(record.article_count || 0, normalizedArticles.length),
+    fetched_page_urls: fetchedPageUrls,
+    next_archive_urls: nextArchiveUrls,
     enrichment_layer: record.enrichment_layer,
     enrichment_status: record.enrichment_status,
     identity_conflict: record.identity_conflict,
@@ -1328,4 +1653,175 @@ export async function processAuthorEnrichQueueBatch(
   }
 
   return { processed, succeeded, retried, dropped };
+}
+
+// ============================================================================
+// Free Apple iTunes Podcast Episode Search (Zero API Key, Strict Exact Match)
+// ============================================================================
+
+interface ItunesPodcastEpisodeRaw {
+  wrapperType?: string;
+  kind?: string;
+  trackName?: string;
+  collectionName?: string;
+  artistName?: string;
+  description?: string;
+  shortDescription?: string;
+  releaseDate?: string;
+  trackViewUrl?: string;
+  collectionViewUrl?: string;
+  episodeUrl?: string;
+  previewUrl?: string;
+  artworkUrl600?: string;
+  artworkUrl160?: string;
+  artworkUrl60?: string;
+  trackTimeMillis?: number;
+}
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function containsExactAuthorNameMatch(text: string, normalizedTarget: string): boolean {
+  if (!text || !normalizedTarget) return false;
+  const normalizedHaystack = normalizeAuthorKeyName(text);
+  if (!normalizedHaystack) return false;
+  // Require token boundaries so "Paul Graham" matches "with Paul Graham" and not "Pauline Grahamson"
+  const pattern = new RegExp(`(?:^|\\s)${escapeRegExpLiteral(normalizedTarget)}(?:$|\\s)`, "i");
+  return pattern.test(normalizedHaystack);
+}
+
+function cleanPodcastDescription(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const stripped = raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (stripped.length < 4) return null;
+  return stripped.length > 320 ? `${stripped.slice(0, 317).trimEnd()}...` : stripped;
+}
+
+/**
+ * Queries Apple's free, keyless iTunes Podcast Search API for episodes featuring or hosted by
+ * `authorName`. Enforces strict exact full-name phrase matching in episode title, show name,
+ * artist name, or episode description to prevent unrelated hits.
+ */
+export async function fetchFreePodcastEpisodesForAuthor(
+  authorName: string,
+  options: { limit?: number; timeoutMs?: number } = {}
+): Promise<RegistryAuthorArticle[]> {
+  const trimmed = (authorName || "").trim();
+  if (!trimmed || trimmed.includes(".")) return [];
+
+  const normalizedTarget = normalizeAuthorKeyName(trimmed);
+  const tokens = normalizedTarget.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2 || normalizedTarget.length < 4) return [];
+
+  const limit = Math.max(1, Math.min(20, options.limit ?? 10));
+  const timeoutMs = options.timeoutMs ?? ITUNES_PODCAST_SEARCH_TIMEOUT_MS;
+  const endpoint =
+    `https://itunes.apple.com/search?media=podcast&entity=podcastEpisode` +
+    `&term=${encodeURIComponent(trimmed)}&limit=${limit}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(endpoint, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "application/json",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return [];
+    }
+
+    const data = (await resp.json()) as { results?: ItunesPodcastEpisodeRaw[] };
+    const results = Array.isArray(data.results) ? data.results : [];
+    const episodes: RegistryAuthorArticle[] = [];
+    const seenUrls = new Set<string>();
+    const seenTitles = new Set<string>();
+
+    for (const item of results) {
+      const title = (item.trackName || "").trim();
+      if (!title) continue;
+
+      const matchesAuthor =
+        containsExactAuthorNameMatch(title, normalizedTarget) ||
+        containsExactAuthorNameMatch(item.collectionName || "", normalizedTarget) ||
+        containsExactAuthorNameMatch(item.artistName || "", normalizedTarget) ||
+        containsExactAuthorNameMatch(item.shortDescription || "", normalizedTarget) ||
+        containsExactAuthorNameMatch(item.description || "", normalizedTarget);
+      if (!matchesAuthor) continue;
+
+      const rawPageUrl = (
+        item.trackViewUrl ||
+        item.episodeUrl ||
+        item.collectionViewUrl ||
+        ""
+      ).trim();
+      if (!rawPageUrl.startsWith("http://") && !rawPageUrl.startsWith("https://")) continue;
+
+      const rawAudioUrl = (item.episodeUrl || item.previewUrl || "").trim();
+      const audioUrl =
+        rawAudioUrl.startsWith("http://") || rawAudioUrl.startsWith("https://")
+          ? rawAudioUrl
+          : null;
+
+      const rawCover = (
+        item.artworkUrl600 ||
+        item.artworkUrl160 ||
+        item.artworkUrl60 ||
+        ""
+      ).trim();
+      const coverUrl =
+        rawCover.startsWith("http://") || rawCover.startsWith("https://") ? rawCover : null;
+
+      let publishedAt: string | null = null;
+      if (item.releaseDate) {
+        const parsedMs = Date.parse(item.releaseDate);
+        if (Number.isFinite(parsedMs)) {
+          publishedAt = new Date(parsedMs).toISOString();
+        }
+      }
+
+      const durationMinutes =
+        typeof item.trackTimeMillis === "number" &&
+        Number.isFinite(item.trackTimeMillis) &&
+        item.trackTimeMillis > 0
+          ? Math.max(1, Math.min(240, Math.round(item.trackTimeMillis / 60_000)))
+          : null;
+
+      const dedupUrl = canonicalizeArticleUrlForDedup(rawPageUrl);
+      const titleKey = title.toLowerCase();
+      if (!dedupUrl || seenUrls.has(dedupUrl) || seenTitles.has(titleKey)) continue;
+      seenUrls.add(dedupUrl);
+      seenTitles.add(titleKey);
+
+      episodes.push(
+        normalizeRegistryArticle({
+          title,
+          url: rawPageUrl,
+          published_at: publishedAt,
+          summary: cleanPodcastDescription(item.shortDescription || item.description),
+          cover_image_url: coverUrl,
+          reading_time_minutes: durationMinutes,
+          source_domain: extractArticleOwnDomain(rawPageUrl, "podcasts.apple.com"),
+          source_name: (item.collectionName || "").trim() || "Apple Podcasts",
+          content_kind: "podcast",
+          audio_url: audioUrl,
+        })
+      );
+    }
+
+    return episodes;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
