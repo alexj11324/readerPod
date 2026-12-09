@@ -2154,7 +2154,7 @@ function refreshExplorationBoost(canonicalUrl: string, seed: number): number {
     h ^= canonicalUrl.charCodeAt(i);
     h = Math.imul(h, 16777619);
   }
-  return (((h >>> 0) % 1000) / 1000) * 0.22;
+  return (((h >>> 0) % 1000) / 1000) * 0.45;
 }
 
 export async function handleDiscoverFeed(
@@ -2267,10 +2267,11 @@ export async function handleDiscoverFeed(
             .sort((a, b) => b.score - a.score)
         : scoredWithExploration;
 
+    const domainCap = slug === "top_picks" ? 1 : PUBLISHER_DIVERSITY_CAP;
     const diversified = applyPublisherDiversityCap(
       scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
       limitPerSection,
-      PUBLISHER_DIVERSITY_CAP
+      domainCap
     );
 
     if (slug === "top_picks") {

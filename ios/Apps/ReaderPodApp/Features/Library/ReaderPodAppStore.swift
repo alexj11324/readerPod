@@ -650,19 +650,9 @@ public final class ReaderPodAppStore {
             return
         }
 
-        // Offline / unreachable fallback: keep cached feed if present, otherwise fall back gracefully to local curated catalog.
+        // Offline / unreachable fallback: keep disk-cached live feed if present; never inject hardcoded seed articles.
         if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
-            let fallbackSections = Self.sampleDiscoverSections
-            discoverCatalog = fallbackSections
-            liveDiscoverSections = fallbackSections.map { section in
-                LiveDiscoverSectionModel(
-                    slug: section.key.rawValue,
-                    title: section.key.title,
-                    subtitle: section.key.subtitle,
-                    isPersonalized: section.key.isPersonalized,
-                    items: section.items
-                )
-            }
+            discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
         } else if forceRefresh {
             discoverErrorMessage = "Offline — showing cached Discover feed."
         }

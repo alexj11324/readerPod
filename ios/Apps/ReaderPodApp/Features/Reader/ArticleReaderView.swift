@@ -227,8 +227,7 @@ public struct ArticleReaderView: View {
         return searchMatchingBlocks[min(max(0, currentSearchMatchIndex), searchMatchingBlocks.count - 1)].locatorID
     }
     private var similarCandidates: [DiscoverCardItem] {
-        let filtered = DiscoverCuratedCatalog.allCards.filter { $0.title.caseInsensitiveCompare(liveItem.title) != .orderedSame }
-        return filtered.isEmpty ? DiscoverCuratedCatalog.allCards : filtered
+        store.localSimilarDiscoverCards(excluding: liveItem)
     }
     private var formattedPublishDate: String { (liveItem.publishedAt ?? liveItem.savedAt).formatted(date: .abbreviated, time: .omitted) }
 
