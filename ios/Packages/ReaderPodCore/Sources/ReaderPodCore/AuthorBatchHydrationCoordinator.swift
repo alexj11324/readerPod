@@ -221,9 +221,10 @@ public final class AuthorBatchHydrationCoordinator: Sendable {
 
         guard !uniquePending.isEmpty else { return ([], []) }
 
+        let pendingSnapshot = uniquePending
         let claimed: [AuthorBatchLookupItem] = inFlightLock.withLock { inFlight in
             var newlyClaimed: [AuthorBatchLookupItem] = []
-            for item in uniquePending {
+            for item in pendingSnapshot {
                 let dedupKey = item.canonicalDedupKey
                 if inFlight.insert(dedupKey).inserted {
                     newlyClaimed.append(item)
