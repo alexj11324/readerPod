@@ -1,6 +1,7 @@
 import Foundation
 import os
 import OSLog
+import ReaderPodCore
 #if canImport(MetricKit)
 import MetricKit
 #endif
@@ -11,8 +12,13 @@ import UIKit
 /// Apple + X-style out-of-process crash, hang, CPU/disk exception, and launch/hitch/memory
 /// diagnostics monitor backed by `MetricKit`.
 ///
-/// Subscribes once at app startup, writes structured `OSLog` entries, and forwards anonymized
-/// summary payloads to PostHog via `LiveServicesManager.track(_:properties:)`.
+/// Subscribes once at app startup via `MXMetricManagerSubscriber` (iOS 18+ baseline; iOS 27
+/// async MetricManager APIs will be evaluated behind `#available(iOS 27.0, *)` once SDK stabilizes),
+/// writes structured `OSLog` entries, and forwards privacy-sanitized daily aggregate payloads
+/// to PostHog via `LiveServicesManager.track(_:properties:)`.
+///
+/// Privacy boundary: ZERO article bodies, titles, URLs, emails, audio payloads, tokens, or raw
+/// call-stack symbols are ever forwarded.
 public final class MetricKitDiagnosticsMonitor: NSObject, @unchecked Sendable {
     public static let shared = MetricKitDiagnosticsMonitor()
 
@@ -21,7 +27,7 @@ public final class MetricKitDiagnosticsMonitor: NSObject, @unchecked Sendable {
         category: "MetricKit"
     )
 
-    /// Scroll hitch time ratio thresholds (ms of hitch per second of scrolling).
+    /// Scroll hitch time ratio thresholds (ms of hitch per second of scrolling per Apple definition).
     private static let scrollHitchGreenCeilingMSPerSec: Double = 5.0
     private static let scrollHitchFailThresholdMSPerSec: Double = 10.0
 
@@ -78,38 +84,57 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
 
     public func didReceive(_ payloads: [MXMetricPayload]) {
         for payload in payloads {
+            let meta = payload.metaData
+            let deviceType = meta?.deviceType ?? "unknown"
+            let windowSeconds = max(0, Int(payload.timeStampEnd.timeIntervalSince(payload.timeStampBegin).rounded()))
             var properties: [String: String] = [
-                "app_version": payload.latestApplicationVersion
+                "granularity": "daily_device_aggregate",
+                "app_version": payload.latestApplicationVersion,
+                "app_build": meta?.applicationBuildVersion ?? "unknown",
+                "os_version": meta?.osVersion ?? "unknown",
+                "device_type": deviceType,
+                "device_class": inferDeviceClass(from: deviceType),
+                "payload_window_seconds": String(windowSeconds)
             ]
-            if let metaData = payload.metaData {
-                properties["os_version"] = metaData.osVersion
-                properties["device_type"] = metaData.deviceType
-                properties["app_build"] = metaData.applicationBuildVersion
-            }
+
+            var missingSections: [String] = []
+            var totalSampleCount = 0
 
             if let launchMetrics = payload.applicationLaunchMetrics {
-                if let firstDrawMS = averageDurationMilliseconds(
+                let firstDraw = averageDurationMillisecondsAndSamples(
                     from: launchMetrics.histogrammedTimeToFirstDraw
-                ) {
+                )
+                if let firstDrawMS = firstDraw.averageMS {
                     properties["launch_time_to_first_draw_ms"] = formatMetric(firstDrawMS)
                 }
-                if let resumeMS = averageDurationMilliseconds(
+                properties["launch_sample_count"] = String(firstDraw.sampleCount)
+                totalSampleCount += firstDraw.sampleCount
+
+                if let resumeMS = averageDurationMillisecondsAndSamples(
                     from: launchMetrics.histogrammedApplicationResumeTime
-                ) {
+                ).averageMS {
                     properties["launch_resume_time_ms"] = formatMetric(resumeMS)
                 }
-                if let optimizedFirstDrawMS = averageDurationMilliseconds(
+                if let optimizedFirstDrawMS = averageDurationMillisecondsAndSamples(
                     from: launchMetrics.histogrammedOptimizedTimeToFirstDraw
-                ) {
+                ).averageMS {
                     properties["launch_optimized_first_draw_ms"] = formatMetric(optimizedFirstDrawMS)
                 }
+            } else {
+                missingSections.append("launch")
             }
 
-            if let responsivenessMetrics = payload.applicationResponsivenessMetrics,
-               let avgHangMS = averageDurationMilliseconds(
-                   from: responsivenessMetrics.histogrammedApplicationHangTime
-               ) {
-                properties["responsiveness_hang_time_ms"] = formatMetric(avgHangMS)
+            if let responsivenessMetrics = payload.applicationResponsivenessMetrics {
+                let hangStats = averageDurationMillisecondsAndSamples(
+                    from: responsivenessMetrics.histogrammedApplicationHangTime
+                )
+                if let avgHangMS = hangStats.averageMS {
+                    properties["responsiveness_hang_time_ms"] = formatMetric(avgHangMS)
+                }
+                properties["responsiveness_sample_count"] = String(hangStats.sampleCount)
+                totalSampleCount += hangStats.sampleCount
+            } else {
+                missingSections.append("responsiveness")
             }
 
             if let animationMetrics = payload.animationMetrics {
@@ -130,6 +155,8 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
                     budgetStatus: budgetStatus,
                     payload: payload
                 )
+            } else {
+                missingSections.append("animation")
             }
 
             if let memoryMetrics = payload.memoryMetrics {
@@ -138,10 +165,29 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
                 let avgSuspendedMB = memoryMetrics.averageSuspendedMemory.averageMeasurement
                     .converted(to: .megabytes).value
                 properties["avg_suspended_memory_mb"] = formatMetric(avgSuspendedMB)
+            } else {
+                missingSections.append("memory")
             }
 
+            if let cpuMetrics = payload.cpuMetrics {
+                let cpuMS = cpuMetrics.cumulativeCPUTime.converted(to: .milliseconds).value
+                properties["cumulative_cpu_time_ms"] = formatMetric(cpuMS)
+            } else {
+                missingSections.append("cpu")
+            }
+
+            if let diskMetrics = payload.diskIOMetrics {
+                let diskMB = diskMetrics.cumulativeLogicalWrites.converted(to: .megabytes).value
+                properties["cumulative_disk_writes_mb"] = formatMetric(diskMB)
+            } else {
+                missingSections.append("disk_io")
+            }
+
+            properties["sample_count"] = String(totalSampleCount)
+            properties["missing_sections"] = missingSections.isEmpty ? "none" : missingSections.joined(separator: ",")
+
             Self.logger.info(
-                "MetricKit metrics received: version=\(payload.latestApplicationVersion, privacy: .public) peak_mb=\(properties["peak_memory_mb"] ?? "n/a", privacy: .public) hitch=\(properties["scroll_hitch_time_ratio"] ?? "n/a", privacy: .public) hitch_status=\(properties["scroll_hitch_budget_status"] ?? "n/a", privacy: .public) hang_ms=\(properties["responsiveness_hang_time_ms"] ?? "n/a", privacy: .public)"
+                "MetricKit metrics received: version=\(payload.latestApplicationVersion, privacy: .public) build=\(properties["app_build"] ?? "unknown", privacy: .public) samples=\(totalSampleCount) peak_mb=\(properties["peak_memory_mb"] ?? "n/a", privacy: .public) hitch=\(properties["scroll_hitch_time_ratio"] ?? "n/a", privacy: .public) hitch_status=\(properties["scroll_hitch_budget_status"] ?? "n/a", privacy: .public) hang_ms=\(properties["responsiveness_hang_time_ms"] ?? "n/a", privacy: .public) missing=\(properties["missing_sections"] ?? "none", privacy: .public)"
             )
             forwardToPostHog(event: "ios_metrickit_metrics", properties: properties)
         }
@@ -167,21 +213,26 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
         payload: MXMetricPayload
     ) {
         let appVersion = payload.latestApplicationVersion
+        let appBuild = payload.metaData?.applicationBuildVersion ?? "unknown"
         let osVersion = payload.metaData?.osVersion ?? "unknown"
         let deviceType = payload.metaData?.deviceType ?? "unknown"
 
         if hitchRatio >= Self.scrollHitchFailThresholdMSPerSec {
             Self.logger.warning(
-                "MetricKit scroll hitch budget exceeded: scroll_hitch_time_ratio=\(formattedRatio, privacy: .public) unit=\(unitSymbol, privacy: .public) status=\(budgetStatus, privacy: .public) version=\(appVersion, privacy: .public) os=\(osVersion, privacy: .public) device=\(deviceType, privacy: .public)"
+                "MetricKit scroll hitch budget exceeded: scroll_hitch_time_ratio=\(formattedRatio, privacy: .public) unit=\(unitSymbol, privacy: .public) status=\(budgetStatus, privacy: .public) version=\(appVersion, privacy: .public) build=\(appBuild, privacy: .public) os=\(osVersion, privacy: .public) device=\(deviceType, privacy: .public)"
             )
             let diagnosticProperties: [String: String] = [
+                "granularity": "daily_device_aggregate",
                 "diagnostic_kind": "scroll_hitch_regression",
                 "scroll_hitch_time_ratio": formattedRatio,
                 "scroll_hitch_time_ratio_unit": unitSymbol,
                 "scroll_hitch_budget_status": budgetStatus,
                 "app_version": appVersion,
+                "app_build": appBuild,
                 "os_version": osVersion,
-                "device_type": deviceType
+                "device_type": deviceType,
+                "device_class": inferDeviceClass(from: deviceType),
+                "sample_count": "1"
             ]
             forwardToPostHog(event: "ios_metrickit_diagnostic", properties: diagnosticProperties)
         } else {
@@ -194,67 +245,91 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
     // MARK: - Diagnostic Payload Processors
 
     private func processCrashDiagnostics(_ diagnostics: [MXCrashDiagnostic]) {
+        let batchCount = String(diagnostics.count)
         for diagnostic in diagnostics {
             let signalValue = diagnostic.signal.map { String($0.intValue) } ?? "unknown"
             let exceptionValue = diagnostic.exceptionType.map { String($0.intValue) } ?? "unknown"
-            let termination = sanitizeDiagnosticText(diagnostic.terminationReason) ?? "unknown"
+            let termination = ReliabilityPrivacySanitizer.sanitizeDiagnosticSummary(diagnostic.terminationReason)
             let appVersion = diagnostic.applicationVersion
+            let appBuild = diagnostic.metaData.applicationBuildVersion
             let osVersion = diagnostic.metaData.osVersion
+            let deviceType = diagnostic.metaData.deviceType
 
             Self.logger.error(
-                "MetricKit crash diagnostic: signal=\(signalValue, privacy: .public) exception=\(exceptionValue, privacy: .public) version=\(appVersion, privacy: .public) os=\(osVersion, privacy: .public)"
+                "MetricKit crash diagnostic: signal=\(signalValue, privacy: .public) exception=\(exceptionValue, privacy: .public) version=\(appVersion, privacy: .public) build=\(appBuild, privacy: .public) os=\(osVersion, privacy: .public)"
             )
 
             let properties: [String: String] = [
+                "granularity": "daily_device_aggregate",
                 "diagnostic_kind": "crash",
                 "signal": signalValue,
                 "exception_type": exceptionValue,
                 "termination_reason": termination,
                 "app_version": appVersion,
-                "os_version": osVersion
+                "app_build": appBuild,
+                "os_version": osVersion,
+                "device_type": deviceType,
+                "device_class": inferDeviceClass(from: deviceType),
+                "sample_count": batchCount
             ]
             forwardToPostHog(event: "ios_metrickit_diagnostic", properties: properties)
         }
     }
 
     private func processHangDiagnostics(_ diagnostics: [MXHangDiagnostic]) {
+        let batchCount = String(diagnostics.count)
         for diagnostic in diagnostics {
             let durationMS = diagnostic.hangDuration.converted(to: .milliseconds).value
             let formattedMS = formatMetric(durationMS)
             let appVersion = diagnostic.applicationVersion
+            let appBuild = diagnostic.metaData.applicationBuildVersion
             let osVersion = diagnostic.metaData.osVersion
+            let deviceType = diagnostic.metaData.deviceType
 
             Self.logger.warning(
-                "MetricKit hang diagnostic: hang_duration_ms=\(formattedMS, privacy: .public) version=\(appVersion, privacy: .public) os=\(osVersion, privacy: .public)"
+                "MetricKit hang diagnostic: hang_duration_ms=\(formattedMS, privacy: .public) version=\(appVersion, privacy: .public) build=\(appBuild, privacy: .public) os=\(osVersion, privacy: .public)"
             )
 
             let properties: [String: String] = [
+                "granularity": "daily_device_aggregate",
                 "diagnostic_kind": "hang",
                 "hang_duration_ms": formattedMS,
                 "app_version": appVersion,
-                "os_version": osVersion
+                "app_build": appBuild,
+                "os_version": osVersion,
+                "device_type": deviceType,
+                "device_class": inferDeviceClass(from: deviceType),
+                "sample_count": batchCount
             ]
             forwardToPostHog(event: "ios_metrickit_diagnostic", properties: properties)
         }
     }
 
     private func processCPUExceptionDiagnostics(_ diagnostics: [MXCPUExceptionDiagnostic]) {
+        let batchCount = String(diagnostics.count)
         for diagnostic in diagnostics {
             let cpuTimeMS = diagnostic.totalCPUTime.converted(to: .milliseconds).value
             let sampledTimeMS = diagnostic.totalSampledTime.converted(to: .milliseconds).value
             let appVersion = diagnostic.applicationVersion
+            let appBuild = diagnostic.metaData.applicationBuildVersion
             let osVersion = diagnostic.metaData.osVersion
+            let deviceType = diagnostic.metaData.deviceType
 
             Self.logger.warning(
-                "MetricKit CPU exception: cpu_ms=\(self.formatMetric(cpuTimeMS), privacy: .public) sampled_ms=\(self.formatMetric(sampledTimeMS), privacy: .public) version=\(appVersion, privacy: .public)"
+                "MetricKit CPU exception: cpu_ms=\(self.formatMetric(cpuTimeMS), privacy: .public) sampled_ms=\(self.formatMetric(sampledTimeMS), privacy: .public) version=\(appVersion, privacy: .public) build=\(appBuild, privacy: .public)"
             )
 
             let properties: [String: String] = [
+                "granularity": "daily_device_aggregate",
                 "diagnostic_kind": "cpu_exception",
                 "cpu_time_ms": formatMetric(cpuTimeMS),
                 "sampled_time_ms": formatMetric(sampledTimeMS),
                 "app_version": appVersion,
-                "os_version": osVersion
+                "app_build": appBuild,
+                "os_version": osVersion,
+                "device_type": deviceType,
+                "device_class": inferDeviceClass(from: deviceType),
+                "sample_count": batchCount
             ]
             forwardToPostHog(event: "ios_metrickit_diagnostic", properties: properties)
         }
@@ -263,20 +338,28 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
     private func processDiskWriteExceptionDiagnostics(
         _ diagnostics: [MXDiskWriteExceptionDiagnostic]
     ) {
+        let batchCount = String(diagnostics.count)
         for diagnostic in diagnostics {
             let writesMB = diagnostic.totalWritesCaused.converted(to: .megabytes).value
             let appVersion = diagnostic.applicationVersion
+            let appBuild = diagnostic.metaData.applicationBuildVersion
             let osVersion = diagnostic.metaData.osVersion
+            let deviceType = diagnostic.metaData.deviceType
 
             Self.logger.warning(
-                "MetricKit disk write exception: writes_mb=\(self.formatMetric(writesMB), privacy: .public) version=\(appVersion, privacy: .public)"
+                "MetricKit disk write exception: writes_mb=\(self.formatMetric(writesMB), privacy: .public) version=\(appVersion, privacy: .public) build=\(appBuild, privacy: .public)"
             )
 
             let properties: [String: String] = [
+                "granularity": "daily_device_aggregate",
                 "diagnostic_kind": "disk_write_exception",
                 "disk_writes_mb": formatMetric(writesMB),
                 "app_version": appVersion,
-                "os_version": osVersion
+                "app_build": appBuild,
+                "os_version": osVersion,
+                "device_type": deviceType,
+                "device_class": inferDeviceClass(from: deviceType),
+                "sample_count": batchCount
             ]
             forwardToPostHog(event: "ios_metrickit_diagnostic", properties: properties)
         }
@@ -284,31 +367,35 @@ extension MetricKitDiagnosticsMonitor: MXMetricManagerSubscriber {
 
     // MARK: - Helpers
 
-    private func averageDurationMilliseconds(from histogram: MXHistogram<UnitDuration>) -> Double? {
+    private func averageDurationMillisecondsAndSamples(
+        from histogram: MXHistogram<UnitDuration>
+    ) -> (averageMS: Double?, sampleCount: Int) {
         var weightedSum: Double = 0
-        var totalCount: Double = 0
+        var totalCount = 0
         let enumerator = histogram.bucketEnumerator
         while let bucket = enumerator.nextObject() as? MXHistogramBucket<UnitDuration> {
             let startMS = bucket.bucketStart.converted(to: .milliseconds).value
             let endMS = bucket.bucketEnd.converted(to: .milliseconds).value
             let midpointMS = (startMS + endMS) / 2.0
-            let count = Double(bucket.bucketCount)
-            weightedSum += midpointMS * count
+            let count = bucket.bucketCount
+            weightedSum += midpointMS * Double(count)
             totalCount += count
         }
-        guard totalCount > 0 else { return nil }
-        return weightedSum / totalCount
+        guard totalCount > 0 else { return (nil, 0) }
+        return (weightedSum / Double(totalCount), totalCount)
+    }
+
+    private func inferDeviceClass(from deviceType: String) -> String {
+        let lower = deviceType.lowercased()
+        if lower.contains("ipad") { return ReliabilityDeviceClass.ipad.rawValue }
+        if lower.contains("iphone") { return ReliabilityDeviceClass.iphone.rawValue }
+        if lower.contains("mac") { return ReliabilityDeviceClass.mac.rawValue }
+        if lower.contains("sim") { return ReliabilityDeviceClass.simulator.rawValue }
+        return ReliabilityDeviceClass.unknown.rawValue
     }
 
     private func formatMetric(_ value: Double) -> String {
         String(format: "%.2f", value)
-    }
-
-    private func sanitizeDiagnosticText(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return String(trimmed.prefix(160))
     }
 }
 #endif
