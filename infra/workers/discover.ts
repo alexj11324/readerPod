@@ -124,7 +124,9 @@ export interface DiscoverCatalogArticle {
   source_domain: string;
   publisher_site_name?: string | null;
   publisher_brand_color?: string | null;
+  publisher_dark_surface_color?: string | null;
   publisher_logo_url?: string | null;
+  publisher_logo_dark_url?: string | null;
   publisher_logo_svg_url?: string | null;
   publisher_icon_url?: string | null;
   cover_image_url: string | null;
@@ -194,7 +196,9 @@ export interface DiscoverCard {
   source_domain: string;
   publisher_site_name?: string | null;
   publisher_brand_color?: string | null;
+  publisher_dark_surface_color?: string | null;
   publisher_logo_url?: string | null;
+  publisher_logo_dark_url?: string | null;
   publisher_logo_svg_url?: string | null;
   publisher_icon_url?: string | null;
   cover_image_url: string | null;
@@ -2517,7 +2521,9 @@ export async function refreshDiscoverCatalog(
             const summary = resolvePublisherBrandSummaryForCard(brandRec, null, env);
             it.publisher_site_name = summary.publisher_site_name;
             it.publisher_brand_color = summary.publisher_brand_color;
+            it.publisher_dark_surface_color = summary.publisher_dark_surface_color;
             it.publisher_logo_url = summary.publisher_logo_url;
+            it.publisher_logo_dark_url = summary.publisher_logo_dark_url;
             it.publisher_logo_svg_url = summary.publisher_logo_svg_url;
             it.publisher_icon_url = summary.publisher_icon_url;
           }
@@ -3079,7 +3085,9 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
       const summary = resolvePublisherBrandSummaryForCard(brandRec, requestUrl, env);
       card.publisher_site_name = summary.publisher_site_name;
       card.publisher_brand_color = summary.publisher_brand_color;
+      card.publisher_dark_surface_color = summary.publisher_dark_surface_color;
       card.publisher_logo_url = summary.publisher_logo_url;
+      card.publisher_logo_dark_url = summary.publisher_logo_dark_url;
       card.publisher_logo_svg_url = summary.publisher_logo_svg_url;
       card.publisher_icon_url = summary.publisher_icon_url;
     }
@@ -3168,8 +3176,14 @@ function toDiscoverCard(
     ...(item.publisher_brand_color !== undefined
       ? { publisher_brand_color: item.publisher_brand_color }
       : {}),
+    ...(item.publisher_dark_surface_color !== undefined
+      ? { publisher_dark_surface_color: item.publisher_dark_surface_color }
+      : {}),
     ...(item.publisher_logo_url !== undefined
       ? { publisher_logo_url: item.publisher_logo_url }
+      : {}),
+    ...(item.publisher_logo_dark_url !== undefined
+      ? { publisher_logo_dark_url: item.publisher_logo_dark_url }
       : {}),
     ...(item.publisher_logo_svg_url !== undefined
       ? { publisher_logo_svg_url: item.publisher_logo_svg_url }

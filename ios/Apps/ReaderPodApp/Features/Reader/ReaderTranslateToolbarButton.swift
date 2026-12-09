@@ -125,6 +125,7 @@ public struct ReaderTranslateToolbarButton: View {
     public let isTranslating: Bool
     public let isTranslated: Bool
     public let globalAutoTranslate: Bool
+    public let isOverDarkMasthead: Bool
     @Binding public var displayMode: ReaderLanguageMode
     public let onToggleTranslate: () -> Void
     public let onSelectMode: (ReaderLanguageMode) -> Void
@@ -135,6 +136,7 @@ public struct ReaderTranslateToolbarButton: View {
         isTranslating: Bool,
         isTranslated: Bool,
         globalAutoTranslate: Bool = false,
+        isOverDarkMasthead: Bool = false,
         displayMode: Binding<ReaderLanguageMode>,
         onToggleTranslate: @escaping () -> Void,
         onSelectMode: @escaping (ReaderLanguageMode) -> Void,
@@ -144,6 +146,7 @@ public struct ReaderTranslateToolbarButton: View {
         self.isTranslating = isTranslating
         self.isTranslated = isTranslated
         self.globalAutoTranslate = globalAutoTranslate
+        self.isOverDarkMasthead = isOverDarkMasthead
         self._displayMode = displayMode
         self.onToggleTranslate = onToggleTranslate
         self.onSelectMode = onSelectMode
@@ -215,14 +218,15 @@ public struct ReaderTranslateToolbarButton: View {
                     }
                 }
             } label: {
+                let activeTint: Color = isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)
                 if isTranslating {
                     Image(systemName: "stop.circle.fill")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBlue))
+                        .foregroundStyle(activeTint)
                 } else {
                     Image(systemName: "translate")
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(isTranslated ? Color(uiColor: .systemBlue) : .primary)
+                        .foregroundStyle(isTranslated ? activeTint : .primary)
                 }
             } primaryAction: {
                 onToggleTranslate()

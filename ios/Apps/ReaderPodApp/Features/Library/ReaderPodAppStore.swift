@@ -733,7 +733,9 @@ public final class ReaderPodAppStore {
         for card in cards {
             let hasBrandMetadata = card.publisherSiteName != nil
                 || card.publisherBrandColor != nil
+                || card.publisherDarkSurfaceColor != nil
                 || card.publisherLogoURL != nil
+                || card.publisherLogoDarkURL != nil
                 || card.publisherLogoSVGURL != nil
                 || card.publisherIconURL != nil
             guard hasBrandMetadata else { continue }
@@ -741,14 +743,16 @@ public final class ReaderPodAppStore {
                 domain: card.sourceDomain,
                 siteName: card.publisherSiteName,
                 brandColorHex: card.publisherBrandColor,
+                darkSurfaceColorHex: card.publisherDarkSurfaceColor,
                 brandColorSource: card.publisherBrandColor != nil ? "discover_r2" : nil,
                 logoLightURL: card.publisherLogoURL,
+                logoDarkURL: card.publisherLogoDarkURL,
                 logoLightSVGURL: card.publisherLogoSVGURL,
                 iconURL: card.publisherIconURL
             )
             let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
             if !normalizedDomain.isEmpty,
-               (card.publisherLogoURL != nil || card.publisherIconURL != nil),
+               (card.publisherLogoURL != nil || card.publisherLogoDarkURL != nil || card.publisherIconURL != nil),
                seenDomains.insert(normalizedDomain).inserted {
                 domainsToWarm.append(normalizedDomain)
             }

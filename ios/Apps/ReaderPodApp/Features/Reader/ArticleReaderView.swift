@@ -53,38 +53,12 @@ public struct ArticleReaderView: View {
     @State private var isDraggingScroll: Bool = false
     @State private var heroLoadFailed: Bool = false
     @State private var isScrolledPastMasthead: Bool = false
+    @State private var resolvedMastheadIsDarkSurface: Bool? = nil
     @State private var depthLease = ReaderDepthLease()
     @State private var completedExtractionTaskKey: String? = nil
     @State private var authorAvatarRefreshToken: Int = 0
     @State private var cachedAuthorProfile: AuthorEntityProfile? = nil
     @State private var cachedAuthorAvatarURL: URL? = nil
-
-    private final class ReaderDepthLease: @unchecked Sendable {
-        private let lock = NSLock()
-        private var store: ReaderPodAppStore?
-
-        @MainActor func acquire(store: ReaderPodAppStore) {
-            let acquired = lock.withLock { () -> Bool in
-                guard self.store == nil else { return false }
-                self.store = store
-                return true
-            }
-            if acquired { store.activeReaderDepth += 1 }
-        }
-
-        @MainActor func release(isShowingAuthorDetail: Bool, hasPushedSimilar: Bool) {
-            guard !isShowingAuthorDetail && !hasPushedSimilar else { return }
-            if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
-                target.activeReaderDepth = max(0, target.activeReaderDepth - 1)
-            }
-        }
-
-        deinit {
-            if let target = lock.withLock({ let cur = self.store; self.store = nil; return cur }) {
-                Task { @MainActor in target.activeReaderDepth = max(0, target.activeReaderDepth - 1) }
-            }
-        }
-    }
 
     private struct EndScrollSnapshot: Equatable {
         let isNearEnd: Bool
@@ -304,7 +278,12 @@ public struct ArticleReaderView: View {
                                 domain: currentItem.sourceDomain,
                                 sourceType: currentItem.sourceType,
                                 publicationTitle: mastheadTitle,
-                                theme: theme
+                                theme: theme,
+                                onSurfacePolarityChanged: { isDark in
+                                    if resolvedMastheadIsDarkSurface != isDark {
+                                        resolvedMastheadIsDarkSurface = isDark
+                                    }
+                                }
                             )
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
@@ -479,7 +458,9 @@ public struct ArticleReaderView: View {
                 }
                 .readerPodSoftScrollEdges(hideTopEdge: showBrandMasthead && !isScrolledPastMasthead)
                 .toolbarColorScheme(
-                    (showBrandMasthead && !isScrolledPastMasthead) ? .dark : theme.preferredColorScheme,
+                    (showBrandMasthead && !isScrolledPastMasthead)
+                        ? (effectiveMastheadIsDarkSurface(for: currentItem) ? .dark : .light)
+                        : theme.preferredColorScheme,
                     for: .navigationBar
                 )
                 .onScrollGeometryChange(for: EndScrollSnapshot.self) { geo in
@@ -844,6 +825,18 @@ public struct ArticleReaderView: View {
         }
     }
 
+    private func effectiveMastheadIsDarkSurface(for currentItem: LibraryItemViewModel) -> Bool {
+        if let resolvedMastheadIsDarkSurface {
+            return resolvedMastheadIsDarkSurface
+        }
+        return ArticlePublicationMastheadView.predictedIsDarkSurface(
+            domain: currentItem.sourceDomain,
+            sourceType: currentItem.sourceType,
+            theme: theme,
+            colorScheme: systemColorScheme
+        )
+    }
+
     private var readerTranslateButton: some View {
         let activelyTranslating = isActivelyTranslatingThisArticle
         let hasVisibleUntranslated = activelyTranslating && scrollMetrics.hasVisibleUntranslatedProse(
@@ -851,11 +844,13 @@ public struct ArticleReaderView: View {
             targetLanguage: targetLanguage,
             fallbackLocatorID: firstVisibleBlockLocatorID ?? activeLocatorID
         )
+        let isOverDarkMasthead = !isScrolledPastMasthead && effectiveMastheadIsDarkSurface(for: liveItem)
         return ReaderTranslateToolbarButton(
             articleLanguage: detectedArticleLanguage,
             isTranslating: hasVisibleUntranslated,
             isTranslated: languageMode != .original,
             globalAutoTranslate: store.languagePreferences.autoTranslateArticles,
+            isOverDarkMasthead: isOverDarkMasthead,
             displayMode: $languageMode,
             onToggleTranslate: { toggleOrStopTranslation() },
             onSelectMode: { mode in
