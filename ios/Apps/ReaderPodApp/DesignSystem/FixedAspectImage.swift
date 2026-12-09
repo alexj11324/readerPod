@@ -250,6 +250,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             let dir = diskDirectory
             let maxBytes = maxDiskBytes
             let targetBytes = diskPruneTargetBytes
+            // detached-justification: Periodic disk cache pruning runs off-actor at utility QoS after releasing lock.
             Task.detached(priority: .utility) {
                 Self.pruneDiskCache(directory: dir, maxBytes: maxBytes, targetBytes: targetBytes)
             }
