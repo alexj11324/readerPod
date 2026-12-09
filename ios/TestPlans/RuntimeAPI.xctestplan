@@ -1,0 +1,57 @@
+{
+  "configurations" : [
+    {
+      "id" : "A1000002-0001-4000-8000-000000000002",
+      "name" : "RuntimeAPI-FailOnIssue",
+      "options" : {
+
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "addressSanitizer" : {
+      "enabled" : false
+    },
+    "codeCoverage" : false,
+    "defaultTestExecutionTimeAllowance" : 120,
+    "mainThreadCheckerDetectionPolicy" : {
+      "severity" : "failure"
+    },
+    "maximumTestExecutionTimeAllowance" : 300,
+    "runtimeIssueDetection" : {
+      "severity" : "failure"
+    },
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:ReaderPod.xcodeproj",
+      "identifier" : "93188134D0466F5E5D7AAFF5",
+      "name" : "ReaderPodApp"
+    },
+    "testExecutionOrdering" : "alphabetical",
+    "testRepetitionMode" : "none",
+    "testTimeoutsEnabled" : true,
+    "threadPerformanceCheckerRuntimeIssueDetection" : {
+      "severity" : "failure"
+    },
+    "threadSanitizerEnabled" : false,
+    "undefinedBehaviorSanitizerEnabled" : false
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:ReaderPod.xcodeproj",
+        "identifier" : "DC4286A686026066C130C369",
+        "name" : "ReaderPodAppTests"
+      }
+    },
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:ReaderPod.xcodeproj",
+        "identifier" : "20103D80FF48A79375DAA8CA",
+        "name" : "ReaderPodUITests"
+      }
+    }
+  ],
+  "version" : 1
+}

@@ -11,6 +11,9 @@ set -euo pipefail
 # 6. Exact 1:1 parity of the 4 Ruleset #29108623 Required Status Checks across workflows and .mergify.yml
 # 7. Zero non-main feature branches under production deploy workflow `on.push.branches`
 # 8. Zero deprecated Node 20 GitHub Actions tags (checkout@v4, setup-node@v4, setup-python@v5, cache@v4, upload-artifact@v4)
+# 9. Modern Mergify Exclusive Mode guard (zero sunset pull_request_rules / delete_head_branch)
+# 10. Zero silent PlanetScale branch/database creation in .github/workflows/** and scripts/**
+#     unless explicitly annotated with `# planetscale-branch-approved:`
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -160,13 +163,84 @@ ruby -ryaml -e '
     end
   end
 
+  # 10. Zero silent PlanetScale branch/database creation in .github/workflows/** and scripts/**
+  # PlanetScale for Postgres bills each branch as its own dedicated compute cluster.
+  # Never allow silent CI or agent scripts to invoke `pscale branch create` or `pscale database/db create`.
+  pscale_create_re = /\bpscale\b(?:\s+--?[A-Za-z0-9_-]+(?:=\S+|\s+\S+)?)*\s+(?:branch|database|db)\s+create\b/
+  pscale_approval_re = /#\s*planetscale-branch-approved:/
+  scanned_ci_scripts = (Dir.glob(".github/workflows/**/*") + Dir.glob("scripts/**/*"))
+    .select { |p| File.file?(p) }
+    .reject { |p| p == "scripts/ci-governance-guard.sh" }
+    .uniq
+    .sort
+
+  scanned_ci_scripts.each do |path|
+    raw_bytes = File.binread(path)
+    next if raw_bytes.include?("\x00")
+
+    lines = raw_bytes.force_encoding(Encoding::UTF_8).scrub.lines
+    prev_nonempty = ""
+    buf = ""
+    buf_start_line = nil
+    buf_prev_nonempty = ""
+
+    lines.each_with_index do |line, idx|
+      lineno = idx + 1
+      stripped = line.strip
+
+      if buf.empty?
+        next if stripped.empty?
+
+        if stripped.start_with?("#", "//")
+          prev_nonempty = stripped
+          next
+        end
+
+        buf_start_line = lineno
+        buf_prev_nonempty = prev_nonempty
+      end
+
+      if stripped.end_with?("\\") && !stripped.start_with?("#", "//")
+        buf << stripped.chomp("\\") << " "
+        next
+      end
+
+      logical_line = buf.empty? ? line : "#{buf}#{stripped}"
+      check_lineno = buf_start_line || lineno
+      check_prev = buf.empty? ? prev_nonempty : buf_prev_nonempty
+
+      if logical_line.match?(pscale_create_re)
+        approved_inline = logical_line.match?(pscale_approval_re)
+        approved_prev = check_prev.start_with?("#", "//") && check_prev.match?(pscale_approval_re)
+        unless approved_inline || approved_prev
+          errors << "#{path}:#{check_lineno}: forbidden unapproved PlanetScale branch/database creation (`#{logical_line.strip}`). Each PlanetScale Postgres branch bills as an independent compute cluster; rehearse migrations via `scripts/rehearse-migrations-local-pg.sh` or annotate with `# planetscale-branch-approved: <Change-ID & reason>`."
+        end
+      end
+
+      prev_nonempty = stripped unless stripped.empty?
+      buf = ""
+      buf_start_line = nil
+      buf_prev_nonempty = ""
+    end
+
+    unless buf.empty?
+      if buf.match?(pscale_create_re)
+        approved_inline = buf.match?(pscale_approval_re)
+        approved_prev = buf_prev_nonempty.start_with?("#", "//") && buf_prev_nonempty.match?(pscale_approval_re)
+        unless approved_inline || approved_prev
+          errors << "#{path}:#{buf_start_line}: forbidden unapproved PlanetScale branch/database creation (`#{buf.strip}`). Each PlanetScale Postgres branch bills as an independent compute cluster; rehearse migrations via `scripts/rehearse-migrations-local-pg.sh` or annotate with `# planetscale-branch-approved: <Change-ID & reason>`."
+        end
+      end
+    end
+  end
+
   # Required baseline enterprise config files
   %w[.github/dependabot.yml .github/CODEOWNERS .github/workflows/security-ci.yml].each do |req|
     errors << "Missing required enterprise CI file: #{req}" unless File.exist?(req)
   end
 
   if errors.empty?
-    puts "PASS: Enterprise CI & Ruleset Governance Guard verified (#{workflow_files.length} workflows, #{required_contexts.length} required gates, 0 violations)."
+    puts "PASS: Enterprise CI & Ruleset Governance Guard verified (#{workflow_files.length} workflows, #{required_contexts.length} required gates, #{scanned_ci_scripts.length} CI/script files scanned for PlanetScale branch-leak guard, 0 violations)."
   else
     warn "FAIL: Enterprise CI & Ruleset Governance Guard found #{errors.length} violation(s):"
     errors.each { |e| warn "  - #{e}" }

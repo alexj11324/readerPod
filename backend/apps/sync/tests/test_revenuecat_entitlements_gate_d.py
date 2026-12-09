@@ -1,0 +1,392 @@
+"""Gate D RevenueCat Webhook & Server-Verified Entitlement Lifecycle Tests (Issue #32).
+
+Covers mock RevenueCat StoreKit 2 webhooks with zero real charges:
+- Invalid / missing Authorization signature rejection (401 fail-closed)
+- Initial purchase (matching exact iOS StoreKit product IDs `app.readerpod.pro.annual` & `.monthly`)
+- Renewal, uncancellation, and product change (monthly -> annual)
+- Cancellation before period end (retains Pro until expiry) vs already expired (downgrades cleanly)
+- Billing grace period (`BILLING_ISSUE`) + recovery renewal + expiration downgrade
+- Refund (`REFUND`) & revocation (`SUBSCRIPTION_REVOKED`) immediate revoke with ZERO user data loss
+- Duplicate webhook idempotency (`event.id`) & out-of-order stale timestamp guard (`event_timestamp_ms`)
+- Cross-device Clerk ID resolution and server-authoritative entitlement enforcement (no client spoof)
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import timedelta
+
+import pytest
+from django.utils import timezone
+
+from apps.accounts.models import UserProfile
+from apps.library.models import CanonicalArticle, LibraryItem
+from apps.sync.models import EntitlementEvent, Highlight, Note, UserEntitlement
+
+WEBHOOK_AUTH = {"Authorization": "Bearer dev-revenuecat-webhook-secret"}
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _seed_user_data(user: UserProfile) -> tuple[LibraryItem, Highlight, Note]:
+    article = CanonicalArticle.objects.create(
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url=f"https://example.com/gate-d-{uuid.uuid4().hex[:8]}",
+        url_hash=uuid.uuid4().hex,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example.com",
+        title="Sustainable Reading Systems",
+        detected_language="en",
+    )
+    item = LibraryItem.objects.create(user=user, article=article, tags=["reading"])
+    hl = Highlight.objects.create(
+        user=user,
+        library_item=item,
+        article=article,
+        locator_id="blk_v1_0000_deadbeef",
+        start_offset=0,
+        end_offset=11,
+        quoted_text="Sustainable",
+    )
+    note = Note.objects.create(
+        user=user,
+        library_item=item,
+        locator_id="blk_v1_0000_deadbeef",
+        body="Must survive downgrade and refund intact.",
+    )
+    return item, hl, note
+
+
+def _webhook_body(
+    *,
+    event_id: str,
+    event_type: str,
+    app_user_id: str,
+    ts_ms: int,
+    product_id: str | None = "app.readerpod.pro.annual",
+    expiration_at_ms: int | None = None,
+) -> dict:
+    return {
+        "api_version": "1.0",
+        "event": {
+            "id": event_id,
+            "type": event_type,
+            "app_user_id": app_user_id,
+            "product_id": product_id,
+            "entitlement_ids": ["pro"],
+            "store": "APP_STORE",
+            "event_timestamp_ms": ts_ms,
+            "expiration_at_ms": expiration_at_ms,
+        },
+    }
+
+
+@pytest.mark.django_db
+def test_revenuecat_webhook_rejects_invalid_and_missing_signatures(sync_client, sync_users):
+    alice = sync_users["alice"]
+    payload = _webhook_body(
+        event_id="gate-d-bad-sig-1",
+        event_type="INITIAL_PURCHASE",
+        app_user_id=str(alice.id),
+        ts_ms=1_800_000_001_000,
+    )
+
+    # 1. Missing Authorization header -> 401
+    r_missing = sync_client.post("/billing/webhooks/revenuecat", json=payload)
+    assert r_missing.status_code == 401
+    assert r_missing.json()["error_code"] == "invalid_webhook_auth"
+
+    # 2. Wrong scheme (non-Bearer) -> 401
+    r_scheme = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=payload,
+        headers={"Authorization": "Basic ZGV2LXNlY3JldA=="},
+    )
+    assert r_scheme.status_code == 401
+
+    # 3. Wrong secret -> 401
+    r_wrong = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=payload,
+        headers={"Authorization": "Bearer totally-wrong-secret"},
+    )
+    assert r_wrong.status_code == 401
+
+    alice.refresh_from_db()
+    assert alice.pro_entitlement_active is False
+    assert EntitlementEvent.objects.filter(event_id="gate-d-bad-sig-1").count() == 0
+
+
+@pytest.mark.django_db
+def test_revenuecat_full_lifecycle_purchase_renewal_grace_cancel_refund_revoke(
+    sync_client, sync_users
+):
+    alice = sync_users["alice"]
+    item, hl, note = _seed_user_data(alice)
+
+    now = timezone.now()
+    future_ms = int((now + timedelta(days=30)).timestamp() * 1000)
+    far_future_ms = int((now + timedelta(days=365)).timestamp() * 1000)
+    past_ms = int((now - timedelta(days=1)).timestamp() * 1000)
+
+    # 1. INITIAL_PURCHASE (monthly, resolved via Clerk ID just like iOS LiveServicesManager.logIn(userID))
+    r1 = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-01-init",
+            event_type="INITIAL_PURCHASE",
+            app_user_id=alice.clerk_user_id,
+            product_id="app.readerpod.pro.monthly",
+            ts_ms=1_800_000_010_000,
+            expiration_at_ms=future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r1.status_code == 200
+    assert r1.json() == {"status": "applied", "event_id": "gd-evt-01-init"}
+    alice.refresh_from_db()
+    assert alice.pro_entitlement_active is True
+    ent = UserEntitlement.objects.get(user=alice)
+    assert ent.tier == UserEntitlement.Tier.PRO
+    assert ent.status == UserEntitlement.Status.ACTIVE
+    assert ent.product_id == "app.readerpod.pro.monthly"
+
+    # 2. Duplicate webhook idempotency (exact same event_id)
+    r_dup = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-01-init",
+            event_type="INITIAL_PURCHASE",
+            app_user_id=alice.clerk_user_id,
+            product_id="app.readerpod.pro.monthly",
+            ts_ms=1_800_000_010_000,
+            expiration_at_ms=future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_dup.status_code == 200
+    assert r_dup.json()["status"] == "ignored_duplicate"
+    assert EntitlementEvent.objects.filter(event_id="gd-evt-01-init").count() == 1
+
+    # 3. PRODUCT_CHANGE monthly -> annual + RENEWAL
+    r_change = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-02-upgrade",
+            event_type="PRODUCT_CHANGE",
+            app_user_id=str(alice.id),
+            product_id="app.readerpod.pro.annual",
+            ts_ms=1_800_000_020_000,
+            expiration_at_ms=far_future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_change.status_code == 200
+    assert r_change.json()["status"] == "applied"
+    ent.refresh_from_db()
+    assert ent.product_id == "app.readerpod.pro.annual"
+    assert ent.status == UserEntitlement.Status.ACTIVE
+
+    # 4. BILLING_ISSUE -> grace_period keeps Pro active while grace window open
+    r_grace = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-03-grace",
+            event_type="BILLING_ISSUE",
+            app_user_id=str(alice.id),
+            product_id="app.readerpod.pro.annual",
+            ts_ms=1_800_000_030_000,
+            expiration_at_ms=future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_grace.status_code == 200
+    ent.refresh_from_db()
+    alice.refresh_from_db()
+    assert ent.status == UserEntitlement.Status.GRACE_PERIOD
+    assert ent.grace_period_expires_at is not None
+    assert alice.pro_entitlement_active is True
+
+    # 5. RENEWAL recovers from grace period cleanly
+    r_renew = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-04-renew",
+            event_type="RENEWAL",
+            app_user_id=str(alice.id),
+            product_id="app.readerpod.pro.annual",
+            ts_ms=1_800_000_040_000,
+            expiration_at_ms=far_future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_renew.status_code == 200
+    ent.refresh_from_db()
+    assert ent.status == UserEntitlement.Status.ACTIVE
+    assert ent.grace_period_expires_at is None
+
+    # 6. Stale out-of-order REFUND (older timestamp) MUST be ignored
+    r_stale = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-00-stale-refund",
+            event_type="REFUND",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_005_000,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_stale.status_code == 200
+    assert r_stale.json()["status"] == "ignored_stale"
+    alice.refresh_from_db()
+    assert alice.pro_entitlement_active is True
+
+    # 7. CANCELLATION with future expiration keeps Pro active until period ends
+    r_cancel_future = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-05-cancel-future",
+            event_type="CANCELLATION",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_050_000,
+            expiration_at_ms=future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_cancel_future.status_code == 200
+    alice.refresh_from_db()
+    ent.refresh_from_db()
+    assert alice.pro_entitlement_active is True
+    assert ent.tier == UserEntitlement.Tier.PRO
+
+    # 8. UNCANCELLATION keeps active
+    r_uncancel = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-06-uncancel",
+            event_type="UNCANCELLATION",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_060_000,
+            expiration_at_ms=far_future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_uncancel.status_code == 200
+    alice.refresh_from_db()
+    assert alice.pro_entitlement_active is True
+
+    # 9. CANCELLATION already past expiration downgrades to Free
+    r_cancel_past = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-07-cancel-past",
+            event_type="CANCELLATION",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_070_000,
+            expiration_at_ms=past_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_cancel_past.status_code == 200
+    alice.refresh_from_db()
+    ent.refresh_from_db()
+    assert alice.pro_entitlement_active is False
+    assert ent.tier == UserEntitlement.Tier.FREE
+    assert ent.status == UserEntitlement.Status.EXPIRED
+
+    # 10. Re-subscribe then REFUND -> immediate REVOKED downgrade with ZERO user data loss
+    sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-08-resub",
+            event_type="INITIAL_PURCHASE",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_080_000,
+            expiration_at_ms=far_future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    r_refund = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-09-refund",
+            event_type="REFUND",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_090_000,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_refund.status_code == 200
+    alice.refresh_from_db()
+    ent.refresh_from_db()
+    assert alice.pro_entitlement_active is False
+    assert ent.tier == UserEntitlement.Tier.FREE
+    assert ent.status == UserEntitlement.Status.REVOKED
+
+    # 11. SUBSCRIPTION_REVOKED also revokes immediately
+    sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-10-resub2",
+            event_type="INITIAL_PURCHASE",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_100_000,
+            expiration_at_ms=far_future_ms,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    r_revoke = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-11-revoked",
+            event_type="SUBSCRIPTION_REVOKED",
+            app_user_id=str(alice.id),
+            ts_ms=1_800_000_110_000,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert r_revoke.status_code == 200
+    alice.refresh_from_db()
+    ent.refresh_from_db()
+    assert alice.pro_entitlement_active is False
+    assert ent.status == UserEntitlement.Status.REVOKED
+
+    # ZERO user data loss across every downgrade / refund / revocation
+    assert LibraryItem.objects.filter(id=item.id).exists()
+    assert Highlight.objects.filter(id=hl.id).exists()
+    assert Note.objects.filter(id=note.id).exists()
+
+    # Authoritative server entitlement check & sync endpoint reflect Free/Revoked
+    me = sync_client.get("/entitlements/me", headers=_auth("tok-alice"))
+    assert me.status_code == 200
+    assert me.json()["pro_entitlement_active"] is False
+    assert me.json()["status"] == "revoked"
+
+    synced = sync_client.post("/entitlements/sync", headers=_auth("tok-alice"))
+    assert synced.status_code == 200
+    assert synced.json()["pro_entitlement_active"] is False
+
+
+@pytest.mark.django_db
+def test_revenuecat_webhook_unknown_user_fails_safely_without_mutating_other_users(
+    sync_client, sync_users
+):
+    bob = sync_users["bob"]
+    resp = sync_client.post(
+        "/billing/webhooks/revenuecat",
+        json=_webhook_body(
+            event_id="gd-evt-unknown-user",
+            event_type="INITIAL_PURCHASE",
+            app_user_id="clerk_nonexistent_user_999",
+            ts_ms=1_800_000_200_000,
+        ),
+        headers=WEBHOOK_AUTH,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ignored_stale"
+    bob.refresh_from_db()
+    assert bob.pro_entitlement_active is False
+    evt = EntitlementEvent.objects.get(event_id="gd-evt-unknown-user")
+    assert evt.processed_status == EntitlementEvent.ProcessedStatus.FAILED

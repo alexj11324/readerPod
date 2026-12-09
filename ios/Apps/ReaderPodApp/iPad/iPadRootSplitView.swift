@@ -78,7 +78,7 @@ public struct iPadRootSplitView: View {
                     } label: {
                         Label(
                             store.isProEntitled ? "ReaderPod Pro Active" : "Upgrade to Pro",
-                            systemImage: "sparkles"
+                            systemImage: "bubble.left"
                         )
                         .labelStyle(.titleAndIcon)
                     }
