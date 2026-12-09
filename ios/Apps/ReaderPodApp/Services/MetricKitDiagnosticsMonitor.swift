@@ -347,6 +347,7 @@ public final class MainThreadHitchWatchdog: Sendable {
         var lastReportedAt: ContinuousClock.Instant? = nil
     }
 
+    // unchecked-sendable-justification: Stored and mutated exclusively inside MainThreadHitchWatchdog.resources OSAllocatedUnfairLock.
     private struct ResourceState: @unchecked Sendable {
         var timer: DispatchSourceTimer? = nil
         var isTimerSuspended = false

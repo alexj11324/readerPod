@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (59 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (65 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 APP_DIR="$ROOT_DIR/ios/Apps/ReaderPodApp"
 EXT_DIR="$ROOT_DIR/ios/Apps/ShareExtension"
 ALL_IOS_DIRS=("$APP_DIR" "$EXT_DIR")
@@ -143,7 +143,7 @@ while IFS= read -r hit; do
   msg="${rest#*|}"
   report_violation "$rule" "$file" "$line" "$msg"
 done < <(python3 - "$ROOT_DIR" "$APP_DIR" "$EXT_DIR" <<'PYEOF'
-import glob, os, re, sys
+import glob, os, plistlib, re, sys
 
 root_dir, app_dir, ext_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 swift_files = sorted(
@@ -299,22 +299,72 @@ if os.path.exists(services_path):
         emit("REQUIRE_LIVE_ENTITLEMENT_STREAM", services_path, 1, "LiveServicesManager must observe Purchases.shared.customerInfoStream for Ask-to-Buy/renewal/refund updates")
 
 # R29: App Store Privacy Manifest (PrivacyInfo.xcprivacy) & Export Compliance (ITSAppUsesNonExemptEncryption)
+privacy_manifests_parsed = {}
 for target_name, target_dir in [("ReaderPodApp", app_dir), ("ShareExtension", ext_dir)]:
     manifest = os.path.join(target_dir, "PrivacyInfo.xcprivacy")
     if not os.path.exists(manifest):
         emit("REQUIRE_PRIVACY_MANIFEST", target_dir, 1, f"Missing {target_name}/PrivacyInfo.xcprivacy (App Store ITMS-91053 blocker)")
+        continue
+    try:
+        with open(manifest, "rb") as mf:
+            manifest_doc = plistlib.load(mf)
+        if not isinstance(manifest_doc, dict):
+            raise ValueError("root element must be a <dict>")
+    except Exception as exc:
+        emit("INVALID_PRIVACY_MANIFEST_XML", manifest, 1, f"Malformed {target_name}/PrivacyInfo.xcprivacy XML plist: {exc}")
+        continue
+    privacy_manifests_parsed[target_name] = (manifest, manifest_doc)
+    if not isinstance(manifest_doc.get("NSPrivacyTracking"), bool):
+        emit("INVALID_PRIVACY_MANIFEST_XML", manifest, 1, f"{target_name}/PrivacyInfo.xcprivacy must declare boolean NSPrivacyTracking")
+    accessed_types = manifest_doc.get("NSPrivacyAccessedAPITypes")
+    if not isinstance(accessed_types, list):
+        emit("INVALID_PRIVACY_MANIFEST_XML", manifest, 1, f"{target_name}/PrivacyInfo.xcprivacy must declare array NSPrivacyAccessedAPITypes")
     else:
-        mtxt = open(manifest, encoding="utf-8").read()
-        if "NSPrivacyAccessedAPICategoryUserDefaults" not in mtxt:
+        declared_categories = {}
+        for entry in accessed_types:
+            if not isinstance(entry, dict):
+                emit("INVALID_PRIVACY_MANIFEST_XML", manifest, 1, f"{target_name}/PrivacyInfo.xcprivacy contains non-dict entry in NSPrivacyAccessedAPITypes")
+                continue
+            api_type = entry.get("NSPrivacyAccessedAPIType")
+            reasons = entry.get("NSPrivacyAccessedAPITypeReasons")
+            if not isinstance(api_type, str) or not api_type.strip():
+                emit("INVALID_PRIVACY_MANIFEST_XML", manifest, 1, f"{target_name}/PrivacyInfo.xcprivacy entry missing NSPrivacyAccessedAPIType string")
+                continue
+            if not isinstance(reasons, list) or not reasons or not all(isinstance(r, str) and r.strip() for r in reasons):
+                emit("REQUIRE_PRIVACY_MANIFEST", manifest, 1, f"{target_name}/PrivacyInfo.xcprivacy category {api_type} must declare at least one non-empty reason code")
+                continue
+            declared_categories[api_type] = reasons
+        if "NSPrivacyAccessedAPICategoryUserDefaults" not in declared_categories:
             emit("REQUIRE_PRIVACY_MANIFEST", manifest, 1, "PrivacyInfo.xcprivacy must declare NSPrivacyAccessedAPICategoryUserDefaults (CA92.1)")
 
-app_plist = os.path.join(app_dir, "Info.plist")
-if os.path.exists(app_plist):
-    ptxt = open(app_plist, encoding="utf-8").read()
-    if "ITSAppUsesNonExemptEncryption" not in ptxt:
-        emit("REQUIRE_EXPORT_COMPLIANCE_KEY", app_plist, 1, "Info.plist must declare ITSAppUsesNonExemptEncryption")
-    if "NSAllowsArbitraryLoads" in ptxt:
-        emit("NO_ATS_ARBITRARY_LOADS", app_plist, 1, "NSAllowsArbitraryLoads is forbidden in Info.plist")
+for target_name, target_dir in [("ReaderPodApp", app_dir), ("ShareExtension", ext_dir)]:
+    plist_path = os.path.join(target_dir, "Info.plist")
+    if not os.path.exists(plist_path):
+        continue
+    try:
+        with open(plist_path, "rb") as pf:
+            plist_doc = plistlib.load(pf)
+        if not isinstance(plist_doc, dict):
+            raise ValueError("root element must be a <dict>")
+    except Exception as exc:
+        emit("INVALID_INFO_PLIST_XML", plist_path, 1, f"Malformed {target_name}/Info.plist XML plist: {exc}")
+        continue
+    if target_name == "ReaderPodApp" and not isinstance(plist_doc.get("ITSAppUsesNonExemptEncryption"), bool):
+        emit("REQUIRE_EXPORT_COMPLIANCE_KEY", plist_path, 1, "Info.plist must declare boolean ITSAppUsesNonExemptEncryption")
+    ats = plist_doc.get("NSAppTransportSecurity")
+    ats_bad = bool(plist_doc.get("NSAllowsArbitraryLoads"))
+    if isinstance(ats, dict) and (ats.get("NSAllowsArbitraryLoads") is True or ats.get("NSAllowsArbitraryLoadsInWebContent") is True or "NSAllowsArbitraryLoads" in ats):
+        ats_bad = True
+    if ats_bad:
+        emit("NO_ATS_ARBITRARY_LOADS", plist_path, 1, f"NSAllowsArbitraryLoads is forbidden in {target_name}/Info.plist")
+
+project_yml_path = os.path.join(root_dir, "ios", "project.yml")
+if os.path.exists(project_yml_path):
+    for i, line in enumerate(open(project_yml_path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("#"):
+            continue
+        if re.search(r"NSAllowsArbitraryLoads\s*:\s*true\b", line, re.I):
+            emit("NO_ATS_ARBITRARY_LOADS", project_yml_path, i, "NSAllowsArbitraryLoads: true is forbidden in ios/project.yml")
 
 # R30: Account Deletion Presence (App Store Guideline 5.1.1(v))
 profile_path = os.path.join(app_dir, "Features", "Profile", "ProfileSheetView.swift")
@@ -513,8 +563,8 @@ for path in test_swift_files:
                 "Never hardcode local /Users/ or /home/ paths in iOS tests; use NSTemporaryDirectory() or XCTAttachment."
             )
 
-# R42: Ratchet — Direct URLSession.shared usage (baseline cap: 25; new code must use ReaderPodAPIClient / ResilientHTTPClient)
-R42_URLSESSION_BASELINE = 25
+# R42: Zero Direct URLSession.shared usage in ReaderPodApp & ShareExtension (tightened from 25 -> 0; all HTTP traffic must use ReaderPodAPIClient / ResilientHTTPClient)
+R42_URLSESSION_BASELINE = 0
 urlsession_shared_re = re.compile(r'\bURLSession\.shared\b')
 urlsession_hits = []
 for path in swift_files:
@@ -524,13 +574,13 @@ for path in swift_files:
         if urlsession_shared_re.search(line):
             urlsession_hits.append((path, i, line.strip()))
 if len(urlsession_hits) > R42_URLSESSION_BASELINE:
-    last_path, last_line, _ = urlsession_hits[-1]
-    emit(
-        "RATCHET_BARE_URLSESSION_SHARED",
-        last_path,
-        last_line,
-        f"Direct URLSession.shared count ({len(urlsession_hits)}) exceeds ratchet baseline ({R42_URLSESSION_BASELINE}). Route new requests through ReaderPodAPIClient / ResilientHTTPClient."
-    )
+    for hit_path, hit_line, _ in urlsession_hits:
+        emit(
+            "RATCHET_BARE_URLSESSION_SHARED",
+            hit_path,
+            hit_line,
+            f"Direct URLSession.shared usage is forbidden (count {len(urlsession_hits)} > baseline {R42_URLSESSION_BASELINE}). Route requests through ReaderPodAPIClient / ResilientHTTPClient."
+        )
 
 # R43: Release Config Isolation — Release.xcconfig must never contain pk_test_ or preview.workers.dev
 release_xcconfig = os.path.join(root_dir, "ios", "Config", "Release.xcconfig")
@@ -1179,6 +1229,12 @@ def _has_filter_after_annotations_call(tail):
     return bool(re.match(r"\s*\.filter\b", tail[end_idx + 1:]))
 
 app_swift_files = sorted(glob.glob(f"{app_dir}/**/*.swift", recursive=True))
+ext_swift_files = sorted(glob.glob(f"{ext_dir}/**/*.swift", recursive=True))
+core_sources_dir = os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources", "ReaderPodCore")
+shaders_sources_dir = os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources", "ReaderPodShaders")
+core_swift_files = sorted(glob.glob(f"{core_sources_dir}/**/*.swift", recursive=True)) if os.path.isdir(core_sources_dir) else []
+shaders_swift_files = sorted(glob.glob(f"{shaders_sources_dir}/**/*.swift", recursive=True)) if os.path.isdir(shaders_sources_dir) else []
+all_prod_swift_files = app_swift_files + ext_swift_files + core_swift_files + shaders_swift_files
 
 r56_on_geom_re = re.compile(r"\.onGeometryChange\s*\(")
 r56_geom_call_re = re.compile(r"\bGeometryReader\s*\(")
@@ -1199,18 +1255,26 @@ r57_callback_label_tail_re = re.compile(
 r57_task_tail_re = re.compile(r"\bTask(?:\.detached)?\s*$")
 r57_button_tail_re = re.compile(r"\bButton\s*$")
 r57_other_decl_re = re.compile(
-    r"(?<!\.)\b(?:(?:struct|class|enum|actor|extension|protocol)\s+\w+|init\s*\(|func\s+\w+)"
+    r"(?<!\.)\b(?:(?:struct|class|enum|actor|extension|protocol)\s+\w+|init\s*[?!]?\s*(?:<[^>]+>\s*)?\(|func\s+\w+)"
 )
+r60_view_struct_re = re.compile(r"(?<!\.)\bstruct\s+\w+[^{]*:\s*[^{]*\bView\b", re.S)
+r60_type_decl_re = re.compile(r"(?<!\.)\b(?:struct|class|enum|actor)\s+\w+")
+r60_init_decl_re = re.compile(r"(?<!\.)\binit\s*[?!]?\s*(?:<[^>]+>\s*)?\(")
+r60_sync_disk_io_re = re.compile(r"\bData\s*\(\s*contentsOf\s*:")
 
 r58_ann_for_re = re.compile(r"\bstore\.annotations\s*\(\s*for:")
 
-for path in app_swift_files:
+for path in (app_swift_files + ext_swift_files):
+    is_app_file = path.startswith(app_dir)
+    rel_path = os.path.relpath(path, root_dir).replace("\\", "/")
+    is_service_file = "/Services/" in f"/{rel_path}"
     raw_lines = open(path, encoding="utf-8").readlines()
     code_lines = _strip_swift_lines(raw_lines)
     basename = os.path.basename(path)
     brace_depth = 0
     paren_depth = 0
-    # Entries: (brace_depth_before_open, kind) where kind in {"foreach", "view_body", "callback", "other_decl"}
+    # Entries: (brace_depth_before_open, kind) where kind in
+    # {"foreach", "view_body", "view_init", "view_struct", "non_view_type", "callback", "other_decl"}
     scope_stack = []
     # Paren depths at which `ForEach(` opened
     pending_foreach_parens = []
@@ -1219,11 +1283,27 @@ for path in app_swift_files:
     def _in_foreach():
         return any(k == "foreach" for _, k in scope_stack)
 
+    def _nearest_type_is_view():
+        for _, k in reversed(scope_stack):
+            if k == "view_struct":
+                return True
+            if k == "non_view_type":
+                return False
+        return False
+
     def _in_sync_view_body():
         for _, k in reversed(scope_stack):
-            if k in ("callback", "other_decl"):
+            if k in ("callback", "other_decl", "view_struct", "non_view_type"):
                 return False
             if k == "view_body":
+                return True
+        return False
+
+    def _in_sync_view_hot_path():
+        for _, k in reversed(scope_stack):
+            if k in ("callback", "other_decl", "non_view_type"):
+                return False
+            if k in ("view_body", "view_init"):
                 return True
         return False
 
@@ -1231,7 +1311,7 @@ for path in app_swift_files:
         for _, k in reversed(scope_stack):
             if k == "callback":
                 return True
-            if k in ("foreach", "view_body", "other_decl"):
+            if k in ("foreach", "view_body", "view_init", "other_decl", "view_struct", "non_view_type"):
                 return False
         return False
 
@@ -1249,9 +1329,10 @@ for path in app_swift_files:
                 hdr = recent_header.strip()
                 tail_before_parens, tail_args = _split_trailing_parens(hdr)
                 stmt_hdr = hdr.rsplit(";", 1)[-1].strip()
+                stmt_hdr_no_generics = re.sub(r"<[^>]*>", "", stmt_hdr)
 
                 # Rule 56: GeometryReader { inside ForEach
-                if _in_foreach() and r56_geom_trailing_re.search(hdr) and not has_r56_allow:
+                if is_app_file and _in_foreach() and r56_geom_trailing_re.search(hdr) and not has_r56_allow:
                     emit(
                         "NO_PER_CELL_GEOMETRY_IN_FOREACH",
                         path,
@@ -1266,7 +1347,7 @@ for path in app_swift_files:
                         pending_foreach_parens.pop()
                         pushed_kinds.append("foreach")
 
-                # Classify block for Rule 57/58 scope tracking
+                # Classify block for Rules 57, 58, and 60 scope tracking
                 is_view_decl = bool(r57_view_decl_re.search(stmt_hdr)) or bool(r57_view_builder_decl_re.search(stmt_hdr))
                 if is_view_decl:
                     pushed_kinds.append("view_body")
@@ -1280,6 +1361,12 @@ for path in app_swift_files:
                     )
                 ):
                     pushed_kinds.append("callback")
+                elif r60_view_struct_re.search(stmt_hdr_no_generics):
+                    pushed_kinds.append("view_struct")
+                elif r60_type_decl_re.search(stmt_hdr_no_generics):
+                    pushed_kinds.append("non_view_type")
+                elif r60_init_decl_re.search(stmt_hdr) and _nearest_type_is_view():
+                    pushed_kinds.append("view_init")
                 elif r57_other_decl_re.search(stmt_hdr) and not r57_view_decl_re.search(stmt_hdr):
                     pushed_kinds.append("other_decl")
 
@@ -1294,7 +1381,7 @@ for path in app_swift_files:
                 recent_header = ""
             else:
                 # Rule 56: .onGeometryChange( or GeometryReader( inside ForEach
-                if _in_foreach() and (r56_on_geom_re.search(part) or r56_geom_call_re.search(part)):
+                if is_app_file and _in_foreach() and (r56_on_geom_re.search(part) or r56_geom_call_re.search(part)):
                     if not has_r56_allow:
                         emit(
                             "NO_PER_CELL_GEOMETRY_IN_FOREACH",
@@ -1304,7 +1391,7 @@ for path in app_swift_files:
                         )
 
                 # Rule 57: Synchronous UserDefaults.standard inside SwiftUI body / @ViewBuilder
-                if _in_sync_view_body() and r57_userdefaults_re.search(part):
+                if is_app_file and _in_sync_view_body() and r57_userdefaults_re.search(part):
                     emit(
                         "NO_USERDEFAULTS_IN_SWIFTUI_BODY",
                         path,
@@ -1313,7 +1400,7 @@ for path in app_swift_files:
                     )
 
                 # Rule 58: O(blocks x annotations) store.annotations(for:).filter inside ForEach render body
-                if _in_foreach() and not _in_callback() and "annotations" in part:
+                if is_app_file and _in_foreach() and not _in_callback() and "annotations" in part:
                     for am in r58_ann_for_re.finditer(part):
                         tail = part[am.start():] + "\n" + "\n".join(code_lines[idx + 1:min(len(code_lines), idx + 3)])
                         if _has_filter_after_annotations_call(tail):
@@ -1323,6 +1410,15 @@ for path in app_swift_files:
                                 line_no,
                                 "Do not chain store.annotations(for:).filter inside ForEach (O(blocks x annotations) per render); pre-group with Dictionary(grouping:) before ForEach or use O(1) store.annotations(for:locatorID:)."
                             )
+
+                # Rule 60: Synchronous Data(contentsOf:) inside SwiftUI View body / @ViewBuilder / View.init hot paths
+                if not is_service_file and _in_sync_view_hot_path() and r60_sync_disk_io_re.search(part):
+                    emit(
+                        "NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW",
+                        path,
+                        line_no,
+                        "Do not call synchronous Data(contentsOf:) directly inside SwiftUI View body, @ViewBuilder, or View.init; offload disk/network reads to an async .task or background service."
+                    )
 
                 # Track ForEach(...) paren balance precisely across lines (fast-path when no ForEach active)
                 if not pending_foreach_parens and "ForEach" not in part:
@@ -1342,6 +1438,27 @@ for path in app_swift_files:
                 if part.strip():
                     recent_header = (recent_header + "\n" + part)[-400:]
 
+def _extract_brace_block(code_list, start_line_idx, start_col=0):
+    """Given line index and column of the construct opening '{', return list of (line_no, code_slice) through its matching '}'."""
+    depth = 0
+    started = False
+    block = []
+    for li in range(start_line_idx, len(code_list)):
+        cl = code_list[li][start_col:] if li == start_line_idx else code_list[li]
+        line_chars = []
+        for ch in cl:
+            line_chars.append(ch)
+            if ch == "{":
+                depth += 1
+                started = True
+            elif ch == "}":
+                depth -= 1
+                if started and depth == 0:
+                    block.append((li + 1, "".join(line_chars)))
+                    return block
+        block.append((li + 1, "".join(line_chars)))
+    return block
+
 # Rule 59: NO_UNGUARDED_READER_DEPTH_THRASH
 # Ensure ArticleReaderView.swift never unconditionally decrements store.activeReaderDepth in .onDisappear
 # when pushing child routes like AuthorDetailView (isShowingAuthorDetail) or similar articles (pushedSimilarArticle).
@@ -1350,27 +1467,6 @@ if os.path.exists(article_reader_view):
     r59_code = _strip_swift_lines(r59_raw)
     r59_dec_re = re.compile(r"\bactiveReaderDepth\s*(?:-=|=[^{;\n]*\bactiveReaderDepth\s*-\s*1\b)")
     r59_cond_open_re = re.compile(r"\b(?:if|else|switch)\b")
-
-    def _extract_brace_block(code_list, start_line_idx, start_col=0):
-        """Given line index and column of the construct opening '{', return list of (line_no, code_slice) through its matching '}'."""
-        depth = 0
-        started = False
-        block = []
-        for li in range(start_line_idx, len(code_list)):
-            cl = code_list[li][start_col:] if li == start_line_idx else code_list[li]
-            line_chars = []
-            for ch in cl:
-                line_chars.append(ch)
-                if ch == "{":
-                    depth += 1
-                    started = True
-                elif ch == "}":
-                    depth -= 1
-                    if started and depth == 0:
-                        block.append((li + 1, "".join(line_chars)))
-                        return block
-            block.append((li + 1, "".join(line_chars)))
-        return block
 
     # Collect helper computed vars/funcs in ArticleReaderView whose body checks isShowingAuthorDetail / pushedSimilarArticle
     r59_guard_tokens = {"isShowingAuthorDetail", "pushedSimilarArticle", "isReaderInNavigationStack"}
@@ -1443,10 +1539,164 @@ if os.path.exists(article_reader_view):
                         fn_text = "\n".join(x for _, x in fn_block)
                         if r59_dec_re.search(fn_text):
                             _check_r59_block(fn_block)
+
+# Rule 61: Unjustified Task.detached guard (Gate C — Concurrency Isolation & Cancellation)
+# Every Task.detached in production Swift sources must carry an explicit `// detached-justification:` comment.
+r61_detached_re = re.compile(r"\bTask\.detached\b")
+r61_just_re = re.compile(r"//\s*detached-justification:\s*\S")
+for path in all_prod_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    for idx, code in enumerate(code_lines):
+        if r61_detached_re.search(code):
+            context_window = raw_lines[max(0, idx - 2):idx + 1]
+            if not any(r61_just_re.search(ln) for ln in context_window):
+                emit(
+                    "REQUIRE_DETACHED_TASK_JUSTIFICATION",
+                    path,
+                    idx + 1,
+                    "Task.detached breaks structured actor isolation and cancellation propagation; prefer Task { } or add an explicit '// detached-justification: <reason>' comment directly above."
+                )
+
+# Rule 62: Unjustified @unchecked Sendable guard (Gate C — Swift 6 Concurrency Safety)
+# Every @unchecked Sendable type in production Swift sources must either wrap an explicit lock/mutex
+# synchronization primitive (NSLock / NSRecursiveLock / OSAllocatedUnfairLock / Mutex / os_unfair_lock)
+# inside its body OR declare an explicit '// unchecked-sendable-justification: <reason>' comment.
+r62_unchecked_re = re.compile(r"@unchecked\s+Sendable\b")
+r62_just_re = re.compile(r"//\s*unchecked-sendable-justification:\s*\S")
+r62_sync_prim_re = re.compile(r"\b(?:NSLock|NSRecursiveLock|OSAllocatedUnfairLock|Mutex|os_unfair_lock)\b")
+for path in all_prod_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    for idx, code in enumerate(code_lines):
+        if not r62_unchecked_re.search(code):
+            continue
+        context_window = raw_lines[max(0, idx - 2):idx + 1]
+        if any(r62_just_re.search(ln) for ln in context_window):
+            continue
+        open_line = None
+        open_col = 0
+        for look in range(idx, min(len(code_lines), idx + 6)):
+            pos = code_lines[look].find("{")
+            if pos != -1:
+                open_line = look
+                open_col = pos
+                break
+        has_sync_prim = False
+        if open_line is not None:
+            type_block = _extract_brace_block(code_lines, open_line, open_col)
+            body_text = "\n".join(x for _, x in type_block)
+            if r62_sync_prim_re.search(body_text):
+                has_sync_prim = True
+        if not has_sync_prim:
+            emit(
+                "REQUIRE_UNCHECKED_SENDABLE_SYNC_OR_JUSTIFICATION",
+                path,
+                idx + 1,
+                "@unchecked Sendable in production code must declare an explicit synchronization primitive (NSLock/OSAllocatedUnfairLock/Mutex) in its body or a '// unchecked-sendable-justification: <reason>' comment."
+            )
+
+# Rule 63: Required-Reason API Cross-Check against PrivacyInfo.xcprivacy (Gate C — App Store ITMS-91053)
+# Verifies that UserDefaults, FileTimestamp, and DiskSpace required-reason API usage in each target
+# is backed by a matching category + non-empty reason list in that target's PrivacyInfo.xcprivacy.
+r63_api_detectors = [
+    (
+        "NSPrivacyAccessedAPICategoryUserDefaults",
+        re.compile(r"\bUserDefaults\b|@AppStorage\b"),
+        "CA92.1",
+    ),
+    (
+        "NSPrivacyAccessedAPICategoryFileTimestamp",
+        re.compile(r"\.(?:contentModificationDateKey|creationDateKey|fileModificationDate|fileCreationDate)\b|FileAttributeKey\.(?:modificationDate|creationDate)\b"),
+        "C617.1",
+    ),
+    (
+        "NSPrivacyAccessedAPICategoryDiskSpace",
+        re.compile(r"\.(?:volumeAvailableCapacityKey|volumeAvailableCapacityForImportantUsageKey|volumeAvailableCapacityForOpportunisticUsageKey|volumeTotalCapacityKey|systemFreeSize|systemSize)\b"),
+        "E174.1",
+    ),
+]
+target_source_sets = {
+    "ReaderPodApp": app_swift_files + core_swift_files + shaders_swift_files,
+    "ShareExtension": ext_swift_files + core_swift_files,
+}
+for target_name, source_files in target_source_sets.items():
+    if target_name not in privacy_manifests_parsed:
+        continue
+    manifest_path, manifest_doc = privacy_manifests_parsed[target_name]
+    declared_map = {}
+    for entry in (manifest_doc.get("NSPrivacyAccessedAPITypes") or []):
+        if isinstance(entry, dict) and isinstance(entry.get("NSPrivacyAccessedAPIType"), str):
+            reasons = entry.get("NSPrivacyAccessedAPITypeReasons")
+            if isinstance(reasons, list) and any(isinstance(r, str) and r.strip() for r in reasons):
+                declared_map[entry["NSPrivacyAccessedAPIType"]] = reasons
+    stripped_target_code = "\n".join(
+        "\n".join(_strip_swift_lines(open(p, encoding="utf-8").readlines()))
+        for p in source_files
+    )
+    for category, detector_re, example_reason in r63_api_detectors:
+        if detector_re.search(stripped_target_code) and category not in declared_map:
+            emit(
+                "REQUIRE_REQUIRED_REASON_API_DECLARATIONS",
+                manifest_path,
+                1,
+                f"{target_name} uses APIs requiring {category} (e.g. {example_reason}), but {os.path.relpath(manifest_path, root_dir)} does not declare it."
+            )
+
+# Rule 64: Module Dependency Direction Guard (Gate C — Clean Layering)
+# ReaderPodCore MUST remain platform-agnostic domain/persistence/networking/audio logic (no SwiftUI/UIKit/WebKit/App imports).
+# ReaderPodShaders MUST never reach upward into ReaderPodApp or ShareExtension.
+r64_core_forbidden_import_re = re.compile(
+    r"^\s*(?:@\w+\s+)*import\s+(?:SwiftUI|UIKit|AppKit|WebKit|WidgetKit|ReaderPodApp|ReaderPodShaders|ShareExtension)\b"
+)
+r64_shaders_forbidden_import_re = re.compile(
+    r"^\s*(?:@\w+\s+)*import\s+(?:ReaderPodApp|ShareExtension)\b"
+)
+for path in core_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    for idx, code in enumerate(code_lines):
+        if r64_core_forbidden_import_re.match(code):
+            emit(
+                "NO_UPWARD_OR_UI_IMPORT_IN_CORE",
+                path,
+                idx + 1,
+                f"ReaderPodCore must remain UI/App-independent; forbidden import: {code.strip()}"
+            )
+for path in shaders_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    for idx, code in enumerate(code_lines):
+        if r64_shaders_forbidden_import_re.match(code):
+            emit(
+                "NO_UPWARD_OR_UI_IMPORT_IN_CORE",
+                path,
+                idx + 1,
+                f"ReaderPodShaders must not import app/extension targets: {code.strip()}"
+            )
+
+# Rule 65: ShareExtension Extension-Safe API Guard (Gate C — APPLICATION_EXTENSION_API_ONLY)
+# ShareExtension must never call UIApplication.shared, UIWindowScene, responder-chain UIApplication casts,
+# or reach upward into ReaderPodApp.
+r65_ext_unsafe_re = re.compile(
+    r"\bUIApplication\.shared\b|\bUIWindowScene\b|as\?\s*UIApplication\b|^\s*(?:@\w+\s+)*import\s+ReaderPodApp\b"
+)
+for path in ext_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    for idx, code in enumerate(code_lines):
+        m = r65_ext_unsafe_re.search(code)
+        if m:
+            emit(
+                "NO_EXTENSION_UNSAFE_API_IN_SHARE_EXTENSION",
+                path,
+                idx + 1,
+                f"ShareExtension builds with APPLICATION_EXTENSION_API_ONLY=YES and must not use extension-unsafe API or upward app import: {m.group(0).strip()}"
+            )
 PYEOF
 )
 
-# Rule 60: NO_SPARKLES_AI_SLOP — permanently ban the generic four-pointed `sparkles` SF Symbol across iOS app UI.
+# Rule 66: NO_SPARKLES_AI_SLOP — permanently ban the generic four-pointed `sparkles` SF Symbol across iOS app UI.
 while IFS= read -r hit; do
   [[ -z "$hit" ]] && continue
   file_path="${hit%%:*}"
@@ -1457,7 +1707,7 @@ while IFS= read -r hit; do
 done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (60 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (66 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1
