@@ -19,6 +19,15 @@ from apps.ai_companion.grounding import (
 )
 from apps.ai_companion.models import CoReaderMessage, CoReaderThread, CoReaderUsageLedger
 from apps.core.ai_gateway import CloudflareAIGatewayClient, _strip_json_fences
+from apps.core.provider_governance import (
+    DEFAULT_BUDGET_ADMISSION,
+    SKU_REGISTRY,
+    BudgetAdmission,
+    BudgetLimits,
+    assert_billing_allowed,
+    is_cloudflare_gateway_url,
+    microusd_to_usd_decimal,
+)
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import TenantIsolationError, assert_can_read_article, content_store
@@ -91,6 +100,7 @@ class LLMRequestContext:
     selected_quote: str
     context_blocks: list[tuple[str, str]]
     history: list[dict[str, str]] = field(default_factory=list)
+    user_id: str = "system"
 
 
 @dataclass(frozen=True)
@@ -113,6 +123,46 @@ class LLMProvider(Protocol):
     def generate(self, ctx: LLMRequestContext) -> LLMGenerationResult: ...
 
 
+def _resolve_folio_sku_pair(model_name: str, explicit_policy_key: str | None = None) -> tuple[str, str | None]:
+    """Map Folio gateway model name to canonical input/output SKUs in provider_pricing_registry.json."""
+    if explicit_policy_key:
+        out_key = f"{explicit_policy_key}:output"
+        return explicit_policy_key, (out_key if out_key in SKU_REGISTRY else None)
+    normalized = (model_name or DEFAULT_GATEWAY_MODEL).strip()
+    if normalized in SKU_REGISTRY:
+        out_key = f"{normalized}:output"
+        return normalized, (out_key if out_key in SKU_REGISTRY else None)
+    lower = normalized.lower()
+    if "gemini-3.8-flash" in lower:
+        return "google_vertex_ai:gemini-3.8-flash", "google_vertex_ai:gemini-3.8-flash:output"
+    if "gemini-2.5-flash" in lower:
+        return "cloudflare_ai_gateway:gemini-2.5-flash", "cloudflare_ai_gateway:gemini-2.5-flash:output"
+    return normalized, None
+
+
+def _compute_folio_cost_microusd(
+    *,
+    input_sku: str,
+    output_sku: str | None,
+    prompt_tokens: int,
+    completion_tokens: int,
+) -> int | None:
+    in_spec = SKU_REGISTRY.get(input_sku)
+    if in_spec is None:
+        return None
+    in_cost = in_spec.estimate_cost_microusd(max(0, prompt_tokens))
+    if in_cost is None:
+        return None
+    out_cost = 0
+    if completion_tokens > 0 and output_sku is not None:
+        out_spec = SKU_REGISTRY.get(output_sku)
+        if out_spec is not None:
+            computed_out = out_spec.estimate_cost_microusd(max(0, completion_tokens))
+            if computed_out is not None:
+                out_cost = computed_out
+    return in_cost + out_cost
+
+
 def _build_user_prompt(ctx: LLMRequestContext) -> str:
     blocks_str = "\n".join(
         f'<block locator_id="{loc}">{text}</block>' for loc, text in ctx.context_blocks
@@ -133,7 +183,7 @@ def _build_user_prompt(ctx: LLMRequestContext) -> str:
 
 
 class CloudflareAIGatewayLLMProvider:
-    """Routes Co-Reader requests via Cloudflare AI Gateway /compat (BYOK + Unified Billing)."""
+    """Routes Folio requests via Cloudflare AI Gateway /compat (BYOK + Unified Billing + Gate D Budget Admission)."""
 
     def __init__(
         self,
@@ -142,11 +192,23 @@ class CloudflareAIGatewayLLMProvider:
         gateway_client: CloudflareAIGatewayClient | None = None,
         model: str | None = None,
         timeout_seconds: float = 30.0,
+        allow_paid_fallback: bool = True,
+        budget_cap_usd: float | None = None,
+        budget_admission: BudgetAdmission | None = None,
+        budget_limits: BudgetLimits | None = None,
+        policy_key: str | None = None,
+        require_gateway_url: bool = True,
     ) -> None:
         self._client = client
         self._gateway_client = gateway_client
         self._model = model
         self._timeout_seconds = timeout_seconds
+        self._allow_paid_fallback = allow_paid_fallback
+        self._budget_cap_usd = budget_cap_usd
+        self._budget_admission = budget_admission or DEFAULT_BUDGET_ADMISSION
+        self._budget_limits = budget_limits
+        self._policy_key = policy_key
+        self._require_gateway_url = require_gateway_url
 
     def _parse_content(self, raw_content: str) -> dict[str, Any]:
         try:
@@ -235,20 +297,70 @@ class CloudflareAIGatewayLLMProvider:
             # Zone C isolation: never cache private article payloads in shared gateway cache
             extra_headers["cf-skip-cache"] = "true"
 
+        target_model = self._model or DEFAULT_GATEWAY_MODEL
+        input_sku, output_sku = _resolve_folio_sku_pair(target_model, self._policy_key)
+        est_input_tokens = max(1, sum(len(m["content"]) for m in messages) // 4)
+        est_output_tokens = min(1024, max(256, est_input_tokens // 2))
+        est_gross_microusd = _compute_folio_cost_microusd(
+            input_sku=input_sku,
+            output_sku=output_sku,
+            prompt_tokens=est_input_tokens,
+            completion_tokens=est_output_tokens,
+        )
+        est_cost_usd = float(microusd_to_usd_decimal(est_gross_microusd or 0))
+
+        # Gate D fail-closed policy admission BEFORE any outbound LLM call
+        assert_billing_allowed(
+            input_sku,
+            allow_paid_fallback=self._allow_paid_fallback,
+            estimated_cost_usd=est_cost_usd,
+            budget_cap_usd=self._budget_cap_usd,
+        )
+
         # Support injected OpenAI-compatible SDK client (e.g. unit test doubles)
         if self._client is not None:
+            reservation = self._budget_admission.reserve_budget(
+                sku_id=input_sku,
+                action=f"folio:{ctx.action_kind}",
+                user_id=ctx.user_id,
+                estimated_units=est_input_tokens,
+                estimated_gross_microusd=est_gross_microusd,
+                allow_paid_fallback=self._allow_paid_fallback,
+                routed_via_gateway=True,
+                trigger="user_tap_folio",
+                timeout_seconds=self._timeout_seconds,
+                limits=self._budget_limits,
+            )
             try:
                 completion = self._client.chat.completions.create(
-                    model=self._model or DEFAULT_GATEWAY_MODEL,
+                    model=target_model,
                     messages=messages,
                     response_format={"type": "json_object"},
                     extra_headers=extra_headers or None,
                 )
             except APITimeoutError as exc:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="gateway_timeout",
+                )
                 raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
             except TimeoutError as exc:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="gateway_timeout",
+                )
                 raise CoReaderGatewayTimeoutError("Upstream Cloudflare AI Gateway timed out.") from exc
             except Exception as exc:
+                self._budget_admission.reconcile_reservation(
+                    reservation.reservation_id,
+                    succeeded=False,
+                    cancelled=True,
+                    reason="gateway_error",
+                )
                 raise CoReaderGatewayError("gateway_error", str(exc)) from exc
 
             latency_ms = max(1, int((time.monotonic() - started) * 1000))
@@ -257,22 +369,34 @@ class CloudflareAIGatewayLLMProvider:
             usage = getattr(completion, "usage", None)
             prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-            est_cost = (
-                Decimal(prompt_tokens) * Decimal("0.0000003")
-                + Decimal(completion_tokens) * Decimal("0.0000012")
-            ).quantize(Decimal("0.000001"))
+            actual_microusd = (
+                _compute_folio_cost_microusd(
+                    input_sku=input_sku,
+                    output_sku=output_sku,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
+                if (prompt_tokens > 0 or completion_tokens > 0)
+                else None
+            )
+            audit = self._budget_admission.reconcile_reservation(
+                reservation.reservation_id,
+                actual_units=prompt_tokens if prompt_tokens > 0 else None,
+                actual_gross_microusd=actual_microusd,
+                succeeded=True,
+            )
 
             return LLMGenerationResult(
                 answer_sections=list(parsed.get("answer_sections") or []),
                 citations=list(parsed.get("citations") or []),
                 external_sources=list(parsed.get("external_sources") or []),
                 gateway_provider="cloudflare-ai-gateway",
-                gateway_model=self._model or DEFAULT_GATEWAY_MODEL,
+                gateway_model=target_model,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 ttft_ms=min(latency_ms, 250),
                 latency_ms=latency_ms,
-                estimated_cost_usd=est_cost,
+                estimated_cost_usd=microusd_to_usd_decimal(audit.gross_microusd),
             )
 
         gateway = self._gateway_client or CloudflareAIGatewayClient(
@@ -283,20 +407,66 @@ class CloudflareAIGatewayLLMProvider:
             latency_ms = max(1, int((time.monotonic() - started) * 1000))
             return self._fallback_generate(ctx, latency_ms=latency_ms)
 
-        resp = gateway.chat_completions(
-            messages=messages,
-            response_format={"type": "json_object"},
-            extra_headers=extra_headers or None,
+        routed_via_gateway = (
+            is_cloudflare_gateway_url(gateway.endpoint_url)
+            if self._require_gateway_url
+            else True
         )
+        reservation = self._budget_admission.reserve_budget(
+            sku_id=input_sku,
+            action=f"folio:{ctx.action_kind}",
+            user_id=ctx.user_id,
+            estimated_units=est_input_tokens,
+            estimated_gross_microusd=est_gross_microusd,
+            allow_paid_fallback=self._allow_paid_fallback,
+            routed_via_gateway=routed_via_gateway,
+            gateway_url=gateway.endpoint_url if self._require_gateway_url else None,
+            trigger="user_tap_folio",
+            timeout_seconds=self._timeout_seconds,
+            limits=self._budget_limits,
+        )
+        try:
+            resp = gateway.chat_completions(
+                messages=messages,
+                response_format={"type": "json_object"},
+                extra_headers=extra_headers or None,
+            )
+        except Exception:
+            self._budget_admission.reconcile_reservation(
+                reservation.reservation_id,
+                succeeded=False,
+                cancelled=True,
+                reason="gateway_exception",
+            )
+            raise
+
         latency_ms = max(1, int((time.monotonic() - started) * 1000))
         if resp is None:
+            self._budget_admission.reconcile_reservation(
+                reservation.reservation_id,
+                succeeded=False,
+                cancelled=True,
+                reason="gateway_unavailable_fallback",
+            )
             return self._fallback_generate(ctx, latency_ms=latency_ms)
 
         parsed = self._parse_content(resp.content)
-        est_cost = (
-            Decimal(resp.prompt_tokens) * Decimal("0.0000003")
-            + Decimal(resp.completion_tokens) * Decimal("0.0000012")
-        ).quantize(Decimal("0.000001"))
+        actual_microusd = (
+            _compute_folio_cost_microusd(
+                input_sku=input_sku,
+                output_sku=output_sku,
+                prompt_tokens=resp.prompt_tokens,
+                completion_tokens=resp.completion_tokens,
+            )
+            if (resp.prompt_tokens > 0 or resp.completion_tokens > 0)
+            else None
+        )
+        audit = self._budget_admission.reconcile_reservation(
+            reservation.reservation_id,
+            actual_units=resp.prompt_tokens if resp.prompt_tokens > 0 else None,
+            actual_gross_microusd=actual_microusd,
+            succeeded=True,
+        )
 
         return LLMGenerationResult(
             answer_sections=list(parsed.get("answer_sections") or []),
@@ -308,7 +478,7 @@ class CloudflareAIGatewayLLMProvider:
             completion_tokens=resp.completion_tokens,
             ttft_ms=min(latency_ms, 250),
             latency_ms=latency_ms,
-            estimated_cost_usd=est_cost,
+            estimated_cost_usd=microusd_to_usd_decimal(audit.gross_microusd),
         )
 
 
@@ -601,6 +771,7 @@ def send_co_reader_message(
         selected_quote=selected_quote,
         context_blocks=context_blocks,
         history=history,
+        user_id=str(user.id),
     )
 
     try:
