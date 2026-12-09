@@ -63,11 +63,41 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     );
   });
 
-  it("Dockerfile installs and runs entrypoint.sh for boot migration/R2 parity checks", () => {
+  it("Dockerfile installs and runs entrypoint.sh without synchronous cold-boot django.setup()", () => {
     const dockerfile = fs.readFileSync(path.join(INFRA_DIR, "containers", "Dockerfile"), "utf8");
     const entrypointPath = path.join(INFRA_DIR, "containers", "entrypoint.sh");
     assert.ok(fs.existsSync(entrypointPath), "infra/containers/entrypoint.sh must exist");
     assert.match(dockerfile, /COPY infra\/containers\/entrypoint\.sh \/app\/entrypoint\.sh/);
     assert.match(dockerfile, /CMD \["\/app\/entrypoint\.sh"\]/);
+
+    const entrypoint = fs.readFileSync(entrypointPath, "utf8");
+    const activeLines = entrypoint
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    assert.match(
+      activeLines,
+      /ensure_db_migrations --apply/,
+      "entrypoint.sh must preserve opt-in DJANGO_AUTO_MIGRATE=true migration path"
+    );
+    assert.doesNotMatch(
+      activeLines,
+      /django\.setup\(/,
+      "entrypoint.sh must NOT run synchronous django.setup() on default cold boot (adds ~15s on 0.0625 vCPU)"
+    );
+    assert.match(
+      activeLines,
+      /exec "\$\{GUNICORN_BIN\}" readerpod\.wsgi:application/,
+      "entrypoint.sh must exec Gunicorn directly"
+    );
+  });
+
+  it("deploy-cloudflare.yml retries /v1/health/deep across container cold start and fails closed", () => {
+    const workflowPath = path.resolve(INFRA_DIR, "..", ".github", "workflows", "deploy-cloudflare.yml");
+    const workflow = fs.readFileSync(workflowPath, "utf8");
+    assert.match(workflow, /MAX_ATTEMPTS=6/);
+    assert.match(workflow, /--max-time 45/);
+    assert.match(workflow, /sleep 10/);
+    assert.match(workflow, /if \[ "\$\{DEEP_STATUS\}" != "200" \]; then/);
   });
 });
