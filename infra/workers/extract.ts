@@ -38,6 +38,7 @@ import {
   normalizePublisherDomain,
   seedOrEnqueuePublisherBrandFromExtract,
 } from "./publisher-brand";
+import { parseCanonicalFeed } from "./feed-parser";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 
 const EXTRACT_R2_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -3562,22 +3563,18 @@ async function unwrapTechmemePermalinkIfNeeded(parsedUrl: URL): Promise<URL | nu
     });
     if (feedResp.ok) {
       const xml = await feedResp.text();
-      const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
-      let m: RegExpExecArray | null;
-      while ((m = itemRegex.exec(xml)) !== null) {
-        const block = m[1] || "";
-        if (!block.toLowerCase().includes(anchorToken.toLowerCase())) continue;
-        const descMatch = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(block);
-        const desc = (descMatch?.[1] || "")
-          .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
-          .replace(/&amp;/gi, "&")
-          .replace(/&lt;/gi, "<")
-          .replace(/&gt;/gi, ">")
-          .replace(/&quot;/gi, '"');
-        const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(desc);
-        const candidate = headlineMatch?.[1]?.trim();
-        if (candidate && /^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
-          return new URL(candidate);
+      const parsedFeed = parseCanonicalFeed(xml, "https://www.techmeme.com/feed.xml");
+      if (parsedFeed) {
+        const tokenLower = anchorToken.toLowerCase();
+        for (const entry of parsedFeed.entries) {
+          const desc = entry.summary_html || entry.summary_text || "";
+          const haystack = `${entry.url} ${entry.guid || ""} ${desc}`.toLowerCase();
+          if (!haystack.includes(tokenLower)) continue;
+          const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(desc);
+          const candidate = headlineMatch?.[1]?.trim();
+          if (candidate && /^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
+            return new URL(candidate);
+          }
         }
       }
     }

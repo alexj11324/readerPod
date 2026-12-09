@@ -10,31 +10,53 @@
 // ZERO hardcoded editorial publication domain lists, ZERO Exa calls, ZERO Firecrawl Local calls,
 // ZERO per-publisher API clients.
 
+import { parseCanonicalFeed } from "./feed-parser";
 import {
   buildAuthorSlug,
   discoverAuthorViaLayer1,
   isAuthorScopedFeedUrl,
+  parseFeedDocument,
   type Layer1AuthorDiscoveryResult,
   type RssHubEnv,
 } from "./author-rsshub";
 import {
+  FIRECRAWL_TRIGGER_MIN_ARTICLES,
   enrichAuthorViaFirecrawl,
+  fetchNextAuthorArchivePagesViaFirecrawl,
+  isCleanAuthorWorkItem,
   isFirecrawlConfigured,
+  shouldTriggerFirecrawlFallback,
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import {
+  DEFAULT_AUTHOR_PAGE_SIZE,
+  MAX_AUTHOR_PAGE_SIZE,
+  MAX_PERSISTED_AUTHOR_ARTICLES,
+  canonicalizeArticleUrlForDedup,
+  computeAuthorArticleFacets,
   computeCompositeAuthorId,
   computeDeterministicAuthorId,
+  deduplicateAndMergeArticles,
   disambiguateAuthorIdentityWithJev,
   enqueueAuthorEnrichJob,
+  extractArticleOwnDomain,
+  fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
+  healAuthorRegistryRecord,
   lookupAuthorRegistry,
+  mergePaginationLedgers,
   mirrorAuthorAvatarToR2,
+  normalizeArchivePageUrl,
+  normalizeAuthorContentKind,
   normalizeAuthorKeyName,
+  normalizeRegistryArticle,
+  parseAuthorContentKindFilter,
   processAuthorEnrichQueueBatch,
   resolvePublicAvatarUrl,
   saveAuthorRegistryRecord,
   scheduleDjangoAuthorSync,
+  type AuthorContentKind,
+  type AuthorContentKindFilter,
   type AuthorEnrichQueueMessage,
   type AuthorEnrichmentLayer,
   type AuthorEnrichmentStatus,
@@ -43,7 +65,13 @@ import {
 } from "./author-registry";
 
 export {
+  DEFAULT_AUTHOR_PAGE_SIZE,
+  MAX_AUTHOR_PAGE_SIZE,
+  MAX_PERSISTED_AUTHOR_ARTICLES,
+  fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
+  type AuthorContentKind,
+  type AuthorContentKindFilter,
   type AuthorEnrichQueueMessage,
   type AuthorEnrichmentLayer,
   type AuthorEnrichmentStatus,
@@ -98,8 +126,12 @@ export interface ResolvedAuthorArticle {
   url: string;
   published_at?: string | null;
   summary?: string | null;
-  source_name?: string | null;
   cover_image_url?: string | null;
+  reading_time_minutes?: number | null;
+  source_domain?: string | null;
+  source_name?: string | null;
+  content_kind?: AuthorContentKind;
+  audio_url?: string | null;
 }
 
 export interface AuthorResolvePayload {
@@ -116,6 +148,10 @@ export interface AuthorResolvePayload {
   same_as: string[];
   articles: ResolvedAuthorArticle[];
   article_count: number;
+  has_more: boolean;
+  next_cursor: string | null;
+  content_kinds: AuthorContentKind[];
+  source_domains: string[];
   source: AuthorAvatarSource;
   enrichment_layer: AuthorEnrichmentLayer;
   enrichment_status: AuthorEnrichmentStatus;
@@ -123,6 +159,39 @@ export interface AuthorResolvePayload {
   cached_at: string | null;
   identity_conflict: boolean;
 }
+
+export interface AuthorArticlesPagePayload {
+  author_id: string;
+  articles: ResolvedAuthorArticle[];
+  article_count: number;
+  returned_count: number;
+  cursor: string;
+  next_cursor: string | null;
+  has_more: boolean;
+  fetched_new_count: number;
+  served_from_cache: boolean;
+  content_kinds: AuthorContentKind[];
+  source_domains: string[];
+}
+
+export interface IncrementalArchiveFetchResult {
+  pageUrl: string;
+  finalUrl: string;
+  articles: ResolvedAuthorArticle[];
+  discoveredNextUrls: string[];
+  method: "feed" | "html" | "firecrawl" | "custom_hook" | "failed";
+}
+
+export type IncrementalArchivePageFetcher = (
+  pageUrl: string,
+  context: {
+    authorId: string;
+    authorName: string;
+    domain: string;
+    isPersonalSite: boolean;
+  },
+  env?: AuthorResolveEnv
+) => Promise<IncrementalArchiveFetchResult>;
 
 interface MastodonProfileRef {
   origin: string;
@@ -152,6 +221,7 @@ interface ExtractedPageSignals {
   twitterSiteHandle: string | null;
   githubProfileLinkUser: string | null;
   twitterProfileLinkHandle: string | null;
+  mastodonProfileLink: MastodonProfileRef | null;
   htmlAvatarImgUrl: string | null;
   htmlAvatarImgAlt: string | null;
   ogImageUrl: string | null;
@@ -166,8 +236,10 @@ const EXTERNAL_CHECK_TIMEOUT_MS = 3_000;
 const POSTHOG_CAPTURE_TIMEOUT_MS = 2_500;
 const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
 const MAX_HTML_CHARS = 650_000;
-const MAX_RESOLVED_ARTICLES = 30;
-const MIN_SUFFICIENT_ARTICLES = 3;
+const MAX_RESOLVED_ARTICLES = MAX_PERSISTED_AUTHOR_ARTICLES;
+const MIN_SUFFICIENT_ARTICLES = DEFAULT_AUTHOR_PAGE_SIZE;
+const MIN_COMPLETED_ARTICLES = 3;
+const MAX_INCREMENTAL_ARCHIVE_PAGES_PER_CALL = 3;
 const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 
 export function capturePostHogEvent(
@@ -1163,6 +1235,20 @@ function extractMastodonProfileFromUrl(rawUrl: string): MastodonProfileRef | nul
       host === "www.tiktok.com" ||
       host === "threads.net" ||
       host === "www.threads.net" ||
+      host === "threads.com" ||
+      host === "www.threads.com" ||
+      host === "instagram.com" ||
+      host === "www.instagram.com" ||
+      host === "x.com" ||
+      host === "twitter.com" ||
+      host === "github.com" ||
+      host === "linkedin.com" ||
+      host === "www.linkedin.com" ||
+      host === "bsky.app" ||
+      host === "facebook.com" ||
+      host === "www.facebook.com" ||
+      host === "reddit.com" ||
+      host === "www.reddit.com" ||
       host === "substack.com"
     ) {
       return null;
@@ -1432,6 +1518,7 @@ function extractSignalsFromHtml(
   authorNameHint?: string | null
 ): ExtractedPageSignals {
   const jsonLd = extractJsonLdSignals(html, baseUrl);
+  const uncommentedHtml = html.replace(/<!--[\s\S]*?-->/g, " ");
 
   let metaAuthor: string | null = null;
   let metaDescription: string | null = null;
@@ -1446,6 +1533,7 @@ function extractSignalsFromHtml(
   const relMeUrlSet = new Set<string>();
   let githubProfileLinkUser: string | null = null;
   let twitterProfileLinkHandle: string | null = null;
+  let mastodonProfileLink: MastodonProfileRef | null = null;
   let htmlAvatarImgUrl: string | null = null;
   let htmlAvatarImgAlt: string | null = null;
   let appleTouchIconUrl: string | null = null;
@@ -1463,7 +1551,7 @@ function extractSignalsFromHtml(
 
   const metaRegex = /<meta\b[^>]*>/gi;
   let metaMatch: RegExpExecArray | null;
-  while ((metaMatch = metaRegex.exec(html)) !== null) {
+  while ((metaMatch = metaRegex.exec(uncommentedHtml)) !== null) {
     const attrs = parseHtmlAttributes(metaMatch[0]);
     const name = (attrs.name || attrs.property || "").toLowerCase();
     const content = attrs.content || "";
@@ -1488,7 +1576,7 @@ function extractSignalsFromHtml(
 
   const linkRegex = /<link\b[^>]*>/gi;
   let linkMatch: RegExpExecArray | null;
-  while ((linkMatch = linkRegex.exec(html)) !== null) {
+  while ((linkMatch = linkRegex.exec(uncommentedHtml)) !== null) {
     const attrs = parseHtmlAttributes(linkMatch[0]);
     const relTokens = (attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
     const href = attrs.href;
@@ -1532,18 +1620,19 @@ function extractSignalsFromHtml(
     }
   }
 
-  const anchorRegex = /<a\b[^>]*>/gi;
+  const anchorRegex = /<(?:a|area)\b[^>]*>/gi;
   let anchorMatch: RegExpExecArray | null;
-  while ((anchorMatch = anchorRegex.exec(html)) !== null) {
+  while ((anchorMatch = anchorRegex.exec(uncommentedHtml)) !== null) {
     const tag = anchorMatch[0];
     const hasRelMe = /\brel\s*=\s*["'][^"']*\bme\b/i.test(tag);
     const hasGithub = /github\.com\//i.test(tag);
     const hasTwitter = /(?:twitter\.com|x\.com)\//i.test(tag);
+    const hasMastodonHint = /\/@[a-zA-Z0-9_.-]{1,64}(?:\/|["'?#\s>]|$)/i.test(tag);
     const hasIndexHint =
-      /href\s*=\s*["'][^"']*\/(?:posts|articles|essays|writing|blog|archive|notes|dispatches|columns|articles\.html)(?:\/|["'?#])/i.test(
+      /href\s*=\s*["'](?:[^"']*\/)?(?:posts|articles|essays|writing|blog|archive|notes|dispatches|columns|articles\.html)(?:\/|["'?#])/i.test(
         tag
       );
-    if (!hasRelMe && !hasGithub && !hasTwitter && !hasIndexHint) continue;
+    if (!hasRelMe && !hasGithub && !hasTwitter && !hasMastodonHint && !hasIndexHint) continue;
 
     const attrs = parseHtmlAttributes(tag);
     if (!attrs.href) continue;
@@ -1579,6 +1668,11 @@ function extractSignalsFromHtml(
       if (tw) twitterProfileLinkHandle = tw;
     }
 
+    if (hasMastodonHint && !mastodonProfileLink) {
+      const masto = extractMastodonProfileFromUrl(abs);
+      if (masto) mastodonProfileLink = masto;
+    }
+
     if (hasIndexHint && baseHost) {
       try {
         const parsed = new URL(abs);
@@ -1598,7 +1692,7 @@ function extractSignalsFromHtml(
   }
 
   const portraitMatch = extractAuthorPortraitImgFromHtml(
-    html,
+    uncommentedHtml,
     baseUrl,
     authorNameHint || jsonLd.authorName || ogSiteName || null,
     [jsonLd.publisherLogoUrl, appleTouchIconUrl]
@@ -1608,7 +1702,7 @@ function extractSignalsFromHtml(
     htmlAvatarImgAlt = portraitMatch.alt;
   }
 
-  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(uncommentedHtml);
   const title = titleMatch ? cleanPageTitle(titleMatch[1]) : null;
   const displayName = jsonLd.authorName || metaAuthor || ogSiteName || title || null;
 
@@ -1635,6 +1729,7 @@ function extractSignalsFromHtml(
     twitterSiteHandle,
     githubProfileLinkUser,
     twitterProfileLinkHandle,
+    mastodonProfileLink,
     htmlAvatarImgUrl,
     htmlAvatarImgAlt,
     ogImageUrl: ogImageUrl ?? twitterImageUrl,
@@ -1668,6 +1763,7 @@ function emptySignals(): ExtractedPageSignals {
     twitterSiteHandle: null,
     githubProfileLinkUser: null,
     twitterProfileLinkHandle: null,
+    mastodonProfileLink: null,
     htmlAvatarImgUrl: null,
     htmlAvatarImgAlt: null,
     ogImageUrl: null,
@@ -1707,6 +1803,7 @@ function mergeSignals(
     twitterSiteHandle: primary.twitterSiteHandle ?? secondary.twitterSiteHandle,
     githubProfileLinkUser: primary.githubProfileLinkUser ?? secondary.githubProfileLinkUser,
     twitterProfileLinkHandle: primary.twitterProfileLinkHandle ?? secondary.twitterProfileLinkHandle,
+    mastodonProfileLink: primary.mastodonProfileLink ?? secondary.mastodonProfileLink,
     htmlAvatarImgUrl: primary.htmlAvatarImgUrl ?? secondary.htmlAvatarImgUrl,
     htmlAvatarImgAlt: primary.htmlAvatarImgAlt ?? secondary.htmlAvatarImgAlt,
     ogImageUrl: primary.ogImageUrl ?? secondary.ogImageUrl,
@@ -1944,7 +2041,18 @@ function extractArticlesFromHtmlChunk(
     if (!cleanPath || cleanPath === "/" || cleanPath.toLowerCase() === normalizedPagePath) {
       continue;
     }
-    if (/\.(?:jpg|jpeg|png|gif|webp|svg|ico|pdf|zip|mp3|mp4|css|js|xml|json)$/i.test(cleanPath)) {
+    const decodedCleanPath = (() => {
+      try {
+        return decodeURIComponent(cleanPath);
+      } catch {
+        return cleanPath;
+      }
+    })();
+    if (
+      /\.(?:jpg|jpeg|png|gif|webp|svg|ico|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|odt|epub|zip|mp3|mp4|css|js|xml|json)$/i.test(
+        decodedCleanPath
+      )
+    ) {
       continue;
     }
 
@@ -1989,35 +2097,191 @@ function extractArticlesFromHtmlChunk(
       url: canonicalArticleUrl,
       published_at: publishedAt,
       summary: null,
+      cover_image_url: null,
+      reading_time_minutes: null,
+      source_domain: extractArticleOwnDomain(canonicalArticleUrl, domain),
       source_name: sourceName,
+      content_kind: normalizeAuthorContentKind(null, { url: canonicalArticleUrl, title }),
+      audio_url: null,
     });
   }
 
   return results;
 }
 
+const PAGINATION_QUERY_RE = /[?&](?:page|p|paged|offset|cursor|after|start)=[^&#]+/i;
+const PAGINATION_PATH_RE = /\/(?:page|p|archive)\/\d+(?:\/|$)/i;
+const PAGINATION_LABEL_RE = /^(?:next|next\s+page|older|older\s+posts|older\s+articles|more|load\s+more|page\s+\d+|→|»|›)$/i;
+
+/**
+ * Signal-driven discovery of pagination/archive links (`<link rel="next">`, `<a rel="next">`,
+ * `?page=2`, `/page/2`, etc.) from any HTML profile or archive page.
+ * ZERO hardcoded publisher domains.
+ */
+export function extractPaginationLinksFromHtml(
+  html: string,
+  baseUrl: string,
+  domain: string
+): string[] {
+  if (!html || !baseUrl) return [];
+  const normalizedBase = normalizeArchivePageUrl(baseUrl);
+  const cleanDomain = domain.trim().toLowerCase().replace(/^www\./, "");
+  let basePathPrefix = "";
+  try {
+    const parsedBase = new URL(baseUrl);
+    basePathPrefix = parsedBase.pathname.replace(/\/+$/, "").toLowerCase();
+  } catch {
+    basePathPrefix = "";
+  }
+
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const recordUrl = (rawHref: string | undefined) => {
+    if (!rawHref) return;
+    const abs = resolveAbsoluteHttpUrl(rawHref, baseUrl);
+    if (!abs) return;
+    const canon = normalizeArchivePageUrl(abs);
+    if (!canon || canon === normalizedBase || seen.has(canon)) return;
+    try {
+      const parsed = new URL(canon);
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      if (cleanDomain && host !== cleanDomain && !host.endsWith(`.${cleanDomain}`)) {
+        return;
+      }
+    } catch {
+      return;
+    }
+    seen.add(canon);
+    found.push(canon);
+  };
+
+  // 1. <link rel="next" href="...">
+  const linkRegex = /<link\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = linkRegex.exec(html)) !== null && found.length < 20) {
+    const attrs = parseHtmlAttributes(match[0]);
+    const relTokens = (attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
+    if (relTokens.includes("next") && attrs.href) {
+      recordUrl(attrs.href);
+    }
+  }
+
+  // 2. <a ...>...</a> pagination links
+  const anchorRegex = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  while ((match = anchorRegex.exec(html)) !== null && found.length < 20) {
+    const attrs = parseHtmlAttributes(`<a ${match[1]}>`);
+    const rawHref = attrs.href;
+    if (
+      !rawHref ||
+      rawHref.startsWith("#") ||
+      rawHref.startsWith("mailto:") ||
+      rawHref.startsWith("javascript:")
+    ) {
+      continue;
+    }
+    const relTokens = (attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
+    const ariaLabel = (attrs["aria-label"] || "").trim();
+    const innerText = stripTagsAndClean(match[2]);
+    const abs = resolveAbsoluteHttpUrl(rawHref, baseUrl);
+    if (!abs) continue;
+
+    const isRelNext = relTokens.includes("next");
+    const hasPaginationPattern = PAGINATION_QUERY_RE.test(abs) || PAGINATION_PATH_RE.test(abs);
+    const hasPaginationLabel =
+      PAGINATION_LABEL_RE.test(innerText) || PAGINATION_LABEL_RE.test(ariaLabel);
+
+    if (isRelNext || hasPaginationPattern) {
+      recordUrl(abs);
+      continue;
+    }
+
+    if (hasPaginationLabel) {
+      try {
+        const parsed = new URL(abs);
+        const pathLower = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+        if (
+          parsed.search.length > 1 ||
+          (basePathPrefix && basePathPrefix !== "/" && pathLower.startsWith(basePathPrefix))
+        ) {
+          recordUrl(abs);
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+  }
+
+  return found;
+}
+
+function extractNextFeedUrlsFromFeedDocument(rawText: string, feedUrl: string): string[] {
+  const trimmed = rawText.trimStart();
+  const normalizedBase = normalizeArchivePageUrl(feedUrl);
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const add = (rawHref: string | undefined) => {
+    if (!rawHref) return;
+    const abs = resolveAbsoluteHttpUrl(rawHref, feedUrl);
+    const canon = normalizeArchivePageUrl(abs);
+    if (!canon || canon === normalizedBase || seen.has(canon)) return;
+    seen.add(canon);
+    found.push(canon);
+  };
+
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { next_url?: unknown };
+      if (typeof parsed.next_url === "string") {
+        add(parsed.next_url);
+      }
+    } catch {
+      // ignore invalid JSON
+    }
+    return found;
+  }
+
+  const linkRegex = /<link\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = linkRegex.exec(trimmed)) !== null && found.length < 5) {
+    const attrs = parseHtmlAttributes(match[0]);
+    const relTokens = (attrs.rel || "").toLowerCase().split(/\s+/).filter(Boolean);
+    if (relTokens.includes("next") && attrs.href) {
+      add(attrs.href);
+    }
+  }
+  return found;
+}
+
 function extractArticlesFromHtml(
   html: string,
   pageUrl: string,
   domain: string,
-  sourceName: string | null
+  sourceName: string | null,
+  options?: { isPersonalSite?: boolean }
 ): ResolvedAuthorArticle[] {
   const withoutChrome = html
     .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, " ")
     .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, " ")
-    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ");
+    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, " ")
+    .replace(/<menu\b[^>]*>[\s\S]*?<\/menu>/gi, " ");
   const mainArticles = extractArticlesFromHtmlChunk(withoutChrome, pageUrl, domain, sourceName);
   if (mainArticles.length >= 3) return mainArticles;
+  if (options?.isPersonalSite === false) return mainArticles;
   return extractArticlesFromHtmlChunk(html, pageUrl, domain, sourceName);
 }
 
-async function discoverHtmlIndexArticles(
+async function discoverHtmlIndexArticlesWithPagination(
   canonicalOrigin: string,
   homepagePage: { html: string; finalUrl: string } | null,
   discoveredIndexUrls: string[],
   domain: string,
   sourceName: string | null
-): Promise<ResolvedAuthorArticle[]> {
+): Promise<{
+  articles: ResolvedAuthorArticle[];
+  fetchedUrls: string[];
+  nextArchiveUrls: string[];
+}> {
   const candidateUrls: string[] = [];
   const seen = new Set<string>();
   for (const url of discoveredIndexUrls) {
@@ -2036,36 +2300,40 @@ async function discoverHtmlIndexArticles(
     }
   }
 
-  const pages = await Promise.all(
-    candidateUrls.slice(0, 6).map((url) => fetchHtmlWithTimeout(url))
-  );
+  const targetUrls = candidateUrls.slice(0, 6);
+  const pages = await Promise.all(targetUrls.map((url) => fetchHtmlWithTimeout(url)));
 
+  const fetchedUrls: string[] = [];
+  const nextArchiveUrls: string[] = [];
   let bestArticles: ResolvedAuthorArticle[] = [];
-  for (const page of pages) {
+
+  for (let i = 0; i < pages.length; i += 1) {
+    const page = pages[i];
     if (!page) continue;
+    fetchedUrls.push(targetUrls[i], page.finalUrl);
+    nextArchiveUrls.push(...extractPaginationLinksFromHtml(page.html, page.finalUrl, domain));
     const extracted = extractArticlesFromHtml(page.html, page.finalUrl, domain, sourceName);
     if (extracted.length > bestArticles.length) bestArticles = extracted;
-    if (bestArticles.length >= 10) break;
+    if (bestArticles.length >= MIN_SUFFICIENT_ARTICLES) break;
   }
-
-  if (bestArticles.length >= 3) return bestArticles;
 
   if (homepagePage) {
-    const homeArticles = extractArticlesFromHtml(
-      homepagePage.html,
-      homepagePage.finalUrl,
-      domain,
-      sourceName
+    fetchedUrls.push(homepagePage.finalUrl);
+    nextArchiveUrls.push(
+      ...extractPaginationLinksFromHtml(homepagePage.html, homepagePage.finalUrl, domain)
     );
-    if (homeArticles.length > bestArticles.length) return homeArticles;
+    if (bestArticles.length < MIN_COMPLETED_ARTICLES) {
+      const homeArticles = extractArticlesFromHtml(
+        homepagePage.html,
+        homepagePage.finalUrl,
+        domain,
+        sourceName
+      );
+      if (homeArticles.length > bestArticles.length) bestArticles = homeArticles;
+    }
   }
 
-  return bestArticles;
-}
-
-function decodeXmlTagValue(raw: string): string {
-  const withoutCdata = raw.replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, "$1");
-  return decodeHtmlEntities(withoutCdata).replace(/\s+/g, " ").trim();
+  return { articles: bestArticles, fetchedUrls, nextArchiveUrls };
 }
 
 async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedAuthorArticle[]> {
@@ -2088,35 +2356,20 @@ async function fetchGoogleNewsRssArticles(authorName: string): Promise<ResolvedA
     });
     if (!resp.ok) return [];
     const xml = (await resp.text()).slice(0, 250_000);
+    const parsedFeed = parseCanonicalFeed(xml, rssUrl, { maxEntries: 15 });
+    if (!parsedFeed) return [];
     const items: ResolvedAuthorArticle[] = [];
-    const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-    let itemMatch: RegExpExecArray | null;
-    while ((itemMatch = itemRegex.exec(xml)) !== null && items.length < 15) {
-      const block = itemMatch[1];
-      const titleMatch = /<title>([\s\S]*?)<\/title>/i.exec(block);
-      const linkMatch = /<link>([\s\S]*?)<\/link>/i.exec(block);
-      const pubDateMatch = /<pubDate>([\s\S]*?)<\/pubDate>/i.exec(block);
-      const sourceMatch = /<source\b[^>]*>([\s\S]*?)<\/source>/i.exec(block);
-      if (!titleMatch?.[1] || !linkMatch?.[1]) continue;
-
-      let title = decodeXmlTagValue(titleMatch[1]);
-      const sourceName = sourceMatch?.[1] ? decodeXmlTagValue(sourceMatch[1]) : null;
+    for (const entry of parsedFeed.entries.slice(0, 15)) {
+      let title = entry.title;
+      const sourceName = entry.source_name && entry.source_name !== parsedFeed.title ? entry.source_name : null;
       if (sourceName && title.endsWith(` - ${sourceName}`)) {
         title = title.slice(0, -(sourceName.length + 3)).trim();
       }
-      const url = decodeXmlTagValue(linkMatch[1]);
-      if (!title || !url.startsWith("http")) continue;
-
-      let publishedAt: string | null = null;
-      if (pubDateMatch?.[1]) {
-        const parsed = Date.parse(decodeXmlTagValue(pubDateMatch[1]));
-        if (Number.isFinite(parsed)) publishedAt = new Date(parsed).toISOString();
-      }
-
+      if (!title || !entry.url.startsWith("http")) continue;
       items.push({
         title,
-        url,
-        published_at: publishedAt,
+        url: entry.url,
+        published_at: entry.published_at,
         summary: null,
         source_name: sourceName,
       });
@@ -2240,7 +2493,7 @@ async function resolveWikipediaPortrait(
         .map((n) => n.trim())
         .filter((n) => n.length >= 4 && !n.includes(".") && n.split(/\s+/).length >= 2)
     )
-  ).slice(0, 3);
+  ).slice(0, 4);
   const disambiguationCandidates: string[] = [];
 
   for (const name of uniqueNames) {
@@ -2552,8 +2805,12 @@ export function parsePublicXArticlesHtml(
       url: `https://x.com/${targetHandle}/status/${statusId}`,
       published_at: publishedAt,
       summary,
-      source_name: displayName || `@${targetHandle}`,
       cover_image_url: coverImageUrl,
+      reading_time_minutes: null,
+      source_domain: "x.com",
+      source_name: displayName || `@${targetHandle}`,
+      content_kind: "x_article",
+      audio_url: null,
     });
   }
 
@@ -2654,8 +2911,12 @@ async function fetchFxTwitterStatusArticle(
         url: `https://x.com/${urlHandle}/status/${statusId}`,
         published_at: publishedAt,
         summary,
-        source_name: data.tweet.author?.name?.trim() || `@${urlHandle}`,
         cover_image_url: cover,
+        reading_time_minutes: null,
+        source_domain: "x.com",
+        source_name: data.tweet.author?.name?.trim() || `@${urlHandle}`,
+        content_kind: "x_article",
+        audio_url: null,
       };
     } finally {
       clearTimeout(timer);
@@ -2684,6 +2945,9 @@ async function fetchR2CatalogArticlesForAuthor(
         source_domain?: string;
         cover_image_url?: string | null;
         published_at?: string | null;
+        reading_time_minutes?: number | null;
+        content_kind?: string | null;
+        audio_url?: string | null;
       }>;
     };
     const items = Array.isArray(snap?.items) ? snap.items : [];
@@ -2713,14 +2977,24 @@ async function fetchR2CatalogArticlesForAuthor(
       }
       if (!isMatch) continue;
 
-      matched.push({
-        title,
-        url,
-        published_at: item.published_at ?? null,
-        summary: item.summary ? cleanBioText(item.summary) : null,
-        source_name: item.source_name || item.source_domain || query.authorName || null,
-        cover_image_url: item.cover_image_url ?? null,
-      });
+      matched.push(
+        normalizeRegistryArticle({
+          title,
+          url,
+          published_at: item.published_at ?? null,
+          summary: item.summary ? cleanBioText(item.summary) : null,
+          cover_image_url: item.cover_image_url ?? null,
+          reading_time_minutes: item.reading_time_minutes ?? null,
+          source_domain: extractArticleOwnDomain(url, item.source_domain),
+          source_name: item.source_name || item.source_domain || query.authorName || null,
+          content_kind: normalizeAuthorContentKind(item.content_kind, {
+            url,
+            title,
+            audioUrl: item.audio_url,
+          }),
+          audio_url: item.audio_url ?? null,
+        })
+      );
       if (matched.length >= MAX_RESOLVED_ARTICLES) break;
     }
     return matched;
@@ -2991,6 +3265,8 @@ async function discoverPersonalWebsiteForWriter(
   feedUrl: string | null;
   sameAs: string[];
   articles: ResolvedAuthorArticle[];
+  fetchedPageUrls: string[];
+  nextArchiveUrls: string[];
 } | null> {
   const parts = authorName
     .trim()
@@ -3016,6 +3292,7 @@ async function discoverPersonalWebsiteForWriter(
 
   let avatarUrl: string | null = null;
   let avatarSource: AuthorAvatarSource = "none";
+  let verifiedMastodonUrl: string | null = null;
   if (signals.jsonLdAuthorImage) {
     avatarUrl = signals.jsonLdAuthorImage;
     avatarSource = "json_ld_author_image";
@@ -3025,6 +3302,14 @@ async function discoverPersonalWebsiteForWriter(
   } else if (signals.htmlAvatarImgUrl) {
     avatarUrl = signals.htmlAvatarImgUrl;
     avatarSource = "html_avatar_img";
+  } else if (signals.relMeMastodon || signals.mastodonProfileLink) {
+    const mastoRef = signals.relMeMastodon || signals.mastodonProfileLink!;
+    const masto = await resolveMastodonAvatar(mastoRef);
+    if (masto) {
+      avatarUrl = masto.avatarUrl;
+      avatarSource = "rel_me_mastodon";
+      verifiedMastodonUrl = `${mastoRef.origin}/@${mastoRef.username}`;
+    }
   } else if (signals.relMeTwitterHandle) {
     avatarUrl = `https://unavatar.io/x/${signals.relMeTwitterHandle}`;
     avatarSource = "rel_me_x";
@@ -3037,11 +3322,22 @@ async function discoverPersonalWebsiteForWriter(
   }
 
   const sameAs = Array.from(
-    new Set([`https://${candidateDomain}`, ...signals.jsonLdSameAs, ...signals.relMeUrls])
+    new Set([
+      `https://${candidateDomain}`,
+      ...signals.jsonLdSameAs,
+      ...signals.relMeUrls,
+      ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
+    ])
   );
   let bio = signals.jsonLdAuthorBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl || null;
   let articles: ResolvedAuthorArticle[] = [];
+  const fetchedPageUrls: string[] = [page.finalUrl];
+  const nextArchiveUrls: string[] = extractPaginationLinksFromHtml(
+    page.html,
+    page.finalUrl,
+    candidateDomain
+  );
 
   // Layer 1 RSS discovery on verified personal site if `<link rel="alternate">` was declared
   if (signals.feedUrl) {
@@ -3055,36 +3351,44 @@ async function discoverPersonalWebsiteForWriter(
       },
       env
     );
-    if (l1.feedUrl) feedUrl = l1.feedUrl;
+    if (l1.feedUrl) {
+      feedUrl = l1.feedUrl;
+      fetchedPageUrls.push(l1.feedUrl);
+    }
     if (!avatarUrl && l1.avatarUrl) {
       avatarUrl = l1.avatarUrl;
       avatarSource = l1.layer === "rsshub" ? "rsshub_feed" : "native_rss_feed";
     }
     if (!bio && l1.bio) bio = l1.bio;
-    articles = l1.articles.map((a) => ({
-      title: a.title,
-      url: a.url,
-      published_at: a.published_at,
-      summary: a.summary,
-      source_name: a.source_name || authorName,
-      cover_image_url: a.cover_image_url,
-    }));
+    articles = l1.articles.map((a) =>
+      normalizeRegistryArticle({
+        title: a.title,
+        url: a.url,
+        published_at: a.published_at,
+        summary: a.summary,
+        source_domain: extractArticleOwnDomain(a.url, candidateDomain),
+        source_name: a.source_name || authorName,
+        cover_image_url: a.cover_image_url,
+      })
+    );
   }
 
   if (articles.length < MIN_SUFFICIENT_ARTICLES && signals.indexPageUrls.length > 0) {
-    const htmlArticles = await discoverHtmlIndexArticles(
+    const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
       `https://${candidateDomain}`,
       page,
       signals.indexPageUrls,
       candidateDomain,
       authorName
     );
-    const seen = new Set(articles.map((a) => a.url.toLowerCase().replace(/\/+$/, "")));
-    for (const a of htmlArticles) {
-      const k = a.url.toLowerCase().replace(/\/+$/, "");
+    fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+    nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+    const seen = new Set(articles.map((a) => canonicalizeArticleUrlForDedup(a.url) || a.url));
+    for (const a of htmlIndex.articles) {
+      const k = canonicalizeArticleUrlForDedup(a.url) || a.url;
       if (!seen.has(k)) {
         seen.add(k);
-        articles.push(a);
+        articles.push(normalizeRegistryArticle(a));
       }
     }
   }
@@ -3097,6 +3401,8 @@ async function discoverPersonalWebsiteForWriter(
     feedUrl,
     sameAs,
     articles,
+    fetchedPageUrls,
+    nextArchiveUrls,
   };
 }
 
@@ -3111,6 +3417,7 @@ function formatRegistryRecordAsPayload(
     env?: AuthorResolveEnv;
     fromCache: boolean;
     staleWhileRevalidate: boolean;
+    pageSize?: number;
   }
 ): AuthorResolvePayload {
   const publicAvatarUrl = resolvePublicAvatarUrl(record, options.requestUrl, options.env);
@@ -3125,6 +3432,19 @@ function formatRegistryRecordAsPayload(
       ? "completed"
       : record.enrichment_status;
 
+  const { record: healedRecord } = healAuthorRegistryRecord(record);
+  const allArticles = healedRecord.articles;
+  const limit = Math.max(1, Math.min(MAX_AUTHOR_PAGE_SIZE, options.pageSize ?? DEFAULT_AUTHOR_PAGE_SIZE));
+  const firstPageArticles = allArticles.slice(0, limit);
+  const { nextArchiveUrls } = mergePaginationLedgers({
+    existingFetched: healedRecord.fetched_page_urls,
+    existingNext: healedRecord.next_archive_urls,
+  });
+  const totalCount = healedRecord.article_count;
+  const hasMore = allArticles.length > firstPageArticles.length || nextArchiveUrls.length > 0;
+  const nextCursor = hasMore ? String(firstPageArticles.length) : null;
+  const { contentKinds, sourceDomains } = computeAuthorArticleFacets(allArticles);
+
   return {
     author_id: record.author_id,
     domain: record.domain,
@@ -3137,8 +3457,12 @@ function formatRegistryRecordAsPayload(
     feed_url: record.feed_url ?? null,
     bio: record.bio ?? null,
     same_as: Array.isArray(record.same_as) ? record.same_as : [],
-    articles: Array.isArray(record.articles) ? record.articles : [],
-    article_count: Math.max(record.article_count || 0, record.articles?.length || 0),
+    articles: firstPageArticles,
+    article_count: totalCount,
+    has_more: hasMore,
+    next_cursor: nextCursor,
+    content_kinds: contentKinds,
+    source_domains: sourceDomains,
     source: effectiveSource,
     enrichment_layer: effectiveLayer,
     enrichment_status: effectiveStatus,
@@ -3166,7 +3490,10 @@ function buildAuthorJsonResponse(
   });
 }
 
-function createArticleAppender(maxCount = MAX_RESOLVED_ARTICLES) {
+function createArticleAppender(
+  maxCount = MAX_RESOLVED_ARTICLES,
+  cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
+) {
   const articles: ResolvedAuthorArticle[] = [];
   const indexByUrl = new Map<string, number>();
   const indexByTitle = new Map<string, number>();
@@ -3184,16 +3511,27 @@ function createArticleAppender(maxCount = MAX_RESOLVED_ARTICLES) {
     if (!existing.source_name && incoming.source_name) {
       existing.source_name = incoming.source_name;
     }
+    if (!existing.source_domain && incoming.source_domain) {
+      existing.source_domain = incoming.source_domain;
+    }
+    if (!existing.audio_url && incoming.audio_url) {
+      existing.audio_url = incoming.audio_url;
+    }
+    if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
+      existing.content_kind = "podcast";
+    }
   };
 
   const append = (article: ResolvedAuthorArticle) => {
-    const urlKey = article.url.trim().toLowerCase().replace(/\/+$/, "");
-    const titleKey = article.title.trim().toLowerCase();
+    if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
+    const normalized = normalizeRegistryArticle(article);
+    const urlKey = canonicalizeArticleUrlForDedup(normalized.url);
+    const titleKey = normalized.title.trim().toLowerCase();
     if (!urlKey || !titleKey) return;
 
     const existingIdx = indexByUrl.get(urlKey) ?? indexByTitle.get(titleKey);
     if (existingIdx !== undefined) {
-      mergeInto(articles[existingIdx], article);
+      mergeInto(articles[existingIdx], normalized);
       return;
     }
 
@@ -3201,7 +3539,7 @@ function createArticleAppender(maxCount = MAX_RESOLVED_ARTICLES) {
     const idx = articles.length;
     indexByUrl.set(urlKey, idx);
     indexByTitle.set(titleKey, idx);
-    articles.push({ ...article });
+    articles.push({ ...normalized });
   };
 
   return { articles, append };
@@ -3227,7 +3565,7 @@ function determineEnrichmentStatus(
   isPublicationPlaceholder: boolean
 ): AuthorEnrichmentStatus {
   if (isPublicationPlaceholder) return "partial";
-  if (avatarUrl && articleCount >= MIN_SUFFICIENT_ARTICLES) return "completed";
+  if (avatarUrl && articleCount >= MIN_COMPLETED_ARTICLES) return "completed";
   if (avatarUrl || articleCount > 0) return "partial";
   return "partial";
 }
@@ -3250,6 +3588,8 @@ async function finalizeAndPersistAuthorRecord(
     bio: string | null;
     sameAs: string[];
     articles: ResolvedAuthorArticle[];
+    fetchedPageUrls?: string[];
+    nextArchiveUrls?: string[];
     enrichmentLayer: AuthorEnrichmentLayer;
     enrichmentStatus: AuthorEnrichmentStatus;
     identityConflict: boolean;
@@ -3335,6 +3675,42 @@ async function finalizeAndPersistAuthorRecord(
     }
   }
 
+  // Merge with any previously persisted R2 record so historical paginated works and fetched_page_urls are never lost
+  let existingRecord: AuthorRegistryRecord | null = null;
+  if (params.persistToRegistry && env?.CONTENT_BUCKET) {
+    const prevLookup = await lookupAuthorRegistry(env, { authorId: canonicalAuthorId });
+    if (prevLookup.hit && prevLookup.record) {
+      existingRecord = prevLookup.record;
+    }
+  }
+
+  const cleanOptions = {
+    authorName: params.displayName || params.requestedAuthor || null,
+    isPersonalSite: params.isPersonalSite,
+  };
+  const cleanIncomingArticles = params.articles
+    .filter((article) => isCleanAuthorWorkItem(article, cleanOptions))
+    .map(normalizeRegistryArticle);
+  const cleanExistingArticles = (existingRecord?.articles || [])
+    .filter((article) => isCleanAuthorWorkItem(article, cleanOptions))
+    .map(normalizeRegistryArticle);
+
+  const mergedArticlesResult = cleanExistingArticles.length
+    ? await deduplicateAndMergeArticles(
+        cleanIncomingArticles,
+        cleanExistingArticles,
+        MAX_PERSISTED_AUTHOR_ARTICLES
+      )
+    : await deduplicateAndMergeArticles([], cleanIncomingArticles, MAX_PERSISTED_AUTHOR_ARTICLES);
+  const persistedArticles = mergedArticlesResult.merged;
+
+  const mergedLedgers = mergePaginationLedgers({
+    existingFetched: existingRecord?.fetched_page_urls,
+    incomingFetched: params.fetchedPageUrls,
+    existingNext: existingRecord?.next_archive_urls,
+    incomingNext: params.nextArchiveUrls,
+  });
+
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation
   let avatarR2Key: string | null = null;
   if (params.avatarSourceUrl && env?.CONTENT_BUCKET) {
@@ -3373,8 +3749,10 @@ async function finalizeAndPersistAuthorRecord(
     rsshub_route: params.rsshubRoute,
     bio: params.bio,
     same_as: params.sameAs,
-    articles: params.articles,
-    article_count: params.articles.length,
+    articles: persistedArticles,
+    article_count: persistedArticles.length,
+    fetched_page_urls: mergedLedgers.fetchedPageUrls,
+    next_archive_urls: mergedLedgers.nextArchiveUrls,
     source: params.avatarSource,
     enrichment_layer: params.enrichmentLayer,
     enrichment_status: params.enrichmentStatus,
@@ -3493,7 +3871,16 @@ async function enrichXAuthor(
   if (handle) sameAs.add(`https://x.com/${handle}`);
   if (personalDomain) sameAs.add(`https://${personalDomain}`);
 
-  const { articles, append: appendArticle } = createArticleAppender();
+  const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
+    authorName: displayName,
+    isPersonalSite: true,
+  });
+  const fetchedPageUrls: string[] = [];
+  const nextArchiveUrls: string[] = [];
+  const podcastPromise =
+    !looksLikePublicationName(displayName, "x.com")
+      ? fetchFreePodcastEpisodesForAuthor(displayName)
+      : Promise.resolve([]);
 
   // Layer 1a: RSSHub (if configured) + Public X Articles + R2 Discover Catalog + FxTwitter status article
   if (handle) {
@@ -3518,6 +3905,7 @@ async function enrichXAuthor(
       layer1Kind = "rsshub";
       rsshubRoute = l1X.rsshubRoute;
       if (!feedUrl && l1X.feedUrl) feedUrl = l1X.feedUrl;
+      if (l1X.feedUrl) fetchedPageUrls.push(l1X.feedUrl);
       if (!avatarUrl && l1X.avatarUrl) {
         avatarUrl = l1X.avatarUrl;
         source = "rsshub_feed";
@@ -3612,9 +4000,14 @@ async function enrichXAuthor(
       );
       if (l1Personal.feedUrl) {
         feedUrl = l1Personal.feedUrl;
+        fetchedPageUrls.push(l1Personal.feedUrl);
       } else if (siteSignals.feedUrl) {
         feedUrl = siteSignals.feedUrl;
       }
+      fetchedPageUrls.push(homepagePage.finalUrl);
+      nextArchiveUrls.push(
+        ...extractPaginationLinksFromHtml(homepagePage.html, homepagePage.finalUrl, personalDomain)
+      );
       if (l1Personal.layer !== "none" && layer1Kind === "none") {
         layer1Kind = l1Personal.layer;
       }
@@ -3624,27 +4017,37 @@ async function enrichXAuthor(
           url: a.url,
           published_at: a.published_at,
           summary: a.summary,
+          source_domain: extractArticleOwnDomain(a.url, personalDomain),
           source_name: a.source_name || displayName,
           cover_image_url: a.cover_image_url,
         });
       }
 
       if (articles.length < MIN_SUFFICIENT_ARTICLES) {
-        const siteArticles = await discoverHtmlIndexArticles(
+        const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
           siteOrigin,
           homepagePage,
           siteSignals.indexPageUrls,
           personalDomain,
           displayName
         );
-        for (const a of siteArticles) appendArticle(a);
+        fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+        nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+        for (const a of htmlIndex.articles) appendArticle(a);
       }
     }
   }
 
-  // Layer 2: Firecrawl Cloud fallback ONLY when missing avatar OR < 3 articles (ZERO Exa!)
+  // Append verified free Apple iTunes podcast episodes BEFORE deciding Layer 2 Firecrawl trigger
+  const xPodcastEpisodes = await podcastPromise;
+  for (const ep of xPodcastEpisodes) appendArticle(ep);
+
+  // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works (ZERO credits when Layer 1 already found >= 5!)
   let usedFirecrawl = false;
-  if ((!avatarUrl || articles.length < MIN_SUFFICIENT_ARTICLES) && isFirecrawlConfigured(env)) {
+  if (
+    shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
+    isFirecrawlConfigured(env)
+  ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
         authorName: displayName,
@@ -3652,13 +4055,18 @@ async function enrichXAuthor(
         isPersonalSite: Boolean(personalDomain),
         profileUrl: personalDomain ? `https://${personalDomain}/` : handle ? `https://x.com/${handle}` : null,
         handle,
+        bio,
         existingAvatarUrl: avatarUrl,
         existingArticlesCount: articles.length,
+        fetchedPageUrls,
+        existingArticleUrls: articles.map((a) => a.url),
       },
       env
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      fetchedPageUrls.push(...fc.fetchedPageUrls);
+      nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!avatarUrl && fc.avatarUrl) {
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
@@ -3731,6 +4139,8 @@ async function enrichXAuthor(
       bio,
       sameAs: Array.from(sameAs).slice(0, 15),
       articles,
+      fetchedPageUrls,
+      nextArchiveUrls,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, articles.length, false),
       identityConflict: false,
@@ -3807,7 +4217,7 @@ async function enrichMultiAuthorWriter(
     }
   };
 
-  const [articlePage, wikiLookup, personalSite, catalogArticles, preProbedLayer1] =
+  const [articlePage, wikiLookup, personalSite, catalogArticles, podcastEpisodes, preProbedLayer1] =
     await Promise.all([
       params.preFetchedArticlePage !== undefined
         ? Promise.resolve(params.preFetchedArticlePage)
@@ -3817,6 +4227,7 @@ async function enrichMultiAuthorWriter(
       resolveWikipediaPortrait([rawAuthor]),
       discoverPersonalWebsiteForWriter(rawAuthor, env),
       fetchR2CatalogArticlesForAuthor(env, { authorName: rawAuthor, domain }),
+      fetchFreePodcastEpisodesForAuthor(rawAuthor),
       !hasArticleInput
         ? discoverAuthorViaLayer1(
             {
@@ -3840,7 +4251,12 @@ async function enrichMultiAuthorWriter(
   let publisherAuthorProfileUrl: string | null = null;
   const knownPublisherLogos = new Set<string>();
   const sameAs = new Set<string>();
-  const { articles, append: appendArticle } = createArticleAppender();
+  const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
+    authorName: rawAuthor,
+    isPersonalSite: false,
+  });
+  const fetchedPageUrls: string[] = [];
+  const nextArchiveUrls: string[] = [];
 
   const normalizeComparableUrl = (u?: string | null): string =>
     (u || "").trim().toLowerCase().replace(/\/+$/, "");
@@ -3967,6 +4383,10 @@ async function enrichMultiAuthorWriter(
     profilePage = fetchedPage;
     fetchedProfileUrl = fetchedPage?.finalUrl || publisherAuthorProfileUrl;
     if (profilePage) {
+      fetchedPageUrls.push(publisherAuthorProfileUrl, profilePage.finalUrl);
+      nextArchiveUrls.push(
+        ...extractPaginationLinksFromHtml(profilePage.html, profilePage.finalUrl, domain)
+      );
       applyProfilePageSignals(profilePage);
     }
     layer1 = initialLayer1;
@@ -4066,6 +4486,7 @@ async function enrichMultiAuthorWriter(
     (layer1.layer === "rsshub" || isAuthorScopedFeedUrl(layer1.feedUrl, rawAuthor))
   ) {
     feedUrl = layer1.feedUrl;
+    fetchedPageUrls.push(layer1.feedUrl);
   }
   if (
     !avatarUrl &&
@@ -4082,18 +4503,20 @@ async function enrichMultiAuthorWriter(
       url: a.url,
       published_at: a.published_at,
       summary: a.summary,
+      source_domain: extractArticleOwnDomain(a.url, domain),
       source_name: a.source_name || domain,
       cover_image_url: a.cover_image_url,
     });
   }
 
-  // 4. Articles from profile page HTML (if Layer 1 didn't already populate a full feed)
+  // 4. Articles from profile page HTML (if Layer 1 didn't already populate a full first page)
   if (profilePage && articles.length < MIN_SUFFICIENT_ARTICLES) {
     const profileArticles = extractArticlesFromHtml(
       profilePage.html,
       profilePage.finalUrl,
       domain,
-      domain
+      domain,
+      { isPersonalSite: false }
     );
     for (const a of profileArticles) appendArticle(a);
   }
@@ -4111,7 +4534,12 @@ async function enrichMultiAuthorWriter(
     if (!feedUrl && personalSite.feedUrl) feedUrl = personalSite.feedUrl;
     for (const u of personalSite.sameAs) sameAs.add(u);
     for (const a of personalSite.articles) appendArticle(a);
+    fetchedPageUrls.push(...personalSite.fetchedPageUrls);
+    nextArchiveUrls.push(...personalSite.nextArchiveUrls);
   }
+
+  // 6b. Verified free Apple iTunes podcast episodes featuring/hosted by this author
+  for (const ep of podcastEpisodes) appendArticle(ep);
 
   // 7. Wikipedia portrait & bio fallback
   if (wikiLookup.result) {
@@ -4130,10 +4558,13 @@ async function enrichMultiAuthorWriter(
     bio = layer1.bio;
   }
 
-  // 8. Layer 2: Firecrawl Cloud fallback ONLY when missing avatar OR < 3 articles!
+  // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works
   //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
-  if ((!avatarUrl || articles.length < MIN_SUFFICIENT_ARTICLES) && isFirecrawlConfigured(env)) {
+  if (
+    shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
+    isFirecrawlConfigured(env)
+  ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
         authorName: rawAuthor,
@@ -4141,13 +4572,18 @@ async function enrichMultiAuthorWriter(
         isPersonalSite: false,
         articleUrl: safeArticleUrl,
         profileUrl: publisherAuthorProfileUrl,
+        bio,
         existingAvatarUrl: avatarUrl,
         existingArticlesCount: articles.length,
+        fetchedPageUrls,
+        existingArticleUrls: articles.map((a) => a.url),
       },
       env
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      fetchedPageUrls.push(...fc.fetchedPageUrls);
+      nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!publisherAuthorProfileUrl && fc.profileUrl) {
         publisherAuthorProfileUrl = fc.profileUrl;
       }
@@ -4186,6 +4622,10 @@ async function enrichMultiAuthorWriter(
         if (postProfilePage) {
           profilePage = postProfilePage;
           fetchedProfileUrl = postProfilePage.finalUrl;
+          fetchedPageUrls.push(fc.profileUrl, postProfilePage.finalUrl);
+          nextArchiveUrls.push(
+            ...extractPaginationLinksFromHtml(postProfilePage.html, postProfilePage.finalUrl, domain)
+          );
           applyProfilePageSignals(postProfilePage, !avatarUrl || source === "firecrawl_search");
 
           if ((!postLayer1 || postLayer1.layer === "none") && shouldProbePostFeed) {
@@ -4214,6 +4654,7 @@ async function enrichMultiAuthorWriter(
             (postLayer1.layer === "rsshub" || isAuthorScopedFeedUrl(postLayer1.feedUrl, rawAuthor))
           ) {
             feedUrl = postLayer1.feedUrl;
+            fetchedPageUrls.push(postLayer1.feedUrl);
           }
           if (
             !avatarUrl &&
@@ -4234,6 +4675,7 @@ async function enrichMultiAuthorWriter(
               url: a.url,
               published_at: a.published_at,
               summary: a.summary,
+              source_domain: extractArticleOwnDomain(a.url, domain),
               source_name: a.source_name || domain,
               cover_image_url: a.cover_image_url,
             });
@@ -4294,6 +4736,8 @@ async function enrichMultiAuthorWriter(
       bio,
       sameAs: Array.from(sameAs).slice(0, 20),
       articles: finalArticles,
+      fetchedPageUrls,
+      nextArchiveUrls,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, finalArticles.length, false),
       identityConflict: wikiLookup.disambiguationCandidates.length > 0,
@@ -4377,6 +4821,7 @@ async function enrichPersonalSiteAuthor(
   let avatarLicense: AvatarLicense | null = null;
   let avatarAttribution: string | null = null;
   let mastodonDisplayName: string | null = null;
+  let verifiedMastodonUrl: string | null = null;
   let wikipediaDisplayName: string | null = null;
   let wikipediaPageUrl: string | null = null;
   let wikipediaBio: string | null = null;
@@ -4395,6 +4840,7 @@ async function enrichPersonalSiteAuthor(
     if (masto) {
       avatarUrl = masto.avatarUrl;
       mastodonDisplayName = masto.displayName;
+      verifiedMastodonUrl = `${signals.relMeMastodon.origin}/@${signals.relMeMastodon.username}`;
       source = "rel_me_mastodon";
     }
   }
@@ -4420,12 +4866,21 @@ async function enrichPersonalSiteAuthor(
     avatarUrl = signals.htmlAvatarImgUrl;
     source = "html_avatar_img";
   }
+  if (!avatarUrl && signals.mastodonProfileLink) {
+    const masto = await resolveMastodonAvatar(signals.mastodonProfileLink);
+    if (masto) {
+      avatarUrl = masto.avatarUrl;
+      if (!mastodonDisplayName) mastodonDisplayName = masto.displayName;
+      verifiedMastodonUrl = `${signals.mastodonProfileLink.origin}/@${signals.mastodonProfileLink.username}`;
+      source = "rel_me_mastodon";
+    }
+  }
   if (!avatarUrl) {
     const wikiCandidates = [
       signals.jsonLdAuthorName,
-      signals.ogSiteName,
-      signals.displayName,
       rawAuthor,
+      signals.displayName,
+      signals.ogSiteName,
     ].filter((c): c is string => Boolean(c));
     const wikiLookup = await resolveWikipediaPortrait(wikiCandidates);
     if (wikiLookup.disambiguationCandidates.length > 0) {
@@ -4491,30 +4946,50 @@ async function enrichPersonalSiteAuthor(
     ...(signals.jsonLdAuthorUrl ? [signals.jsonLdAuthorUrl] : []),
     ...signals.jsonLdSameAs,
     ...signals.relMeUrls,
+    ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
     ...(wikipediaPageUrl ? [wikipediaPageUrl] : []),
   ]);
 
   let bio = signals.jsonLdAuthorBio || wikipediaBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl;
   let rsshubRoute: string | null = null;
-  const { articles, append: appendArticle } = createArticleAppender();
+  const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
+    authorName: displayName,
+    isPersonalSite: true,
+  });
+  const fetchedPageUrls: string[] = [];
+  const nextArchiveUrls: string[] = [];
+  if (homepagePage) {
+    fetchedPageUrls.push(homepagePage.finalUrl);
+    nextArchiveUrls.push(
+      ...extractPaginationLinksFromHtml(homepagePage.html, homepagePage.finalUrl, domain)
+    );
+  }
 
-  // Layer 1: RSSHub / RSSHub Radar / Native RSS, Atom & JSON Feed discovery + full parsing (up to 30 articles!)
-  const layer1 = await discoverAuthorViaLayer1(
-    {
-      domain,
-      authorName: displayName,
-      isPersonalSite: true,
-      articleUrl: articlePage?.finalUrl || safeArticleUrl,
-      articleHtml: articlePage?.html || null,
-      homepageUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
-      homepageHtml: homepagePage?.html || null,
-      sameAs: Array.from(sameAs),
-    },
-    env
-  );
+  // Layer 1: RSSHub / RSSHub Radar / Native RSS, Atom & JSON Feed discovery + free iTunes podcast lookup
+  const [layer1, personalPodcasts] = await Promise.all([
+    discoverAuthorViaLayer1(
+      {
+        domain,
+        authorName: displayName,
+        isPersonalSite: true,
+        articleUrl: articlePage?.finalUrl || safeArticleUrl,
+        articleHtml: articlePage?.html || null,
+        homepageUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
+        homepageHtml: homepagePage?.html || null,
+        sameAs: Array.from(sameAs),
+      },
+      env
+    ),
+    !looksLikePublicationName(displayName, domain)
+      ? fetchFreePodcastEpisodesForAuthor(displayName)
+      : Promise.resolve([]),
+  ]);
 
-  if (layer1.feedUrl) feedUrl = layer1.feedUrl;
+  if (layer1.feedUrl) {
+    feedUrl = layer1.feedUrl;
+    fetchedPageUrls.push(layer1.feedUrl);
+  }
   if (layer1.rsshubRoute) rsshubRoute = layer1.rsshubRoute;
   if (!avatarUrl && layer1.avatarUrl) {
     avatarUrl = layer1.avatarUrl;
@@ -4527,26 +5002,38 @@ async function enrichPersonalSiteAuthor(
       url: a.url,
       published_at: a.published_at,
       summary: a.summary,
+      source_domain: extractArticleOwnDomain(a.url, domain),
       source_name: a.source_name || (displayName !== domain ? displayName : domain),
       cover_image_url: a.cover_image_url,
     });
   }
 
-  // Supplement with HTML article index when Layer 1 feed didn't yield enough articles
+  // Supplement with HTML article index when Layer 1 feed didn't yield a full first page (20)
   if (articles.length < MIN_SUFFICIENT_ARTICLES) {
-    const htmlArticles = await discoverHtmlIndexArticles(
+    const htmlIndex = await discoverHtmlIndexArticlesWithPagination(
       canonicalOrigin,
       homepagePage,
       signals.indexPageUrls,
       domain,
       displayName !== domain ? displayName : null
     );
-    for (const a of htmlArticles) appendArticle(a);
+    fetchedPageUrls.push(...htmlIndex.fetchedUrls);
+    nextArchiveUrls.push(...htmlIndex.nextArchiveUrls);
+    for (const a of htmlIndex.articles) appendArticle(a);
   }
 
-  // Layer 2: Firecrawl Cloud fallback ONLY when missing avatar OR < 3 articles
+  // Append verified free Apple iTunes podcast episodes
+  for (const ep of personalPodcasts) appendArticle(ep);
+
+  // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works (0 credits when Layer 1 already returned >= 5 + avatar!)
+  const personalLayer1Complete =
+    layer1.layer !== "none" && Boolean(avatarUrl) && articles.length >= FIRECRAWL_TRIGGER_MIN_ARTICLES;
   let usedFirecrawl = false;
-  if ((!avatarUrl || articles.length < MIN_SUFFICIENT_ARTICLES) && isFirecrawlConfigured(env)) {
+  if (
+    !personalLayer1Complete &&
+    shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
+    isFirecrawlConfigured(env)
+  ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
         authorName: displayName,
@@ -4554,13 +5041,18 @@ async function enrichPersonalSiteAuthor(
         isPersonalSite: true,
         articleUrl: safeArticleUrl,
         profileUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
+        bio,
         existingAvatarUrl: avatarUrl,
         existingArticlesCount: articles.length,
+        fetchedPageUrls,
+        existingArticleUrls: articles.map((a) => a.url),
       },
       env
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      fetchedPageUrls.push(...fc.fetchedPageUrls);
+      nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!avatarUrl && fc.avatarUrl) {
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
@@ -4629,6 +5121,8 @@ async function enrichPersonalSiteAuthor(
       bio,
       sameAs: Array.from(sameAs).slice(0, 25),
       articles: finalArticles,
+      fetchedPageUrls,
+      nextArchiveUrls,
       enrichmentLayer,
       enrichmentStatus: determineEnrichmentStatus(avatarUrl, finalArticles.length, false),
       identityConflict,
@@ -4824,6 +5318,10 @@ export async function handleAuthorById(
     );
   }
 
+  if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
+    await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+  }
+
   if (lookup.isStale) {
     const enqueuePromise = enqueueAuthorEnrichJob(
       env,
@@ -4857,6 +5355,437 @@ export async function handleAuthorById(
     staleWhileRevalidate: false,
   });
   return buildAuthorJsonResponse(freshPayload, "HIT");
+}
+
+/**
+ * Extensible single-page archive fetcher used during incremental bottom-scroll pagination.
+ * Supports RSS/Atom/JSON Feed archive pages (via Layer 1 `parseFeedDocument`) and HTML archive
+ * pages (with automatic `rel="next"` / `?page=N+1` pagination discovery).
+ * Designed as a clean plug-in seam for Firecrawl v2 incremental archive scraping.
+ */
+export async function fetchIncrementalArchivePage(
+  pageUrl: string,
+  context: {
+    authorId: string;
+    authorName: string;
+    domain: string;
+    isPersonalSite: boolean;
+  },
+  env?: AuthorResolveEnv
+): Promise<IncrementalArchiveFetchResult> {
+  const cleanUrl = (pageUrl || "").trim();
+  if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: cleanUrl,
+      articles: [],
+      discoveredNextUrls: [],
+      method: "failed",
+    };
+  }
+
+  const tryFirecrawlFallback = async (
+    fallbackFinalUrl: string
+  ): Promise<IncrementalArchiveFetchResult | null> => {
+    if (!isFirecrawlConfigured(env)) return null;
+    const fcPage = await fetchNextAuthorArchivePagesViaFirecrawl(env, [cleanUrl], {
+      authorName: context.authorName,
+      domain: context.domain,
+      isPersonalSite: context.isPersonalSite,
+      maxPages: 1,
+    });
+    if (!fcPage.ok || fcPage.articles.length === 0) return null;
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: fallbackFinalUrl,
+      articles: fcPage.articles.map((a) =>
+        normalizeRegistryArticle({
+          title: a.title,
+          url: a.url,
+          published_at: a.published_at,
+          summary: a.summary,
+          cover_image_url: a.cover_image_url,
+          source_domain: a.source_domain || extractArticleOwnDomain(a.url, context.domain),
+          source_name: a.source_name || extractArticleOwnDomain(a.url, context.domain) || context.domain,
+          content_kind: a.content_kind,
+          audio_url: a.audio_url ?? null,
+        })
+      ),
+      discoveredNextUrls: fcPage.nextArchiveUrls,
+      method: "firecrawl",
+    };
+  };
+
+  const pageDomain = extractArticleOwnDomain(cleanUrl, context.domain) || context.domain;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PAGE_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(cleanUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept:
+          "application/rss+xml, application/atom+xml, application/feed+json, text/html, application/xhtml+xml;q=0.9, */*;q=0.1",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      const fcFallback = await tryFirecrawlFallback(resp.url || cleanUrl);
+      if (fcFallback) return fcFallback;
+      return {
+        pageUrl: cleanUrl,
+        finalUrl: resp.url || cleanUrl,
+        articles: [],
+        discoveredNextUrls: [],
+        method: "failed",
+      };
+    }
+
+    const finalUrl = resp.url || cleanUrl;
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    const rawText = (await resp.text()).slice(0, MAX_HTML_CHARS);
+    const trimmed = rawText.trimStart();
+
+    const looksLikeFeed =
+      contentType.includes("rss") ||
+      contentType.includes("atom") ||
+      contentType.includes("xml") ||
+      contentType.includes("feed+json") ||
+      trimmed.startsWith("<?xml") ||
+      /^<(?:rss|feed)\b/i.test(trimmed) ||
+      (trimmed.startsWith("{") && trimmed.includes("jsonfeed.org"));
+
+    if (looksLikeFeed) {
+      const parsed = parseFeedDocument(rawText, finalUrl, contentType, MAX_PERSISTED_AUTHOR_ARTICLES);
+      if (parsed) {
+        const allowAllAuthors =
+          context.isPersonalSite || isAuthorScopedFeedUrl(finalUrl, context.authorName);
+        const filteredFeedItems = parsed.articles.filter((item) => {
+          if (allowAllAuthors) return true;
+          if (!item.author_name || !context.authorName) return false;
+          return !namesConflict(context.authorName, item.author_name);
+        });
+        const articles = filteredFeedItems.map((a) =>
+          normalizeRegistryArticle({
+            title: a.title,
+            url: a.url,
+            published_at: a.published_at,
+            summary: a.summary,
+            cover_image_url: a.cover_image_url,
+            source_domain: extractArticleOwnDomain(a.url, pageDomain),
+            source_name: a.source_name || pageDomain,
+          })
+        );
+        const discoveredNextUrls = extractNextFeedUrlsFromFeedDocument(rawText, finalUrl);
+        return {
+          pageUrl: cleanUrl,
+          finalUrl,
+          articles,
+          discoveredNextUrls,
+          method: "feed",
+        };
+      }
+    }
+
+    const cleanOptions = {
+      authorName: context.authorName,
+      isPersonalSite: context.isPersonalSite,
+    };
+    const rawHtmlArticles = extractArticlesFromHtml(
+      rawText,
+      finalUrl,
+      pageDomain,
+      context.isPersonalSite ? context.authorName : pageDomain,
+      { isPersonalSite: context.isPersonalSite }
+    );
+    const cleanHtmlArticles = rawHtmlArticles
+      .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))
+      .map(normalizeRegistryArticle);
+    const discoveredNextUrls = extractPaginationLinksFromHtml(rawText, finalUrl, pageDomain);
+    if (
+      cleanHtmlArticles.length === 0 ||
+      (!context.isPersonalSite && cleanHtmlArticles.length < 3)
+    ) {
+      const fcFallback = await tryFirecrawlFallback(finalUrl);
+      if (fcFallback) {
+        return {
+          ...fcFallback,
+          discoveredNextUrls:
+            fcFallback.discoveredNextUrls.length > 0
+              ? fcFallback.discoveredNextUrls
+              : discoveredNextUrls,
+        };
+      }
+    }
+    return {
+      pageUrl: cleanUrl,
+      finalUrl,
+      articles: cleanHtmlArticles,
+      discoveredNextUrls,
+      method: "html",
+    };
+  } catch {
+    const fcFallback = await tryFirecrawlFallback(cleanUrl);
+    if (fcFallback) return fcFallback;
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: cleanUrl,
+      articles: [],
+      discoveredNextUrls: [],
+      method: "failed",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * `GET /v1/authors/:authorId/articles?cursor=20&limit=20&kind=all`
+ * Cursor-based incremental pagination backed by R2 AuthorRegistryRecord with strict
+ * zero-re-fetch guarantee (`fetched_page_urls` deduplication ledger).
+ */
+export async function handleAuthorArticlesPage(
+  request: Request,
+  rawAuthorId: string,
+  ctx?: ExecutionContext,
+  env?: AuthorResolveEnv,
+  options?: { pageFetcher?: IncrementalArchivePageFetcher }
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return Response.json(
+      { code: "METHOD_NOT_ALLOWED", message: "Use GET /v1/authors/:authorId/articles" },
+      { status: 405, headers: { Allow: "GET" } }
+    );
+  }
+
+  const authorId = decodeURIComponent(rawAuthorId || "").trim().toLowerCase();
+  if (!authorId || !/^[a-z0-9-]{8,64}$/.test(authorId)) {
+    return Response.json(
+      { code: "INVALID_AUTHOR_ID", message: "A valid author_id path parameter is required." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const reqUrl = new URL(request.url);
+  const rawCursor = (reqUrl.searchParams.get("cursor") || "0").trim() || "0";
+  if (!/^\d+$/.test(rawCursor)) {
+    return Response.json(
+      { code: "INVALID_CURSOR", message: "cursor must be a non-negative integer offset." },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const offset = Number.parseInt(rawCursor, 10);
+
+  const rawLimit = reqUrl.searchParams.get("limit");
+  let limit = DEFAULT_AUTHOR_PAGE_SIZE;
+  if (rawLimit !== null && rawLimit.trim() !== "") {
+    if (!/^\d+$/.test(rawLimit.trim())) {
+      return Response.json(
+        { code: "INVALID_LIMIT", message: "limit must be an integer between 1 and 50." },
+        { status: 400, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    limit = Math.max(1, Math.min(MAX_AUTHOR_PAGE_SIZE, Number.parseInt(rawLimit.trim(), 10)));
+  }
+
+  const kind = parseAuthorContentKindFilter(reqUrl.searchParams.get("kind"));
+  if (!kind) {
+    return Response.json(
+      {
+        code: "INVALID_CONTENT_KIND",
+        message: "kind must be one of all, article, podcast, newsletter, x_article, video.",
+      },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  const lookup = await lookupAuthorRegistry(env, { authorId });
+  if (!lookup.hit || !lookup.record) {
+    return Response.json(
+      { code: "AUTHOR_NOT_FOUND", message: `Author ${authorId} not found in registry.` },
+      { status: 404, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
+    await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+  }
+
+  const record = lookup.record;
+  const existingArticles = (Array.isArray(record.articles) ? record.articles : []).map(
+    normalizeRegistryArticle
+  );
+  const initialLedgers = mergePaginationLedgers({
+    existingFetched: record.fetched_page_urls,
+    existingNext: record.next_archive_urls,
+  });
+
+  const filterByKind = (items: ReadonlyArray<ResolvedAuthorArticle>): ResolvedAuthorArticle[] =>
+    kind === "all"
+      ? [...items]
+      : items.filter(
+          (item) =>
+            normalizeAuthorContentKind(item.content_kind, {
+              url: item.url,
+              title: item.title,
+              audioUrl: item.audio_url,
+            }) === kind
+        );
+
+  const cachedFiltered = filterByKind(existingArticles);
+
+  // 1. Fast R2 Cache Hit Path (<100ms, ZERO external requests!)
+  const needsMoreFromArchives =
+    cachedFiltered.length < offset + limit &&
+    initialLedgers.nextArchiveUrls.length > 0 &&
+    kind !== "podcast" &&
+    existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
+
+  if (!needsMoreFromArchives) {
+    const slice = cachedFiltered.slice(offset, offset + limit);
+    const hasMoreInCache = cachedFiltered.length > offset + slice.length;
+    const hasUnseenArchives =
+      kind !== "podcast" &&
+      initialLedgers.nextArchiveUrls.length > 0 &&
+      existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
+    const hasMore = hasMoreInCache || hasUnseenArchives;
+    const nextCursor = hasMore ? String(offset + slice.length) : null;
+    const { contentKinds, sourceDomains } = computeAuthorArticleFacets(existingArticles);
+
+    const payload: AuthorArticlesPagePayload = {
+      author_id: record.author_id,
+      articles: slice,
+      article_count: record.article_count,
+      returned_count: slice.length,
+      cursor: String(offset),
+      next_cursor: nextCursor,
+      has_more: hasMore,
+      fetched_new_count: 0,
+      served_from_cache: true,
+      content_kinds: contentKinds,
+      source_domains: sourceDomains,
+    };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "public, max-age=300",
+        "X-ReaderPod-Author-Cache": "HIT",
+      },
+    });
+  }
+
+  // 2. Incremental Unseen-Page Fetch Path (Zero-Re-Fetch Guarantee via fetched_page_urls ledger!)
+  const fetchedSet = new Set(initialLedgers.fetchedPageUrls);
+  const unseenBatch: string[] = [];
+  const remainingQueue: string[] = [];
+  for (const candidate of initialLedgers.nextArchiveUrls) {
+    if (fetchedSet.has(candidate)) continue;
+    if (unseenBatch.length < MAX_INCREMENTAL_ARCHIVE_PAGES_PER_CALL) {
+      unseenBatch.push(candidate);
+    } else {
+      remainingQueue.push(candidate);
+    }
+  }
+
+  const pageFetcher = options?.pageFetcher ?? fetchIncrementalArchivePage;
+  const fetchResults = await Promise.all(
+    unseenBatch.map((pageUrl) =>
+      pageFetcher(
+        pageUrl,
+        {
+          authorId: record.author_id,
+          authorName: record.display_name,
+          domain: record.domain,
+          isPersonalSite: record.is_personal_site,
+        },
+        env
+      )
+    )
+  );
+
+  const newlyFetchedUrls: string[] = [];
+  const newlyDiscoveredNextUrls: string[] = [];
+  const incomingArticles: ResolvedAuthorArticle[] = [];
+  const pageCleanOptions = {
+    authorName: record.display_name,
+    isPersonalSite: record.is_personal_site,
+  };
+  for (const res of fetchResults) {
+    newlyFetchedUrls.push(res.pageUrl);
+    if (res.finalUrl && res.finalUrl !== res.pageUrl) {
+      newlyFetchedUrls.push(res.finalUrl);
+    }
+    newlyDiscoveredNextUrls.push(...res.discoveredNextUrls);
+    for (const art of res.articles) {
+      if (isCleanAuthorWorkItem(art, pageCleanOptions)) {
+        incomingArticles.push(art);
+      }
+    }
+  }
+
+  const { merged: mergedArticles, addedCount } = await deduplicateAndMergeArticles(
+    existingArticles,
+    incomingArticles,
+    MAX_PERSISTED_AUTHOR_ARTICLES
+  );
+  const updatedLedgers = mergePaginationLedgers({
+    existingFetched: initialLedgers.fetchedPageUrls,
+    incomingFetched: newlyFetchedUrls,
+    existingNext: remainingQueue,
+    incomingNext: newlyDiscoveredNextUrls,
+  });
+
+  const nowIso = new Date().toISOString();
+  const updatedRecord: AuthorRegistryRecord = {
+    ...record,
+    articles: mergedArticles,
+    article_count: Math.max(record.article_count || 0, mergedArticles.length),
+    fetched_page_urls: updatedLedgers.fetchedPageUrls,
+    next_archive_urls: updatedLedgers.nextArchiveUrls,
+    updated_at: nowIso,
+  };
+
+  if (env?.CONTENT_BUCKET) {
+    await saveAuthorRegistryRecord(env, updatedRecord, { ctx });
+  }
+  scheduleDjangoAuthorSync(env, updatedRecord, {
+    ctx,
+    publicAvatarUrl: resolvePublicAvatarUrl(updatedRecord, request.url, env),
+  });
+
+  const updatedFiltered = filterByKind(mergedArticles);
+  const slice = updatedFiltered.slice(offset, offset + limit);
+  const hasMore =
+    updatedFiltered.length > offset + slice.length ||
+    (updatedLedgers.nextArchiveUrls.length > 0 &&
+      mergedArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES);
+  const nextCursor = hasMore ? String(offset + slice.length) : null;
+  const { contentKinds, sourceDomains } = computeAuthorArticleFacets(mergedArticles);
+
+  const payload: AuthorArticlesPagePayload = {
+    author_id: updatedRecord.author_id,
+    articles: slice,
+    article_count: updatedRecord.article_count,
+    returned_count: slice.length,
+    cursor: String(offset),
+    next_cursor: nextCursor,
+    has_more: hasMore,
+    fetched_new_count: addedCount,
+    served_from_cache: false,
+    content_kinds: contentKinds,
+    source_domains: sourceDomains,
+  };
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=120",
+      "X-ReaderPod-Author-Cache": "MISS",
+    },
+  });
 }
 
 /**
@@ -4902,6 +5831,9 @@ export async function handleAuthorResolve(
     });
 
     if (lookup.hit && lookup.record) {
+      if (lookup.didAutoHeal) {
+        await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+      }
       if (lookup.isStale) {
         const enqueuePromise = enqueueAuthorEnrichJob(
           env,

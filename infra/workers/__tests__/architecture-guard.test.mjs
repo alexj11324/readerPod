@@ -144,4 +144,38 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     assert.ok(mergify.includes("check-success = Backend CI Gate"), ".mergify.yml must gate merges on Backend CI Gate");
     assert.ok(mergify.includes("check-success = iOS Core & Build Gate"), ".mergify.yml must gate merges on iOS Core & Build Gate");
   });
+
+  it("Content G (Issue #38): ZERO hand-rolled regex XML feed parsers or hand-rolled MIME parsers in Workers", () => {
+    const feedConsumers = [
+      "infra/workers/author-rsshub.ts",
+      "infra/workers/discover.ts",
+      "infra/workers/authors.ts",
+      "infra/workers/extract.ts",
+    ];
+    for (const relPath of feedConsumers) {
+      const src = readText(relPath);
+      assert.equal(
+        /\/<item\\b|\/<item>|\/<entry\\b|itemRegex\s*=\s*\/<item|entryRegex\s*=\s*\/<entry/.test(src),
+        false,
+        `${relPath} must use canonical feed-parser.ts (feedsmith) instead of regex XML parsing`
+      );
+      assert.ok(
+        src.includes('from "./feed-parser"'),
+        `${relPath} must import parseCanonicalFeed from ./feed-parser`
+      );
+    }
+
+    const integrationsSrc = readText("infra/workers/integrations.ts");
+    assert.equal(
+      /\bfunction\s+parseRawMimeEmail\b|\bfunction\s+parseMimeHeadersAndBody\b|\bfunction\s+decodeQuotedPrintableToBytes\b/.test(
+        integrationsSrc
+      ),
+      false,
+      "integrations.ts must use PostalMime via newsletter-parser.ts instead of hand-rolled MIME parsing"
+    );
+    assert.ok(
+      integrationsSrc.includes('from "./newsletter-parser"'),
+      "integrations.ts must delegate newsletter MIME & normalization to ./newsletter-parser"
+    );
+  });
 });

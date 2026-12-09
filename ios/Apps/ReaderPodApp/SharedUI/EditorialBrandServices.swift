@@ -67,6 +67,7 @@ public enum EditorialBrandMetadataCache {
     public struct Entry: Codable, Sendable, Equatable {
         public var siteName: String?
         public var themeColorHex: String?
+        public var darkSurfaceColorHex: String?
         public var logoLightURL: String?
         public var logoDarkURL: String?
         public var logoLightSVGURL: String?
@@ -77,6 +78,7 @@ public enum EditorialBrandMetadataCache {
         public init(
             siteName: String? = nil,
             themeColorHex: String? = nil,
+            darkSurfaceColorHex: String? = nil,
             logoLightURL: String? = nil,
             logoDarkURL: String? = nil,
             logoLightSVGURL: String? = nil,
@@ -86,6 +88,7 @@ public enum EditorialBrandMetadataCache {
         ) {
             self.siteName = siteName
             self.themeColorHex = themeColorHex
+            self.darkSurfaceColorHex = darkSurfaceColorHex
             self.logoLightURL = logoLightURL
             self.logoDarkURL = logoDarkURL
             self.logoLightSVGURL = logoLightSVGURL
@@ -98,6 +101,7 @@ public enum EditorialBrandMetadataCache {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.siteName = try container.decodeIfPresent(String.self, forKey: .siteName)
             self.themeColorHex = try container.decodeIfPresent(String.self, forKey: .themeColorHex)
+            self.darkSurfaceColorHex = try container.decodeIfPresent(String.self, forKey: .darkSurfaceColorHex)
             self.logoLightURL = try container.decodeIfPresent(String.self, forKey: .logoLightURL)
             self.logoDarkURL = try container.decodeIfPresent(String.self, forKey: .logoDarkURL)
             self.logoLightSVGURL = try container.decodeIfPresent(String.self, forKey: .logoLightSVGURL)
@@ -114,7 +118,7 @@ public enum EditorialBrandMetadataCache {
         FileManager.default
             .urls(for: .cachesDirectory, in: .userDomainMask)
             .first?
-            .appendingPathComponent("readerpod_pub_brand_meta_v1.json")
+            .appendingPathComponent("readerpod_pub_brand_meta_v2.json")
     }
 
     private static func loadLocked(_ state: inout [String: Entry]?) -> [String: Entry] {
@@ -123,9 +127,21 @@ public enum EditorialBrandMetadataCache {
         }
         guard let url = cacheFileURL,
               let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
+              var decoded = try? JSONDecoder().decode([String: Entry].self, from: data) else {
             state = [:]
             return [:]
+        }
+        // Self-heal any legacy cache entries saved under subdomain aliases before canonicalization
+        // (e.g. `mp.weixin.qq.com` previously rolled up to `qq.com` Tencent QQ by Brandfetch).
+        let legacyPoisonedKeys = decoded.keys.filter { key in
+            EditorialMastheadPolicy.canonicalBrandDomain(for: key) != key
+                || EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: key)
+        }
+        if !legacyPoisonedKeys.isEmpty {
+            for key in legacyPoisonedKeys {
+                decoded.removeValue(forKey: key)
+            }
+            persistAsync(decoded)
         }
         state = decoded
         return decoded
@@ -233,6 +249,7 @@ public enum EditorialBrandMetadataCache {
             domain: profile.domain,
             siteName: profile.siteName,
             brandColorHex: profile.brandColorHex,
+            darkSurfaceColorHex: profile.resolvedDarkSurfaceColorHex,
             brandColorSource: profile.brandColorSource,
             logoLightURL: profile.logoLightURL,
             logoDarkURL: profile.logoDarkURL,
@@ -241,21 +258,39 @@ public enum EditorialBrandMetadataCache {
         )
     }
 
+    private static func isAuthoritativeCloudColorSource(_ source: String?) -> Bool {
+        guard let source else { return false }
+        return source == "firecrawl_brandfetch" || source == "discover_r2" || source == "svg_fill"
+    }
+
     public nonisolated static func recordBrandProfile(
         domain rawDomain: String,
         siteName rawSiteName: String? = nil,
         brandColorHex rawBrandColorHex: String? = nil,
+        darkSurfaceColorHex rawDarkSurfaceColorHex: String? = nil,
         brandColorSource rawBrandColorSource: String? = nil,
         logoLightURL rawLogoLightURL: String? = nil,
         logoDarkURL rawLogoDarkURL: String? = nil,
         logoLightSVGURL rawLogoLightSVGURL: String? = nil,
         iconURL rawIconURL: String? = nil
     ) {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty, domain.contains(".") else { return }
+        if EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain)
+            && isAuthoritativeCloudColorSource(rawBrandColorSource) {
+            return
+        }
 
         let cleanSiteName = normalizedSiteName(rawSiteName, domain: domain)
         let cleanHex = normalizedChromaticHex(rawBrandColorHex)
+        let cleanDarkSurfaceHex: String? = {
+            guard let normalized = EditorialMastheadPolicy.normalizedHex(rawDarkSurfaceColorHex),
+                  let lum = EditorialMastheadPolicy.relativeLuminance(ofHex: normalized),
+                  lum <= EditorialMastheadPolicy.deepDarkBannerMaxLuminance else {
+                return nil
+            }
+            return normalized
+        }()
         let cleanColorSource = normalizedColorSource(rawBrandColorSource)
         let cleanLogoLightURL = normalizedRasterAssetURL(rawLogoLightURL)?.absoluteString
         let cleanLogoDarkURL = normalizedRasterAssetURL(rawLogoDarkURL)?.absoluteString
@@ -264,6 +299,7 @@ public enum EditorialBrandMetadataCache {
 
         guard cleanSiteName != nil
             || cleanHex != nil
+            || cleanDarkSurfaceHex != nil
             || cleanColorSource != nil
             || cleanLogoLightURL != nil
             || cleanLogoDarkURL != nil
@@ -289,12 +325,22 @@ public enum EditorialBrandMetadataCache {
                 existing.siteName = cleanSiteName
                 changed = true
             }
-            if let cleanHex, existing.themeColorHex != cleanHex {
+            let incomingIsAuthoritative = isAuthoritativeCloudColorSource(cleanColorSource)
+            let existingIsAuthoritative = isAuthoritativeCloudColorSource(existing.brandColorSource)
+            let allowColorUpdate = incomingIsAuthoritative || !existingIsAuthoritative || existing.themeColorHex == nil
+            if let cleanHex, allowColorUpdate, existing.themeColorHex != cleanHex {
                 existing.themeColorHex = cleanHex
                 changed = true
                 colorChanged = true
             }
-            if let cleanColorSource, existing.brandColorSource != cleanColorSource {
+            if let cleanDarkSurfaceHex, existing.darkSurfaceColorHex != cleanDarkSurfaceHex {
+                existing.darkSurfaceColorHex = cleanDarkSurfaceHex
+                changed = true
+                colorChanged = true
+            }
+            if let cleanColorSource,
+               (incomingIsAuthoritative || !existingIsAuthoritative || existing.brandColorSource == nil),
+               existing.brandColorSource != cleanColorSource {
                 existing.brandColorSource = cleanColorSource
                 changed = true
             }
@@ -306,6 +352,7 @@ public enum EditorialBrandMetadataCache {
             if let cleanLogoDarkURL, existing.logoDarkURL != cleanLogoDarkURL {
                 existing.logoDarkURL = cleanLogoDarkURL
                 changed = true
+                logoChanged = true
             }
             if let cleanLogoLightSVGURL, existing.logoLightSVGURL != cleanLogoLightSVGURL {
                 existing.logoLightSVGURL = cleanLogoLightSVGURL
@@ -349,7 +396,7 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func siteName(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.siteName
@@ -357,16 +404,24 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func themeColorHex(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.themeColorHex
         }
     }
 
+    public nonisolated static func darkSurfaceColorHex(for rawDomain: String) -> String? {
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
+        guard !domain.isEmpty else { return nil }
+        return lock.withLock { state in
+            loadLocked(&state)[domain]?.darkSurfaceColorHex
+        }
+    }
+
     /// Permanent Cloudflare R2 raster wordmark URL (`logo_light_url`) safe for `UIImage` rendering.
     public nonisolated static func logoLightURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.logoLightURL
@@ -376,7 +431,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 dark-variant raster wordmark URL (`logo_dark_url`).
     public nonisolated static func logoDarkURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.logoDarkURL
@@ -386,7 +441,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 lossless vector wordmark URL metadata (`logo_light_svg_url`).
     public nonisolated static func logoLightSVGURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.logoLightSVGURL
@@ -397,7 +452,7 @@ public enum EditorialBrandMetadataCache {
 
     /// Permanent Cloudflare R2 raster square icon URL (`icon_url`) safe for `UIImage` rendering.
     public nonisolated static func iconURL(for rawDomain: String) -> URL? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         let raw = lock.withLock { state in
             loadLocked(&state)[domain]?.iconURL
@@ -406,7 +461,7 @@ public enum EditorialBrandMetadataCache {
     }
 
     public nonisolated static func brandColorSource(for rawDomain: String) -> String? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return nil }
         return lock.withLock { state in
             loadLocked(&state)[domain]?.brandColorSource
@@ -415,18 +470,17 @@ public enum EditorialBrandMetadataCache {
 
     /// Returns `true` when this domain already holds permanent R2 brand metadata (from Discover
     /// pre-hydration or an earlier `/v1/publishers/brand` lookup), avoiding unnecessary Edge calls.
+    /// Single-article `first_party_html` hints alone do NOT mark a domain permanent so cloud logos
+    /// and canonical domain colors are always fetched once.
     public nonisolated static func hasPermanentBrandMetadata(for rawDomain: String) -> Bool {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
         guard !domain.isEmpty else { return false }
         return lock.withLock { state in
             guard let entry = loadLocked(&state)[domain] else { return false }
-            if entry.logoLightURL != nil || entry.iconURL != nil {
+            if entry.logoLightURL != nil || entry.logoDarkURL != nil || entry.iconURL != nil {
                 return true
             }
-            if entry.themeColorHex != nil, let source = entry.brandColorSource, !source.isEmpty {
-                return true
-            }
-            if entry.brandColorSource == "none" {
+            if isAuthoritativeCloudColorSource(entry.brandColorSource) || entry.brandColorSource == "none" {
                 return true
             }
             return false
@@ -479,8 +533,12 @@ public actor PublisherBrandRegistryClient {
         siteNameHint: String? = nil,
         forceRefresh: Bool = false
     ) async -> PublisherBrandProfile? {
-        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty, domain.contains(".") else { return nil }
+        let domain = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
+        guard !domain.isEmpty,
+              domain.contains("."),
+              !EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain) else {
+            return nil
+        }
 
         if !forceRefresh, let cached = sessionCache[domain] {
             switch cached {
@@ -585,22 +643,44 @@ public enum PublisherWordmarkService {
         #if canImport(UIKit)
         public let image: UIImage
         #endif
+        public let metrics: EditorialWordmarkVisualMetrics
         /// True when the returned wordmark is dark-ink only and should be rendered white on dark mastheads.
-        public let needsWhiteTint: Bool
+        public var needsWhiteTint: Bool { metrics.needsWhiteTintOnDark }
+        /// True when the returned wordmark is near-white monochrome ink and should be rendered dark on light mastheads.
+        public var needsDarkTintOnLight: Bool { metrics.needsDarkTintOnLight }
+    }
+
+    public struct ResolvedWordmarkSet: Sendable {
+        /// Wordmark suitable for light paper/tinted editorial mastheads (e.g. crimson Aeon, black WSJ).
+        public let lightCanvasLogo: ResolvedWordmark?
+        /// Wordmark suitable for dark brand mastheads & Dark Mode (e.g. white TopGear, white-tile WIRED).
+        public let darkCanvasLogo: ResolvedWordmark?
+
+        public var isEmpty: Bool {
+            lightCanvasLogo == nil && darkCanvasLogo == nil
+        }
+
+        /// Selects the optimal wordmark for a resolved Apple News masthead decision.
+        public func preferredWordmark(preferDarkInk: Bool) -> ResolvedWordmark? {
+            if preferDarkInk {
+                return lightCanvasLogo ?? darkCanvasLogo
+            }
+            return darkCanvasLogo ?? lightCanvasLogo
+        }
     }
 
     private enum WordmarkCacheState: Sendable {
-        case found(ResolvedWordmark)
+        case found(ResolvedWordmarkSet)
         case missing
     }
 
     private static let lock = OSAllocatedUnfairLock<[String: WordmarkCacheState]>(initialState: [:])
 
-    /// Preferred horizontal wordmark PNG URL from permanent Cloudflare R2 (`logoLightURL` -> `logoDarkURL`).
+    /// Preferred horizontal wordmark PNG URL from permanent Cloudflare R2 (`logoDarkURL` -> `logoLightURL`).
     public nonisolated static func wordmarkURL(for rawDomain: String) -> URL? {
         guard let domain = cleanLookupDomain(from: rawDomain) else { return nil }
-        return EditorialBrandMetadataCache.logoLightURL(for: domain)
-            ?? EditorialBrandMetadataCache.logoDarkURL(for: domain)
+        return EditorialBrandMetadataCache.logoDarkURL(for: domain)
+            ?? EditorialBrandMetadataCache.logoLightURL(for: domain)
     }
 
     /// Preferred square icon PNG URL from permanent Cloudflare R2 (`EditorialBrandMetadataCache.iconURL`).
@@ -609,20 +689,13 @@ public enum PublisherWordmarkService {
         return EditorialBrandMetadataCache.iconURL(for: domain)
     }
 
-    private nonisolated static func candidateWordmarkURLs(for domain: String) -> [URL] {
-        var urls: [URL] = []
-        if let lightURL = EditorialBrandMetadataCache.logoLightURL(for: domain) {
-            urls.append(lightURL)
-        }
-        if let darkURL = EditorialBrandMetadataCache.logoDarkURL(for: domain), !urls.contains(darkURL) {
-            urls.append(darkURL)
-        }
-        return urls
-    }
-
     private nonisolated static func cleanLookupDomain(from rawDomain: String) -> String? {
-        let normalized = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
-        guard !normalized.isEmpty, normalized.contains(".") else { return nil }
+        let normalized = EditorialMastheadPolicy.canonicalBrandDomain(for: rawDomain)
+        guard !normalized.isEmpty,
+              normalized.contains("."),
+              !EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: normalized) else {
+            return nil
+        }
         return normalized
     }
 
@@ -632,51 +705,117 @@ public enum PublisherWordmarkService {
         _ = lock.withLock { $0.removeValue(forKey: domain) }
     }
 
-    public static func cachedWordmark(for rawDomain: String) -> ResolvedWordmark? {
+    public static func cachedWordmarkSet(for rawDomain: String) -> ResolvedWordmarkSet? {
         guard let domain = cleanLookupDomain(from: rawDomain) else { return nil }
         if let state = lock.withLock({ $0[domain] }) {
             switch state {
-            case .found(let mark): return mark
+            case .found(let set): return set
             case .missing: return nil
             }
         }
-        for url in candidateWordmarkURLs(for: domain) {
-            if let cached = RemoteImageCache.shared.cachedImage(for: url) {
-                let resolved = ResolvedWordmark(image: cached, needsWhiteTint: imageNeedsWhiteTint(cached))
-                lock.withLock { $0[domain] = .found(resolved) }
-                return resolved
+        let darkURL = EditorialBrandMetadataCache.logoDarkURL(for: domain)
+        let lightURL = EditorialBrandMetadataCache.logoLightURL(for: domain)
+        let cachedDark = darkURL.flatMap { RemoteImageCache.shared.cachedImage(for: $0) }
+        let cachedLight: UIImage? = {
+            guard let lightURL else { return nil }
+            if lightURL == darkURL { return cachedDark }
+            return RemoteImageCache.shared.cachedImage(for: lightURL)
+        }()
+        let built = buildWordmarkSet(darkVariantImage: cachedDark, lightVariantImage: cachedLight)
+        if !built.isEmpty {
+            // Only lock-cache if all configured variants are already hydrated so a partial memory hit
+            // does not prevent the sibling variant from loading asynchronously.
+            let darkReady = (darkURL == nil) || (cachedDark != nil)
+            let lightReady = (lightURL == nil) || (cachedLight != nil)
+            if darkReady && lightReady {
+                lock.withLock { $0[domain] = .found(built) }
             }
+            return built
         }
         return nil
     }
 
-    public static func resolveWordmark(for rawDomain: String) async -> ResolvedWordmark? {
+    public static func resolveWordmarkSet(for rawDomain: String) async -> ResolvedWordmarkSet? {
         guard let domain = cleanLookupDomain(from: rawDomain) else { return nil }
         if let state = lock.withLock({ $0[domain] }) {
             switch state {
-            case .found(let mark): return mark
+            case .found(let set): return set
             case .missing: return nil
             }
         }
-        let candidates = candidateWordmarkURLs(for: domain)
-        guard !candidates.isEmpty else { return nil }
+        let darkURL = EditorialBrandMetadataCache.logoDarkURL(for: domain)
+        let lightURL = EditorialBrandMetadataCache.logoLightURL(for: domain)
+        guard darkURL != nil || lightURL != nil else { return nil }
 
-        for url in candidates {
-            if let image = await RemoteImageCache.shared.image(for: url),
-               image.size.width >= 24,
-               image.size.height >= 10 {
-                let resolved = ResolvedWordmark(image: image, needsWhiteTint: imageNeedsWhiteTint(image))
-                lock.withLock { $0[domain] = .found(resolved) }
-                return resolved
-            }
+        async let darkImageTask: UIImage? = fetchValidWordmarkImage(for: darkURL)
+        async let lightImageTask: UIImage? = (lightURL == darkURL) ? nil : fetchValidWordmarkImage(for: lightURL)
+
+        let darkImage = await darkImageTask
+        let lightImage = (lightURL == darkURL) ? darkImage : await lightImageTask
+
+        let set = buildWordmarkSet(darkVariantImage: darkImage, lightVariantImage: lightImage)
+        if !set.isEmpty {
+            lock.withLock { $0[domain] = .found(set) }
+            return set
         }
-
         lock.withLock { $0[domain] = .missing }
         return nil
     }
 
-    /// Background-warms permanent R2 wordmarks & icons for hydrated Discover domains so tapping
-    /// any Discover article renders its publication masthead on Frame 0 with zero network wait.
+    public static func cachedWordmark(for rawDomain: String) -> ResolvedWordmark? {
+        cachedWordmarkSet(for: rawDomain)?.preferredWordmark(preferDarkInk: true)
+    }
+
+    public static func resolveWordmark(for rawDomain: String) async -> ResolvedWordmark? {
+        await resolveWordmarkSet(for: rawDomain)?.preferredWordmark(preferDarkInk: true)
+    }
+
+    private static func fetchValidWordmarkImage(for url: URL?) async -> UIImage? {
+        guard let url,
+              let image = await RemoteImageCache.shared.image(for: url),
+              image.size.width >= 24,
+              image.size.height >= 10 else {
+            return nil
+        }
+        return image
+    }
+
+    /// Classifies downloaded wordmark variants using real pixel luminance & chromaticity so
+    /// single-variant domains (or fallback URLs) are always paired with the right light/dark canvas.
+    private static func buildWordmarkSet(
+        darkVariantImage: UIImage?,
+        lightVariantImage: UIImage?
+    ) -> ResolvedWordmarkSet {
+        var lightCanvas: ResolvedWordmark?
+        var darkCanvas: ResolvedWordmark?
+
+        if let darkImg = darkVariantImage {
+            let resolved = ResolvedWordmark(image: darkImg, metrics: measureWordmarkMetrics(darkImg))
+            if resolved.metrics.isLegibleOnLightSurface {
+                lightCanvas = resolved
+            } else if darkCanvas == nil {
+                darkCanvas = resolved
+            }
+        }
+
+        if let lightImg = lightVariantImage {
+            let resolved = ResolvedWordmark(image: lightImg, metrics: measureWordmarkMetrics(lightImg))
+            if resolved.metrics.isLegibleOnDarkSurface {
+                darkCanvas = resolved
+            } else if lightCanvas == nil {
+                // `publisher_logo_url` fallback pointed at a dark-ink logo (e.g. Discover summary
+                // when only `logo_dark_r2_key` existed) — route it accurately to `lightCanvasLogo`.
+                lightCanvas = resolved
+            } else if darkCanvas == nil {
+                darkCanvas = resolved
+            }
+        }
+
+        return ResolvedWordmarkSet(lightCanvasLogo: lightCanvas, darkCanvasLogo: darkCanvas)
+    }
+
+    /// Background-warms permanent R2 wordmarks (both light & dark variants) & icons for hydrated
+    /// Discover domains so tapping any article renders its Apple News masthead on Frame 0.
     public static func warmPermanentR2Assets(forDomains rawDomains: [String]) {
         var seen = Set<String>()
         var domainsToWarm: [String] = []
@@ -685,7 +824,8 @@ public enum PublisherWordmarkService {
                   seen.insert(domain).inserted else {
                 continue
             }
-            if EditorialBrandMetadataCache.logoLightURL(for: domain) != nil
+            if EditorialBrandMetadataCache.logoDarkURL(for: domain) != nil
+                || EditorialBrandMetadataCache.logoLightURL(for: domain) != nil
                 || EditorialBrandMetadataCache.iconURL(for: domain) != nil {
                 domainsToWarm.append(domain)
                 if domainsToWarm.count >= 40 {
@@ -719,25 +859,21 @@ public enum PublisherWordmarkService {
     }
 
     private static func warmSingleDomainR2Assets(_ domain: String) async {
-        if let r2LogoURL = EditorialBrandMetadataCache.logoLightURL(for: domain) {
-            if let image = await RemoteImageCache.shared.image(for: r2LogoURL),
-               image.size.width >= 24,
-               image.size.height >= 10 {
-                let resolved = ResolvedWordmark(image: image, needsWhiteTint: imageNeedsWhiteTint(image))
-                lock.withLock { $0[domain] = .found(resolved) }
-            }
-        }
+        _ = await resolveWordmarkSet(for: domain)
         if let r2IconURL = EditorialBrandMetadataCache.iconURL(for: domain) {
             _ = await RemoteImageCache.shared.image(for: r2IconURL)
         }
     }
 
-    /// Checks whether opaque pixels in a returned wordmark are predominantly dark (`luminance < 0.42`)
-    /// so dark-only publisher logos automatically render crisp white on dark editorial mastheads.
-    private static func imageNeedsWhiteTint(_ image: UIImage) -> Bool {
-        guard let cgImage = image.cgImage else { return false }
-        let sampleW = 32
-        let sampleH = 16
+    /// Measures real sRGB WCAG luminance and chromaticity of opaque wordmark pixels so chromatic
+    /// logos (e.g. crimson Aeon) stay un-tinted on light paper while dark monochrome marks tint white
+    /// only when rendered on dark surfaces.
+    private static func measureWordmarkMetrics(_ image: UIImage) -> EditorialWordmarkVisualMetrics {
+        guard let cgImage = image.cgImage else {
+            return EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false)
+        }
+        let sampleW = 48
+        let sampleH = 20
         let bytesPerRow = sampleW * 4
         var pixels = [UInt8](repeating: 0, count: sampleH * bytesPerRow)
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
@@ -750,13 +886,14 @@ public enum PublisherWordmarkService {
                   space: colorSpace,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
-            return false
+            return EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false)
         }
         ctx.clear(CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
-        var weightedLumaSum: Double = 0
+        var lumaSum: Double = 0
         var opaqueCount: Double = 0
+        var chromaticCount: Double = 0
         for i in stride(from: 0, to: pixels.count, by: 4) {
             let alpha = pixels[i + 3]
             guard alpha >= 180 else { continue }
@@ -764,11 +901,22 @@ public enum PublisherWordmarkService {
             let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
             let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
             let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
-            weightedLumaSum += (0.2126 * r + 0.7152 * g + 0.0722 * b)
+            lumaSum += EditorialMastheadPolicy.relativeLuminance(r: r, g: g, b: b)
             opaqueCount += 1
+
+            let maxC = max(r, g, b)
+            let minC = min(r, g, b)
+            let saturation = maxC > 0 ? ((maxC - minC) / maxC) : 0
+            if maxC >= 0.14 && saturation >= 0.22 {
+                chromaticCount += 1
+            }
         }
-        guard opaqueCount >= 6 else { return false }
-        return (weightedLumaSum / opaqueCount) < 0.42
+        guard opaqueCount >= 6 else {
+            return EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false)
+        }
+        let meanLum = lumaSum / opaqueCount
+        let isChromatic = (chromaticCount / opaqueCount) >= 0.25
+        return EditorialWordmarkVisualMetrics(meanLuminance: meanLum, isChromaticInk: isChromatic)
     }
     #endif
 }

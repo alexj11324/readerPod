@@ -193,7 +193,9 @@ interface PublisherBrandLockRecord {
 export interface PublisherCardBrandFields {
   publisher_site_name: string | null;
   publisher_brand_color: string | null;
+  publisher_dark_surface_color: string | null;
   publisher_logo_url: string | null;
+  publisher_logo_dark_url: string | null;
   publisher_logo_svg_url: string | null;
   publisher_icon_url: string | null;
 }
@@ -201,6 +203,56 @@ export interface PublisherCardBrandFields {
 // ============================================================================
 // Normalization, Key Builders & Color Utilities
 // ============================================================================
+
+/**
+ * Sanctioned third-party protocol/platform host aliases (AGENTS.md D9) whose subdomain or
+ * legacy host would otherwise roll up to an unrelated parent company on Brandfetch
+ * (e.g. `mp.weixin.qq.com` rolls up to `qq.com` / Tencent QQ instead of WeChat `wechat.com`).
+ */
+const PROTOCOL_BRAND_HOST_ALIASES: Readonly<Record<string, string>> = {
+  "mp.weixin.qq.com": "wechat.com",
+  "weixin.qq.com": "wechat.com",
+  "youtu.be": "youtube.com",
+  "m.youtube.com": "youtube.com",
+  "twitter.com": "x.com",
+  "mobile.twitter.com": "x.com",
+  "m.twitter.com": "x.com",
+};
+
+/**
+ * Multi-tenant UGC / newsletter hosting roots where user subdomains (e.g. `foo.substack.com`,
+ * `user.github.io`) or distinct product subdomains (`podcasts.apple.com`) would be mis-attributed
+ * to the generic host company by Brandfetch's parent-domain rollup.
+ */
+const BRANDFETCH_ROLLUP_UNSAFE_EXACT_HOSTS = new Set<string>([
+  "podcasts.apple.com",
+  "open.spotify.com",
+  "podcasts.beehiiv.com",
+]);
+
+const BRANDFETCH_ROLLUP_UNSAFE_SUBDOMAIN_ROOTS: readonly string[] = [
+  "substack.com",
+  "github.io",
+  "medium.com",
+  "wordpress.com",
+  "blogspot.com",
+  "notion.site",
+  "ghost.io",
+  "beehiiv.com",
+  "pages.dev",
+  "vercel.app",
+  "netlify.app",
+];
+
+export function isBrandfetchParentRollupUnsafeHost(domain: string): boolean {
+  const lower = domain.trim().toLowerCase();
+  if (!lower) return false;
+  if (BRANDFETCH_ROLLUP_UNSAFE_EXACT_HOSTS.has(lower)) return true;
+  for (const root of BRANDFETCH_ROLLUP_UNSAFE_SUBDOMAIN_ROOTS) {
+    if (lower.endsWith(`.${root}`)) return true;
+  }
+  return false;
+}
 
 export function normalizePublisherDomain(
   domainParam?: string | null,
@@ -221,7 +273,7 @@ export function normalizePublisherDomain(
   } else if (candidate.includes("://") || candidate.includes("/")) {
     try {
       const parsed = new URL(
-        candidate.startsWith("http://") || candidate.startsWith("https://")
+        candidate.startsWith("http://") || candidate.includes("://")
           ? candidate
           : `https://${candidate}`
       );
@@ -242,7 +294,11 @@ export function normalizePublisherDomain(
   ) {
     return null;
   }
-  return candidate;
+
+  if (candidate.endsWith(".weixin.qq.com")) {
+    return "wechat.com";
+  }
+  return PROTOCOL_BRAND_HOST_ALIASES[candidate] ?? candidate;
 }
 
 export function publisherBrandByDomainKey(domain: string): string {
@@ -442,6 +498,44 @@ export function formatPublisherBrandResponse(
   };
 }
 
+function srgbRelativeLuminance(hex: string | null | undefined): number | null {
+  const rgb = hex ? hexToRgb(hex) : null;
+  if (!rgb) return null;
+  const linear = (channel: number): number => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+}
+
+export function resolvePublisherDarkSurfaceColor(
+  record: Pick<PublisherBrandRecord, "brand_color_hex" | "brand_colors">
+): string | null {
+  const primaryHex = normalizeHexColor(record.brand_color_hex);
+  const primaryLum = srgbRelativeLuminance(primaryHex);
+  if (primaryHex && primaryLum !== null && primaryLum <= 0.055) {
+    return primaryHex;
+  }
+  if (Array.isArray(record.brand_colors)) {
+    let neutralDarkFallback: string | null = null;
+    for (const swatch of record.brand_colors) {
+      const hex = normalizeHexColor(swatch?.hex);
+      const lum = srgbRelativeLuminance(hex);
+      if (!hex || lum === null || lum > 0.055) continue;
+      if (swatch?.is_chromatic) {
+        return hex;
+      }
+      if (!neutralDarkFallback && swatch?.role === "dark") {
+        neutralDarkFallback = hex;
+      }
+    }
+    if (neutralDarkFallback) {
+      return neutralDarkFallback;
+    }
+  }
+  return null;
+}
+
 export function resolvePublisherBrandSummaryForCard(
   record: PublisherBrandRecord,
   requestUrl?: string | null,
@@ -450,8 +544,14 @@ export function resolvePublisherBrandSummaryForCard(
   return {
     publisher_site_name: record.site_name ?? null,
     publisher_brand_color: record.brand_color_hex ?? null,
+    publisher_dark_surface_color: resolvePublisherDarkSurfaceColor(record),
     publisher_logo_url: resolvePublicPublisherAssetUrl(
       record.logo_light_r2_key || record.logo_dark_r2_key,
+      requestUrl,
+      env
+    ),
+    publisher_logo_dark_url: resolvePublicPublisherAssetUrl(
+      record.logo_dark_r2_key,
       requestUrl,
       env
     ),
@@ -1715,7 +1815,8 @@ export async function enrichPublisherBrand(
     record.brand_color_hex && isChromaticHexColor(record.brand_color_hex)
   );
   const hasLogo = hasAnyArchivedLogo(record);
-  const needsFirecrawl = forceRefresh || !hasChromaticColor || !hasLogo;
+  const rollupUnsafeHost = isBrandfetchParentRollupUnsafeHost(cleanDomain);
+  const needsFirecrawl = !rollupUnsafeHost && (forceRefresh || !hasChromaticColor || !hasLogo);
   const firecrawlKillSwitchOpen =
     (env?.PUBLISHER_BRAND_FIRECRAWL_ENABLED ?? "true").trim().toLowerCase() !== "false";
   const inNegativeCooldown = !forceRefresh && isWithinNegativeCooldown(record, nowMs);
@@ -1768,7 +1869,14 @@ export async function enrichPublisherBrand(
             record.brand_colors = Array.from(byHex.values());
           }
 
-          if (parsed.brand_color_hex && (!hasChromaticColor || forceRefresh)) {
+          // Domain-wide Brandfetch brand color is authoritative over single-article HTML `theme-color`
+          // hints (many publishers like Aeon assign per-section essay theme colors that differ from
+          // the publication's canonical brand identity).
+          const shouldUpgradeColorFromBrandfetch =
+            !hasChromaticColor ||
+            forceRefresh ||
+            record.brand_color_source === "first_party_html";
+          if (parsed.brand_color_hex && shouldUpgradeColorFromBrandfetch) {
             record.brand_color_hex = parsed.brand_color_hex;
             record.brand_color_source = "firecrawl_brandfetch";
           }
@@ -1961,7 +2069,7 @@ export async function seedOrEnqueuePublisherBrandFromExtract(
 ): Promise<void> {
   if (!env?.CONTENT_BUCKET) return;
   const cleanDomain = normalizePublisherDomain(input.domain);
-  if (!cleanDomain) return;
+  if (!cleanDomain || isBrandfetchParentRollupUnsafeHost(cleanDomain)) return;
 
   const existing = await lookupPublisherBrand(env, cleanDomain);
   if (existing && existing.status === "complete") {

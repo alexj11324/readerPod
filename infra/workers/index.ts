@@ -14,6 +14,7 @@ import {
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
 import { handleEntityResolve } from "./entity-resolver";
 import {
+  handleAuthorArticlesPage,
   handleAuthorAvatarServe,
   handleAuthorById,
   handleAuthorEnrichQueue,
@@ -21,6 +22,8 @@ import {
   handleAuthorResolve,
   type AuthorEnrichQueueMessage,
 } from "./authors";
+import { normalizeRssHubBaseUrl } from "./author-rsshub";
+import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
   handlePublisherAssetServe,
   handlePublisherBrandEnrichPost,
@@ -91,6 +94,8 @@ export interface Env
     ImportJobQueueMessage | AuthorEnrichQueueMessage | PublisherBrandEnrichQueueMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  RSSHUB_CONTAINER?: DurableObjectNamespace<RssHubContainer>;
+  RSSHUB_KEEP_WARM?: boolean;
   AI?: AiBindingLike;
   EMAIL?: SendEmail;
   INTERNAL_WORKER_SECRET?: string;
@@ -3407,7 +3412,7 @@ export class DjangoBackendContainer extends Container<Env> {
   }
 }
 
-export { RssIngestionWorkflow };
+export { RssHubContainer, RssIngestionWorkflow };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -3592,6 +3597,19 @@ export default {
     }
     if (request.method === "GET" && url.pathname.startsWith("/v1/authors/")) {
       const subPath = url.pathname.slice("/v1/authors/".length).replace(/\/+$/, "");
+      if (subPath.endsWith("/articles")) {
+        const authorId = subPath.slice(0, -"/articles".length).replace(/\/+$/, "");
+        if (
+          authorId &&
+          !authorId.includes("/") &&
+          authorId !== "resolve" &&
+          authorId !== "enrich" &&
+          authorId !== "upsert" &&
+          authorId !== "avatar"
+        ) {
+          return handleAuthorArticlesPage(request, authorId, ctx, env);
+        }
+      }
       if (
         subPath &&
         !subPath.includes("/") &&
@@ -3783,7 +3801,18 @@ export default {
 
     // Author Registry V2 async metadata/avatar/bibliography enrichment (`kind: "author_enrich"`).
     if (authorEnrichMessages.length > 0) {
-      await handleAuthorEnrichQueue(authorEnrichMessages, env, ctx);
+      const useRssHubContainerBatch =
+        Boolean(env.RSSHUB_CONTAINER) && !normalizeRssHubBaseUrl(env.RSSHUB_BASE_URL);
+      const authorBatchEnv: Env = useRssHubContainerBatch
+        ? { ...env, RSSHUB_KEEP_WARM: true }
+        : env;
+      try {
+        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx);
+      } finally {
+        if (useRssHubContainerBatch) {
+          await stopRssHubContainer(env).catch(() => {});
+        }
+      }
     }
 
     // Publisher Brand Registry V2 async logo/SVG/brand-color enrichment (`kind: "publisher_brand_enrich"`).
