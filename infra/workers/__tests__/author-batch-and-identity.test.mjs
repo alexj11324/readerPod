@@ -416,6 +416,17 @@ describe("POST /v1/authors/batch — Bounded Read-Only R2 Hydration & 4-Class Id
       false,
       "SubscriptionsView.swift must use canonical FollowedSourceKind instead of hardcoded writer/newsletter domain arrays (D9)"
     );
+
+    const discoverWritersSrc = readRepoFile("ios/Apps/ReaderPodApp/Features/Subscriptions/DiscoverWritersAndFeedDetailView.swift");
+    assert.ok(
+      discoverWritersSrc.includes("AuthorPortraitAvatarView(") && discoverWritersSrc.includes("AuthorDetailView("),
+      "DiscoverWritersAndFeedDetailView.swift must render writers with AuthorPortraitAvatarView and route writer selection to AuthorDetailView"
+    );
+    assert.equal(
+      discoverWritersSrc.includes("itemCanonical.contains(slug)"),
+      false,
+      "FeedDetailView must never match articles by raw URL slug substring"
+    );
   });
 });
 

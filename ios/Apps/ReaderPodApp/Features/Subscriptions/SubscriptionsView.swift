@@ -232,6 +232,7 @@ public struct SubscriptionsView: View {
                     .padding(.bottom, 72)
                 }
             }
+            .accessibilityIdentifier("subscriptions.scrollView")
             .readerPodSoftScrollEdges()
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
@@ -392,7 +393,7 @@ public struct SubscriptionsView: View {
                 )
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("following.row.\(subscription.feedID)")
+            .accessibilityIdentifier("subscriptions.row.\(subscription.id)")
 
             Button {
                 pendingUnfollowSubscription = subscription
