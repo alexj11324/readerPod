@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import math
 import re
 from collections.abc import Callable
@@ -11,11 +12,12 @@ from uuid import UUID
 
 import feedparser
 import httpx
-from django.db import transaction
-from django.db.models import Q
+from django.db import connection, transaction
+from django.db.models import Q, QuerySet
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.discovery.embeddings import EMBEDDING_DIMENSIONS, format_pgvector_literal
 from apps.discovery.models import (
     CatalogItem,
     DiscoverySource,
@@ -26,6 +28,10 @@ from apps.discovery.models import (
     UserPreference,
     UserSignal,
 )
+from apps.discovery.reranker import (
+    GoogleRankingAPIClient,
+    RerankCandidate,
+)
 from apps.extraction.security import (
     UnsafeURLError,
     assert_safe_public_url,
@@ -33,6 +39,8 @@ from apps.extraction.security import (
     detect_source_type,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
+
+logger = logging.getLogger(__name__)
 
 # Engagement & anti-manipulation constants
 MIN_VALID_DWELL_SECONDS = 15
@@ -742,6 +750,101 @@ def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[Us
     return list(qs.order_by("-created_at")[:50])
 
 
+STAGE1_RECALL_LIMIT = 100
+
+
+def _stage1_vector_recall(
+    *,
+    query_embedding: list[float] | None,
+    base_qs: QuerySet[CatalogItem],
+    exclude_ids: set[UUID],
+    suppression: _SuppressionFilter,
+    limit: int = STAGE1_RECALL_LIMIT,
+) -> dict[UUID, tuple[CatalogItem, float]]:
+    """Stage 1 recall: PostgreSQL pgvector `<=>` cosine distance when on Postgres, else Python cosine_similarity."""
+    if not query_embedding:
+        return {}
+
+    if connection.vendor == "postgresql" and len(query_embedding) == EMBEDDING_DIMENSIONS:
+        try:
+            vec_literal = format_pgvector_literal(query_embedding)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT id, (1.0 - (embedding_vec <=> %s::vector)) AS cosine_sim
+                    FROM discovery_catalog_item
+                    WHERE embedding_vec IS NOT NULL
+                      AND is_dead_link = FALSE
+                      AND is_suppressed = FALSE
+                    ORDER BY embedding_vec <=> %s::vector ASC
+                    LIMIT %s
+                    """,
+                    [vec_literal, vec_literal, int(limit)],
+                )
+                rows = cursor.fetchall()
+            if rows:
+                sim_by_id: dict[UUID, float] = {}
+                ordered_ids: list[UUID] = []
+                for raw_id, raw_sim in rows:
+                    item_uuid = raw_id if isinstance(raw_id, UUID) else UUID(str(raw_id))
+                    if item_uuid in exclude_ids:
+                        continue
+                    sim_by_id[item_uuid] = float(raw_sim or 0.0)
+                    ordered_ids.append(item_uuid)
+
+                items_by_id = {
+                    item.id: item
+                    for item in base_qs.filter(id__in=ordered_ids)
+                    if not suppression.is_suppressed(item)
+                }
+                return {
+                    item_id: (items_by_id[item_id], sim_by_id[item_id])
+                    for item_id in ordered_ids
+                    if item_id in items_by_id
+                }
+        except Exception as exc:
+            logger.warning("pgvector Stage 1 recall failed; falling back to Python cosine: %s", exc)
+
+    # SQLite or non-768-dim fallback: Python cosine similarity
+    scored: list[tuple[float, CatalogItem]] = []
+    for item in base_qs:
+        if item.id in exclude_ids or suppression.is_suppressed(item):
+            continue
+        if not item.embedding:
+            continue
+        sim = cosine_similarity(query_embedding, item.embedding)
+        scored.append((sim, item))
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return {item.id: (item, sim) for sim, item in scored[:limit]}
+
+
+def _build_for_you_query(pref: UserPreference, recent_signals: list[UserSignal]) -> str:
+    parts: list[str] = []
+    topics = normalize_topics(pref.preferred_topics)
+    if topics:
+        parts.append(f"Topics: {', '.join(topics[:8])}")
+    recent_titles = [
+        sig.catalog_item.title.strip()
+        for sig in recent_signals[:5]
+        if sig.catalog_item and sig.catalog_item.title
+    ]
+    if recent_titles:
+        parts.append(f"Recently read: {'; '.join(recent_titles)}")
+    return " | ".join(parts).strip()
+
+
+def _build_anchor_query(anchor: CatalogItem) -> str:
+    parts: list[str] = []
+    if anchor.title:
+        parts.append(anchor.title.strip())
+    if anchor.summary:
+        parts.append(anchor.summary.strip()[:300])
+    topics = normalize_topics(anchor.topics)
+    if topics:
+        parts.append(f"Topics: {', '.join(topics[:6])}")
+    return " | ".join(parts).strip()
+
+
 def _assemble_section_candidates(
     section_key: str,
     *,
@@ -750,6 +853,7 @@ def _assemble_section_candidates(
     recent_signals: list[UserSignal],
     suppression: _SuppressionFilter,
     now: datetime,
+    reranker: GoogleRankingAPIClient | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Return ordered (CatalogItem, RecommendationReason dict) candidates and optional subtitle override."""
     base_qs = CatalogItem.objects.select_related("article").filter(
@@ -901,11 +1005,30 @@ def _assemble_section_candidates(
             for a in normalize_authors(sig.catalog_item.authors):
                 author_affinity[a["slug"]] = author_affinity.get(a["slug"], 0.0) + w
 
-        scored: list[tuple[float, CatalogItem, dict[str, Any]]] = []
+        # Stage 1: Vector recall (pgvector <=> on Postgres, Python cosine on SQLite)
+        vector_recall = _stage1_vector_recall(
+            query_embedding=pref.interest_embedding,
+            base_qs=base_qs,
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+        )
+
+        # Merge vector recall with topic/author affinity recall
+        candidate_pool: dict[UUID, CatalogItem] = {
+            item_id: item for item_id, (item, _) in vector_recall.items()
+        }
         for item in base_qs:
-            if item.id in read_item_ids or suppression.is_suppressed(item):
+            if item.id in read_item_ids or item.id in candidate_pool or suppression.is_suppressed(item):
                 continue
-            sim = cosine_similarity(pref.interest_embedding, item.embedding)
+            candidate_pool[item.id] = item
+
+        stage1_candidates: list[RerankCandidate] = []
+        for item in candidate_pool.values():
+            sim = (
+                vector_recall[item.id][1]
+                if item.id in vector_recall
+                else cosine_similarity(pref.interest_embedding, item.embedding)
+            )
             matched_topics = [
                 slugify_token(str(t))
                 for t in (item.topics or [])
@@ -947,40 +1070,80 @@ def _assemble_section_candidates(
                     "is_external_signal": False,
                     "anchor_article_id": anchor.article_id,
                 }
-            scored.append((total_score, item, reason))
+            stage1_candidates.append(
+                RerankCandidate(item=item, reason=reason, stage1_score=total_score)
+            )
 
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [(item, reason) for _, item, reason in scored], None
+        stage1_candidates.sort(key=lambda c: c.stage1_score, reverse=True)
+        active_reranker = reranker or GoogleRankingAPIClient()
+        rerank_result = active_reranker.rerank(
+            stage1_candidates,
+            query=_build_for_you_query(pref, recent_signals),
+            section_key="for_you",
+            query_embedding=pref.interest_embedding,
+            max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
+            now=now,
+            distinct_id=str(user.id),
+        )
+        return rerank_result.candidates, None
 
     if section_key == "because_you_read":
         if not recent_signals:
             return [], None
         anchor = recent_signals[0].catalog_item
         anchor_topics = set(normalize_topics(anchor.topics))
-        scored = []
+        exclude_ids = read_item_ids | {anchor.id}
+
+        # Stage 1: Vector recall (pgvector <=> on Postgres, Python cosine on SQLite)
+        vector_recall = _stage1_vector_recall(
+            query_embedding=anchor.embedding,
+            base_qs=base_qs,
+            exclude_ids=exclude_ids,
+            suppression=suppression,
+        )
+
+        candidate_pool = {item_id: item for item_id, (item, _) in vector_recall.items()}
         for item in base_qs:
-            if item.id == anchor.id or item.id in read_item_ids or suppression.is_suppressed(item):
+            if item.id in exclude_ids or item.id in candidate_pool or suppression.is_suppressed(item):
                 continue
-            sim = cosine_similarity(anchor.embedding, item.embedding)
+            candidate_pool[item.id] = item
+
+        stage1_candidates = []
+        for item in candidate_pool.values():
+            sim = (
+                vector_recall[item.id][1]
+                if item.id in vector_recall
+                else cosine_similarity(anchor.embedding, item.embedding)
+            )
             overlap = len(anchor_topics.intersection(normalize_topics(item.topics)))
             if sim <= 0.15 and overlap == 0:
                 continue
             score = (sim * 4.0) + (overlap * 1.2) + (item.quality_score * 0.3)
-            scored.append(
-                (
-                    score,
-                    item,
-                    {
+            stage1_candidates.append(
+                RerankCandidate(
+                    item=item,
+                    reason={
                         "reason_type": "because_you_read",
                         "label": f"Because you read {anchor.title}",
                         "is_external_signal": False,
                         "anchor_article_id": anchor.article_id,
                     },
+                    stage1_score=score,
                 )
             )
-        scored.sort(key=lambda x: x[0], reverse=True)
+        stage1_candidates.sort(key=lambda c: c.stage1_score, reverse=True)
+        active_reranker = reranker or GoogleRankingAPIClient()
+        rerank_result = active_reranker.rerank(
+            stage1_candidates,
+            query=_build_anchor_query(anchor),
+            section_key="because_you_read",
+            query_embedding=anchor.embedding,
+            max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
+            now=now,
+            distinct_id=str(user.id),
+        )
         subtitle = f"Because you read {anchor.title}"
-        return [(item, reason) for _, item, reason in scored], subtitle
+        return rerank_result.candidates, subtitle
 
     if section_key == "favorite_authors":
         if not recent_signals:
@@ -1035,13 +1198,15 @@ def build_discover_feed(
     preferred_lang: str | None = None,
     limit_per_section: int = 10,
     now: datetime | None = None,
+    reranker: GoogleRankingAPIClient | None = None,
 ) -> dict[str, Any]:
-    """Assemble the Section-based Editorial Discover feed with truthful reason labels."""
+    """Assemble the Section-based Editorial Discover feed with two-stage recall & reranking."""
     ts = now or timezone.now()
     pref = get_or_create_preferences(user) if user is not None else None
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
     suppression = _load_suppression_filter(user)
     personalization_state = determine_personalization_state(user, pref, recent_signals)
+    active_reranker = reranker or GoogleRankingAPIClient()
 
     saved_article_ids: set[UUID] = set()
     if user is not None:
@@ -1060,8 +1225,13 @@ def build_discover_feed(
             recent_signals=recent_signals,
             suppression=suppression,
             now=ts,
+            reranker=active_reranker,
         )
-        capped = _apply_diversity_cap(candidates, limit=limit_per_section + 1)
+        capped = _apply_diversity_cap(
+            candidates,
+            limit=limit_per_section + 1,
+            max_per_bucket=MAX_PER_DOMAIN_OR_AUTHOR,
+        )
         has_more = len(capped) > limit_per_section
         page_items = capped[:limit_per_section]
         if not page_items:
@@ -1130,8 +1300,9 @@ def get_discover_section_page(
     cursor: str | None = None,
     limit: int = 20,
     now: datetime | None = None,
+    reranker: GoogleRankingAPIClient | None = None,
 ) -> dict[str, Any]:
-    """Return a paginated 'See All' list for a single Discover section."""
+    """Return a paginated 'See All' list for a single Discover section with diversity cap."""
     if section_key not in SECTION_META:
         raise KeyError(f"Unknown section_key: {section_key}")
     offset = _decode_cursor(cursor)
@@ -1139,6 +1310,7 @@ def get_discover_section_page(
     pref = get_or_create_preferences(user) if user is not None else None
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
     suppression = _load_suppression_filter(user)
+    active_reranker = reranker or GoogleRankingAPIClient()
 
     candidates, _ = _assemble_section_candidates(
         section_key,
@@ -1147,9 +1319,17 @@ def get_discover_section_page(
         recent_signals=recent_signals,
         suppression=suppression,
         now=ts,
+        reranker=active_reranker,
     )
-    page_slice = candidates[offset : offset + limit]
-    next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(candidates) else None
+    capped_candidates = _apply_diversity_cap(
+        candidates,
+        limit=max(len(candidates), offset + limit + 1),
+        max_per_bucket=MAX_PER_DOMAIN_OR_AUTHOR,
+    )
+    page_slice = capped_candidates[offset : offset + limit]
+    next_cursor = (
+        _encode_cursor(offset + limit) if (offset + limit) < len(capped_candidates) else None
+    )
 
     saved_article_ids: set[UUID] = set()
     if user is not None:
@@ -1174,3 +1354,133 @@ def get_discover_section_page(
         "cards": cards,
         "next_cursor": next_cursor,
     }
+
+
+def get_related_catalog_items(
+    *,
+    anchor_item: CatalogItem | None = None,
+    article_id: UUID | None = None,
+    user: UserProfile | None = None,
+    limit: int = 5,
+    preferred_lang: str | None = None,
+    reranker: GoogleRankingAPIClient | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Two-stage related-articles retrieval: Stage 1 pgvector/cosine recall -> Stage 2 Ranking API + diversity cap."""
+    ts = now or timezone.now()
+    anchor = anchor_item
+    if anchor is None and article_id is not None:
+        anchor = (
+            CatalogItem.objects.select_related("article")
+            .filter(
+                article_id=article_id,
+                is_dead_link=False,
+                is_suppressed=False,
+                article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+            )
+            .first()
+        )
+    if anchor is None:
+        return []
+
+    suppression = _load_suppression_filter(user)
+    base_qs = CatalogItem.objects.select_related("article").filter(
+        is_dead_link=False,
+        is_suppressed=False,
+        article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    exclude_ids = {anchor.id}
+
+    # Stage 1: Vector recall (pgvector <=> on Postgres, Python cosine on SQLite)
+    vector_recall = _stage1_vector_recall(
+        query_embedding=anchor.embedding,
+        base_qs=base_qs,
+        exclude_ids=exclude_ids,
+        suppression=suppression,
+    )
+
+    candidate_pool: dict[UUID, CatalogItem] = {
+        item_id: item for item_id, (item, _) in vector_recall.items()
+    }
+    for item in base_qs:
+        if item.id in exclude_ids or item.id in candidate_pool or suppression.is_suppressed(item):
+            continue
+        candidate_pool[item.id] = item
+
+    anchor_topics = set(normalize_topics(anchor.topics))
+    anchor_authors = {a["slug"] for a in normalize_authors(anchor.authors)}
+
+    stage1_candidates: list[RerankCandidate] = []
+    for item in candidate_pool.values():
+        sim = (
+            vector_recall[item.id][1]
+            if item.id in vector_recall
+            else cosine_similarity(anchor.embedding, item.embedding)
+        )
+        matched_topics = sorted(anchor_topics.intersection(normalize_topics(item.topics)))
+        matched_authors = [
+            a for a in normalize_authors(item.authors) if a["slug"] in anchor_authors
+        ]
+        if sim <= 0.15 and not matched_topics and not matched_authors:
+            continue
+
+        freshness = _freshness_decay(item.published_at, ts)
+        score = (
+            (sim * 4.0)
+            + (len(matched_topics) * 1.2)
+            + (len(matched_authors) * 1.5)
+            + (item.quality_score * 0.3)
+            + (freshness * 0.2)
+        )
+        if matched_authors:
+            reason = {
+                "reason_type": "favorite_author",
+                "label": f"From {matched_authors[0]['name']}",
+                "is_external_signal": False,
+                "anchor_article_id": anchor.article_id,
+            }
+        else:
+            reason = {
+                "reason_type": "because_you_read",
+                "label": f"Because you read {anchor.title}",
+                "is_external_signal": False,
+                "anchor_article_id": anchor.article_id,
+            }
+        stage1_candidates.append(RerankCandidate(item=item, reason=reason, stage1_score=score))
+
+    if not stage1_candidates:
+        return []
+
+    stage1_candidates.sort(key=lambda c: c.stage1_score, reverse=True)
+    active_reranker = reranker or GoogleRankingAPIClient()
+    rerank_result = active_reranker.rerank(
+        stage1_candidates,
+        query=_build_anchor_query(anchor),
+        section_key="related_articles",
+        query_embedding=anchor.embedding,
+        top_n=max(1, limit),
+        max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
+        now=ts,
+        distinct_id=str(user.id) if user is not None else "anonymous",
+    )
+
+    saved_article_ids: set[UUID] = set()
+    if user is not None:
+        saved_article_ids = set(
+            LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
+        )
+    translations = _lookup_card_translations(
+        [item.id for item, _ in rerank_result.candidates], preferred_lang
+    )
+    return [
+        _serialize_card(
+            item,
+            reason,
+            saved_article_ids=saved_article_ids,
+            translations=translations,
+            preferred_lang=preferred_lang,
+        )
+        for item, reason in rerank_result.candidates[:limit]
+    ]

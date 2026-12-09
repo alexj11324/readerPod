@@ -1,103 +1,261 @@
+import AuthenticationServices
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
 
-// MARK: - Sync Your Newsletters Dark Mosaic Screen (Figma 32:4527)
+// MARK: - Unified Newsletter Setup Tab ([ Gmail | Forwarding ])
+
+enum NewsletterSetupTab: String, CaseIterable, Identifiable {
+    case gmail
+    case forwarding
+
+    var id: String { rawValue }
+}
+
+// MARK: - Unified Matter [ Gmail | Forwarding ] Newsletter Setup Sheet
 
 struct SyncNewslettersView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var isShowingGmailComingSoonAlert: Bool = false
+    let store: ReaderPodAppStore?
+    let explicitForwardingAddress: String?
+    let initialTab: NewsletterSetupTab
+
+    init(
+        store: ReaderPodAppStore,
+        initialTab: NewsletterSetupTab = .gmail
+    ) {
+        self.store = store
+        self.explicitForwardingAddress = nil
+        self.initialTab = initialTab
+    }
+
+    init(
+        forwardingAddress: String,
+        store: ReaderPodAppStore? = nil,
+        initialTab: NewsletterSetupTab = .forwarding
+    ) {
+        self.store = store
+        self.explicitForwardingAddress = forwardingAddress
+        self.initialTab = initialTab
+    }
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            Color(red: 0.08, green: 0.08, blue: 0.09)
-                .ignoresSafeArea()
+        UnifiedNewsletterSetupSheet(
+            store: store ?? ReaderPodAppStore.current,
+            forwardingAddress: explicitForwardingAddress
+                ?? store?.newsletterForwardingAddress
+                ?? ReaderPodAppStore.current?.newsletterForwardingAddress
+                ?? ReaderPodAppStore.loadOrCreateForwardingAddress(),
+            initialTab: initialTab
+        )
+    }
+}
 
-            VStack(spacing: 0) {
-                Spacer(minLength: 60)
+private struct UnifiedNewsletterSetupSheet: View {
+    let store: ReaderPodAppStore?
+    let forwardingAddress: String
 
-                // Publisher Icon Mosaic matching Figma 32:4527
-                VStack(spacing: 14) {
-                    HStack(spacing: 14) {
-                        brandMosaicTile(assetName: "BrandWSJ", size: 80, cornerRadius: 20)
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
 
-                        brandMosaicTile(assetName: "BrandEconomist", size: 66, cornerRadius: 16)
-                            .offset(y: 6)
-                    }
+    private enum NewsletterAlertAction {
+        case none
+        case switchToForwarding
+        case retryConnectGmail
+    }
 
-                    HStack(spacing: 14) {
-                        brandMosaicTile(assetName: "BrandNYT", size: 80, cornerRadius: 20)
+    @State private var activeTab: NewsletterSetupTab
+    @State private var oauthCoordinator = GmailOAuthSessionCoordinator()
+    @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
+    @State private var accountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
+    @State private var isConnecting: Bool = false
+    @State private var isPushingManageGmail: Bool = false
+    @State private var copiedAddress: Bool = false
+    @State private var isShowingInstructions: Bool = false
+    @State private var alertAction: NewsletterAlertAction = .none
+    @State private var alertTitle: String = ""
+    @State private var alertMessage: String?
 
-                        // Central Gmail Hero Tile
-                        brandMosaicTile(assetName: "BrandGmail", size: 106, cornerRadius: 24)
+    init(
+        store: ReaderPodAppStore?,
+        forwardingAddress: String,
+        initialTab: NewsletterSetupTab
+    ) {
+        self.store = store
+        self.forwardingAddress = forwardingAddress
+        self._activeTab = State(initialValue: initialTab)
+    }
 
-                        brandMosaicTile(assetName: "BrandSubstack", size: 80, cornerRadius: 20)
-                    }
+    private var isShowingAlert: Binding<Bool> {
+        Binding(
+            get: { alertMessage != nil },
+            set: { if !$0 { alertMessage = nil } }
+        )
+    }
 
-                    HStack(spacing: 14) {
-                        brandMosaicTile(assetName: "BrandNewYorker", size: 64, cornerRadius: 16)
-                            .offset(y: -8)
+    var body: some View {
+        NavigationStack {
+            GeometryReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        // Top Hero Mosaic Half
+                        VStack(spacing: 0) {
+                            Spacer(minLength: DesignTokens.Spacing.xxl)
 
-                        brandMosaicTile(assetName: "BrandAtlantic", size: 80, cornerRadius: 20)
+                            publisherMosaic
+                                .padding(.horizontal, DesignTokens.Spacing.xxl)
 
-                        brandMosaicTile(assetName: "BrandBloomberg", size: 64, cornerRadius: 16)
-                            .offset(y: -6)
-                    }
-                }
-                .padding(.horizontal, 24)
-
-                Spacer()
-
-                VStack(spacing: 12) {
-                    Text("Sync your newsletters")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.white)
-
-                    Text("Import your newsletters with our\nsecure Gmail integration")
-                        .font(.subheadline)
-                        .foregroundStyle(Color.white.opacity(0.55))
-                        .multilineTextAlignment(.center)
-                }
-                .padding(.horizontal, 28)
-                .padding(.bottom, 32)
-
-                Button {
-                    isShowingGmailComingSoonAlert = true
-                } label: {
-                    Text("Connect Gmail")
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(.black)
+                            Spacer(minLength: DesignTokens.Spacing.xxl)
+                        }
                         .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .readerPodGlassCapsule(prominent: true)
+                        .frame(minHeight: max(300, proxy.size.height * 0.50))
+                        .background(DesignTokens.Colors.canvas(for: colorScheme))
+
+                        // Bottom Elevated Action Half
+                        VStack(spacing: DesignTokens.Spacing.xl) {
+                            if activeTab == .gmail {
+                                gmailPanelContent
+                                    .transition(.opacity)
+                            } else {
+                                forwardingPanelContent
+                                    .transition(.opacity)
+                            }
+                        }
+                        .padding(.horizontal, DesignTokens.Spacing.xxl)
+                        .padding(.top, DesignTokens.Spacing.xxxl)
+                        .padding(.bottom, DesignTokens.Spacing.xxxl)
+                        .frame(maxWidth: .infinity, alignment: .top)
+                        .frame(minHeight: max(260, proxy.size.height * 0.50), alignment: .top)
+                        .background(DesignTokens.Colors.groupedSurface)
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(DesignTokens.Colors.hairlineBorder(for: colorScheme))
+                                .frame(height: DesignTokens.Border.hairline)
+                        }
+                    }
+                    .frame(minHeight: proxy.size.height)
+                    .animation(.smooth(duration: 0.24), value: activeTab)
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 28)
+            }
+            .background(DesignTokens.Colors.groupedSurface.ignoresSafeArea())
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(DesignTokens.Typography.body.weight(.semibold))
+                    }
+                    .accessibilityLabel("Close")
+                    .accessibilityIdentifier("newsletters.setup.closeButton")
+                }
+
+                ToolbarItem(placement: .principal) {
+                    Picker("Newsletter setup mode", selection: $activeTab) {
+                        Text("Gmail").tag(NewsletterSetupTab.gmail)
+                        Text("Forwarding").tag(NewsletterSetupTab.forwarding)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                    .accessibilityIdentifier("newsletters.setup.modePicker")
+                }
+            }
+            .navigationDestination(isPresented: $isPushingManageGmail) {
+                if let store {
+                    GmailConnectionDetailView(
+                        store: store,
+                        forwardingAddress: forwardingAddress
+                    )
+                }
+            }
+        }
+        .onAppear {
+            refreshGmailConnectionState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
+            refreshGmailConnectionState()
+        }
+        .sheet(isPresented: $isShowingInstructions) {
+            ForwardingInstructionsSheet(
+                forwardingAddress: forwardingAddress,
+                store: store
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .alert(alertTitle, isPresented: isShowingAlert) {
+            switch alertAction {
+            case .switchToForwarding:
+                Button("Switch to Forwarding") {
+                    alertAction = .none
+                    withAnimation(.smooth(duration: 0.24)) {
+                        activeTab = .forwarding
+                    }
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .retryConnectGmail:
+                Button("Try Again") {
+                    alertAction = .none
+                    connectGmail()
+                }
+                Button("Switch to Forwarding") {
+                    alertAction = .none
+                    withAnimation(.smooth(duration: 0.24)) {
+                        activeTab = .forwarding
+                    }
+                }
+                Button("Cancel", role: .cancel) { alertAction = .none }
+            case .none:
+                Button("OK", role: .cancel) {}
+            }
+        } message: {
+            Text(alertMessage ?? "")
+        }
+    }
+
+    // MARK: - 7-Tile Publisher Mosaic (Center Switches Smoothly Between Gmail & ReaderPod)
+
+    private var publisherMosaic: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 14) {
+                brandMosaicTile(assetName: "BrandWSJ", size: 80, cornerRadius: 20)
+
+                brandMosaicTile(assetName: "BrandEconomist", size: 66, cornerRadius: 16)
+                    .offset(y: 6)
             }
 
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .readerPodGlassCircle()
+            HStack(spacing: 14) {
+                brandMosaicTile(assetName: "BrandNYT", size: 80, cornerRadius: 20)
+
+                ZStack {
+                    if activeTab == .gmail {
+                        brandMosaicTile(assetName: "BrandGmail", size: 106, cornerRadius: 24)
+                            .transition(.opacity.combined(with: .scale(scale: 0.90)))
+                    } else {
+                        brandMosaicTile(assetName: "BrandAppIcon", size: 106, cornerRadius: 24)
+                            .transition(.opacity.combined(with: .scale(scale: 0.90)))
+                    }
+                }
+                .frame(width: 106, height: 106)
+                .animation(.spring(duration: 0.34, bounce: 0.16), value: activeTab)
+
+                brandMosaicTile(assetName: "BrandSubstack", size: 80, cornerRadius: 20)
             }
-            .buttonStyle(.plain)
-            .padding(.leading, 16)
-            .padding(.top, 12)
-            .accessibilityLabel("Back")
+
+            HStack(spacing: 14) {
+                brandMosaicTile(assetName: "BrandNewYorker", size: 64, cornerRadius: 16)
+                    .offset(y: -8)
+
+                brandMosaicTile(assetName: "BrandAtlantic", size: 80, cornerRadius: 20)
+
+                brandMosaicTile(assetName: "BrandBloomberg", size: 64, cornerRadius: 16)
+                    .offset(y: -6)
+            }
         }
-        .preferredColorScheme(.dark)
-        .alert("Gmail Sync Coming Soon", isPresented: $isShowingGmailComingSoonAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Direct Gmail OAuth newsletter sync is rolling out soon. In the meantime, you can subscribe to newsletters via RSS/Feed URL or email forwarding today.")
-        }
+        .accessibilityHidden(true)
     }
 
     private func brandMosaicTile(
@@ -112,9 +270,457 @@ struct SyncNewslettersView: View {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: 0.75)
             )
-            .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.12), radius: 10, y: 4)
+    }
+
+    // MARK: - Gmail Tab Content
+
+    private var gmailPanelContent: some View {
+        VStack(spacing: DesignTokens.Spacing.xl) {
+            VStack(spacing: DesignTokens.Spacing.md) {
+                Text("Sync your newsletters")
+                    .font(DesignTokens.Typography.screenTitle)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .multilineTextAlignment(.center)
+
+                if gmailHealth == .sessionExpired {
+                    Label("Gmail Session Expired", systemImage: "exclamationmark.triangle.fill")
+                        .font(DesignTokens.Typography.subheadlineSemibold)
+                        .foregroundStyle(DesignTokens.Colors.warning)
+                }
+
+                Text(gmailSubtitle)
+                    .font(DesignTokens.Typography.subheadline)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DesignTokens.Spacing.sm)
+            }
+
+            Button {
+                switch gmailHealth {
+                case .connected:
+                    if store != nil {
+                        isPushingManageGmail = true
+                    } else {
+                        connectGmail()
+                    }
+                case .sessionExpired, .disconnected:
+                    connectGmail()
+                }
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    if isConnecting {
+                        ProgressView()
+                            .tint(DesignTokens.Colors.systemBackground)
+                    }
+                    Text(gmailButtonTitle)
+                        .font(DesignTokens.Typography.cardTitle)
+                }
+                .foregroundStyle(DesignTokens.Colors.systemBackground)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 52)
+                .background(DesignTokens.Colors.textPrimary, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isConnecting)
+            .accessibilityIdentifier("newsletters.gmail.primaryButton")
+        }
+    }
+
+    private var gmailSubtitle: String {
+        switch gmailHealth {
+        case .connected:
+            if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                return "Connected as \(email). Choose which senders arrive in your Inbox."
+            }
+            return "Gmail is connected. Choose which senders arrive in your Inbox."
+        case .sessionExpired:
+            if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+                return "Reconnect \(email) to continue syncing your newsletters into your Inbox."
+            }
+            return "Reconnect Gmail to continue syncing your newsletters into your Inbox."
+        case .disconnected:
+            return "Connect Gmail securely, and new posts arrive in your Inbox."
+        }
+    }
+
+    private var gmailButtonTitle: String {
+        if isConnecting {
+            return gmailHealth == .sessionExpired ? "Reconnecting Gmail..." : "Connecting Gmail..."
+        }
+        switch gmailHealth {
+        case .connected: return "Manage Gmail Sync"
+        case .sessionExpired: return "Reconnect Gmail"
+        case .disconnected: return "Connect Gmail"
+        }
+    }
+
+    // MARK: - Forwarding Tab Content
+
+    private var forwardingPanelContent: some View {
+        VStack(spacing: DesignTokens.Spacing.xl) {
+            VStack(spacing: DesignTokens.Spacing.md) {
+                Text("Forward newsletters")
+                    .font(DesignTokens.Typography.screenTitle)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .multilineTextAlignment(.center)
+
+                Text("Set up forwarding rules in about five minutes. New posts arrive in your Inbox.")
+                    .font(DesignTokens.Typography.subheadline)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DesignTokens.Spacing.xs)
+            }
+
+            // Adaptive Forwarding Email Card with Inline Copy & Share
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(copiedAddress ? "Copied to clipboard" : "Your ReaderPod email:")
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(copiedAddress ? DesignTokens.Colors.success : DesignTokens.Colors.textSecondary)
+
+                    Text(forwardingAddress)
+                        .font(DesignTokens.Typography.subheadlineMedium)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.leading, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.md)
+
+                Spacer(minLength: DesignTokens.Spacing.sm)
+
+                Button {
+                    copyForwardingAddress()
+                } label: {
+                    Image(systemName: copiedAddress ? "checkmark" : "doc.on.doc")
+                        .font(DesignTokens.Typography.body.weight(.medium))
+                        .foregroundStyle(copiedAddress ? DesignTokens.Colors.success : DesignTokens.Colors.textPrimary.opacity(0.82))
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .sensoryFeedback(.success, trigger: copiedAddress)
+                .accessibilityLabel("Copy ReaderPod forwarding email")
+                .accessibilityIdentifier("newsletters.forwarding.copyButton")
+
+                Rectangle()
+                    .fill(DesignTokens.Colors.hairlineBorder(for: colorScheme))
+                    .frame(width: 1, height: 28)
+                    .accessibilityHidden(true)
+
+                ShareLink(item: forwardingAddress) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(DesignTokens.Typography.body.weight(.medium))
+                        .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.82))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Share ReaderPod forwarding email")
+                .accessibilityIdentifier("newsletters.forwarding.shareButton")
+                .padding(.trailing, DesignTokens.Spacing.xs)
+            }
+            .background(
+                DesignTokens.Colors.canvas(for: colorScheme),
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: 1)
+            )
+
+            Button {
+                isShowingInstructions = true
+            } label: {
+                Text("View Instructions")
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(DesignTokens.Colors.systemBackground)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 52)
+                    .background(DesignTokens.Colors.textPrimary, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("newsletters.forwarding.instructionsButton")
+        }
+    }
+
+    // MARK: - Actions
+
+    private func copyForwardingAddress() {
+        UIPasteboard.general.string = forwardingAddress
+        ClipboardLinkPromptModifier.markInternalCopyHandled()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            copiedAddress = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.0))
+            withAnimation(.easeInOut(duration: 0.18)) {
+                copiedAddress = false
+            }
+        }
+    }
+
+    private func refreshGmailConnectionState() {
+        let health = IntegrationsService.gmailConnectionHealth
+        gmailHealth = health
+        if health != .disconnected {
+            accountEmail = IntegrationCredentialStore.load(.gmailAccountEmail)
+            if health == .connected,
+               accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+               let token = IntegrationCredentialStore.load(.gmailAccessToken) {
+                Task { @MainActor in
+                    if let fetched = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: token) {
+                        IntegrationCredentialStore.save(fetched, for: .gmailAccountEmail)
+                        accountEmail = fetched
+                    }
+                }
+            }
+        } else {
+            accountEmail = nil
+        }
+    }
+
+    private func connectGmail() {
+        isConnecting = true
+        Task { @MainActor in
+            defer { isConnecting = false }
+            do {
+                guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
+                    alertAction = .switchToForwarding
+                    alertTitle = "Gmail Sync Unavailable"
+                    alertMessage = "Gmail sync isn't available right now. Switch to the Forwarding tab to use your ReaderPod email address instead."
+                    return
+                }
+                do {
+                    let callbackURL = try await oauthCoordinator.startOAuth(url: connectURL)
+                    switch GmailOAuthCallbackParser.parse(callbackURL) {
+                    case .token(let token):
+                        if let payload = GmailOAuthCallbackParser.parseTokenPayload(callbackURL) {
+                            IntegrationsService.storeGmailTokens(payload)
+                            accountEmail = payload.accountEmail
+                        } else {
+                            IntegrationCredentialStore.save(token, for: .gmailAccessToken)
+                            IntegrationsService.setGmailSessionExpired(false)
+                        }
+                        gmailHealth = .connected
+                        if accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                           let fetched = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: token) {
+                            IntegrationCredentialStore.save(fetched, for: .gmailAccountEmail)
+                            accountEmail = fetched
+                        }
+                        if store != nil {
+                            isPushingManageGmail = true
+                        }
+                    case .error:
+                        alertAction = .retryConnectGmail
+                        alertTitle = "Couldn't Connect Gmail"
+                        alertMessage = "Gmail authorization didn't complete. Please try again."
+                    case .missingToken:
+                        alertAction = .retryConnectGmail
+                        alertTitle = "Couldn't Finish Sign-In"
+                        alertMessage = "Google sign-in didn't finish connecting your account. Please try again."
+                    }
+                } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
+                    return
+                } catch {
+                    openURL(connectURL)
+                }
+            } catch {
+                alertAction = .retryConnectGmail
+                alertTitle = "Couldn't Connect Gmail"
+                alertMessage = "We couldn't connect to Gmail right now. Please check your connection and try again."
+            }
+        }
+    }
+}
+
+// MARK: - Forwarding Setup Instructions Sheet (Gmail / Apple Mail / Outlook + Check Forwarded Issues)
+
+private struct ForwardingInstructionsSheet: View {
+    let forwardingAddress: String
+    let store: ReaderPodAppStore?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedAddress: Bool = false
+    @State private var isCheckingForwarded: Bool = false
+    @State private var checkStatusMessage: String?
+    @State private var checkStatusIsNeutral: Bool = false
+    @State private var checkErrorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Your ReaderPod Email") {
+                    HStack(spacing: DesignTokens.Spacing.md) {
+                        Text(forwardingAddress)
+                            .font(DesignTokens.Typography.subheadline.monospaced())
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        Spacer(minLength: DesignTokens.Spacing.sm)
+
+                        Button {
+                            UIPasteboard.general.string = forwardingAddress
+                            ClipboardLinkPromptModifier.markInternalCopyHandled()
+                            copiedAddress = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(2.0))
+                                copiedAddress = false
+                            }
+                        } label: {
+                            Image(systemName: copiedAddress ? "checkmark" : "doc.on.doc")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                                .foregroundStyle(copiedAddress ? DesignTokens.Colors.success : DesignTokens.Colors.accent)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Copy forwarding email")
+                    }
+
+                    ShareLink(item: forwardingAddress) {
+                        Label("Share Forwarding Email", systemImage: "square.and.arrow.up")
+                    }
+                }
+
+                Section {
+                    Button {
+                        checkForwardedInbox()
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            if isCheckingForwarded {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "tray.and.arrow.down")
+                            }
+                            Text(isCheckingForwarded ? "Checking Forwarded Issues..." : "Check for Forwarded Issues")
+                        }
+                    }
+                    .buttonStyle(IntegrationPrimaryButtonStyle())
+                    .disabled(isCheckingForwarded)
+                    .accessibilityIdentifier("newsletters.forwarding.checkIssuesButton")
+                    .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.xs, leading: 0, bottom: DesignTokens.Spacing.xs, trailing: 0))
+                    .listRowBackground(Color.clear)
+
+                    if let checkStatusMessage {
+                        Label(
+                            checkStatusMessage,
+                            systemImage: checkStatusIsNeutral ? "info.circle" : "checkmark.circle.fill"
+                        )
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(checkStatusIsNeutral ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.success)
+                    }
+                } footer: {
+                    Text("Pull any newsletters already forwarded to your ReaderPod address directly into your Inbox.")
+                }
+
+                Section("Gmail (Desktop)") {
+                    instructionStep(number: 1, text: "Open Gmail Settings → See all settings → Forwarding and POP/IMAP.")
+                    instructionStep(number: 2, text: "Click Add a forwarding address and paste \(forwardingAddress).")
+                    instructionStep(number: 3, text: "Open Filters and Blocked Addresses → Create a new filter matching your newsletter senders.")
+                    instructionStep(number: 4, text: "Choose Forward it to your ReaderPod address and save the filter.")
+                }
+
+                Section("Apple Mail / iCloud Mail") {
+                    instructionStep(number: 1, text: "Sign in at icloud.com/mail and open Settings → Rules.")
+                    instructionStep(number: 2, text: "Click Add a Rule and match emails from your favorite newsletter senders.")
+                    instructionStep(number: 3, text: "Set the action to Forward to \(forwardingAddress) and click Done.")
+                }
+
+                Section("Outlook") {
+                    instructionStep(number: 1, text: "Open Outlook on the web → Settings → Mail → Rules.")
+                    instructionStep(number: 2, text: "Select Add new rule and match incoming newsletters by sender or subject.")
+                    instructionStep(number: 3, text: "Under Add an action, pick Forward to and enter \(forwardingAddress).")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Forwarding Instructions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                }
+            }
+            .alert(
+                "Couldn't Check Forwarded Issues",
+                isPresented: Binding(
+                    get: { checkErrorMessage != nil },
+                    set: { if !$0 { checkErrorMessage = nil } }
+                )
+            ) {
+                Button("Try Again") {
+                    checkErrorMessage = nil
+                    checkForwardedInbox()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(checkErrorMessage ?? "")
+            }
+        }
+    }
+
+    private func instructionStep(number: Int, text: String) -> some View {
+        HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+            Text("\(number)")
+                .font(DesignTokens.Typography.captionSemibold)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .frame(width: 22, height: 22)
+                .background(Color(.tertiarySystemFill), in: Circle())
+                .accessibilityHidden(true)
+
+            Text(text)
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func checkForwardedInbox() {
+        isCheckingForwarded = true
+        checkStatusMessage = nil
+        checkStatusIsNeutral = false
+        Task { @MainActor in
+            defer { isCheckingForwarded = false }
+            do {
+                let forwarded = try await IntegrationsService.shared.fetchForwardedNewsletters(
+                    forwardingAddress: forwardingAddress
+                )
+                if forwarded.isEmpty {
+                    checkStatusIsNeutral = true
+                    checkStatusMessage = "No new forwarded issues yet. Forward a newsletter and check again."
+                } else if let targetStore = store ?? ReaderPodAppStore.current {
+                    let added = targetStore.ingestGmailNewsletters(forwarded)
+                    if added > 0 {
+                        let noun = added == 1 ? "issue" : "issues"
+                        checkStatusIsNeutral = false
+                        checkStatusMessage = "Added \(added) new forwarded \(noun) to your Inbox."
+                    } else {
+                        let noun = forwarded.count == 1 ? "issue" : "issues"
+                        checkStatusIsNeutral = true
+                        checkStatusMessage = "Checked \(forwarded.count) forwarded \(noun) — already in your Inbox."
+                    }
+                } else {
+                    let noun = forwarded.count == 1 ? "issue" : "issues"
+                    checkStatusIsNeutral = false
+                    checkStatusMessage = "Found \(forwarded.count) forwarded \(noun)."
+                }
+            } catch {
+                checkErrorMessage = "We couldn't reach your forwarding inbox right now. Please try again in a moment."
+            }
+        }
     }
 }
 
@@ -130,236 +736,45 @@ struct GmailBrandIcon: View {
     }
 }
 
-// MARK: - Manage Gmail Sync Sheet
+// MARK: - Manage Gmail Sync Sheet (Unified with Profile GmailConnectionDetailView)
 
 struct ManageGmailSyncView: View {
+    @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var surfaceBackground: Color {
-        ReaderPodPalette.surfaceBackground(for: colorScheme)
-    }
 
     var body: some View {
-        VStack(spacing: 18) {
-            Spacer()
-
-            GmailBrandIcon(size: 56)
-
-            Text("Gmail Sync Coming Soon")
-                .font(.title3.weight(.bold))
-                .foregroundStyle(.primary)
-
-            Text("Direct Gmail OAuth newsletter sync is rolling out soon. You can subscribe to newsletters via RSS/Feed URL or email forwarding today.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-
-            Spacer()
-
-            Button {
-                dismiss()
-            } label: {
-                Text("Done")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .padding(.horizontal, 24)
-            .padding(.bottom, 24)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(surfaceBackground.ignoresSafeArea())
-        .navigationTitle("Gmail Sync")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.body.weight(.semibold))
+        NavigationStack {
+            GmailConnectionDetailView(
+                store: store,
+                forwardingAddress: store.newsletterForwardingAddress
+            )
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(DesignTokens.Typography.body.weight(.semibold))
+                    }
+                    .accessibilityLabel("Close")
                 }
-                .accessibilityLabel("Back")
             }
         }
     }
 }
 
-// MARK: - Forward Newsletters Sheet (Figma 32:5343)
+// MARK: - Forward Newsletters Sheet (Unified Matter [ Gmail | Forwarding ] Experience)
 
 struct ForwardNewslettersView: View {
     let forwardingAddress: String
-
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var copiedAddress: Bool = false
-    @State private var isShowingInstructions: Bool = false
+    var store: ReaderPodAppStore? = nil
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 0) {
-                // Top visual half
-                ZStack(alignment: .topLeading) {
-                    ReaderPodPalette.surfaceBackground(for: colorScheme)
-
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .readerPodGlassCircle()
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 16)
-                    .padding(.top, 16)
-                    .accessibilityLabel("Close")
-
-                    VStack {
-                        Spacer(minLength: 56)
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                .fill(Color(red: 0.30, green: 0.54, blue: 0.43))
-                                .frame(width: 88, height: 88)
-                                .shadow(color: Color(red: 0.30, green: 0.54, blue: 0.43).opacity(0.28), radius: 14, y: 6)
-
-                            Image(systemName: "envelope.arrow.triangle.branch")
-                                .font(.system(size: 34, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        Spacer(minLength: 40)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .frame(minHeight: 220)
-
-                // Bottom card half
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Forward newsletters to your ReaderPod email")
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text("It takes about five minutes to set up forwarding rules")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-
-                    VStack(spacing: 10) {
-                        Text(copiedAddress ? "Copied to clipboard!" : "Tap to copy your ReaderPod email")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.blue)
-
-                        Button {
-                            UIPasteboard.general.string = forwardingAddress
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                copiedAddress = true
-                            }
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .seconds(2.0))
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    copiedAddress = false
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                Text(forwardingAddress)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 4)
-                                Image(systemName: copiedAddress ? "checkmark" : "doc.on.doc")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.blue)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .background(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(Color.blue.opacity(0.04))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(
-                                        Color.blue.opacity(0.65),
-                                        style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
-                                    )
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.top, 6)
-
-                    Text("Follow the instructions from your desktop")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 6)
-
-                    Button {
-                        isShowingInstructions = true
-                    } label: {
-                        Text("View instructions")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(Color(uiColor: .systemBackground))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 52)
-                            .readerPodGlassCapsule(prominent: true)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 4)
-                }
-                .padding(.horizontal, 24)
-                .padding(.top, 28)
-                .padding(.bottom, 24)
-                .background(
-                    (colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
-                        .ignoresSafeArea(edges: .bottom)
-                )
-            }
-        }
-        .background(
-            (colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
-                .ignoresSafeArea()
+        SyncNewslettersView(
+            forwardingAddress: forwardingAddress,
+            store: store,
+            initialTab: .forwarding
         )
-        .sheet(isPresented: $isShowingInstructions) {
-            NavigationStack {
-                List {
-                    Section("1. Copy Your Address") {
-                        Text(forwardingAddress)
-                            .font(.subheadline.monospaced())
-                            .textSelection(.enabled)
-                    }
-                    Section("2. Add a Forwarding Filter") {
-                        Text("In Gmail, Fastmail, or iCloud Mail settings on desktop, create a rule that forwards incoming newsletters to your ReaderPod address.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    Section("3. Read Calmly in Inbox") {
-                        Text("Every forwarded issue arrives cleanly formatted in your ReaderPod Inbox, ready for Queue triage, translation, or AI audio.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .navigationTitle("Forwarding Setup")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { isShowingInstructions = false }
-                    }
-                }
-            }
-            .presentationDetents([.medium])
-        }
     }
 }
 

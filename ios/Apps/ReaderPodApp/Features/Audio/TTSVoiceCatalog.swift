@@ -1,3 +1,4 @@
+import ReaderPodCore
 import SwiftUI
 
 public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
@@ -781,7 +782,7 @@ public final class RemoteVoiceCatalog {
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 failedLanguages.insert(normalized)
                 return
@@ -852,6 +853,7 @@ public struct VoicePickerSheet: View {
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTierFilter: TTSVoiceTier? = nil
+    @State private var lastPreviewedVoice: TTSVoiceOption? = nil
 
     private var activeLanguageCode: String {
         controller.activeSpokenLanguageCode
@@ -875,11 +877,20 @@ public struct VoicePickerSheet: View {
         return allForLang.filter { $0.provider.tier == filter }
     }
 
-    private var previewErrorMessage: String? {
-        if case .failed(_, let message) = controller.previewState {
-            return message
+    private var previewFailure: (voiceID: String, message: String)? {
+        if case .failed(let voiceID, let message) = controller.previewState {
+            return (voiceID, message)
         }
         return nil
+    }
+
+    private var retryablePreviewVoice: TTSVoiceOption? {
+        if let failedID = previewFailure?.voiceID,
+           let match = remoteCatalog.voices(forLanguageCode: activeLanguageCode, provider: nil).first(where: { $0.id == failedID })
+            ?? TTSVoiceCatalog.allVoices.first(where: { $0.id == failedID }) {
+            return match
+        }
+        return lastPreviewedVoice
     }
 
     public init(controller: AudioPlayerController) {
@@ -1001,6 +1012,7 @@ public struct VoicePickerSheet: View {
                                     .accessibilityAddTraits(isSelected ? .isSelected : [])
 
                                     Button {
+                                        lastPreviewedVoice = voice
                                         controller.previewVoice(voice)
                                     } label: {
                                         Group {
@@ -1056,15 +1068,25 @@ public struct VoicePickerSheet: View {
             .alert(
                 "Voice Preview Unavailable",
                 isPresented: Binding(
-                    get: { previewErrorMessage != nil },
-                    set: { if !$0 { controller.stopVoicePreview() } }
+                    get: { previewFailure != nil },
+                    set: { isPresented in
+                        if !isPresented, case .failed = controller.previewState {
+                            controller.stopVoicePreview()
+                        }
+                    }
                 )
             ) {
-                Button("OK", role: .cancel) {
+                if let retryVoice = retryablePreviewVoice {
+                    Button("Try Again") {
+                        lastPreviewedVoice = retryVoice
+                        controller.previewVoice(retryVoice)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
                     controller.stopVoicePreview()
                 }
             } message: {
-                Text(previewErrorMessage ?? "")
+                Text(previewFailure?.message ?? "")
             }
         }
         .presentationDetents([.medium, .large])
@@ -1092,5 +1114,115 @@ public struct VoicePickerSheet: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Playback error banner displayed inside `FullAudioPlayerSheet`.
+struct AudioPlayerErrorBannerView: View {
+    let message: String
+    let onRetry: () -> Void
+
+    var body: some View {
+        HStack(spacing: DesignTokens.Spacing.md) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(DesignTokens.Typography.caption.weight(.medium))
+                .foregroundStyle(Color.white)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            Button(action: onRetry) {
+                Text("Retry")
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.vertical, DesignTokens.Spacing.sm)
+                    .background(Color.white.opacity(0.92), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Retry playback")
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+        .background(
+            DesignTokens.Colors.obsidianSurface.opacity(0.88),
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
+        )
+    }
+}
+
+/// Empty transcript state inside `FullAudioPlayerSheet` with a direct `"Generate Transcript"` CTA.
+struct AudioPlayerEmptyTranscriptView: View {
+    @Bindable var controller: AudioPlayerController
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(
+                controller.isActiveItemUntranscribable ? "Transcript Unavailable" : "No Transcript Yet",
+                systemImage: "text.quote"
+            )
+        } description: {
+            Text(
+                controller.isActiveItemUntranscribable
+                    ? "Transcript unavailable for this source."
+                    : "Generate a synced transcript to read along or jump to any moment."
+            )
+        } actions: {
+            if !controller.isActiveItemUntranscribable {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Button {
+                        controller.generateTranscriptForActiveItem()
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            if controller.isGeneratingTranscript {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(DesignTokens.Colors.obsidianCanvas)
+                            } else {
+                                Image(systemName: "waveform.and.magnifyingglass")
+                            }
+                            Text(controller.isGeneratingTranscript ? "Transcribing..." : "Generate Transcript")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                        }
+                        .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .frame(minHeight: 44)
+                        .background(Color.white.opacity(0.94), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.isGeneratingTranscript)
+                    .accessibilityIdentifier("audioPlayer.generateTranscript")
+
+                    if controller.isGeneratingTranscript {
+                        Button {
+                            controller.cancelTranscriptGeneration()
+                        } label: {
+                            Text("Cancel")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, DesignTokens.Spacing.md)
+                                .frame(minHeight: 44)
+                                .background(Color.white.opacity(0.16), in: Capsule())
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .foregroundStyle(Color.white)
     }
 }

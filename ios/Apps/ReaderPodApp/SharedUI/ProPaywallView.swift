@@ -59,12 +59,18 @@ public struct ProPaywallView: View {
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var planSlideNamespace
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedPlan: PlanOption = .annual
+    @State private var planTrackWidth: CGFloat = 0
     @State private var purchasingPlan: PlanOption? = nil
     @State private var isRestoring: Bool = false
     @State private var isShowingComparisonSheet: Bool = false
+    private enum PaywallRetryAction {
+        case purchase(LoadedPlan)
+        case restore
+    }
+
+    @State private var pendingRetryAction: PaywallRetryAction? = nil
     @State private var feedbackAlertTitle: String = ""
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
@@ -82,44 +88,44 @@ public struct ProPaywallView: View {
         ProBenefit(
             id: "tts",
             icon: "waveform",
-            title: "Unlimited Enhanced Voices",
-            subtitle: "Listen endlessly in 75+ languages with natural neural voices"
+            title: "Natural Audio Voices",
+            subtitle: "Listen to articles in 75+ languages with lifelike narration."
         ),
         ProBenefit(
-            id: "credits",
+            id: "ai",
             icon: "sparkles",
-            title: "3,000 Monthly AI Credits",
-            subtitle: "Power Premium AI voices, bilingual translation & Folio"
+            title: "Folio AI Summaries & Q&A",
+            subtitle: "Ask Folio questions, get key takeaways, and cite exact passages."
         ),
         ProBenefit(
             id: "translate",
             icon: "globe",
-            title: "Instant bilingual translation",
-            subtitle: "Read global articles side-by-side with grounded AI Folio"
+            title: "Side-by-Side Translation",
+            subtitle: "Read original and translated text together as you scroll."
         ),
         ProBenefit(
             id: "transcripts",
-            icon: "mic.fill",
-            title: "Podcast & YouTube transcripts",
-            subtitle: "Full synced transcripts with tap-to-seek audio"
+            icon: "mic",
+            title: "Podcast & Video Transcripts",
+            subtitle: "Read along with synced transcripts and tap any line to jump."
         ),
         ProBenefit(
             id: "sync",
-            icon: "books.vertical",
-            title: "Unlimited highlights & open export",
-            subtitle: "Export your highlights and notes anytime in Markdown & JSON"
+            icon: "highlighter",
+            title: "Unlimited Highlights & Exports",
+            subtitle: "Save highlights and notes, and take them anywhere."
         )
     ]
 
     private let comparisonRows: [ComparisonRow] = [
-        ComparisonRow(feature: "Unlimited saves & offline reader", inFree: true, inPro: true),
+        ComparisonRow(feature: "Offline reading", inFree: true, inPro: true),
         ComparisonRow(feature: "Tags, feeds & newsletters", inFree: true, inPro: true),
-        ComparisonRow(feature: "Unlimited Enhanced neural voices", inFree: false, inPro: true),
-        ComparisonRow(feature: "3,000 monthly AI Credits (Premium voices & AI)", inFree: false, inPro: true),
-        ComparisonRow(feature: "Bilingual parallel translation", inFree: false, inPro: true),
-        ComparisonRow(feature: "Folio AI with grounded citations", inFree: false, inPro: true),
-        ComparisonRow(feature: "Podcast & YouTube transcripts", inFree: false, inPro: true),
-        ComparisonRow(feature: "Unlimited highlights & Markdown/JSON export", inFree: false, inPro: true)
+        ComparisonRow(feature: "Natural audio voices", inFree: false, inPro: true),
+        ComparisonRow(feature: "Studio AI voices & monthly AI allowance", inFree: false, inPro: true),
+        ComparisonRow(feature: "Side-by-side translation", inFree: false, inPro: true),
+        ComparisonRow(feature: "Folio AI Q&A with passage quotes", inFree: false, inPro: true),
+        ComparisonRow(feature: "Podcast & video transcripts", inFree: false, inPro: true),
+        ComparisonRow(feature: "Unlimited highlights & exports", inFree: false, inPro: true)
     ]
 
     public init(
@@ -140,21 +146,21 @@ public struct ProPaywallView: View {
     public var body: some View {
         ZStack {
             // Pure obsidian monochrome canvas with restrained silver-graphite ambient dithering at top
-            Color(red: 0.035, green: 0.035, blue: 0.042)
+            DesignTokens.Colors.obsidianCanvas
                 .ignoresSafeArea()
 
             // Ambient silver-starlight glow + full-height subtle dithering behind the smoked glass cards
             // so real iOS 26 Liquid Glass has visible depth and specular edge refraction (Grok look)
             PaperDitheringView(
-                colorBack: Color(red: 0.035, green: 0.035, blue: 0.042),
-                colorFront: Color(red: 0.80, green: 0.83, blue: 0.90),
+                colorBack: DesignTokens.Colors.obsidianCanvas,
+                colorFront: Color.white.opacity(0.88),
                 shape: .simplex,
                 type: .bayer8x8,
                 pixelSize: 2.2,
                 scale: 0.78,
                 speed: reduceMotion ? 0.0 : 0.12
             )
-            .opacity(0.26)
+            .opacity(0.14)
             .mask(
                 LinearGradient(
                     stops: [
@@ -173,8 +179,8 @@ public struct ProPaywallView: View {
             // Soft luminous ambient spotlight behind the upper-center glass cards so the smoked glass refracts visibly
             RadialGradient(
                 colors: [
-                    Color(red: 0.72, green: 0.76, blue: 0.86).opacity(0.22),
-                    Color(red: 0.46, green: 0.50, blue: 0.62).opacity(0.08),
+                    Color.white.opacity(0.14),
+                    Color.white.opacity(0.05),
                     Color.clear
                 ],
                 center: UnitPoint(x: 0.5, y: 0.34),
@@ -184,50 +190,55 @@ public struct ProPaywallView: View {
             .ignoresSafeArea()
             .allowsHitTesting(false)
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 18) {
-                    brandHeader
-                        .padding(.horizontal, 20)
-                        .padding(.top, 14)
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(spacing: DesignTokens.Spacing.lg) {
+                    VStack(spacing: DesignTokens.Spacing.sm) {
+                        Text("Read and listen to articles you save from")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(.white.opacity(0.70))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, DesignTokens.Spacing.xl)
 
-                    ContinuousPressMarquee(
-                        wordmarks: marqueeWordmarks,
-                        isAnimated: !reduceMotion
-                    )
+                        ContinuousPressMarquee(
+                            wordmarks: marqueeWordmarks,
+                            isAnimated: !reduceMotion
+                        )
+                    }
 
                     // Editorial Headline
-                    VStack(spacing: 6) {
-                        Text("Read & listen without limits")
-                            .font(.custom("NewsreaderRoman-Bold", size: 30, relativeTo: .title))
+                    VStack(spacing: DesignTokens.Spacing.xs) {
+                        Text("Get the most out of every article")
+                            .font(DesignTokens.Typography.editorialTitle(size: 30))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                             .lineSpacing(2)
 
                         if let trialNote = activeLoadedPlan?.trialNote {
                             Text(trialNote)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(Color(red: 0.80, green: 0.82, blue: 0.88))
+                                .font(DesignTokens.Typography.subheadlineMedium)
+                                .foregroundStyle(.white.opacity(0.84))
                         } else {
-                            Text("Everything you need to read deeper, faster.")
-                                .font(.subheadline)
-                                .foregroundStyle(.white.opacity(0.58))
+                            Text("Natural voices, instant translation, and AI reading tools.")
+                                .font(DesignTokens.Typography.subheadline)
+                                .foregroundStyle(.white.opacity(0.76))
                         }
                     }
-                    .padding(.horizontal, 24)
+                    .padding(.horizontal, DesignTokens.Spacing.xxl)
 
                     // Grok-style Single Obsidian Benefits Card
                     benefitsCard
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, DesignTokens.Spacing.xl)
 
-                    // Grok-style Side-by-Side 2-Column Plan Picker + Solid White CTA
-                    pricingSection
-                        .padding(.horizontal, 20)
-
-                    // Guideline 3.1.2(c) Auto-renewal + Legal + Compare
-                    footerSection
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 28)
+                    comparePlansButton
+                        .padding(.bottom, DesignTokens.Spacing.lg)
                 }
+                .padding(.top, DesignTokens.Spacing.xs)
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                topHeaderBar
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                pinnedBottomDock
             }
         }
         .preferredColorScheme(.dark)
@@ -240,7 +251,24 @@ public struct ProPaywallView: View {
                 .presentationDragIndicator(.visible)
         }
         .alert(feedbackAlertTitle, isPresented: $isPresentingFeedbackAlert) {
-            Button("OK", role: .cancel) {}
+            if let retryAction = pendingRetryAction {
+                Button("Try Again") {
+                    pendingRetryAction = nil
+                    Task {
+                        switch retryAction {
+                        case .purchase(let plan):
+                            await purchase(plan)
+                        case .restore:
+                            await restorePurchases()
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingRetryAction = nil
+                }
+            } else {
+                Button("OK", role: .cancel) {}
+            }
         } message: {
             Text(feedbackAlertMessage)
         }
@@ -248,81 +276,102 @@ public struct ProPaywallView: View {
 
     // MARK: - Brand Header with GPU Silver Liquid Metal PRO Tag
 
-    private var brandHeader: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 10) {
-                Image("BrandAppIcon")
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 28, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.5)
-                    )
-                    .accessibilityHidden(true)
-
-                Text("ReaderPod")
-                    .font(.system(size: 19, weight: .bold))
-                    .foregroundStyle(.white)
-
-                LiquidMetalProBadge(label: "PRO", isAnimated: !reduceMotion)
-            }
-
-            Spacer()
-
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.90))
-                    .frame(width: 36, height: 36)
-                    .readerPodGlassCircle()
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close")
+    private var topHeaderBar: some View {
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+            brandHeader
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            closeButton
         }
+        .padding(.leading, DesignTokens.Spacing.xl)
+        .padding(.trailing, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .background {
+            LinearGradient(
+                stops: [
+                    .init(color: DesignTokens.Colors.obsidianCanvas, location: 0.0),
+                    .init(color: DesignTokens.Colors.obsidianCanvas.opacity(0.92), location: 0.72),
+                    .init(color: DesignTokens.Colors.obsidianCanvas.opacity(0.0), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea(edges: .top)
+        }
+    }
+
+    private var brandHeader: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            Image("BrandAppIcon")
+                .resizable()
+                .scaledToFill()
+                .frame(width: 28, height: 28)
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+                        .strokeBorder(.white.opacity(0.16), lineWidth: DesignTokens.Border.hairline)
+                )
+                .accessibilityHidden(true)
+
+            Text("ReaderPod")
+                .font(DesignTokens.Typography.sectionHeader)
+                .foregroundStyle(.white)
+
+            LiquidMetalProBadge(label: "PRO", isAnimated: !reduceMotion)
+        }
+    }
+
+    private var closeButton: some View {
+        Button(action: onDismiss) {
+            Image(systemName: "xmark")
+                .font(DesignTokens.Typography.subheadlineSemibold)
+                .foregroundStyle(.white.opacity(0.90))
+                .frame(width: 36, height: 36)
+                .readerPodGlassCircle()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Close")
     }
 
     // MARK: - Unified Grok-Style Feature Card
 
     private var benefitsCard: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             ForEach(proBenefits) { benefit in
-                HStack(alignment: .center, spacing: 14) {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
                     ZStack {
                         Circle()
                             .fill(Color.white.opacity(0.08))
                             .frame(width: 36, height: 36)
                         Image(systemName: benefit.icon)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white.opacity(0.92))
                     }
                     .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(benefit.title)
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white)
                         Text(benefit.subtitle)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.white.opacity(0.56))
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(.white.opacity(0.76))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 20)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                .fill(DesignTokens.Colors.obsidianSurface)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
         )
         .shadow(color: .black.opacity(0.42), radius: 18, y: 8)
     }
@@ -333,313 +382,374 @@ public struct ProPaywallView: View {
     private var pricingSection: some View {
         switch offeringState {
         case .loading:
-            VStack(spacing: 12) {
+            VStack(spacing: DesignTokens.Spacing.md) {
                 ProgressView()
                     .tint(.white)
-                Text("Loading App Store plans…")
-                    .font(.footnote)
+                Text("Loading plans…")
+                    .font(DesignTokens.Typography.footnote)
                     .foregroundStyle(.white.opacity(0.60))
             }
             .frame(maxWidth: .infinity)
-            .frame(minHeight: 150)
+            .frame(minHeight: 84)
             .background(
-                Color(red: 0.082, green: 0.084, blue: 0.095),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                DesignTokens.Colors.obsidianSurface,
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
             )
 
         case .unavailable(let reason):
-            VStack(spacing: 12) {
+            VStack(spacing: DesignTokens.Spacing.md) {
                 Text("Subscription Plans Unavailable")
-                    .font(.subheadline.weight(.semibold))
+                    .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(.white)
                 Text(reason)
-                    .font(.caption)
+                    .font(DesignTokens.Typography.caption)
                     .foregroundStyle(.white.opacity(0.62))
                     .multilineTextAlignment(.center)
                 Button {
                     Task { await loadOfferings() }
                 } label: {
                     Text("Try Again")
-                        .font(.subheadline.weight(.semibold))
+                        .font(DesignTokens.Typography.subheadlineSemibold)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, DesignTokens.Spacing.xl)
                         .frame(minHeight: 44)
                         .background(Color.white.opacity(0.14), in: Capsule())
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
             }
-            .padding(20)
+            .padding(DesignTokens.Spacing.md)
             .frame(maxWidth: .infinity)
             .background(
-                Color(red: 0.082, green: 0.084, blue: 0.095),
-                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                DesignTokens.Colors.obsidianSurface,
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
             )
 
         case .loaded(let plans):
-            VStack(spacing: 14) {
-                // Interactive drag-to-slide 2-column grouped selector (native content-layer surface)
-                HStack(spacing: 6) {
-                    ForEach(plans) { plan in
-                        planTile(plan)
-                    }
-                }
-                .padding(5)
-                .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
-                )
-                .sensoryFeedback(.selection, trigger: selectedPlan)
-
-                if let activePlan = activeLoadedPlan {
-                    let isPurchasing = purchasingPlan != nil
-                    Button {
-                        Task { await purchase(activePlan) }
-                    } label: {
-                        HStack(spacing: 8) {
-                            if isPurchasing {
-                                ProgressView()
-                                    .tint(.black)
-                            }
-                            Text(
-                                isProEntitled
-                                    ? "ReaderPod Pro Active"
-                                    : (activePlan.trialNote != nil ? "Start Free Trial" : "Continue")
-                            )
-                            .font(.system(size: 17, weight: .semibold))
-                        }
-                        .foregroundStyle(.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(.white, in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isProEntitled || purchasingPlan != nil || isRestoring)
-                    .opacity(isProEntitled ? 0.72 : 1.0)
-                }
-            }
+            planSelectorContainer(plans)
         }
     }
 
-    private func planTile(_ plan: LoadedPlan) -> some View {
+    private func planSelectorContainer(_ plans: [LoadedPlan]) -> some View {
+        planSelectorTrack(plans)
+    }
+
+    private func planSelectorTrack(_ plans: [LoadedPlan]) -> some View {
+        let tileSpacing: CGFloat = DesignTokens.Spacing.sm
+        let isTwoColumn = plans.count >= 2
+        let thumbWidth: CGFloat = isTwoColumn
+            ? max(0, (planTrackWidth - tileSpacing) / 2)
+            : max(0, planTrackWidth)
+        let travelDistance: CGFloat = isTwoColumn ? (thumbWidth + tileSpacing) : 0
+        let selectedIndex = plans.firstIndex(where: { $0.option == selectedPlan }) ?? 0
+        let thumbOffset = isTwoColumn ? CGFloat(selectedIndex) * travelDistance : 0
+
+        return HStack(spacing: tileSpacing) {
+            ForEach(plans) { plan in
+                planTileButton(plan)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if width > 0 {
+                planTrackWidth = width
+            }
+        }
+        .background(alignment: .leading) {
+            if thumbWidth > 0 {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+                    .fill(Color.white.opacity(0.13))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.30), lineWidth: 1)
+                    )
+                    .frame(width: thumbWidth)
+                    .frame(maxHeight: .infinity)
+                    .offset(x: thumbOffset)
+                    .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80), value: selectedPlan)
+            }
+        }
+        .padding(DesignTokens.Spacing.xs)
+        .background(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                .fill(DesignTokens.Colors.obsidianSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                        .stroke(DesignTokens.Colors.obsidianBorder, lineWidth: 1)
+                )
+        )
+        .sensoryFeedback(.selection, trigger: selectedPlan)
+    }
+
+    private func planTileButton(_ plan: LoadedPlan) -> some View {
         let isSelected = selectedPlan == plan.option
         return Button {
-            withAnimation(.spring(duration: 0.34, bounce: 0.18)) {
+            guard purchasingPlan == nil, !isRestoring else { return }
+            withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.80)) {
                 selectedPlan = plan.option
             }
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(plan.option.title)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(isSelected ? .white : .white.opacity(0.60))
-
-                    Spacer(minLength: 2)
-
-                    if let savings = plan.savingsBadge {
-                        Text(savings)
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(0.3)
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color(red: 0.95, green: 0.96, blue: 0.99), Color(red: 0.76, green: 0.79, blue: 0.86)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                in: Capsule()
-                            )
-                    }
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(plan.headlinePrice)
-                        .font(.system(size: 20, weight: .bold))
-                        .foregroundStyle(isSelected ? .white : .white.opacity(0.74))
-                        .monospacedDigit()
-                        .minimumScaleFactor(0.75)
-                        .lineLimit(1)
-
-                    Text(plan.periodSuffix)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.54))
-                        .lineLimit(1)
-                }
-
-                Text(plan.subCaption)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(Color.white.opacity(0.11))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .strokeBorder(
-                                    LinearGradient(
-                                        colors: [.white.opacity(0.68), .white.opacity(0.18), .white.opacity(0.42)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 1.25
-                                )
-                        )
-                        .matchedGeometryEffect(id: "activePlanGlass", in: planSlideNamespace)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            planLabelContent(plan, isSelected: isSelected)
         }
         .buttonStyle(.plain)
         .disabled(purchasingPlan != nil || isRestoring)
-        .accessibilityLabel("\(plan.option.title), \(plan.headlinePrice) \(plan.periodSuffix)")
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(plan.option.title), \(plan.headlinePrice) \(plan.periodSuffix), \(plan.subCaption)")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 
-    // MARK: - Footer (Guideline 3.1.2(c) Disclosure + Legal + Full Comparison)
+    private func planLabelContent(_ plan: LoadedPlan, isSelected: Bool) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Text(plan.option.title)
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(isSelected ? .white : .white.opacity(0.68))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
 
-    private var footerSection: some View {
-        VStack(spacing: 12) {
+                Spacer(minLength: DesignTokens.Spacing.xs)
+
+                if let savings = plan.savingsBadge {
+                    Text(savings)
+                        .font(DesignTokens.Typography.badge)
+                        .tracking(0.3)
+                        .foregroundStyle(.black)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, DesignTokens.Spacing.sm)
+                        .padding(.vertical, DesignTokens.Spacing.xs)
+                        .background(
+                            LinearGradient(
+                                colors: [.white, .white.opacity(0.82)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            in: Capsule()
+                        )
+                }
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
+                Text(plan.headlinePrice)
+                    .font(DesignTokens.Typography.sectionHeader)
+                    .foregroundStyle(isSelected ? .white : .white.opacity(0.76))
+                    .monospacedDigit()
+                    .minimumScaleFactor(0.75)
+                    .lineLimit(1)
+
+                Text(plan.periodSuffix)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(.white.opacity(0.74))
+                    .lineLimit(1)
+            }
+
+            Text(plan.subCaption)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(.white.opacity(0.74))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous))
+    }
+
+    // MARK: - Pinned Bottom Dock (Plan Selector + CTA + Guideline 3.1.2(c) Disclosure + Legal)
+
+    private var pinnedBottomDock: some View {
+        VStack(spacing: DesignTokens.Spacing.sm) {
+            pricingSection
+
+            if let activePlan = activeLoadedPlan {
+                let isPurchasing = purchasingPlan != nil
+                Button {
+                    Task { await purchase(activePlan) }
+                } label: {
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        if isPurchasing {
+                            ProgressView()
+                                .tint(.black)
+                        }
+                        Text(
+                            isProEntitled
+                                ? "ReaderPod Pro Active"
+                                : (
+                                    activePlan.trialNote != nil
+                                        ? "Start Free Trial"
+                                        : "Subscribe for \(activePlan.headlinePrice)\(activePlan.periodSuffix)"
+                                )
+                        )
+                        .font(DesignTokens.Typography.cardTitle)
+                    }
+                    .foregroundStyle(.black)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(.white, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isProEntitled || purchasingPlan != nil || isRestoring)
+                .opacity(isProEntitled ? 0.72 : 1.0)
+            }
+
             if let plan = activeLoadedPlan {
-                Text("Renews at \(plan.headlinePrice) \(plan.periodSuffix) unless canceled at least 24 hours before the end of the current period. Manage anytime in App Store Settings.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.72))
+                Text("Renews at \(plan.headlinePrice)\(plan.periodSuffix) unless canceled at least 24 hours before renewal. Manage in App Store Settings.")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.68))
                     .multilineTextAlignment(.center)
             } else {
-                Text("Subscriptions automatically renew unless canceled at least 24 hours before the end of the current period. Manage or cancel anytime in App Store Account Settings.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.72))
+                Text("Auto-renews unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings.")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.68))
                     .multilineTextAlignment(.center)
             }
 
-            HStack(spacing: 18) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
                 Button {
                     Task { await restorePurchases() }
                 } label: {
-                    Text(isRestoring ? "Restoring…" : "Restore Purchase")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.74))
+                    Text(isRestoring ? "Restoring…" : "Restore Purchases")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(.white.opacity(0.76))
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(isRestoring || purchasingPlan != nil)
 
+                Text("·")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(.white.opacity(0.45))
+                    .accessibilityHidden(true)
+
                 if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
                     Link(destination: privacyURL) {
                         Text("Privacy")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.74))
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(.white.opacity(0.76))
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                 }
+
+                Text("·")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(.white.opacity(0.45))
+                    .accessibilityHidden(true)
 
                 if let termsURL = URL(string: "https://getreaderpod.app/terms") {
                     Link(destination: termsURL) {
                         Text("Terms")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.74))
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(.white.opacity(0.76))
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                 }
             }
-
-            Button {
-                isShowingComparisonSheet = true
-            } label: {
-                Text("Compare Free vs Pro")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.74))
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
-                    .background(Color.white.opacity(0.08), in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
         }
+        .padding(.horizontal, DesignTokens.Spacing.xl)
+        .padding(.top, DesignTokens.Spacing.md)
+        .padding(.bottom, DesignTokens.Spacing.xs)
+        .frame(maxWidth: .infinity)
+        .background {
+            LinearGradient(
+                stops: [
+                    .init(color: DesignTokens.Colors.obsidianCanvas.opacity(0.0), location: 0.0),
+                    .init(color: DesignTokens.Colors.obsidianCanvas, location: 0.12),
+                    .init(color: DesignTokens.Colors.obsidianCanvas, location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea(edges: .bottom)
+        }
+    }
+
+    private var comparePlansButton: some View {
+        Button {
+            isShowingComparisonSheet = true
+        } label: {
+            Text("Compare Free vs Pro")
+                .font(DesignTokens.Typography.captionSemibold)
+                .foregroundStyle(.white.opacity(0.76))
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .frame(minHeight: 44)
+                .background(Color.white.opacity(0.08), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Full Comparison Sheet
 
     private var comparisonMatrixSheet: some View {
         NavigationStack {
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: 0) {
                     HStack {
                         Text("Feature")
-                            .font(.subheadline.weight(.semibold))
+                            .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white.opacity(0.65))
                         Spacer()
                         Text("Free")
-                            .font(.subheadline.weight(.semibold))
+                            .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white.opacity(0.65))
                             .frame(width: 56)
                         Text("Pro")
-                            .font(.subheadline.weight(.bold))
+                            .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white)
                             .frame(width: 56)
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
+                    .padding(.vertical, DesignTokens.Spacing.md)
 
                     Divider().overlay(Color.white.opacity(0.12))
 
                     ForEach(Array(comparisonRows.enumerated()), id: \.element.id) { index, row in
                         HStack {
                             Text(row.feature)
-                                .font(.subheadline)
+                                .font(DesignTokens.Typography.subheadline)
                                 .foregroundStyle(.white.opacity(0.90))
                             Spacer()
                             Image(systemName: row.inFree ? "checkmark" : "minus")
-                                .font(.caption.weight(.bold))
+                                .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(row.inFree ? .white.opacity(0.72) : .white.opacity(0.24))
                                 .frame(width: 56)
                             Image(systemName: row.inPro ? "checkmark" : "minus")
-                                .font(.caption.weight(.bold))
+                                .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white)
                                 .frame(width: 56)
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 13)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .padding(.vertical, DesignTokens.Spacing.md)
 
                         if index < comparisonRows.count - 1 {
-                            Divider().overlay(Color.white.opacity(0.08)).padding(.leading, 18)
+                            Divider()
+                                .overlay(Color.white.opacity(0.08))
+                                .padding(.leading, DesignTokens.Spacing.lg)
                         }
                     }
                 }
                 .background(
-                    Color(red: 0.082, green: 0.084, blue: 0.095),
-                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    DesignTokens.Colors.obsidianSurface,
+                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+                        .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
                 )
-                .padding(18)
+                .padding(DesignTokens.Spacing.lg)
             }
-            .background(Color(red: 0.035, green: 0.035, blue: 0.042).ignoresSafeArea())
+            .background(DesignTokens.Colors.obsidianCanvas.ignoresSafeArea())
             .navigationTitle("Free vs Pro")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -659,14 +769,14 @@ public struct ProPaywallView: View {
         LiveServicesManager.configureIfNeeded()
 
         guard Purchases.isConfigured else {
-            offeringState = .unavailable("Check your connection or try again later.")
+            offeringState = .unavailable("Check your connection and try again.")
             return
         }
 
         do {
             let offerings = try await Purchases.shared.offerings()
             guard let current = offerings.current else {
-                offeringState = .unavailable("Check your connection or try again.")
+                offeringState = .unavailable("Check your connection and try again.")
                 return
             }
 
@@ -688,12 +798,12 @@ public struct ProPaywallView: View {
             }
 
             if builtPlans.isEmpty {
-                offeringState = .unavailable("Check your connection or try again.")
+                offeringState = .unavailable("Check your connection and try again.")
             } else {
                 offeringState = .loaded(builtPlans)
             }
         } catch {
-            offeringState = .unavailable("Check your connection or try again.")
+            offeringState = .unavailable("Check your connection and try again.")
         }
     }
 
@@ -710,7 +820,7 @@ public struct ProPaywallView: View {
         case .annual:
             let monthlyEquivalent = Self.formattedMonthlyEquivalent(for: product)
             let savingsBadge = Self.formattedSavingsBadge(annual: product, monthly: monthlyReference?.storeProduct)
-            let caption = monthlyEquivalent.map { "\($0)/mo" } ?? "Billed annually"
+            let caption = monthlyEquivalent.map { "\($0)/mo" } ?? "Billed yearly"
             return LoadedPlan(
                 option: .annual,
                 package: package,
@@ -727,7 +837,7 @@ public struct ProPaywallView: View {
                 package: package,
                 headlinePrice: package.localizedPriceString,
                 periodSuffix: "/mo",
-                subCaption: "Cancel anytime",
+                subCaption: "Billed monthly",
                 savingsBadge: nil,
                 trialNote: trialNote
             )
@@ -751,7 +861,7 @@ public struct ProPaywallView: View {
         guard yearlyMonthlyCost > 0, annualCost > 0, annualCost < yearlyMonthlyCost else { return nil }
         let percentSaved = Int(((1.0 - (annualCost / yearlyMonthlyCost)) * 100.0).rounded())
         guard percentSaved >= 5 else { return nil }
-        return "SAVE \(percentSaved)%"
+        return "Save \(percentSaved)%"
     }
 
     private static func formattedTrialNote(for product: StoreProduct) -> String? {
@@ -784,15 +894,18 @@ public struct ProPaywallView: View {
                 return
             }
             if !result.customerInfo.entitlements.active.isEmpty {
+                pendingRetryAction = nil
                 onActivatePro()
             } else {
+                pendingRetryAction = nil
                 feedbackAlertTitle = "Purchase Pending"
                 feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
                 isPresentingFeedbackAlert = true
             }
         } catch {
+            pendingRetryAction = .purchase(plan)
             feedbackAlertTitle = "Purchase Failed"
-            feedbackAlertMessage = error.localizedDescription
+            feedbackAlertMessage = "Couldn’t complete your purchase. Check your connection and try again."
             isPresentingFeedbackAlert = true
         }
     }
@@ -804,16 +917,18 @@ public struct ProPaywallView: View {
 
         do {
             let active = try await LiveServicesManager.restoreProPurchases()
+            pendingRetryAction = nil
             if active {
                 onActivatePro()
             } else {
                 feedbackAlertTitle = "No Active Subscription"
-                feedbackAlertMessage = "No active ReaderPod Pro subscription was found for this Apple ID."
+                feedbackAlertMessage = "No active ReaderPod Pro subscription was found for this Apple Account."
                 isPresentingFeedbackAlert = true
             }
         } catch {
+            pendingRetryAction = .restore
             feedbackAlertTitle = "Restore Failed"
-            feedbackAlertMessage = error.localizedDescription
+            feedbackAlertMessage = "Couldn’t restore your purchases. Check your connection and try again."
             isPresentingFeedbackAlert = true
         }
     }
@@ -870,7 +985,7 @@ private struct ContinuousPressMarquee: View {
     }
 
     private var wordmarkRow: some View {
-        HStack(spacing: 34) {
+        HStack(spacing: DesignTokens.Spacing.xxxl) {
             ForEach(Array(wordmarks.enumerated()), id: \.offset) { _, mark in
                 Image(mark.asset)
                     .renderingMode(.template)
@@ -880,6 +995,6 @@ private struct ContinuousPressMarquee: View {
                     .foregroundStyle(.white.opacity(0.68))
             }
         }
-        .padding(.trailing, 34)
+        .padding(.trailing, DesignTokens.Spacing.xxxl)
     }
 }

@@ -1,5 +1,6 @@
 import ClerkKit
 import ReaderPodCore
+import ReaderPodShaders
 import RevenueCat
 import StoreKit
 import SwiftUI
@@ -19,28 +20,31 @@ public struct ProfileSheetView: View {
     @Environment(\.requestReview) private var requestReview
     @Environment(\.colorScheme) private var colorScheme
 
-    @AppStorage("readerpod.account.email") private var userEmail: String = ""
-    @State private var isPresentingFeedbackSheet: Bool = false
-    @State private var isPresentingReviewAlert: Bool = false
-
-    public init(store: ReaderPodAppStore) {
-        self.store = store
+    private enum ProfileNestedSheet: String, Identifiable {
+        case feedback, paywall, signIn, reauthenticate
+        var id: String { rawValue }
     }
 
+    @AppStorage("readerpod.account.email") private var userEmail: String = ""
+    @State private var activeNestedSheet: ProfileNestedSheet? = nil
+
+    public init(store: ReaderPodAppStore) { self.store = store }
+
     private var displayedEmail: String {
-        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !liveEmail.isEmpty
-        {
+        guard store.isAuthenticated && LiveServicesManager.isSignedIn else { return "Not signed in" }
+        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
             return liveEmail
         }
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored.isEmpty ? "Not signed in" : stored
+        return stored.isEmpty ? "Signed in" : stored
     }
 
     private var todayReadMinutes: Int {
         let calendar = Calendar.current
         let total = store.items.reduce(0.0) { partial, item in
-            guard calendar.isDateInToday(item.savedAt), item.progressRatio > 0 else { return partial }
+            guard item.progressRatio > 0,
+                  let readDate = store.lastReadDate(for: item),
+                  calendar.isDateInToday(readDate) else { return partial }
             return partial + Double(item.estimatedMinutes) * item.progressRatio
         }
         return Int(total.rounded())
@@ -49,7 +53,9 @@ public struct ProfileSheetView: View {
     private var thisWeekReadMinutes: Int {
         let weekAgo = Calendar.current.date(byAdding: .day, value: -7, to: Date()) ?? Date()
         let total = store.items.reduce(0.0) { partial, item in
-            guard item.savedAt >= weekAgo, item.progressRatio > 0 else { return partial }
+            guard item.progressRatio > 0,
+                  let readDate = store.lastReadDate(for: item),
+                  readDate >= weekAgo else { return partial }
             return partial + Double(item.estimatedMinutes) * item.progressRatio
         }
         return max(todayReadMinutes, Int(total.rounded()))
@@ -58,155 +64,108 @@ public struct ProfileSheetView: View {
     public var body: some View {
         NavigationStack {
             List {
-                // Free PRO upsell card (hidden when Pro is active per Figma 34:1672)
+                // Compact editorial PRO banner (hidden when Pro is active per Figma 34:1672)
                 if !store.isProEntitled {
                     Section {
                         proMembershipCard
-                            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
-                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(proBannerBackground)
                     }
                 }
 
-                // Side-by-side Reading Stats cards (minimal: no icons, large number + baseline "min")
-                Section {
-                    HStack(spacing: 12) {
-                        ReadingStatCard(
-                            title: "Today",
-                            minutes: todayReadMinutes
+                // Unified Reading Activity card (hidden when both are 0 min so settings stay above the fold)
+                if todayReadMinutes > 0 || thisWeekReadMinutes > 0 {
+                    Section {
+                        ReadingActivityCard(
+                            todayMinutes: todayReadMinutes,
+                            thisWeekMinutes: thisWeekReadMinutes
                         )
-                        ReadingStatCard(
-                            title: "This Week",
-                            minutes: thisWeekReadMinutes
-                        )
+                        .listRowInsets(EdgeInsets())
                     }
-                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 6, trailing: 0))
-                    .listRowBackground(Color.clear)
                 }
 
-                // Group 1 (standalone card): Account
+                // Section 1: Account & Subscription
                 Section {
                     NavigationLink {
-                        AccountSettingsView(store: store, userEmail: $userEmail) {
-                            dismiss()
-                        }
+                        AccountSettingsView(store: store, userEmail: $userEmail) { dismiss() }
                     } label: {
-                        ProfileSettingsRow(
-                            icon: "person.fill",
-                            iconColor: Color(red: 0.28, green: 0.64, blue: 0.96),
-                            title: "Account",
-                            subtitle: displayedEmail
-                        )
+                        ProfileSettingsRow(icon: "person.circle", title: "Account", subtitle: displayedEmail)
+                    }
+
+                    NavigationLink {
+                        SubscriptionStatusView(store: store) { activeNestedSheet = .paywall }
+                    } label: {
+                        ProfileSettingsRow(icon: "creditcard", title: "Subscription", subtitle: store.isProEntitled ? "Pro" : "Free")
                     }
                 }
 
-                // Group 2 (unified card): Subscription, Connections, API and CLI, Appearance, Customize
+                // Section 2: Preferences
                 Section {
-                    NavigationLink {
-                        SubscriptionStatusView(store: store) {
-                            dismiss()
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(160))
-                                store.isPresentingProPaywall = true
+                    NavigationLink { AppAppearanceSettingsView(store: store) } label: {
+                        ProfileSettingsRow(icon: "circle.lefthalf.filled", title: "Appearance")
+                    }
+                    NavigationLink { LanguageAudioSettingsView(store: store) } label: {
+                        ProfileSettingsRow(icon: "globe", title: "Language & Audio")
+                    }
+                    NavigationLink { NotificationsOverviewView(store: store) } label: {
+                        ProfileSettingsRow(icon: "bell", title: "Notifications")
+                    }
+                    NavigationLink { CustomizeSettingsView(store: store) } label: {
+                        ProfileSettingsRow(icon: "slider.horizontal.3", title: "General")
+                    }
+                }
+
+                // Section 3: Imports & Connections
+                Section {
+                    NavigationLink { ConnectionsSettingsView(store: store) } label: {
+                        ProfileSettingsRow(icon: "powerplug", title: "Imports & Connections")
+                    }
+                }
+
+                // Section 4: Support & Share
+                Section {
+                    Button { activeNestedSheet = .feedback } label: {
+                        ProfileSettingsRow(icon: "text.bubble", title: "Help & Feedback")
+                    }
+                    Button { requestReview() } label: {
+                        ProfileSettingsRow(icon: "star", title: "Rate ReaderPod")
+                    }
+                    if let shareURL = URL(string: "https://getreaderpod.app") {
+                        ShareLink(
+                            item: shareURL,
+                            message: Text("Check out ReaderPod for reading and listening to articles.")
+                        ) {
+                            ProfileSettingsRow(icon: "square.and.arrow.up", title: "Share ReaderPod")
+                        }
+                    }
+                } footer: {
+                    VStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+                        HStack(spacing: DesignTokens.Spacing.md) {
+                            if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                                Link("Privacy Policy", destination: privacyURL)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            Text("·")
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                                Link("Terms of Service", destination: termsURL)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
                         }
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "checkmark.seal.fill",
-                            iconColor: Color(red: 0.88, green: 0.34, blue: 0.68),
-                            title: "Subscription",
-                            subtitle: store.isProEntitled ? "Active" : "Free"
-                        )
-                    }
+                        .font(DesignTokens.Typography.footnote)
 
-                    NavigationLink {
-                        ConnectionsSettingsView(store: store)
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "cable.connector",
-                            iconColor: Color(red: 0.58, green: 0.28, blue: 0.88),
-                            title: "Connections"
-                        )
+                        Text(appVersionLabel)
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
-
-                    NavigationLink {
-                        APIAndCLISettingsView()
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "terminal.fill",
-                            iconColor: Color(red: 0.16, green: 0.48, blue: 0.98),
-                            title: "API and CLI"
-                        )
-                    }
-
-                    NavigationLink {
-                        AppAppearanceSettingsView(store: store)
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "moon.stars.fill",
-                            iconColor: Color(red: 0.34, green: 0.36, blue: 0.86),
-                            title: "Appearance"
-                        )
-                    }
-
-                    NavigationLink {
-                        LanguageAudioSettingsView(store: store)
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "globe",
-                            iconColor: Color(red: 0.14, green: 0.66, blue: 0.72),
-                            title: "Language & Audio"
-                        )
-                    }
-
-                    NavigationLink {
-                        CustomizeSettingsView(store: store)
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "asterisk",
-                            iconColor: Color(red: 0.86, green: 0.56, blue: 0.10),
-                            title: "Customize"
-                        )
-                    }
-                }
-
-                // Group 3 (unified card): Send feedback, Leave a review, Share ReaderPod
-                Section {
-                    Button {
-                        isPresentingFeedbackSheet = true
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "paperplane.fill",
-                            iconColor: Color(red: 0.22, green: 0.80, blue: 0.40),
-                            title: "Send feedback"
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        isPresentingReviewAlert = true
-                    } label: {
-                        ProfileSettingsRow(
-                            icon: "star.fill",
-                            iconColor: Color(red: 0.92, green: 0.76, blue: 0.20),
-                            title: "Leave a review"
-                        )
-                    }
-                    .buttonStyle(.plain)
-
-                    if let shareURL = URL(string: "https://getreaderpod.app") {
-                        ShareLink(item: shareURL) {
-                            ProfileSettingsRow(
-                                icon: "gift.fill",
-                                iconColor: Color(red: 0.92, green: 0.28, blue: 0.38),
-                                title: "Share ReaderPod"
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, DesignTokens.Spacing.md)
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Profile")
+            .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -215,220 +174,401 @@ public struct ProfileSheetView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.body.weight(.semibold))
-                            .foregroundStyle(.secondary)
                     }
                     .accessibilityLabel("Close")
                 }
             }
             .onAppear {
+                store.reconcileAuthenticationState()
                 if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !liveEmail.isEmpty,
-                   userEmail != liveEmail
-                {
+                   !liveEmail.isEmpty, userEmail != liveEmail {
                     userEmail = liveEmail
                 }
             }
-            .sheet(isPresented: $isPresentingFeedbackSheet) {
-                SendFeedbackSheet()
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
+                let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
+                activeNestedSheet = reauth ? .reauthenticate : .signIn
             }
-            .alert("Enjoying ReaderPod?", isPresented: $isPresentingReviewAlert) {
-                Button("Rate on App Store") {
-                    requestReview()
+            .sheet(item: $activeNestedSheet) { sheet in
+                switch sheet {
+                case .feedback:
+                    SendFeedbackSheet()
+                case .paywall:
+                    ProPaywallView(
+                        isProEntitled: store.isProEntitled,
+                        onActivatePro: {
+                            store.isProEntitled = true
+                            activeNestedSheet = nil
+                            if !store.hasCompletedOnboarding { store.completeOnboarding() }
+                        },
+                        onDismiss: { activeNestedSheet = nil }
+                    )
+                case .signIn, .reauthenticate:
+                    SignInSheet(store: store, reauthenticate: sheet == .reauthenticate) {
+                        activeNestedSheet = nil
+                        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !liveEmail.isEmpty { userEmail = liveEmail }
+                    }
                 }
-                Button("Not Now", role: .cancel) {}
-            } message: {
-                Text("Your review helps more readers discover ReaderPod.")
             }
         }
     }
 
+    private var appVersionLabel: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "ReaderPod \(version) (\(build))"
+    }
+
+    private var proBannerBackground: some View {
+        LinearGradient(
+            colors: [
+                DesignTokens.Colors.obsidianSurface,
+                DesignTokens.Colors.obsidianCanvas
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .overlay(
+            LinearGradient(
+                colors: [
+                    DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.18),
+                    Color.clear
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        )
+    }
+
     private var proMembershipCard: some View {
-        VStack(alignment: .center, spacing: 12) {
-            Text("PRO")
-                .font(.caption.weight(.heavy))
-                .tracking(1.0)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.06))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.70, green: 0.40, blue: 0.90),
-                                    Color(red: 0.94, green: 0.38, blue: 0.66)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 1.5
-                        )
-                )
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text("ReaderPod Pro")
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(.white)
 
-            Text("Remove all limits")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(.white)
-                .multilineTextAlignment(.center)
+                Text("Natural audio, translation & AI reading tools")
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
-            Text("One full-featured account, no limits")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.62))
-                .multilineTextAlignment(.center)
+            Spacer(minLength: DesignTokens.Spacing.sm)
 
             Button {
-                dismiss()
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(160))
-                    store.isPresentingProPaywall = true
-                }
+                activeNestedSheet = .paywall
             } label: {
-                Text("Go Pro")
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 46)
-                    .background(Color.primary, in: Capsule())
-                    .environment(\.colorScheme, .dark)
+                Text("Upgrade")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
+                    .frame(minHeight: 36)
+                    .background(Color.white, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.top, 4)
+            .accessibilityLabel("Upgrade to Pro")
         }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .center)
-        .background(Color(red: 0.055, green: 0.055, blue: 0.065))
-        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(colorScheme == .dark ? Color.white.opacity(0.12) : Color.clear, lineWidth: 1)
-        )
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 // MARK: - 06B · Subscription Status (`33:1848`)
 
 struct SubscriptionStatusView: View {
+    private struct ProHighlight: Identifiable {
+        let id: String
+        let icon: String
+        let title: String
+    }
+
     @Bindable var store: ReaderPodAppStore
     var onRequestProPaywall: (() -> Void)? = nil
     @Environment(\.openURL) private var openURL
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var planLabel: String = ""
+    @State private var isTrialPeriod: Bool = false
     @State private var renewalDetail: String? = nil
     @State private var isLoadingStatus: Bool = true
+    @State private var didFailStatusVerification: Bool = false
     @State private var isRestoring: Bool = false
     @State private var alertTitle: String = ""
     @State private var alertMessage: String = ""
+    @State private var canRetryRestore: Bool = false
     @State private var isPresentingAlert: Bool = false
 
-    private var effectivePlanLabel: String {
-        if !planLabel.isEmpty { return planLabel }
-        return store.isProEntitled ? "ReaderPod Pro" : "Free Plan"
+    private static let proHighlights: [ProHighlight] = [
+        ProHighlight(id: "translate", icon: "globe", title: "Side-by-side article translation"),
+        ProHighlight(id: "audio", icon: "waveform", title: "Natural AI voices & synced audio"),
+        ProHighlight(id: "ai", icon: "sparkles", title: "Article summaries & Q&A")
+    ]
+
+    private var statusBadgeTitle: String? {
+        guard store.isProEntitled else { return nil }
+        return isTrialPeriod ? "Trial" : "Active"
+    }
+
+    private var billingSummaryCopy: String? {
+        if let renewalDetail {
+            return renewalDetail
+        }
+        if store.isProEntitled {
+            return "All Pro features are unlocked on your account."
+        }
+        return "Current plan: Free · Unlock natural audio, translation, and AI reading tools."
+    }
+
+    private var isDarkCard: Bool {
+        colorScheme == .dark
+    }
+
+    private var cardPrimaryText: Color {
+        isDarkCard ? .white : DesignTokens.Colors.textPrimary
+    }
+
+    private var cardSecondaryText: Color {
+        isDarkCard ? .white.opacity(0.72) : DesignTokens.Colors.textSecondary
+    }
+
+    private var planCardBackground: some View {
+        ZStack(alignment: .top) {
+            if isDarkCard {
+                LinearGradient(
+                    colors: [DesignTokens.Colors.obsidianSurface, DesignTokens.Colors.obsidianCanvas],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+            } else {
+                DesignTokens.Colors.groupedSurface
+            }
+
+            RadialGradient(
+                colors: [
+                    DesignTokens.Colors.accent.opacity(isDarkCard ? 0.22 : 0.12),
+                    DesignTokens.Colors.accent.opacity(isDarkCard ? 0.06 : 0.03),
+                    Color.clear
+                ],
+                center: .topLeading,
+                startRadius: isDarkCard ? 12 : 8,
+                endRadius: isDarkCard ? 280 : 260
+            )
+
+            LinearGradient(
+                colors: isDarkCard
+                    ? [Color.white.opacity(0.26), DesignTokens.Colors.accent.opacity(0.32), Color.white.opacity(0.06)]
+                    : [DesignTokens.Colors.accent.opacity(0.26), DesignTokens.Colors.accent.opacity(0.08), Color.clear],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 1)
+        }
     }
 
     var body: some View {
         List {
-            Section("Subscription Status") {
-                HStack {
-                    Text("Current Plan")
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if isLoadingStatus {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Text(effectivePlanLabel)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if let renewalDetail {
-                    HStack {
-                        Text("Status")
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        Text(renewalDetail)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+            Section {
+                planSummaryCard
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(planCardBackground)
             }
 
             Section {
-                if store.isProEntitled {
-                    Button("Manage Subscription in App Store") {
-                        if let url = URL(string: "https://apps.apple.com/account/subscriptions") {
-                            openURL(url)
-                        }
+                if didFailStatusVerification {
+                    Button {
+                        isLoadingStatus = true
+                        Task { await refreshEntitlementDetails() }
+                    } label: {
+                        SettingsActionRow(icon: "exclamationmark.triangle", title: "Couldn't verify subscription status · Retry", isLoading: isLoadingStatus)
                     }
-                } else {
-                    Button("View ReaderPod Pro Plans") {
-                        if let onRequestProPaywall {
-                            onRequestProPaywall()
-                        } else {
-                            dismiss()
-                            Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(160))
-                                store.isPresentingProPaywall = true
-                            }
-                        }
+                    .disabled(isLoadingStatus)
+                }
+                if store.isProEntitled {
+                    Button {
+                        if let url = URL(string: "https://apps.apple.com/account/subscriptions") { openURL(url) }
+                    } label: {
+                        SettingsActionRow(icon: "creditcard", title: "Manage Subscription", subtitle: "App Store", trailingSystemImage: "arrow.up.right")
                     }
                 }
-
-                Button(isRestoring ? "Restoring…" : "Restore Purchases") {
-                    restorePurchases()
+                Button { restorePurchases() } label: {
+                    SettingsActionRow(icon: "arrow.clockwise", title: isRestoring ? "Restoring…" : "Restore Purchases", isLoading: isRestoring)
                 }
                 .disabled(isRestoring)
+            } footer: {
+                Text("Subscriptions are billed and managed through your Apple Account in App Store settings.")
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Subscription")
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            await refreshEntitlementDetails()
-        }
+        .task { await refreshEntitlementDetails() }
+        .refreshable { await refreshEntitlementDetails() }
+        .onChange(of: store.isProEntitled) { _, _ in Task { await refreshEntitlementDetails() } }
         .alert(alertTitle, isPresented: $isPresentingAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(alertMessage)
+            if canRetryRestore {
+                Button("Try Again") { restorePurchases() }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: { Text(alertMessage) }
+    }
+
+    private var planSummaryCard: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+                Image("BrandAppIcon")
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+                            .strokeBorder(
+                                isDarkCard
+                                    ? Color.white.opacity(0.18)
+                                    : DesignTokens.Colors.hairlineBorder(for: colorScheme),
+                                lineWidth: DesignTokens.Border.hairline
+                            )
+                    )
+                    .accessibilityHidden(true)
+
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Text("ReaderPod")
+                        .font(DesignTokens.Typography.sectionHeader)
+                        .foregroundStyle(cardPrimaryText)
+
+                    LiquidMetalProBadge(label: "PRO", isAnimated: !reduceMotion)
+                }
+
+                Spacer(minLength: DesignTokens.Spacing.sm)
+
+                if isLoadingStatus {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(isDarkCard ? .white : nil)
+                } else if let statusBadgeTitle {
+                    Text(statusBadgeTitle)
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(DesignTokens.Colors.success)
+                        .padding(.horizontal, DesignTokens.Spacing.sm)
+                        .padding(.vertical, DesignTokens.Spacing.xs)
+                        .background(
+                            DesignTokens.Colors.success.opacity(isDarkCard ? 0.20 : 0.14),
+                            in: Capsule()
+                        )
+                }
+            }
+
+            if let billingSummaryCopy {
+                Text(billingSummaryCopy)
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(cardSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Rectangle()
+                .fill(isDarkCard ? Color.white.opacity(0.12) : DesignTokens.Colors.hairlineBorder(for: colorScheme))
+                .frame(height: DesignTokens.Border.hairline)
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                ForEach(Self.proHighlights) { feature in
+                    HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+                        ZStack {
+                            Circle()
+                                .fill(DesignTokens.Colors.accent.opacity(isDarkCard ? 0.20 : 0.12))
+                                .frame(width: 28, height: 28)
+
+                            Image(systemName: feature.icon)
+                                .font(DesignTokens.Typography.captionSemibold)
+                                .foregroundStyle(DesignTokens.Colors.accent)
+                        }
+                        .accessibilityHidden(true)
+
+                        Text(feature.title)
+                            .font(DesignTokens.Typography.subheadline)
+                            .foregroundStyle(cardPrimaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            if !store.isProEntitled {
+                Button {
+                    openProPaywall()
+                } label: {
+                    Text("Upgrade to Pro")
+                        .font(DesignTokens.Typography.subheadlineSemibold)
+                        .foregroundStyle(isDarkCard ? DesignTokens.Colors.obsidianCanvas : .white)
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .background(
+                            isDarkCard ? Color.white : DesignTokens.Colors.accent,
+                            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                        )
+                        .shadow(
+                            color: DesignTokens.Colors.accent.opacity(isDarkCard ? 0.30 : 0.24),
+                            radius: 12,
+                            y: 4
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, DesignTokens.Spacing.xs)
+                .accessibilityLabel("Upgrade to Pro")
+            }
+        }
+        .padding(DesignTokens.Spacing.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func openProPaywall() {
+        if let onRequestProPaywall {
+            onRequestProPaywall()
+        } else {
+            store.isPresentingProPaywall = true
+            store.isPresentingProfileSheet = false
         }
     }
 
     @MainActor
     private func refreshEntitlementDetails() async {
         defer { isLoadingStatus = false }
+        didFailStatusVerification = false
         LiveServicesManager.configureIfNeeded()
         guard Purchases.isConfigured else {
-            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free Plan"
+            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free"
+            isTrialPeriod = false
             renewalDetail = nil
             return
         }
-
         do {
             let info = try await Purchases.shared.customerInfo()
             if let activeEntitlement = info.entitlements.active.values.first {
                 store.isProEntitled = true
-                if activeEntitlement.periodType == .trial {
-                    planLabel = "ReaderPod Pro (Trial)"
-                } else {
-                    planLabel = "ReaderPod Pro"
-                }
-
+                isTrialPeriod = activeEntitlement.periodType == .trial
+                planLabel = "ReaderPod Pro"
                 if let expDate = activeEntitlement.expirationDate {
                     let formatted = expDate.formatted(date: .abbreviated, time: .omitted)
                     renewalDetail = activeEntitlement.willRenew ? "Renews \(formatted)" : "Ends \(formatted)"
                 } else {
-                    renewalDetail = "Active"
+                    renewalDetail = nil
                 }
             } else {
                 store.isProEntitled = false
-                planLabel = "Free Plan"
+                isTrialPeriod = false
+                planLabel = "Free"
                 renewalDetail = nil
             }
         } catch {
-            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free Plan"
+            didFailStatusVerification = true
+            planLabel = store.isProEntitled ? "ReaderPod Pro" : "Free"
+            isTrialPeriod = false
             renewalDetail = nil
         }
     }
@@ -440,6 +580,7 @@ struct SubscriptionStatusView: View {
             defer { isRestoring = false }
             do {
                 let restored = try await LiveServicesManager.restoreProPurchases()
+                canRetryRestore = false
                 if restored {
                     store.isProEntitled = true
                     await refreshEntitlementDetails()
@@ -447,12 +588,13 @@ struct SubscriptionStatusView: View {
                     alertMessage = "Your ReaderPod Pro subscription is now active."
                 } else {
                     alertTitle = "No Active Subscription"
-                    alertMessage = "We didn't find an active ReaderPod Pro subscription for this App Store account."
+                    alertMessage = "We didn't find an active ReaderPod Pro subscription for this Apple Account."
                 }
                 isPresentingAlert = true
             } catch {
+                canRetryRestore = true
                 alertTitle = "Restore Failed"
-                alertMessage = error.localizedDescription
+                alertMessage = "Couldn’t restore your purchases. Check your connection and try again."
                 isPresentingAlert = true
             }
         }
@@ -461,76 +603,184 @@ struct SubscriptionStatusView: View {
 
 // MARK: - Shared Profile Primitives
 
-struct ReadingStatCard: View {
-    let title: String
-    let minutes: Int
+struct ReadingActivityCard: View {
+    let todayMinutes: Int
+    let thisWeekMinutes: Int
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(title)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+        HStack(spacing: 0) {
+            statColumn(
+                icon: "clock",
+                title: "Today",
+                minutes: todayMinutes
+            )
 
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Divider()
+                .padding(.vertical, DesignTokens.Spacing.xs)
+
+            statColumn(
+                icon: "calendar",
+                title: "This Week",
+                minutes: thisWeekMinutes
+            )
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, DesignTokens.Spacing.lg)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func statColumn(icon: String, title: String, minutes: Int) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Image(systemName: icon)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                Text(title)
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
                 Text("\(minutes)")
-                    .font(.system(size: 32, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(.primary)
+                    .font(.title.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .contentTransition(.numericText())
                 Text("min")
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
+                    .font(DesignTokens.Typography.subheadline)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             }
         }
-        .padding(16)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(title), \(minutes) minutes")
     }
 }
 
 struct ProfileSettingsRow: View {
     let icon: String
-    let iconColor: Color
     let title: String
     var subtitle: String? = nil
 
     var body: some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(iconColor)
-                    .frame(width: 30, height: 30)
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
+        SettingsActionRow(icon: icon, title: title, subtitle: subtitle)
+    }
+}
+
+struct SettingsActionRow: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    var trailingSystemImage: String? = nil
+    var isLoading: Bool = false
+    var isDestructive: Bool = false
+
+    var body: some View {
+        HStack(spacing: DesignTokens.Spacing.md) {
+            Group {
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: icon)
+                        .font(.body)
+                        .foregroundStyle(
+                            isDestructive
+                                ? DesignTokens.Colors.destructive
+                                : DesignTokens.Colors.textPrimary
+                        )
+                }
             }
+            .frame(width: 24, alignment: .center)
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.body)
-                    .foregroundStyle(.primary)
+                    .font(DesignTokens.Typography.body)
+                    .foregroundStyle(
+                        isDestructive
+                            ? DesignTokens.Colors.destructive
+                            : DesignTokens.Colors.textPrimary
+                    )
+
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .lineLimit(1)
                 }
             }
+
+            Spacer(minLength: 0)
+
+            if let trailingSystemImage {
+                Image(systemName: trailingSystemImage)
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .accessibilityHidden(true)
+            }
         }
-        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
 // MARK: - 06A · Account Settings (`34:2050`–`34:2561`)
 
 struct AccountSettingsView: View {
+    private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount }
+    private enum AccountInfoAlert: Identifiable {
+        case invalidEmail
+        case actionError(AccountErrorPresentation, retryTarget: AccountRetryTarget)
+        case message(title: String, message: String)
+        var id: String {
+            switch self {
+            case .invalidEmail: "invalidEmail"
+            case .actionError(let p, _): "err-\(p.title)-\(p.message)"
+            case .message(let title, let message): "msg-\(title)-\(message)"
+            }
+        }
+        var title: String {
+            switch self {
+            case .invalidEmail: "Invalid Email Address"
+            case .actionError(let p, _): p.title
+            case .message(let title, _): title
+            }
+        }
+        var message: String {
+            switch self {
+            case .invalidEmail: "Enter a valid email address."
+            case .actionError(let p, _): p.message
+            case .message(_, let message): message
+            }
+        }
+    }
+
+    private enum AccountConfirmation: String, Identifiable {
+        case signOut
+        case deleteAccount
+
+        var id: String { rawValue }
+        var title: String { self == .signOut ? "Sign Out?" : "Delete Account?" }
+        var message: String {
+            switch self {
+            case .signOut:
+                "You can sign back in anytime to access your library and highlights."
+            case .deleteAccount:
+                "This permanently deletes your ReaderPod account and data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
+            }
+        }
+    }
+
     @Bindable var store: ReaderPodAppStore
     @Binding var userEmail: String
     let onAccountClosed: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
     @State private var isPresentingChangeEmailAlert: Bool = false
     @State private var pendingEmailInput: String = ""
-    @State private var isPresentingInvalidEmailAlert: Bool = false
     @State private var isPresentingVerifyEmailAlert: Bool = false
     @State private var pendingEmailAddress: EmailAddress? = nil
     @State private var pendingEmailTarget: String = ""
@@ -539,184 +789,344 @@ struct AccountSettingsView: View {
     @State private var isVerifyingEmailCode: Bool = false
     @State private var isDeletingAccount: Bool = false
     @State private var isSigningOut: Bool = false
-    @State private var accountAlertTitle: String = ""
-    @State private var accountAlertMessage: String = ""
-    @State private var isPresentingAccountAlert: Bool = false
     @State private var isPresentingExportSheet: Bool = false
-    @State private var isPresentingDeleteAlert: Bool = false
-    @State private var isPresentingSignOutAlert: Bool = false
+    @State private var activeInfoAlert: AccountInfoAlert? = nil
+    @State private var activeConfirmation: AccountConfirmation? = nil
 
-    private var isSignedIn: Bool {
-        if LiveServicesManager.currentUserID != nil {
-            return true
-        }
-        return store.isAuthenticated && !userEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var isPresentingInfoAlert: Binding<Bool> {
+        Binding(get: { activeInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
     }
 
+    private var isPresentingConfirmation: Binding<Bool> {
+        Binding(get: { activeConfirmation != nil }, set: { if !$0 { activeConfirmation = nil } })
+    }
+
+    private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
+
     private var displayedEmail: String {
-        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !liveEmail.isEmpty
-        {
+        guard isSignedIn else { return "Not signed in" }
+        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
             return liveEmail
         }
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored.isEmpty ? "Not signed in" : stored
+        return stored.isEmpty ? "Signed in" : stored
+    }
+
+    private var authProviderCaption: String? {
+        guard isSignedIn else { return nil }
+        guard LiveServicesManager.currentUserID != nil, let user = Clerk.shared.user else {
+            return nil
+        }
+        let accounts = user.verifiedExternalAccounts.isEmpty
+            ? user.externalAccounts
+            : user.verifiedExternalAccounts
+        let providers = accounts.map { $0.provider.lowercased() }
+        if providers.contains(where: { $0.contains("apple") }) {
+            return "Signed in with Apple"
+        }
+        if providers.contains(where: { $0.contains("google") }) {
+            return "Signed in with Google"
+        }
+        if user.primaryEmailAddress != nil || !user.emailAddresses.isEmpty {
+            return "Signed in with Email"
+        }
+        return nil
+    }
+
+    private var monogramInitials: String? {
+        guard isSignedIn else { return nil }
+        let localPart = displayedEmail.split(separator: "@").first.map(String.init) ?? displayedEmail
+        let tokens = localPart
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if tokens.count >= 2,
+           let first = tokens[0].first,
+           let second = tokens[1].first
+        {
+            return "\(first)\(second)".uppercased()
+        }
+        if let first = localPart.first(where: { $0.isLetter || $0.isNumber }) {
+            return String(first).uppercased()
+        }
+        return nil
     }
 
     var body: some View {
         List {
-            Section("Account Email") {
-                Text(displayedEmail)
-                    .font(.body)
-                    .foregroundStyle(displayedEmail == "Not signed in" ? .secondary : .primary)
-
-                Button(isSendingEmailCode ? "Sending verification code…" : (isVerifyingEmailCode ? "Verifying email…" : "Change email")) {
-                    pendingEmailInput = ""
-                    isPresentingChangeEmailAlert = true
-                }
-                .foregroundStyle(isSignedIn ? Color.accentColor : Color.secondary)
-                .disabled(isSendingEmailCode || isVerifyingEmailCode || !isSignedIn)
+            Section {
+                identityHeader
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
             }
 
             Section {
-                Button("Export data") {
-                    isPresentingExportSheet = true
+                if isSignedIn {
+                    Button {
+                        pendingEmailInput = ""
+                        isPresentingChangeEmailAlert = true
+                    } label: {
+                        SettingsActionRow(
+                            icon: "envelope",
+                            title: isSendingEmailCode
+                                ? "Sending Verification Code…"
+                                : (isVerifyingEmailCode ? "Verifying Email…" : "Change Email"),
+                            isLoading: isSendingEmailCode || isVerifyingEmailCode
+                        )
+                    }
+                    .disabled(isSendingEmailCode || isVerifyingEmailCode)
                 }
-                .foregroundStyle(Color.accentColor)
+
+                Button {
+                    isPresentingExportSheet = true
+                } label: {
+                    SettingsActionRow(
+                        icon: "square.and.arrow.up",
+                        title: "Export Data"
+                    )
+                }
             } footer: {
-                Text("Export your library, highlights, notes, and subscriptions as JSON or Markdown.")
+                Text("Download a copy of your saved articles, highlights, and notes.")
             }
 
             if isSignedIn {
                 Section {
-                    Button(role: .destructive) {
-                        isPresentingDeleteAlert = true
+                    Button {
+                        activeConfirmation = .signOut
                     } label: {
-                        Label(isDeletingAccount ? "Deleting account…" : "Delete account", systemImage: "trash")
-                            .foregroundStyle(.red)
+                        SettingsActionRow(
+                            icon: "rectangle.portrait.and.arrow.right",
+                            title: isSigningOut ? "Signing Out…" : "Sign Out",
+                            isLoading: isSigningOut,
+                            isDestructive: false
+                        )
                     }
-                    .disabled(isDeletingAccount)
-                } footer: {
-                    Text("Warning: Deleting your account will permanently delete all your content and data. This action cannot be undone.")
+                    .disabled(isSigningOut || isDeletingAccount)
                 }
 
                 Section {
-                    Button(isSigningOut ? "Signing out…" : "Sign Out") {
-                        isPresentingSignOutAlert = true
+                    Button(role: .destructive) {
+                        activeConfirmation = .deleteAccount
+                    } label: {
+                        SettingsActionRow(
+                            icon: "trash",
+                            title: isDeletingAccount ? "Deleting Account…" : "Delete Account",
+                            isLoading: isDeletingAccount,
+                            isDestructive: true
+                        )
                     }
-                    .foregroundStyle(Color.accentColor)
-                    .disabled(isSigningOut)
+                    .disabled(isDeletingAccount || isSigningOut)
+                } footer: {
+                    Text("Permanently deletes your ReaderPod account and data. Deleting your account does not cancel an active App Store subscription.")
                 }
             } else {
                 Section {
-                    Button("Sign In") {
-                        onAccountClosed()
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .milliseconds(160))
-                            store.replayOnboarding()
-                        }
+                    Button {
+                        NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                    } label: {
+                        SettingsActionRow(icon: "person.crop.circle.badge.plus", title: "Sign In")
                     }
-                    .foregroundStyle(Color.accentColor)
                 } footer: {
-                    Text("Sign in to sync your library, manage your email, or delete your account.")
+                    Text("Sign in to sync your library and highlights across devices.")
                 }
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
+        .interactiveDismissDisabled(isDeletingAccount || isSigningOut || isSendingEmailCode || isVerifyingEmailCode)
         .sheet(isPresented: $isPresentingExportSheet) {
             PersonalDataExportSheet(store: store)
         }
-        .alert("Enter your new email", isPresented: $isPresentingChangeEmailAlert) {
-            TextField("name@example.com", text: $pendingEmailInput)
-                .textContentType(.emailAddress)
-                .keyboardType(.emailAddress)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Send Verification Code") {
-                let trimmed = pendingEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard isValidEmailAddress(trimmed) else {
-                    isPresentingInvalidEmailAlert = true
-                    return
+        .confirmationDialog(
+            activeConfirmation?.title ?? "",
+            isPresented: isPresentingConfirmation,
+            titleVisibility: .visible,
+            presenting: activeConfirmation
+        ) { confirmation in
+            switch confirmation {
+            case .signOut:
+                Button("Sign Out") {
+                    guard !isSigningOut else { return }
+                    isSigningOut = true
+                    Task { @MainActor in
+                        defer { isSigningOut = false }
+                        await store.signOut()
+                        onAccountClosed()
+                    }
                 }
-                requestEmailChange(to: trimmed)
+            case .deleteAccount:
+                Button("Delete Account", role: .destructive) {
+                    deleteAccount()
+                }
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("We'll send a verification code to confirm your new email address.")
+        } message: { confirmation in
+            Text(confirmation.message)
         }
-        .alert("Invalid Email Address", isPresented: $isPresentingInvalidEmailAlert) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text("Please enter a valid email address such as name@example.com.")
-        }
-        .alert("Verify New Email", isPresented: $isPresentingVerifyEmailAlert) {
-            TextField("6-digit code", text: $emailVerificationCode)
-                .keyboardType(.numberPad)
-                .textContentType(.oneTimeCode)
-            Button("Verify") {
-                verifyPendingEmailChange()
-            }
-            .disabled(isVerifyingEmailCode)
-            Button("Cancel", role: .cancel) {
-                emailVerificationCode = ""
-            }
-        } message: {
-            Text("Enter the verification code sent to \(pendingEmailTarget).")
-        }
-        .alert(accountAlertTitle, isPresented: $isPresentingAccountAlert) {
-            if accountAlertTitle == "Verification Failed" && pendingEmailAddress != nil {
-                Button("Try Again") {
-                    emailVerificationCode = ""
-                    isPresentingVerifyEmailAlert = true
+        .alert(
+            activeInfoAlert?.title ?? "",
+            isPresented: isPresentingInfoAlert,
+            presenting: activeInfoAlert
+        ) { alert in
+            switch alert {
+            case .invalidEmail:
+                Button("Edit Email") { reopenChangeEmailAlert() }
+                Button("Cancel", role: .cancel) {}
+            case .actionError(let presentation, let target):
+                switch presentation.recovery {
+                case .signInAgain:
+                    Button("Sign In Again") {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(300))
+                            NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil, userInfo: ["reauthenticate": true])
+                        }
+                    }
+                case .editEmail:
+                    Button("Edit Email") { reopenChangeEmailAlert() }
+                case .resendCode:
+                    Button("Send New Code") {
+                        if !pendingEmailTarget.isEmpty { requestEmailChange(to: pendingEmailTarget) }
+                    }
+                case .retry:
+                    Button("Retry") { retryAccountMutation(target) }
                 }
                 Button("Cancel", role: .cancel) {}
-            } else {
+            case .message:
                 Button("OK", role: .cancel) {}
             }
-        } message: {
-            Text(accountAlertMessage)
-        }
-        .alert("Are you sure you want to delete your account?", isPresented: $isPresentingDeleteAlert) {
-            Button("Cancel", role: .cancel) {}
-            Button("Delete", role: .destructive) {
-                deleteAccount()
+        } message: { Text($0.message) }
+        .background(
+            Color.clear.alert("Change Email", isPresented: $isPresentingChangeEmailAlert) {
+                TextField("name@example.com", text: $pendingEmailInput)
+                    .textContentType(.emailAddress)
+                    .keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Send Code") {
+                    let trimmed = pendingEmailInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard isValidEmailAddress(trimmed) else {
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(350))
+                            activeInfoAlert = .invalidEmail
+                        }
+                        return
+                    }
+                    requestEmailChange(to: trimmed)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("We'll send a verification code to confirm your new email address.")
             }
-        } message: {
-            Text("This action cannot be undone")
-        }
-        .alert("Sign out of ReaderPod?", isPresented: $isPresentingSignOutAlert) {
-            Button("Cancel", role: .cancel) {}
-            Button("Sign Out", role: .destructive) {
-                guard !isSigningOut else { return }
-                isSigningOut = true
-                Task { @MainActor in
-                    defer { isSigningOut = false }
-                    await store.signOut()
-                    onAccountClosed()
+        )
+        .background(
+            Color.clear.alert("Verify New Email", isPresented: $isPresentingVerifyEmailAlert) {
+                TextField("6-digit code", text: $emailVerificationCode)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                Button("Verify") {
+                    verifyPendingEmailChange()
+                }
+                .disabled(isVerifyingEmailCode)
+                Button("Cancel", role: .cancel) {
+                    emailVerificationCode = ""
+                }
+            } message: {
+                Text("Enter the verification code sent to \(pendingEmailTarget).")
+            }
+        )
+    }
+
+    private var identityHeader: some View {
+        let borderWidth = contrast == .increased
+            ? DesignTokens.Border.highContrast
+            : DesignTokens.Border.hairline
+
+        return VStack(spacing: DesignTokens.Spacing.sm) {
+            ZStack {
+                Circle()
+                    .fill(Color(.tertiarySystemFill))
+                Circle()
+                    .strokeBorder(
+                        DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: contrast),
+                        lineWidth: borderWidth
+                    )
+                if let initials = monogramInitials {
+                    Text(initials)
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                } else {
+                    Image(systemName: "person")
+                        .font(.title2.weight(.medium))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
             }
-        } message: {
-            Text("You can sign back in anytime to access your library and highlights.")
+            .frame(width: 64, height: 64)
+            .accessibilityHidden(true)
+
+            VStack(spacing: DesignTokens.Spacing.xs) {
+                Text(displayedEmail)
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+
+                if let authProviderCaption {
+                    Text(authProviderCaption)
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .accessibilityElement(children: .combine)
+    }
+
+    @MainActor
+    private func waitForAlertTransitionIfNeeded(since startedAt: ContinuousClock.Instant) async {
+        let elapsed = ContinuousClock.now - startedAt
+        let minimumDelay: Duration = .milliseconds(350)
+        if elapsed < minimumDelay {
+            try? await Task.sleep(for: minimumDelay - elapsed)
+        }
+    }
+
+    private func reopenChangeEmailAlert() {
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            isPresentingChangeEmailAlert = true
+        }
+    }
+
+    private func retryAccountMutation(_ target: AccountRetryTarget) {
+        switch target {
+        case .requestEmailChange(let email): requestEmailChange(to: email)
+        case .verifyEmail:
+            emailVerificationCode = ""
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                if pendingEmailAddress != nil { isPresentingVerifyEmailAlert = true }
+            }
+        case .deleteAccount: deleteAccount()
         }
     }
 
     private func requestEmailChange(to newEmail: String) {
         guard !isSendingEmailCode else { return }
         isSendingEmailCode = true
+        let startedAt = ContinuousClock.now
         Task { @MainActor in
             defer { isSendingEmailCode = false }
             do {
                 let created = try await LiveServicesManager.requestEmailChange(to: newEmail)
-                pendingEmailAddress = created
-                pendingEmailTarget = newEmail
-                emailVerificationCode = ""
+                pendingEmailAddress = created; pendingEmailTarget = newEmail; emailVerificationCode = ""
+                await waitForAlertTransitionIfNeeded(since: startedAt)
                 isPresentingVerifyEmailAlert = true
             } catch {
-                accountAlertTitle = "Unable to Update Email"
-                accountAlertMessage = error.localizedDescription
-                isPresentingAccountAlert = true
+                await waitForAlertTransitionIfNeeded(since: startedAt)
+                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Unable to Update Email")
+                activeInfoAlert = .actionError(presentation, retryTarget: .requestEmailChange(newEmail))
             }
         }
     }
@@ -725,26 +1135,26 @@ struct AccountSettingsView: View {
         guard !isVerifyingEmailCode else { return }
         let code = emailVerificationCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let target = pendingEmailAddress, !code.isEmpty else {
-            accountAlertTitle = "Verification Required"
-            accountAlertMessage = "Please enter the verification code sent to your new email."
-            isPresentingAccountAlert = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                let p = AccountErrorPresentation(title: "Verification Required", message: "Please enter the verification code sent to your new email.", recovery: .retry)
+                activeInfoAlert = .actionError(p, retryTarget: .verifyEmail)
+            }
             return
         }
         isVerifyingEmailCode = true
+        let startedAt = ContinuousClock.now
         Task { @MainActor in
             defer { isVerifyingEmailCode = false }
             do {
                 try await LiveServicesManager.verifyEmailChange(code: code, emailAddress: target)
-                userEmail = pendingEmailTarget
-                pendingEmailAddress = nil
-                emailVerificationCode = ""
-                accountAlertTitle = "Email Verified"
-                accountAlertMessage = "\(pendingEmailTarget) has been added and verified on your account."
-                isPresentingAccountAlert = true
+                userEmail = pendingEmailTarget; pendingEmailAddress = nil; emailVerificationCode = ""
+                await waitForAlertTransitionIfNeeded(since: startedAt)
+                activeInfoAlert = .message(title: "Email Verified", message: "Your email has been updated to \(pendingEmailTarget).")
             } catch {
-                accountAlertTitle = "Verification Failed"
-                accountAlertMessage = error.localizedDescription
-                isPresentingAccountAlert = true
+                await waitForAlertTransitionIfNeeded(since: startedAt)
+                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Verification Failed")
+                activeInfoAlert = .actionError(presentation, retryTarget: .verifyEmail)
             }
         }
     }
@@ -752,17 +1162,19 @@ struct AccountSettingsView: View {
     private func deleteAccount() {
         guard !isDeletingAccount else { return }
         isDeletingAccount = true
+        let startedAt = ContinuousClock.now
         Task { @MainActor in
             defer { isDeletingAccount = false }
             do {
                 try await LiveServicesManager.deleteCurrentAccount()
-                store.deleteAccountAndWipeLocalData()
+                userEmail = ""
                 await store.signOut()
+                store.deleteAccountAndWipeLocalData()
                 onAccountClosed()
             } catch {
-                accountAlertTitle = "Account Deletion Failed"
-                accountAlertMessage = error.localizedDescription
-                isPresentingAccountAlert = true
+                await waitForAlertTransitionIfNeeded(since: startedAt)
+                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
+                activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount)
             }
         }
     }

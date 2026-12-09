@@ -1,6 +1,7 @@
 import Foundation
 import ReaderPodCore
 import SwiftUI
+import UserNotifications
 
 // MARK: - 002–007 Feature Extensions on ReaderPodAppStore
 
@@ -19,6 +20,99 @@ public extension ReaderPodAppStore {
             guard !filteredItems.isEmpty else { return nil }
             return DiscoverSectionModel(key: section.key, items: filteredItems)
         }
+    }
+
+    var visibleLiveDiscoverSections: [LiveDiscoverSectionModel] {
+        let source: [LiveDiscoverSectionModel]
+        if !liveDiscoverSections.isEmpty {
+            source = liveDiscoverSections
+        } else {
+            source = discoverCatalog.map { section in
+                LiveDiscoverSectionModel(
+                    slug: section.key.rawValue,
+                    title: section.key.title,
+                    subtitle: section.key.subtitle,
+                    isPersonalized: section.key.isPersonalized,
+                    items: section.items
+                )
+            }
+        }
+        return source.compactMap { section in
+            if section.isPersonalized && !personalizationEnabled {
+                return nil
+            }
+            let filteredItems = section.items.filter { !isCardDismissed($0) }
+            guard !filteredItems.isEmpty else { return nil }
+            return LiveDiscoverSectionModel(
+                slug: section.slug,
+                title: section.title,
+                subtitle: section.subtitle,
+                isPersonalized: section.isPersonalized,
+                items: filteredItems
+            )
+        }
+    }
+
+    func localSimilarDiscoverCards(for seed: DiscoverCardItem, limit: Int = 6) -> [DiscoverCardItem] {
+        var seen: Set<String> = []
+        let pool = (liveDiscoverSections.flatMap(\.items) + discoverCatalog.flatMap(\.items))
+            .filter { seen.insert($0.id).inserted }
+        let seedTopics = Set(seed.topics.map { $0.lowercased() })
+        let seedKey = Self.normalizedCanonicalURLKey(seed.canonicalURL)
+        let scored = pool
+            .filter { card in
+                guard card.id != seed.id, !isCardDismissed(card) else { return false }
+                if !seedKey.isEmpty && Self.normalizedCanonicalURLKey(card.canonicalURL) == seedKey {
+                    return false
+                }
+                return true
+            }
+            .sorted { lhs, rhs in
+                let lhsOverlap = Set(lhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
+                let rhsOverlap = Set(rhs.topics.map { $0.lowercased() }).intersection(seedTopics).count
+                if lhsOverlap != rhsOverlap { return lhsOverlap > rhsOverlap }
+                let lhsSameDomain = lhs.sourceDomain.caseInsensitiveCompare(seed.sourceDomain) == .orderedSame
+                let rhsSameDomain = rhs.sourceDomain.caseInsensitiveCompare(seed.sourceDomain) == .orderedSame
+                if lhsSameDomain != rhsSameDomain { return lhsSameDomain }
+                return lhs.publishedAt > rhs.publishedAt
+            }
+        return Array(scored.prefix(max(1, limit)))
+    }
+
+    func fetchRelatedDiscoverCards(for seed: DiscoverCardItem, limit: Int = 6) async -> [DiscoverCardItem] {
+        let remote = await fetchRelatedDiscoverCards(
+            url: seed.canonicalURL,
+            title: seed.title,
+            excludeID: seed.id,
+            limit: limit
+        )
+        return remote.isEmpty ? localSimilarDiscoverCards(for: seed, limit: limit) : remote
+    }
+
+    func fetchRelatedDiscoverCards(
+        url: String?,
+        title: String,
+        excludeID: String? = nil,
+        limit: Int = 6
+    ) async -> [DiscoverCardItem] {
+        let remoteCards = await LiveDiscoverService.shared.fetchRelated(
+            url: url ?? "",
+            title: title,
+            limit: limit
+        )
+        let seedKey = Self.normalizedCanonicalURLKey(url ?? "")
+        var seen: Set<String> = []
+        let mappedRemote = remoteCards.enumerated().compactMap { idx, card -> DiscoverCardItem? in
+            let item = card.toDiscoverCardItem(index: idx, sectionKey: "related")
+            if let excludeID, item.id == excludeID { return nil }
+            guard !isCardDismissed(item) else { return nil }
+            let key = Self.normalizedCanonicalURLKey(item.canonicalURL)
+            if !seedKey.isEmpty && key == seedKey { return nil }
+            let dedupeKey = key.isEmpty ? item.id : key
+            guard seen.insert(dedupeKey).inserted else { return nil }
+            return item
+        }
+        return Array(mappedRemote.prefix(max(1, limit)))
     }
 
     func isCardDismissed(_ card: DiscoverCardItem) -> Bool {
@@ -68,29 +162,238 @@ public extension ReaderPodAppStore {
         return result
     }
 
-    func isDiscoverCardSaved(_ card: DiscoverCardItem) -> Bool {
-        let targetKey = Self.normalizedCanonicalURLKey(card.canonicalURL)
-        return items.contains { item in
+    private func matchingLibraryItem(
+        forCanonicalURL canonicalURL: String,
+        articleID: String,
+        id: String? = nil
+    ) -> LibraryItemViewModel? {
+        if let id, let byID = items.first(where: { $0.id == id }) {
+            return byID
+        }
+        let targetKey = Self.normalizedCanonicalURLKey(canonicalURL)
+        return items.first { item in
             if !targetKey.isEmpty, Self.normalizedCanonicalURLKey(item.canonicalURL) == targetKey {
                 return true
             }
-            return item.articleID == card.articleID
+            return !articleID.isEmpty && item.articleID == articleID
         }
     }
 
+    func isDiscoverCardSaved(_ card: DiscoverCardItem) -> Bool {
+        matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID)?.state == .queue
+    }
+
+    func isItemSavedInQueue(_ item: LibraryItemViewModel) -> Bool {
+        matchingLibraryItem(
+            forCanonicalURL: item.canonicalURL,
+            articleID: item.articleID,
+            id: item.id
+        )?.state == .queue
+    }
+
+    func resolvedLibraryItem(for item: LibraryItemViewModel) -> LibraryItemViewModel {
+        matchingLibraryItem(
+            forCanonicalURL: item.canonicalURL,
+            articleID: item.articleID,
+            id: item.id
+        ) ?? item
+    }
+
+    func makePreviewItem(from card: DiscoverCardItem) -> LibraryItemViewModel {
+        if let existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
+            return existing
+        }
+        return LibraryItemViewModel(
+            id: "preview-\(card.id)",
+            articleID: card.articleID,
+            sourceType: .web,
+            canonicalURL: card.canonicalURL,
+            sourceDomain: card.sourceDomain,
+            title: card.title,
+            authors: card.authors,
+            summary: card.summary,
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: card.topics,
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: card.blocks.isEmpty ? "queued" : "ready",
+            estimatedMinutes: max(1, card.readingTimeMinutes),
+            publishedAt: card.publishedAt == .distantPast ? nil : card.publishedAt,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: card.blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+    }
+
     @discardableResult
-    func saveDiscoverCard(_ card: DiscoverCardItem) -> LibraryItemViewModel {
-        let targetKey = Self.normalizedCanonicalURLKey(card.canonicalURL)
-        if let existing = items.first(where: { item in
-            if !targetKey.isEmpty, Self.normalizedCanonicalURLKey(item.canonicalURL) == targetKey {
-                return true
-            }
-            return item.articleID == card.articleID
-        }) {
+    func toggleDiscoverCardInQueue(
+        _ card: DiscoverCardItem,
+        section: String? = nil,
+        suppressBanner: Bool = false
+    ) -> Bool {
+        if let existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID),
+           existing.state == .queue {
+            deleteItem(existing.id)
+            return false
+        }
+        _ = saveDiscoverCard(card, section: section, suppressBanner: suppressBanner)
+        return true
+    }
+
+    @discardableResult
+    func savePreviewItemToQueue(
+        _ item: LibraryItemViewModel,
+        suppressBanner: Bool = false
+    ) -> LibraryItemViewModel {
+        if let existing = matchingLibraryItem(
+            forCanonicalURL: item.canonicalURL,
+            articleID: item.articleID,
+            id: item.id
+        ) {
             if existing.state != .queue {
                 moveItem(existing.id, to: .queue)
             }
-            bannerMessage = "Already in your Queue."
+            return self.item(for: existing.id) ?? existing
+        }
+
+        let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
+        let newItem = LibraryItemViewModel(
+            id: UUID().uuidString,
+            articleID: item.articleID,
+            sourceType: item.sourceType,
+            canonicalURL: item.canonicalURL,
+            sourceDomain: item.sourceDomain,
+            title: item.title,
+            authors: item.authors,
+            summary: item.summary,
+            state: .queue,
+            queueOrder: topOrder,
+            isPinned: false,
+            isFavorite: item.isFavorite,
+            tags: item.tags,
+            note: item.note,
+            accessState: item.accessState,
+            fallbackReason: item.fallbackReason,
+            importStatus: item.importStatus,
+            estimatedMinutes: max(1, item.estimatedMinutes),
+            publishedAt: item.publishedAt,
+            savedAt: Date(),
+            progressLocatorID: item.progressLocatorID,
+            progressRatio: item.progressRatio,
+            blocks: item.blocks,
+            transcriptMetadata: item.transcriptMetadata,
+            transcriptSegments: item.transcriptSegments
+        )
+        items.insert(newItem, at: 0)
+        rekeyAnnotations(
+            fromItemID: item.id,
+            oldArticleID: item.articleID,
+            toItemID: newItem.id,
+            newArticleID: newItem.articleID,
+            title: newItem.title,
+            sourceDomain: newItem.sourceDomain
+        )
+        persist(newItem, includeContent: !newItem.blocks.isEmpty)
+        if !suppressBanner {
+            bannerMessage = "Saved \"\(newItem.title)\" to Queue."
+        }
+        return newItem
+    }
+
+    func extractPreviewItem(_ item: LibraryItemViewModel) async -> LibraryItemViewModel {
+        if Self.isEmailNewsletterItem(item) {
+            return item
+        }
+        if let existing = matchingLibraryItem(
+            forCanonicalURL: item.canonicalURL,
+            articleID: item.articleID,
+            id: item.id
+        ) {
+            await ensureExtractedIfPlaceholder(for: existing.id)
+            return self.item(for: existing.id) ?? existing
+        }
+
+        let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
+        let hasSubstantialContent = item.blocks.count > 3 && totalTextLength >= 600
+        let isReadyPaywallHandoff = item.accessState == .paywallPreview && item.importStatus == "ready"
+        let needsExtraction = !isReadyPaywallHandoff && !hasSubstantialContent && (
+            item.importStatus == "queued"
+                || item.blocks.isEmpty
+                || item.blocks.count <= 1
+                || totalTextLength < 180
+        )
+        guard needsExtraction,
+              let url = URL(string: item.canonicalURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return item
+        }
+
+        var updated = item
+        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
+        case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
+            if !extracted.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.title = extracted.title
+            }
+            if !extracted.authors.isEmpty {
+                updated.authors = extracted.authors
+            }
+            if !extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.summary = extracted.summary
+            }
+            updated.blocks = extracted.blocks
+            updated.accessState = extracted.accessState
+            updated.fallbackReason = extracted.paywallPolicy
+            updated.importStatus = "ready"
+            updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
+            if let publishedAt = extracted.publishedAt {
+                updated.publishedAt = publishedAt
+            }
+            if let heroURL = extracted.heroImageURL {
+                PodcastArtworkCache.store(
+                    url: heroURL,
+                    itemID: updated.id,
+                    canonicalURL: updated.canonicalURL,
+                    title: updated.title
+                )
+            }
+            if let avatarURL = extracted.authorAvatarURL {
+                AuthorAvatarCache.store(
+                    url: avatarURL,
+                    itemID: updated.id,
+                    authorName: updated.authorsDisplay
+                )
+            }
+        case .success, .failure:
+            updated.importStatus = "ready"
+        }
+        return updated
+    }
+
+    @discardableResult
+    func saveDiscoverCard(
+        _ card: DiscoverCardItem,
+        section: String? = nil,
+        recordSaveSignal: Bool = true,
+        suppressBanner: Bool = false
+    ) -> LibraryItemViewModel {
+        if recordSaveSignal {
+            sendDiscoverSignal(itemURL: card.canonicalURL, signal: "save", section: section)
+        }
+        if let existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
+            if existing.state != .queue {
+                moveItem(existing.id, to: .queue)
+            }
+            if !suppressBanner {
+                bannerMessage = "Already in your Queue."
+            }
             return existing
         }
 
@@ -112,9 +415,9 @@ public extension ReaderPodAppStore {
             note: "",
             accessState: .publicFull,
             fallbackReason: nil,
-            importStatus: "ready",
+            importStatus: card.blocks.isEmpty ? "queued" : "ready",
             estimatedMinutes: card.readingTimeMinutes,
-            publishedAt: card.publishedAt,
+            publishedAt: card.publishedAt == .distantPast ? nil : card.publishedAt,
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
@@ -123,16 +426,30 @@ public extension ReaderPodAppStore {
             transcriptSegments: []
         )
         items.insert(newItem, at: 0)
+        rekeyAnnotations(
+            fromItemID: "preview-\(card.id)",
+            oldArticleID: card.articleID,
+            toItemID: newItem.id,
+            newArticleID: newItem.articleID,
+            title: newItem.title,
+            sourceDomain: newItem.sourceDomain
+        )
         persist(newItem, includeContent: !newItem.blocks.isEmpty)
-        bannerMessage = "Saved \"\(card.title)\" to Queue."
+        if !suppressBanner {
+            bannerMessage = "Saved \"\(card.title)\" to Queue."
+        }
         return newItem
     }
 
-    func markNotInterested(_ target: NotInterestedTarget) {
+    func markNotInterested(_ target: NotInterestedTarget, itemURL: String? = nil, section: String? = nil) {
         if !dismissedDiscoverTargets.contains(target) {
             dismissedDiscoverTargets.append(target)
         }
         lastDismissedTarget = target
+        if let itemURL, !itemURL.isEmpty {
+            let signal = if case .article = target { "thumbs_down" } else { "dismiss" }
+            sendDiscoverSignal(itemURL: itemURL, signal: signal, section: section)
+        }
     }
 
     func undoLastNotInterested() {
@@ -154,13 +471,68 @@ public extension ReaderPodAppStore {
     // MARK: - 004 Highlights, Notes & Notebook
 
     func annotations(for itemID: String) -> [ReaderAnnotation] {
-        annotations
-            .filter { $0.itemID == itemID }
+        let matchingArticleID = items.first(where: { $0.id == itemID })?.articleID
+        return annotations
+            .filter { ann in
+                ann.itemID == itemID
+                    || ann.articleID == itemID
+                    || (matchingArticleID != nil && ann.articleID == matchingArticleID)
+            }
             .sorted { $0.createdAt > $1.createdAt }
     }
 
     func annotation(for itemID: String, locatorID: String) -> ReaderAnnotation? {
-        annotations.first { $0.itemID == itemID && $0.locatorID == locatorID }
+        let matchingArticleID = items.first(where: { $0.id == itemID })?.articleID
+        return annotations.first { ann in
+            ann.locatorID == locatorID && (
+                ann.itemID == itemID
+                    || ann.articleID == itemID
+                    || (matchingArticleID != nil && ann.articleID == matchingArticleID)
+            )
+        }
+    }
+
+    internal func rekeyAnnotations(
+        fromItemID: String,
+        oldArticleID: String,
+        toItemID: String,
+        newArticleID: String,
+        title: String? = nil,
+        sourceDomain: String? = nil
+    ) {
+        guard fromItemID != toItemID || oldArticleID != newArticleID else { return }
+        var didChange = false
+        let remapped = annotations.map { ann -> ReaderAnnotation in
+            guard ann.itemID == fromItemID || (!oldArticleID.isEmpty && ann.articleID == oldArticleID) else {
+                return ann
+            }
+            didChange = true
+            return ReaderAnnotation(
+                id: ann.id,
+                itemID: toItemID,
+                articleID: newArticleID,
+                articleTitle: title ?? ann.articleTitle,
+                sourceDomain: sourceDomain ?? ann.sourceDomain,
+                locatorID: ann.locatorID,
+                quotedText: ann.quotedText,
+                noteBody: ann.noteBody,
+                color: ann.color,
+                viewLanguage: ann.viewLanguage,
+                createdAt: ann.createdAt,
+                updatedAt: ann.updatedAt
+            )
+        }
+        if didChange {
+            annotations = remapped
+        }
+    }
+
+    private static func normalizedAnnotationQuote(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .lowercased()
     }
 
     @discardableResult
@@ -170,10 +542,28 @@ public extension ReaderPodAppStore {
         quotedText: String,
         noteBody: String = "",
         color: HighlightColor = .yellow,
-        viewLanguage: String = "en"
+        viewLanguage: String = "en",
+        allowEmptyNoteClear: Bool = false
     ) -> ReaderAnnotation {
-        if let idx = annotations.firstIndex(where: { $0.itemID == item.id && $0.locatorID == locatorID }) {
-            annotations[idx].noteBody = noteBody
+        let normalizedQuote = Self.normalizedAnnotationQuote(quotedText)
+        let matchIndex: Int?
+        if !normalizedQuote.isEmpty {
+            matchIndex = annotations.firstIndex {
+                ($0.itemID == item.id || (!item.articleID.isEmpty && $0.articleID == item.articleID))
+                    && $0.locatorID == locatorID
+                    && Self.normalizedAnnotationQuote($0.quotedText) == normalizedQuote
+            }
+        } else {
+            matchIndex = annotations.firstIndex {
+                ($0.itemID == item.id || (!item.articleID.isEmpty && $0.articleID == item.articleID))
+                    && $0.locatorID == locatorID
+                    && Self.normalizedAnnotationQuote($0.quotedText).isEmpty
+            }
+        }
+        if let idx = matchIndex {
+            if allowEmptyNoteClear || !noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                annotations[idx].noteBody = noteBody
+            }
             annotations[idx].color = color
             annotations[idx].updatedAt = Date()
             return annotations[idx]
@@ -199,17 +589,23 @@ public extension ReaderPodAppStore {
         annotations[idx].updatedAt = Date()
     }
 
+    func updateAnnotationColor(id: String, color: HighlightColor) {
+        guard let idx = annotations.firstIndex(where: { $0.id == id }) else { return }
+        annotations[idx].color = color
+        annotations[idx].updatedAt = Date()
+    }
+
     func deleteAnnotation(id: String) {
         annotations.removeAll { $0.id == id }
     }
 
-    // MARK: - 005 AI Co-Reader
+    // MARK: - 005 Folio AI Assistant
 
-    func coReaderMessages(for itemID: String) -> [CoReaderMessage] {
-        coReaderThreads[itemID] ?? []
+    func folioMessages(for itemID: String) -> [FolioMessage] {
+        folioThreads[itemID] ?? []
     }
 
-    func sendCoReaderPrompt(
+    func sendFolioPrompt(
         _ prompt: String,
         for item: LibraryItemViewModel,
         selectedBlock: ContentBlock?,
@@ -218,16 +614,16 @@ public extension ReaderPodAppStore {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isOfflineMode else { return }
 
-        var history = coReaderThreads[item.id] ?? []
+        var history = folioThreads[item.id] ?? []
         history.append(
-            CoReaderMessage(
+            FolioMessage(
                 isUser: true,
                 text: trimmed,
                 selectedQuote: selectedBlock.map { String($0.plainText.prefix(120)) }
             )
         )
 
-        let response = CoReaderGroundingGate.generateGroundedResponse(
+        let response = FolioGroundingGate.generateGroundedResponse(
             prompt: trimmed,
             item: item,
             selectedBlock: selectedBlock,
@@ -235,11 +631,11 @@ public extension ReaderPodAppStore {
             responseLanguage: languagePreferences.preferredReadLanguage
         )
         history.append(response)
-        coReaderThreads[item.id] = history
+        folioThreads[item.id] = history
     }
 
-    func clearCoReaderThread(for itemID: String) {
-        coReaderThreads[itemID] = []
+    func clearFolioThread(for itemID: String) {
+        folioThreads[itemID] = []
     }
 
     // MARK: - 006 Data Portability & Account Erasure
@@ -325,28 +721,331 @@ public extension ReaderPodAppStore {
         return lines.joined(separator: "\n")
     }
 
+    internal func clearLocalCachesAndNotifications() {
+        LiveTranslationCache.shared.clearAll()
+        ArticleAISummaryCache.shared.clearAll()
+        UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+
+        // Clear local disk & memory caches (Discover feed, LiveTranslationCache disk store,
+        // folio summaries, author directory, remote image cache, and URLCache).
+        let fileManager = FileManager.default
+        if let discoverCacheURL = LiveDiscoverService.cacheFileURL {
+            try? fileManager.removeItem(at: discoverCacheURL)
+        }
+        if let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let readerPodCacheDir = cachesBase.appendingPathComponent("ReaderPod", isDirectory: true)
+            let translationCacheURL = readerPodCacheDir.appendingPathComponent("translations_v1.json", isDirectory: false)
+            try? fileManager.removeItem(at: translationCacheURL)
+            if let contents = try? fileManager.contentsOfDirectory(
+                at: readerPodCacheDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ) {
+                for entryURL in contents {
+                    let isDirectory = (try? entryURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    if isDirectory {
+                        if let nested = try? fileManager.contentsOfDirectory(at: entryURL, includingPropertiesForKeys: nil) {
+                            for child in nested {
+                                try? fileManager.removeItem(at: child)
+                            }
+                        }
+                    } else {
+                        try? fileManager.removeItem(at: entryURL)
+                    }
+                }
+            }
+        }
+        RemoteImageCache.shared.clearMemoryCache()
+        URLCache.shared.removeAllCachedResponses()
+    }
+
     func deleteAccountAndWipeLocalData() {
         audioPlayer.stop()
-        for item in items {
-            deleteItem(item.id)
+        dismissUndo()
+        wipeAllPersistedLocalDataForAccountDeletion()
+
+        // Wipe all integration credentials stored in Keychain.
+        let credentialKeys: [IntegrationCredentialKey] = [
+            .gmailAccessToken,
+            .gmailRefreshToken,
+            .gmailAccountEmail,
+            .gmailTokenExpiresAt,
+            .notionAPIKey,
+            .notionDatabaseID,
+            .readwiseToken
+        ]
+        for key in credentialKeys {
+            IntegrationCredentialStore.delete(key)
         }
-        items.removeAll()
-        annotations.removeAll()
-        coReaderThreads.removeAll()
-        subscriptions.removeAll()
-        dismissedDiscoverTargets.removeAll()
-        undoSnapshot = nil
-        selectedArticleID = nil
-        isProEntitled = false
-        isAuthenticated = false
+
+        // Wipe all readerpod.* keys from standard and App Group UserDefaults
+        // (includes AuthorAvatarCache, PodcastArtworkCache, and legacy translation cache keys).
+        let standardDefaults = UserDefaults.standard
+        for key in standardDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
+            standardDefaults.removeObject(forKey: key)
+        }
+        if let sharedDefaults = UserDefaults(suiteName: Self.appGroupIdentifier) {
+            for key in sharedDefaults.dictionaryRepresentation().keys where key.hasPrefix("readerpod.") {
+                sharedDefaults.removeObject(forKey: key)
+            }
+        }
+
+        IntegrationsService.setGmailSessionExpired(false)
+        IntegrationsService.setNotionAuthInvalid(false)
+        IntegrationsService.setReadwiseAuthInvalid(false)
+        IntegrationsService.setKindleVerified(false)
+        LanguagePreferences.shared.followsSystemLanguage = true
+        clearLocalCachesAndNotifications()
+
+        // Re-mint AFTER sweeping readerpod.* defaults so memory and UserDefaults never desync.
+        newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
+
+        NotificationCenter.default.post(
+            name: Notification.Name("app.readerpod.gmailAuthDidChange"),
+            object: nil
+        )
+        NotificationCenter.default.post(
+            name: Notification.Name("app.readerpod.authDidChange"),
+            object: nil
+        )
+
         bannerMessage = "Account deletion scheduled and local data cleared."
     }
 
     // MARK: - 007 P1 Newsletter & EPUB/PDF Import
 
+    @discardableResult
+    func ingestGmailNewsletters(_ newsletters: [GmailNewsletterDTO]) -> Int {
+        guard !newsletters.isEmpty else { return 0 }
+
+        var existingArticleIDs = Set(items.map(\.articleID))
+        var existingURLs = Set(items.map(\.canonicalURL))
+        var newlyCreated: [LibraryItemViewModel] = []
+
+        for dto in newsletters {
+            let trimmedID = dto.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedID.isEmpty else { continue }
+
+            let isForwarded = dto.source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "forwarding"
+            let idPrefix = isForwarded ? "fwd-" : "gmail-"
+            let articleID = trimmedID.hasPrefix(idPrefix) ? trimmedID : "\(idPrefix)\(trimmedID)"
+            let rawIDPart = trimmedID.hasPrefix(idPrefix) ? String(trimmedID.dropFirst(idPrefix.count)) : trimmedID
+            let canonicalURL = isForwarded
+                ? "readerpod-mail://forwarding/\(rawIDPart)"
+                : "readerpod-mail://gmail/\(rawIDPart)"
+            let legacyGmailURL = "https://mail.google.com/mail/u/0/#inbox/\(rawIDPart)"
+
+            let structuredBlocks = Self.sanitizedNewsletterBlocks(dto.blocks)
+            let blocks = structuredBlocks.isEmpty
+                ? Self.gmailParagraphBlocks(plainText: dto.plainText, fallbackSnippet: dto.snippet)
+                : structuredBlocks
+
+            if let existingIdx = items.firstIndex(where: {
+                $0.articleID == articleID
+                    || $0.canonicalURL == canonicalURL
+                    || $0.canonicalURL == legacyGmailURL
+            }) {
+                // Upgrade any legacy mail.google.com canonicalURL or raw plain-text item in place.
+                var existing = items[existingIdx]
+                var didUpgrade = false
+                if existing.canonicalURL != canonicalURL {
+                    existing.canonicalURL = canonicalURL
+                    didUpgrade = true
+                }
+                if !structuredBlocks.isEmpty && (existing.blocks.count < structuredBlocks.count || !existing.blocks.contains(where: { $0.blockType != "paragraph" })) {
+                    existing.blocks = structuredBlocks
+                    didUpgrade = true
+                }
+                if let heroRaw = dto.heroImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let heroURL = URL(string: heroRaw),
+                   let scheme = heroURL.scheme?.lowercased(),
+                   scheme == "http" || scheme == "https" {
+                    PodcastArtworkCache.store(
+                        url: heroURL,
+                        itemID: existing.id,
+                        canonicalURL: existing.canonicalURL,
+                        title: existing.title
+                    )
+                    artworkRevision &+= 1
+                }
+                if didUpgrade {
+                    items[existingIdx] = existing
+                    persist(existing, includeContent: true)
+                }
+                continue
+            }
+
+            guard !existingArticleIDs.contains(articleID), !existingURLs.contains(canonicalURL) else {
+                continue
+            }
+
+            let sourceDomain = Self.gmailSourceDomain(from: dto.senderEmail)
+            let receivedDate = Self.parseGmailReceivedDate(dto.receivedAt)
+            let cleanTitle = dto.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanSender = dto.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanSnippet = dto.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+            let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
+            let summary = cleanSnippet.isEmpty ? (firstParagraph ?? blocks.first?.plainText ?? "") : cleanSnippet
+            let resolvedTitle = cleanTitle.isEmpty ? "Untitled Newsletter" : cleanTitle
+
+            if let heroRaw = dto.heroImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let heroURL = URL(string: heroRaw),
+               let scheme = heroURL.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                PodcastArtworkCache.store(
+                    url: heroURL,
+                    itemID: articleID,
+                    canonicalURL: canonicalURL,
+                    title: resolvedTitle
+                )
+            }
+
+            let item = LibraryItemViewModel(
+                id: articleID,
+                articleID: articleID,
+                sourceType: .web,
+                canonicalURL: canonicalURL,
+                sourceDomain: sourceDomain,
+                title: resolvedTitle,
+                authors: [cleanSender.isEmpty ? sourceDomain : cleanSender],
+                summary: summary,
+                state: .inbox,
+                queueOrder: 0,
+                isPinned: false,
+                isFavorite: false,
+                tags: ["Newsletter"],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: max(1, dto.estimatedReadMinutes),
+                publishedAt: receivedDate,
+                savedAt: receivedDate,
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: blocks,
+                transcriptMetadata: nil,
+                transcriptSegments: []
+            )
+            newlyCreated.append(item)
+            existingArticleIDs.insert(articleID)
+            existingURLs.insert(canonicalURL)
+        }
+
+        guard !newlyCreated.isEmpty else { return 0 }
+        let sortedNewestFirst = newlyCreated.sorted { $0.savedAt > $1.savedAt }
+        items.insert(contentsOf: sortedNewestFirst, at: 0)
+        for item in sortedNewestFirst {
+            persist(item, includeContent: true)
+        }
+        let added = sortedNewestFirst.count
+        bannerMessage = "Synced \(added) new newsletter\(added == 1 ? "" : "s") to Inbox"
+        return added
+    }
+
+    private static func sanitizedNewsletterBlocks(_ blocks: [ContentBlock]?) -> [ContentBlock] {
+        guard let blocks, !blocks.isEmpty else { return [] }
+        var normalized: [ContentBlock] = []
+        for block in blocks {
+            let rawType = block.blockType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let blockType = rawType == "quote" ? "blockquote" : (rawType.isEmpty ? "paragraph" : rawType)
+            let text = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ref = block.mediaRef?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanRef = (ref?.isEmpty == false) ? ref : nil
+
+            if blockType == "image" {
+                guard cleanRef != nil else { continue }
+            } else if blockType != "divider" {
+                guard !text.isEmpty else { continue }
+            }
+
+            let position = normalized.count
+            let locator = block.locatorID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? LocatorBuilder.blockLocator(position: position, plainText: text.isEmpty ? (cleanRef ?? blockType) : text)
+                : block.locatorID
+            normalized.append(
+                ContentBlock(
+                    locatorID: locator,
+                    position: position,
+                    blockType: blockType,
+                    level: block.level,
+                    plainText: text,
+                    mediaRef: cleanRef
+                )
+            )
+        }
+        return normalized
+    }
+
+    private static func gmailParagraphBlocks(plainText: String, fallbackSnippet: String) -> [ContentBlock] {
+        let normalized = plainText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var chunks: [String] = []
+        if !normalized.isEmpty {
+            let doubleLineChunks = normalized
+                .components(separatedBy: "\n\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if doubleLineChunks.count > 1 {
+                chunks = doubleLineChunks
+            } else {
+                let singleLineChunks = normalized
+                    .components(separatedBy: "\n")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                chunks = singleLineChunks.isEmpty ? doubleLineChunks : singleLineChunks
+            }
+        }
+
+        if chunks.isEmpty {
+            let trimmedSnippet = fallbackSnippet.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSnippet.isEmpty {
+                chunks = [trimmedSnippet]
+            }
+        }
+
+        return chunks.enumerated().map { index, paragraph in
+            ContentBlock(
+                locatorID: LocatorBuilder.blockLocator(position: index, plainText: paragraph),
+                position: index,
+                blockType: "paragraph",
+                plainText: paragraph
+            )
+        }
+    }
+
+    private static func gmailSourceDomain(from senderEmail: String) -> String {
+        let trimmed = senderEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let atIndex = trimmed.lastIndex(of: "@") {
+            let domain = String(trimmed[trimmed.index(after: atIndex)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !domain.isEmpty {
+                return domain
+            }
+        }
+        return "newsletter.readerpod.local"
+    }
+
+    private static func parseGmailReceivedDate(_ raw: String?) -> Date {
+        guard let raw else { return Date() }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Date() }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed) {
+            return date
+        }
+        return Date()
+    }
+
     func rotateNewsletterAddress() {
-        let token = String(UUID().uuidString.prefix(6)).lowercased()
-        newsletterForwardingAddress = "reader-\(token)@mail.getreaderpod.app"
+        let alias = Self.generateForwardingAlias()
+        UserDefaults.standard.set(alias, forKey: Self.forwardingAliasDefaultsKey)
+        newsletterForwardingAddress = "reader-\(alias)@mail.getreaderpod.app"
         bannerMessage = "Newsletter forwarding address rotated."
     }
 
@@ -652,10 +1351,10 @@ public extension ReaderPodAppStore {
                     sourceName: "Hacker News",
                     sourceDomain: "sqlite.org",
                     authors: ["D. Richard Hipp"],
-                    title: "Designing Local-First Software for Calm Focus",
+                    title: "Write-Ahead Logging in SQLite",
                     summary: "External Hacker News discussion on SQLite WAL concurrency for mobile extensions and offline-first sync.",
                     detectedLanguage: "en",
-                    translatedTitle: "为专注而设计的本地优先软件",
+                    translatedTitle: "SQLite 预写式日志（WAL）机制",
                     translatedSummary: "Hacker News 热门讨论：SQLite WAL 并发机制在移动端扩展与离线优先同步中的实践。",
                     readingTimeMinutes: 14,
                     coverImageURL: nil,
@@ -664,7 +1363,7 @@ public extension ReaderPodAppStore {
                     reasonKind: .externalTrending,
                     reasonLabel: "External Trending · Hacker News",
                     publishedAt: Date().addingTimeInterval(-3_600 * 8),
-                    blocks: makeBlocks("Designing Local-First Software for Calm Focus", [
+                    blocks: makeBlocks("Write-Ahead Logging in SQLite", [
                         "Idempotency keys and monotonic cursors eliminate duplicate writes when mobile clients reconnect after hours offline.",
                         "Local-first tools keep your library readable on flights, subways, and slow networks without sacrificing cross-device sync."
                     ])
@@ -735,10 +1434,10 @@ public extension ReaderPodAppStore {
                     sourceName: "The Atlantic Archive",
                     sourceDomain: "theatlantic.com",
                     authors: ["Vannevar Bush"],
-                    title: "On Reading Books Twice and Keeping Margin Notes",
+                    title: "As We May Think",
                     summary: "An enduring meditation on associative trails, personal libraries, and how tools extend human memory.",
                     detectedLanguage: "en",
-                    translatedTitle: "关于重读经典与保留批注笔记",
+                    translatedTitle: "诚如所思",
                     translatedSummary: "一篇关于联想路径、个人藏书馆以及工具如何延展人类记忆的经典沉思。",
                     readingTimeMinutes: 16,
                     coverImageURL: nil,
@@ -747,7 +1446,7 @@ public extension ReaderPodAppStore {
                     reasonKind: .timelessClassic,
                     reasonLabel: "Timeless Classic",
                     publishedAt: Date().addingTimeInterval(-86_400 * 365),
-                    blocks: makeBlocks("On Reading Books Twice and Keeping Margin Notes", [
+                    blocks: makeBlocks("As We May Think", [
                         "A personal archive is only truly yours when open JSON and Markdown exports work reliably at any time.",
                         "Good typography disappears so the author's argument can take center stage without visual fatigue."
                     ])
@@ -755,4 +1454,116 @@ public extension ReaderPodAppStore {
             ]
         )
     ]
+}
+
+// MARK: - LiveServicesManager Auth & Error Mapping Helpers
+
+enum AccountErrorRecovery: Equatable, Sendable {
+    case retry
+    case signInAgain
+    case editEmail
+    case resendCode
+}
+
+struct AccountErrorPresentation: Equatable, Sendable {
+    let title: String
+    let message: String
+    let recovery: AccountErrorRecovery
+}
+
+extension LiveServicesManager {
+    public static var isSignedIn: Bool {
+        currentUserID != nil
+    }
+
+    static func classifyAccountMutationError(_ error: Error, defaultTitle: String) -> AccountErrorPresentation {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                return AccountErrorPresentation(
+                    title: "You're Offline",
+                    message: "Connect to the internet and try again.",
+                    recovery: .retry
+                )
+            case .timedOut:
+                return AccountErrorPresentation(
+                    title: defaultTitle,
+                    message: "The request timed out. Check your connection and try again.",
+                    recovery: .retry
+                )
+            default:
+                return AccountErrorPresentation(
+                    title: defaultTitle,
+                    message: "Couldn't reach ReaderPod right now. Check your connection and try again.",
+                    recovery: .retry
+                )
+            }
+        }
+        if let accountError = error as? AccountActionError, accountError == .notSignedIn {
+            return AccountErrorPresentation(
+                title: "Sign In Required",
+                message: "Your session has expired. Sign in again to continue.",
+                recovery: .signInAgain
+            )
+        }
+        if let deletionError = error as? AccountDeletionError {
+            switch deletionError {
+            case .missingAuthToken:
+                return AccountErrorPresentation(
+                    title: "Sign In Required",
+                    message: deletionError.localizedDescription,
+                    recovery: .signInAgain
+                )
+            case .serverErasureFailed, .tokenRevocationFailed:
+                return AccountErrorPresentation(
+                    title: defaultTitle,
+                    message: deletionError.localizedDescription,
+                    recovery: .retry
+                )
+            }
+        }
+        let raw = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
+        if raw.contains("reverification") || raw.contains("recent") || raw.contains("session_step_up")
+            || raw.contains("unauthorized") || raw.contains("401") || raw.contains("signed out")
+        {
+            return AccountErrorPresentation(
+                title: "Recent Sign-In Required",
+                message: "For your security, please sign in again before making this account change.",
+                recovery: .signInAgain
+            )
+        }
+        if raw.contains("already") && (raw.contains("taken") || raw.contains("exists") || raw.contains("in use")) {
+            return AccountErrorPresentation(
+                title: "Email Already in Use",
+                message: "That email address is already linked to another ReaderPod account. Try a different email.",
+                recovery: .editEmail
+            )
+        }
+        if raw.contains("invalid") && raw.contains("email") {
+            return AccountErrorPresentation(
+                title: "Invalid Email Address",
+                message: "Please check the email format and try again.",
+                recovery: .editEmail
+            )
+        }
+        if raw.contains("expired") || raw.contains("verification_expired") {
+            return AccountErrorPresentation(
+                title: "Verification Code Expired",
+                message: "That code has expired. Send a new verification code and try again.",
+                recovery: .resendCode
+            )
+        }
+        if raw.contains("incorrect") || raw.contains("invalid_code") || raw.contains("form_code_incorrect") {
+            return AccountErrorPresentation(
+                title: "Incorrect Code",
+                message: "That verification code didn't match. Please double-check it and try again.",
+                recovery: .retry
+            )
+        }
+        return AccountErrorPresentation(
+            title: defaultTitle,
+            message: "We couldn't complete that request right now. Check your connection and try again.",
+            recovery: .retry
+        )
+    }
 }

@@ -32,6 +32,26 @@ public struct OnboardingView: View {
         NavigationStack(path: $navPath) {
             welcomeScreen
                 .toolbar(.hidden, for: .navigationBar)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if let onDismiss {
+                        HStack {
+                            Spacer()
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .readerPodGlassCircle(interactive: true)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss onboarding")
+                            .accessibilityIdentifier("onboarding.dismiss")
+                        }
+                        .padding(.top, 12)
+                        .padding(.trailing, 16)
+                    }
+                }
                 .navigationDestination(for: OnboardingFlowStep.self) { initialStep in
                     OnboardingPostCarouselFlow(
                         mode: authMode,
@@ -45,21 +65,6 @@ public struct OnboardingView: View {
                     )
                     .toolbar(.hidden, for: .navigationBar)
                 }
-        }
-        .overlay(alignment: .topTrailing) {
-            if let onDismiss, navPath.isEmpty {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .readerPodGlassCircle()
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 12)
-                .padding(.trailing, 16)
-                .accessibilityLabel("Dismiss onboarding")
-            }
         }
         .preferredColorScheme(.dark)
     }
@@ -86,55 +91,63 @@ public struct OnboardingView: View {
             .ignoresSafeArea()
             .accessibilityHidden(true)
 
-            VStack(spacing: 0) {
-                queueAnyFormatHero
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            GeometryReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        queueAnyFormatHero
+                            .frame(minHeight: 280)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                VStack(spacing: 0) {
-                    Text("Queue any format")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.top, 28)
+                        VStack(spacing: 0) {
+                            Text("Queue any format")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .padding(.top, 28)
 
-                    Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.82))
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                        .padding(.top, 10)
-                        .padding(.horizontal, 32)
-                        .fixedSize(horizontal: false, vertical: true)
+                            Text("Save articles, PDFs, X Posts, and more\nfor offline readability")
+                                .font(.system(size: 15, weight: .regular))
+                                .foregroundStyle(Color.white.opacity(0.82))
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(3)
+                                .padding(.top, 10)
+                                .padding(.horizontal, 32)
+                                .fixedSize(horizontal: false, vertical: true)
 
-                    OnboardingDirectAuthButtons(
-                        onSuccessOAuth: {
-                            navPath = [.survey]
-                        },
-                        onSelectEmail: {
-                            authMode = .getStarted
-                            navPath = [.email]
+                            OnboardingDirectAuthButtons(
+                                onSuccessOAuth: {
+                                    navPath = [.survey]
+                                },
+                                onSelectEmail: {
+                                    authMode = .getStarted
+                                    navPath = [.email]
+                                }
+                            )
+                            .padding(.horizontal, 20)
+                            .padding(.top, 26)
+                            .padding(.bottom, 22)
+                            .frame(maxWidth: 460)
                         }
-                    )
-                    .padding(.horizontal, 20)
-                    .padding(.top, 26)
-                    .padding(.bottom, 22)
-                    .frame(maxWidth: 460)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.black.opacity(0.0), location: 0.0),
+                                    .init(color: Color.black.opacity(0.68), location: 0.24),
+                                    .init(color: Color.black.opacity(0.88), location: 0.65),
+                                    .init(color: Color.black.opacity(0.96), location: 1.0)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .ignoresSafeArea(edges: .bottom)
+                            .allowsHitTesting(false)
+                        )
+                    }
+                    .frame(minHeight: proxy.size.height)
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
-                .background(
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.black.opacity(0.0), location: 0.0),
-                            .init(color: Color.black.opacity(0.68), location: 0.24),
-                            .init(color: Color.black.opacity(0.88), location: 0.65),
-                            .init(color: Color.black.opacity(0.96), location: 1.0)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .ignoresSafeArea(edges: .bottom)
-                    .allowsHitTesting(false)
-                )
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
     }
@@ -276,18 +289,123 @@ enum OnboardingFlowStep: Hashable, Equatable, Sendable {
     case proIntro
 }
 
+// MARK: - Friendly Error Mapping (P0-9 — Zero Raw Technical Strings)
+
+enum OnboardingErrorMapper {
+    static func friendlyAuthMessage(
+        for error: Error,
+        provider: String
+    ) -> (title: String, message: String, isExpiredCode: Bool) {
+        if let accountError = error as? LiveServicesManager.AccountActionError {
+            switch accountError {
+            case .notConfigured:
+                return (
+                    "Sign-In Unavailable",
+                    "Sign-in isn’t configured in this build yet. Please try again later.",
+                    false
+                )
+            case .notSignedIn:
+                return (
+                    "Sign In Required",
+                    "Please sign in to continue.",
+                    false
+                )
+            }
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                return ("No Internet Connection", "Check your internet connection and try again.", false)
+            case .timedOut:
+                return ("Request Timed Out", "The connection timed out. Please try again.", false)
+            default:
+                return ("Connection Problem", "We couldn’t reach ReaderPod right now. Check your connection and try again.", false)
+            }
+        }
+        let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
+        if combined.contains("expired") || combined.contains("code_expired") || combined.contains("verification_expired") {
+            return (
+                "Code Expired",
+                "Your verification code has expired. Request a new 6-digit code to continue.",
+                true
+            )
+        }
+        if combined.contains("incorrect") || combined.contains("form_code_incorrect") || combined.contains("invalid_code") || combined.contains("verification failed") {
+            return (
+                "Incorrect Code",
+                "That 6-digit code didn’t match. Double-check your email or request a new code.",
+                false
+            )
+        }
+        if combined.contains("too_many") || combined.contains("rate_limit") || combined.contains("too many") {
+            return (
+                "Too Many Attempts",
+                "Please wait a moment before trying again.",
+                false
+            )
+        }
+        if combined.contains("invalid_email") || combined.contains("form_param_format_invalid") || combined.contains("email address") && combined.contains("invalid") {
+            return (
+                "Invalid Email",
+                "Enter a valid email address and try again.",
+                false
+            )
+        }
+        if combined.contains("offline") || combined.contains("network") || combined.contains("timed out") || combined.contains("cannot connect") {
+            return (
+                "No Internet Connection",
+                "Check your internet connection and try again.",
+                false
+            )
+        }
+        return (
+            "\(provider) Sign In Failed",
+            "We couldn’t complete \(provider) sign-in right now. Please try again.",
+            false
+        )
+    }
+
+    static func friendlyImportMessage(for error: Error) -> String {
+        if let importError = error as? FileImportError, let description = importError.errorDescription {
+            return description
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case NSFileReadNoPermissionError:
+                return "ReaderPod doesn’t have permission to open this file. Move it to iCloud Drive or On My iPhone and try again."
+            case NSFileReadNoSuchFileError:
+                return "The selected file couldn’t be found. Make sure it’s downloaded to this device and try again."
+            case NSFileReadCorruptFileError:
+                return "This file appears damaged or unreadable. Try exporting a fresh copy and importing again."
+            default:
+                break
+            }
+        }
+        return "ReaderPod couldn’t read this file. Choose a supported export format and try again."
+    }
+}
+
 // MARK: - Direct 3-Button Liquid Glass Auth Stack (Apple, Google, Email + HIG Native Alert)
 
 struct OnboardingDirectAuthButtons: View {
     private enum OAuthProvider {
         case apple
         case google
+
+        var displayName: String {
+            switch self {
+            case .apple: return "Apple"
+            case .google: return "Google"
+            }
+        }
     }
 
     let onSuccessOAuth: () -> Void
     let onSelectEmail: () -> Void
 
     @State private var loadingProvider: OAuthProvider? = nil
+    @State private var failedProvider: OAuthProvider? = nil
     @State private var alertTitle: String = ""
     @State private var alertMessage: String = ""
     @State private var isShowingAlert: Bool = false
@@ -307,9 +425,41 @@ struct OnboardingDirectAuthButtons: View {
             }
         }
         .alert(alertTitle, isPresented: $isShowingAlert) {
-            Button("OK", role: .cancel) {}
+            if let retryProvider = failedProvider {
+                Button("Try Again") {
+                    failedProvider = nil
+                    startOAuth(retryProvider)
+                }
+                Button("Cancel", role: .cancel) { failedProvider = nil }
+            } else {
+                Button("OK", role: .cancel) {}
+            }
         } message: {
             Text(alertMessage)
+        }
+    }
+
+    private func startOAuth(_ provider: OAuthProvider) {
+        guard !isLoading else { return }
+        Task {
+            loadingProvider = provider
+            do {
+                let signedIn: Bool
+                switch provider {
+                case .apple: signedIn = try await LiveServicesManager.signInWithApple()
+                case .google: signedIn = try await LiveServicesManager.signInWithGoogle()
+                }
+                if signedIn {
+                    onSuccessOAuth()
+                }
+            } catch {
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: provider.displayName)
+                failedProvider = provider
+                alertTitle = mapped.title
+                alertMessage = mapped.message
+                isShowingAlert = true
+            }
+            loadingProvider = nil
         }
     }
 
@@ -317,25 +467,12 @@ struct OnboardingDirectAuthButtons: View {
         VStack(spacing: 12) {
             // 1. Continue with Apple
             Button {
-                Task {
-                    loadingProvider = .apple
-                    do {
-                        let signedIn = try await LiveServicesManager.signInWithApple()
-                        if signedIn {
-                            onSuccessOAuth()
-                        }
-                    } catch {
-                        alertTitle = "Apple Sign In Failed"
-                        alertMessage = error.localizedDescription
-                        isShowingAlert = true
-                    }
-                    loadingProvider = nil
-                }
+                startOAuth(.apple)
             } label: {
                 HStack(spacing: 10) {
                     if loadingProvider == .apple {
                         ProgressView()
-                            .tint(Color(red: 0.08, green: 0.08, blue: 0.09))
+                            .tint(Color.black)
                     } else {
                         Image(systemName: "apple.logo")
                             .font(.system(size: 17, weight: .semibold))
@@ -343,10 +480,11 @@ struct OnboardingDirectAuthButtons: View {
                             .font(.system(size: 16, weight: .semibold))
                     }
                 }
-                .foregroundStyle(Color(red: 0.08, green: 0.08, blue: 0.09))
+                .foregroundStyle(Color.black)
                 .frame(maxWidth: .infinity)
                 .frame(height: 52)
-                .readerPodGlassCapsule(prominent: true)
+                .background(Color.white, in: Capsule())
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isLoading)
@@ -354,20 +492,7 @@ struct OnboardingDirectAuthButtons: View {
 
             // 2. Continue with Google (real 4-color Google G icon + Liquid Glass)
             Button {
-                Task {
-                    loadingProvider = .google
-                    do {
-                        let signedIn = try await LiveServicesManager.signInWithGoogle()
-                        if signedIn {
-                            onSuccessOAuth()
-                        }
-                    } catch {
-                        alertTitle = "Google Sign In Failed"
-                        alertMessage = error.localizedDescription
-                        isShowingAlert = true
-                    }
-                    loadingProvider = nil
-                }
+                startOAuth(.google)
             } label: {
                 HStack(spacing: 10) {
                     if loadingProvider == .google {

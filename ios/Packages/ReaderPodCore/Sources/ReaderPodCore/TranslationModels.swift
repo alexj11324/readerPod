@@ -227,3 +227,211 @@ public struct LocalTranslationRecord: Codable, FetchableRecord, PersistableRecor
         )
     }
 }
+
+// MARK: - Proactive Sliding Lookahead Viewport Translation Planner
+
+public struct TranslationViewportBlockDescriptor: Equatable, Sendable {
+    public let locatorID: String
+    public let isTranslatable: Bool
+    public let isTranslated: Bool
+
+    public init(locatorID: String, isTranslatable: Bool, isTranslated: Bool) {
+        self.locatorID = locatorID
+        self.isTranslatable = isTranslatable
+        self.isTranslated = isTranslated
+    }
+}
+
+public struct TranslationViewportPlan: Equatable, Sendable {
+    public let locatorIDsToTranslate: [String]
+    public let hasVisibleUntranslated: Bool
+
+    public init(locatorIDsToTranslate: [String], hasVisibleUntranslated: Bool) {
+        self.locatorIDsToTranslate = locatorIDsToTranslate
+        self.hasVisibleUntranslated = hasVisibleUntranslated
+    }
+}
+
+public enum TranslationViewportPlanner {
+    /// Target number of translatable prose blocks kept translated ahead of the reader's anchor
+    /// (~2.5–3.5 phone screens; skips images, videos, code, formulas, and dividers).
+    public static let lookaheadTarget = 16
+    /// Immediate visible viewport budget starting at `anchorIndex`.
+    public static let visibleImmediateWindow = 6
+    /// Proactive prefetch threshold: once fewer than `refillWatermark` contiguous translated prose
+    /// blocks remain ahead of `anchorIndex`, fetch the next chunk in the background before the
+    /// reader scrolls into untranslated text.
+    public static let refillWatermark = 8
+    /// Maximum untranslated prose blocks queued per viewport translation cycle.
+    public static let maxBlocksPerCycle = 14
+
+    public static func plan(
+        blocks: [TranslationViewportBlockDescriptor],
+        anchorIndex: Int,
+        lookaheadTarget: Int = TranslationViewportPlanner.lookaheadTarget,
+        visibleImmediateWindow: Int = TranslationViewportPlanner.visibleImmediateWindow,
+        refillWatermark: Int = TranslationViewportPlanner.refillWatermark,
+        maxBlocksPerCycle: Int = TranslationViewportPlanner.maxBlocksPerCycle
+    ) -> TranslationViewportPlan {
+        guard !blocks.isEmpty else {
+            return TranslationViewportPlan(locatorIDsToTranslate: [], hasVisibleUntranslated: false)
+        }
+        let windowStart = min(max(0, anchorIndex), blocks.count - 1)
+
+        // Scan forward strictly from windowStart (never anchorIndex - N, preventing above-viewport CLS).
+        var translatableAhead: [TranslationViewportBlockDescriptor] = []
+        translatableAhead.reserveCapacity(lookaheadTarget)
+        for idx in windowStart..<blocks.count {
+            let block = blocks[idx]
+            if block.isTranslatable {
+                translatableAhead.append(block)
+                if translatableAhead.count >= lookaheadTarget {
+                    break
+                }
+            }
+        }
+        guard !translatableAhead.isEmpty else {
+            return TranslationViewportPlan(locatorIDsToTranslate: [], hasVisibleUntranslated: false)
+        }
+
+        let visibleSlice = translatableAhead.prefix(visibleImmediateWindow)
+        let hasVisibleUntranslated = visibleSlice.contains { !$0.isTranslated }
+        let contiguousTranslatedAhead = translatableAhead.prefix { $0.isTranslated }.count
+
+        guard hasVisibleUntranslated || contiguousTranslatedAhead < refillWatermark else {
+            return TranslationViewportPlan(locatorIDsToTranslate: [], hasVisibleUntranslated: false)
+        }
+
+        let targetIDs = Array(
+            translatableAhead
+                .filter { !$0.isTranslated }
+                .prefix(maxBlocksPerCycle)
+                .map(\.locatorID)
+        )
+        return TranslationViewportPlan(
+            locatorIDsToTranslate: targetIDs,
+            hasVisibleUntranslated: hasVisibleUntranslated
+        )
+    }
+}
+
+// MARK: - Script-Paired Typography Run Segmentation
+
+/// Detects contiguous CJK (Hanzi + CJK symbols/fullwidth punctuation + CJK-adjacent typographic
+/// punctuation) character runs so mixed-script text renders Latin characters in the user's Latin
+/// typeface (e.g., Newsreader) and Chinese prose in their chosen Chinese typeface
+/// (e.g., 思源宋体 / NotoSerifSC-Regular) across both SwiftUI `AttributedString` and TextKit 2.
+public enum ScriptFontRunDetector {
+    /// Returns true if a Unicode scalar is unambiguously CJK (Hanzi, CJK punctuation, or fullwidth forms).
+    public static func isStrongCJKScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x2E80...0x2FDF, // CJK Radicals Supplement & Kangxi Radicals
+             0x3000...0x303F, // CJK Symbols and Punctuation (。、「」《》【】)
+             0x3100...0x312F, // Bopomofo
+             0x31A0...0x31BF, // Bopomofo Extended
+             0x3400...0x4DBF, // CJK Unified Ideographs Extension A
+             0x4E00...0x9FFF, // CJK Unified Ideographs
+             0xF900...0xFAFF, // CJK Compatibility Ideographs
+             0xFE30...0xFE4F, // CJK Compatibility Forms
+             0xFE50...0xFE6F, // Small Form Variants
+             0xFF00...0xFFEF, // Halfwidth and Fullwidth Forms (（）：，！？)
+             0x20000...0x2FA1F, // CJK Extensions B–F & Compatibility Supplement
+             0x30000...0x323AF: // CJK Extensions G–I
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns true if a character contains at least one strong CJK scalar.
+    public static func isStrongCJKCharacter(_ character: Character) -> Bool {
+        character.unicodeScalars.contains(where: isStrongCJKScalar)
+    }
+
+    /// Returns true if `text` contains any strong CJK scalar.
+    public static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isStrongCJKScalar)
+    }
+
+    /// Typographic punctuation shared between Latin and CJK that adopts CJK metrics when
+    /// immediately adjacent to strong CJK characters (e.g., “独立思考”——亚当·斯密……).
+    public static func isAmbiguousCJKPunctuation(_ character: Character) -> Bool {
+        switch character {
+        case "\u{201C}", "\u{201D}", // “ ”
+             "\u{2018}", "\u{2019}", // ‘ ’
+             "\u{2014}", "\u{2013}", // — –
+             "\u{2026}",             // …
+             "\u{00B7}":             // ·
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns contiguous `Range<String.Index>` slices in `text` that should be rendered with
+    /// the paired Chinese typeface. Pure Latin/ASCII strings short-circuit with an empty array.
+    public static func cjkCharacterRanges(in text: String) -> [Range<String.Index>] {
+        guard !text.isEmpty, containsCJK(text) else {
+            return []
+        }
+
+        var indices: [String.Index] = []
+        var strongFlags: [Bool] = []
+        var ambiguousFlags: [Bool] = []
+        indices.reserveCapacity(text.count)
+        strongFlags.reserveCapacity(text.count)
+        ambiguousFlags.reserveCapacity(text.count)
+
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let char = text[idx]
+            indices.append(idx)
+            let strong = isStrongCJKCharacter(char)
+            strongFlags.append(strong)
+            ambiguousFlags.append(!strong && isAmbiguousCJKPunctuation(char))
+            idx = text.index(after: idx)
+        }
+
+        let count = indices.count
+        var isCJK = strongFlags
+
+        // Promote contiguous runs of ambiguous typographic punctuation (e.g., ——, ……, “, ”)
+        // when immediately bordered on either side by a strong CJK character.
+        var cursor = 0
+        while cursor < count {
+            if ambiguousFlags[cursor] {
+                let runStart = cursor
+                while cursor < count && ambiguousFlags[cursor] {
+                    cursor += 1
+                }
+                let runEnd = cursor
+                let leftStrong = runStart > 0 && strongFlags[runStart - 1]
+                let rightStrong = runEnd < count && strongFlags[runEnd]
+                if leftStrong || rightStrong {
+                    for pos in runStart..<runEnd {
+                        isCJK[pos] = true
+                    }
+                }
+            } else {
+                cursor += 1
+            }
+        }
+
+        var ranges: [Range<String.Index>] = []
+        var runStartIndex: String.Index?
+        for pos in 0..<count {
+            if isCJK[pos] {
+                if runStartIndex == nil {
+                    runStartIndex = indices[pos]
+                }
+            } else if let start = runStartIndex {
+                ranges.append(start..<indices[pos])
+                runStartIndex = nil
+            }
+        }
+        if let start = runStartIndex {
+            ranges.append(start..<text.endIndex)
+        }
+        return ranges
+    }
+}

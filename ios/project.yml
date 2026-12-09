@@ -91,6 +91,8 @@ targets:
           - LXGWWenKaiTC-Regular.ttf
           - NotoSerifSC-Regular.ttf
           - ZhuqueFangsong-Regular.ttf
+        UIBackgroundModes:
+          - audio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios

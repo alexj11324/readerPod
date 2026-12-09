@@ -10,13 +10,41 @@ import {
   type EmailTemplateName,
   type EmailTemplatePayloads,
 } from "./email-templates";
-import { handlePublicSiteRoute } from "./legal-pages";
+import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
 import { handleEntityResolve } from "./entity-resolver";
 import { handleAuthorResolve } from "./authors";
 import { handleWebExtract, isBlocklistedDomain } from "./extract";
+import { handleClassifyArticle } from "./classify";
+import {
+  extractPersonalApiToken,
+  handleInboundForwardedEmail,
+  handleIntegrationsRoute,
+  hasValidInternalWorkerSecret,
+  isPersonalApiTokenValue,
+  resetClerkJwksCacheForTests,
+  setClerkJwtVerifierForTests,
+  verifyClerkJWT,
+  verifyPersonalApiToken,
+  type InboundEmailMessage,
+  type IntegrationsEnv,
+} from "./integrations";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
+import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
+import {
+  handleDiscoverFeed,
+  handleDiscoverRelated,
+  handleDiscoverSectionPage,
+  handleDiscoverSignals,
+  refreshDiscoverCatalog,
+} from "./discover";
+import {
+  enqueueDiscoverPrewarmUrls,
+  prewarmDiscoverArticle,
+  type DiscoverPrewarmQueueMessage,
+  type PrewarmHandlers,
+} from "./discover-prewarm";
 import {
   BLOCK_TRANSLATION_SCHEMA,
   FOLIO_QA_PROMPT_VERSION,
@@ -28,10 +56,11 @@ import {
   buildSummarySystemInstruction,
 } from "./prompts";
 
-export interface Env extends IngestionEnv {
+export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   EMAIL?: SendEmail;
   INTERNAL_WORKER_SECRET?: string;
+  WORKER_SHARED_SECRET?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
   CLOUDFLARE_R2_BUCKET?: string;
@@ -39,7 +68,9 @@ export interface Env extends IngestionEnv {
   POSTHOG_PROJECT_TOKEN?: string;
   POSTHOG_HOST?: string;
   CF_ACCOUNT_ID?: string;
+  CF_AI_GATEWAY_ACCOUNT_ID?: string;
   CF_AIG_GATEWAY_ID?: string;
+  CF_AI_GATEWAY_ID?: string;
   CF_AIG_TOKEN?: string;
   CF_AIG_BYOK_ALIAS?: string;
   CF_VERTEX_PROJECT_ID?: string;
@@ -53,6 +84,10 @@ export interface Env extends IngestionEnv {
   PAYWALL_ALLOWLIST_DOMAINS?: string;
   EDGE_REQUIRE_AUTH?: string;
   EDGE_RATE_LIMIT_MAX_PER_MIN?: string;
+  GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
+  GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN?: string;
+  GOOGLE_RANKING_API_KEY?: string;
+  PLOY_SITE_ORIGIN?: string;
 }
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -62,6 +97,8 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   translation: 40,
   coreader: 25,
   entities: 40,
+  classify: 40,
+  integrations: 40,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -78,21 +115,51 @@ function getClientIp(request: Request): string {
   return "unknown";
 }
 
-function hasValidWorkerSecret(request: Request, env: Env): boolean {
-  const expected = (env.INTERNAL_WORKER_SECRET || "").trim();
-  if (!expected) return false;
-  const provided = (request.headers.get("X-Worker-Secret") || "").trim();
-  return provided.length > 0 && provided === expected;
+export { resetClerkJwksCacheForTests, setClerkJwtVerifierForTests, verifyClerkJWT };
+
+type ContainerFetchHook = (request: Request, env: Env) => Promise<Response>;
+let containerFetchOverride: ContainerFetchHook | null = null;
+
+export function setContainerFetchForTests(fetcher: ContainerFetchHook | null): void {
+  containerFetchOverride = fetcher;
 }
 
-export function verifyOptionalEdgeAuth(
+function getConfiguredWorkerSecret(
+  env: Pick<Env, "WORKER_SHARED_SECRET" | "INTERNAL_WORKER_SECRET">
+): string {
+  return (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+}
+
+function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
+  if (containerFetchOverride) {
+    return containerFetchOverride(request, env);
+  }
+  const container = getContainer(env.DJANGO_BACKEND, "primary");
+  return container.fetch(request);
+}
+
+function hasValidWorkerSecret(request: Request, env: Env): boolean {
+  return hasValidInternalWorkerSecret(request, env);
+}
+
+export async function verifyOptionalEdgeAuth(
   request: Request,
-  env: Env
-): { ok: true; trustedWorker: boolean } | { ok: false; response: Response } {
+  env: Env,
+  preverifiedApiUserId?: string
+): Promise<
+  | {
+      ok: true;
+      trustedWorker: boolean;
+      userId?: string;
+      authType?: "worker_secret" | "personal_api_token" | "bearer" | "anonymous";
+    }
+  | { ok: false; response: Response }
+> {
   if (hasValidWorkerSecret(request, env)) {
-    return { ok: true, trustedWorker: true };
+    return { ok: true, trustedWorker: true, authType: "worker_secret" };
   }
 
+  const requireStrictAuth = (env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true";
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (authHeader) {
     const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
@@ -105,10 +172,75 @@ export function verifyOptionalEdgeAuth(
         ),
       };
     }
-    return { ok: true, trustedWorker: false };
+
+    const token = match[1].trim();
+    if (isPersonalApiTokenValue(token)) {
+      if (preverifiedApiUserId) {
+        return {
+          ok: true,
+          trustedWorker: false,
+          userId: preverifiedApiUserId,
+          authType: "personal_api_token",
+        };
+      }
+      const verified = await verifyPersonalApiToken(request, env);
+      if (!verified.ok || !verified.userId) {
+        return {
+          ok: false,
+          response: Response.json(
+            { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token" },
+            {
+              status: 401,
+              headers: {
+                "WWW-Authenticate": 'Bearer error="invalid_token"',
+                "Cache-Control": "no-store",
+              },
+            }
+          ),
+        };
+      }
+      return {
+        ok: true,
+        trustedWorker: false,
+        userId: verified.userId,
+        authType: "personal_api_token",
+      };
+    }
+
+    if (requireStrictAuth) {
+      const verifiedJwt = await verifyClerkJWT(token, env);
+      if (!verifiedJwt.ok || !verifiedJwt.sub) {
+        const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+        const message =
+          verifiedJwt.reason === "token_expired"
+            ? "Authorization token has expired"
+            : "Invalid or unverified Clerk JWT";
+        return {
+          ok: false,
+          response: Response.json(
+            { code, message },
+            {
+              status: 401,
+              headers: {
+                "WWW-Authenticate": 'Bearer error="invalid_token"',
+                "Cache-Control": "no-store",
+              },
+            }
+          ),
+        };
+      }
+      return {
+        ok: true,
+        trustedWorker: false,
+        userId: verifiedJwt.sub,
+        authType: "bearer",
+      };
+    }
+
+    return { ok: true, trustedWorker: false, authType: "bearer" };
   }
 
-  if ((env.EDGE_REQUIRE_AUTH || "").trim().toLowerCase() === "true") {
+  if (requireStrictAuth) {
     return {
       ok: false,
       response: Response.json(
@@ -118,13 +250,42 @@ export function verifyOptionalEdgeAuth(
     };
   }
 
-  return { ok: true, trustedWorker: false };
+  return { ok: true, trustedWorker: false, authType: "anonymous" };
+}
+
+export function buildContainerForwardRequest(
+  request: Request,
+  options: { pathname?: string; verifiedApiUserId?: string; workerSecret?: string } = {}
+): Request {
+  const targetUrl = new URL(request.url);
+  if (options.pathname) {
+    targetUrl.pathname = options.pathname;
+  }
+  const headers = new Headers(request.headers);
+  headers.delete("X-ReaderPod-Api-User-Id");
+  headers.delete("X-Worker-Secret");
+  if (options.verifiedApiUserId) {
+    headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
+    const workerSecret = (options.workerSecret || "").trim();
+    if (workerSecret) {
+      headers.set("X-Worker-Secret", workerSecret);
+    }
+  }
+  const init: RequestInit & { duplex?: "half" } = {
+    method: request.method,
+    headers,
+  };
+  if (request.method !== "GET" && request.method !== "HEAD" && request.body !== null) {
+    init.body = request.body;
+    init.duplex = "half";
+  }
+  return new Request(targetUrl.toString(), init);
 }
 
 export function checkEdgeRateLimit(
   request: Request,
   env: Env,
-  routeGroup: "extract" | "translation" | "coreader" | "entities",
+  routeGroup: "extract" | "translation" | "coreader" | "entities" | "classify" | "integrations",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -189,7 +350,30 @@ export function stripJsonCodeFences(raw: string): string {
 
 const VERTEX_MODEL = "gemini-3.8-flash";
 
-type GeminiThinkingLevel = "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+export type GeminiThinkingLevel = "LOW" | "MEDIUM" | "HIGH";
+
+const VERTEX_RETRY_BASE_DELAYS_MS = [400, 900] as const;
+const VERTEX_MAX_RETRY_AFTER_MS = 3_000;
+
+function computeVertexRetryDelayMs(attempt: number, retryAfterHeader: string | null): number {
+  const raw = retryAfterHeader?.trim() || "";
+  if (raw) {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds >= 0 && seconds * 1000 <= VERTEX_MAX_RETRY_AFTER_MS) {
+      return Math.round(seconds * 1000);
+    }
+    const parsedDate = Date.parse(raw);
+    if (Number.isFinite(parsedDate)) {
+      const deltaMs = parsedDate - Date.now();
+      if (deltaMs >= 0 && deltaMs <= VERTEX_MAX_RETRY_AFTER_MS) {
+        return deltaMs;
+      }
+    }
+  }
+  const baseMs = VERTEX_RETRY_BASE_DELAYS_MS[Math.min(attempt, VERTEX_RETRY_BASE_DELAYS_MS.length - 1)];
+  const jitterMs = crypto.getRandomValues(new Uint32Array(1))[0] % 150;
+  return baseMs + jitterMs;
+}
 
 interface GroundingSource {
   title: string;
@@ -211,7 +395,7 @@ interface VertexGeminiOptions {
   enableGoogleSearch?: boolean;
 }
 
-async function callVertexGeminiDetailed(
+export async function callVertexGeminiDetailed(
   env: Env,
   systemInstruction: string,
   userPrompt: string,
@@ -247,18 +431,37 @@ async function callVertexGeminiDetailed(
     requestBody.tools = [{ googleSearch: {} }];
   }
 
-  const resp = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "cf-aig-authorization": `Bearer ${token}`,
-    },
-    body: JSON.stringify(requestBody),
-  });
+  const serializedBody = JSON.stringify(requestBody);
+  let resp: Response | undefined;
+  for (let attempt = 0; attempt <= VERTEX_RETRY_BASE_DELAYS_MS.length; attempt += 1) {
+    resp = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "cf-aig-authorization": `Bearer ${token}`,
+      },
+      body: serializedBody,
+    });
 
-  if (!resp.ok) {
+    if (resp.ok) {
+      break;
+    }
+
     const errText = await resp.text();
+    const isRetryable = resp.status === 429 || resp.status === 503;
+    if (isRetryable && attempt < VERTEX_RETRY_BASE_DELAYS_MS.length) {
+      const delayMs = computeVertexRetryDelayMs(attempt, resp.headers.get("Retry-After"));
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      continue;
+    }
+
     throw new Error(`Vertex AI HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+  }
+
+  if (!resp || !resp.ok) {
+    throw new Error("Vertex AI request failed after retries");
   }
 
   const data = (await resp.json()) as {
@@ -379,7 +582,7 @@ async function translateBlocksOnce(
     userPrompt,
     "application/json",
     BLOCK_TRANSLATION_SCHEMA,
-    "MINIMAL"
+    "LOW"
   );
   const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
     translations?: Array<{ locator_id: string; translated_text: string }>;
@@ -395,7 +598,11 @@ async function translateBlocksOnce(
   return result;
 }
 
-export async function handleLiveBlockTranslation(request: Request, env: Env): Promise<Response> {
+export async function handleLiveBlockTranslation(
+  request: Request,
+  env: Env,
+  ctx?: Pick<ExecutionContext, "waitUntil">
+): Promise<Response> {
   try {
     const body = (await request.json()) as {
       target_lang?: string;
@@ -413,53 +620,128 @@ export async function handleLiveBlockTranslation(request: Request, env: Env): Pr
         provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
         validated_count: 0,
         retried_count: 0,
+        cache_hits: 0,
+        cache_misses: 0,
         blocks: [],
       });
     }
 
-    const batchMap = await translateBlocksOnce(env, targetLang, blocks, articleTitle, articleContext, false);
+    const bucket = env.CONTENT_BUCKET;
+    const blockKeys = new Map<string, string>();
     const verified = new Map<string, string>();
-    const failedBlocks: Array<{ locator_id: string; text: string }> = [];
+    const missBlocks: Array<{ locator_id: string; text: string }> = [];
+    let cacheHits = 0;
 
-    for (const b of blocks) {
-      const candidate = batchMap.get(b.locator_id) || "";
-      if (isTranslationQualityValid(b.text, candidate, targetLang)) {
-        verified.set(b.locator_id, candidate);
-      } else {
-        failedBlocks.push(b);
-      }
-    }
-
-    // Batch-split fallback: retry failed/missing paragraphs individually (up to 4)
-    let retriedCount = 0;
-    if (failedBlocks.length > 0) {
-      const retryTargets = failedBlocks.slice(0, 4);
-      retriedCount = retryTargets.length;
-      const retryResults = await Promise.all(
-        retryTargets.map(async (block) => {
+    if (bucket) {
+      const lookups = await Promise.all(
+        blocks.map(async (block) => {
+          const normalizedText = normalizeCacheText(block.text);
+          const hash = await sha256Hex(`${targetLang}\n${normalizedText}`);
+          const r2Key = `cache/translations/v1/${targetLang}/${hash}.json`;
+          blockKeys.set(block.locator_id, r2Key);
           try {
-            const singleMap = await translateBlocksOnce(
-              env,
-              targetLang,
-              [block],
-              articleTitle,
-              articleContext,
-              true
-            );
-            const candidate = singleMap.get(block.locator_id) || "";
-            if (isTranslationQualityValid(block.text, candidate, targetLang)) {
-              return { locator_id: block.locator_id, translated_text: candidate };
+            const cachedObj = await bucket.get(r2Key);
+            if (cachedObj) {
+              const parsed = (await cachedObj.json()) as { translated_text?: string };
+              const candidate = (parsed.translated_text || "").trim();
+              if (candidate && isTranslationQualityValid(block.text, candidate, targetLang)) {
+                return { block, cachedText: candidate };
+              }
             }
           } catch {
-            // Leave out invalid translation rather than returning garbage
+            // Fall through to live Vertex AI on transient R2 read failure
           }
-          return null;
+          return { block, cachedText: null as string | null };
         })
       );
-      for (const r of retryResults) {
-        if (r) {
-          verified.set(r.locator_id, r.translated_text);
+
+      for (const entry of lookups) {
+        if (entry.cachedText) {
+          verified.set(entry.block.locator_id, entry.cachedText);
+          cacheHits += 1;
+        } else {
+          missBlocks.push(entry.block);
         }
+      }
+    } else {
+      missBlocks.push(...blocks);
+    }
+
+    const cacheMisses = missBlocks.length;
+    let retriedCount = 0;
+
+    if (missBlocks.length > 0) {
+      const batchMap = await translateBlocksOnce(
+        env,
+        targetLang,
+        missBlocks,
+        articleTitle,
+        articleContext,
+        false
+      );
+      const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
+      const failedBlocks: Array<{ locator_id: string; text: string }> = [];
+
+      for (const b of missBlocks) {
+        const candidate = batchMap.get(b.locator_id) || "";
+        if (isTranslationQualityValid(b.text, candidate, targetLang)) {
+          verified.set(b.locator_id, candidate);
+          newlyVerified.push({ locator_id: b.locator_id, translated_text: candidate });
+        } else {
+          failedBlocks.push(b);
+        }
+      }
+
+      // Batch-split fallback: retry failed/missing paragraphs individually (up to 4)
+      if (failedBlocks.length > 0) {
+        const retryTargets = failedBlocks.slice(0, 4);
+        retriedCount = retryTargets.length;
+        const retryResults = await Promise.all(
+          retryTargets.map(async (block) => {
+            try {
+              const singleMap = await translateBlocksOnce(
+                env,
+                targetLang,
+                [block],
+                articleTitle,
+                articleContext,
+                true
+              );
+              const candidate = singleMap.get(block.locator_id) || "";
+              if (isTranslationQualityValid(block.text, candidate, targetLang)) {
+                return { locator_id: block.locator_id, translated_text: candidate };
+              }
+            } catch {
+              // Leave out invalid translation rather than returning garbage
+            }
+            return null;
+          })
+        );
+        for (const r of retryResults) {
+          if (r) {
+            verified.set(r.locator_id, r.translated_text);
+            newlyVerified.push(r);
+          }
+        }
+      }
+
+      if (bucket && newlyVerified.length > 0) {
+        const cachedAt = new Date().toISOString();
+        const writes = newlyVerified.map((item) => {
+          const r2Key = blockKeys.get(item.locator_id);
+          if (!r2Key) return Promise.resolve();
+          return bucket.put(
+            r2Key,
+            JSON.stringify({
+              translated_text: item.translated_text,
+              target_lang: targetLang,
+              provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+              cached_at: cachedAt,
+            }),
+            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          );
+        });
+        await scheduleR2Write(ctx, Promise.all(writes));
       }
     }
 
@@ -470,13 +752,22 @@ export async function handleLiveBlockTranslation(request: Request, env: Env): Pr
         translated_text: verified.get(b.locator_id)!,
       }));
 
-    return Response.json({
-      target_lang: targetLang,
-      provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
-      validated_count: orderedOutput.length,
-      retried_count: retriedCount,
-      blocks: orderedOutput,
-    });
+    return Response.json(
+      {
+        target_lang: targetLang,
+        provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+        validated_count: orderedOutput.length,
+        retried_count: retriedCount,
+        cache_hits: cacheHits,
+        cache_misses: cacheMisses,
+        blocks: orderedOutput,
+      },
+      {
+        headers: {
+          "X-ReaderPod-Cache": cacheMisses === 0 && cacheHits > 0 ? "HIT" : cacheHits > 0 ? "PARTIAL" : "MISS",
+        },
+      }
+    );
   } catch (err) {
     return Response.json(
       { code: "TRANSLATION_UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) },
@@ -508,16 +799,74 @@ export function extractInlineLocatorCitations(
   return { cleanedMarkdown, citations };
 }
 
+function cleanFollowUpItem(raw: string): string {
+  return raw
+    .replace(/\[\[[A-Za-z0-9_:-]+\]\]/g, "")
+    .replace(/^\s*(?:[-*•–—]+|\d+\s*[.)、:])\s*/, "")
+    .replace(/^\s*["'“”‘’](.*)["'“”‘’]\s*$/, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeSuggestedFollowUps(items: unknown): string[] {
+  if (!Array.isArray(items)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (typeof item !== "string") continue;
+    const cleaned = cleanFollowUpItem(item);
+    if (cleaned.length < 3) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(cleaned);
+    if (result.length >= 3) break;
+  }
+  return result;
+}
+
+export function extractSuggestedFollowUps(markdown: string): {
+  cleanedMarkdown: string;
+  followUps: string[];
+} {
+  const rawLines: string[] = [];
+  let working = markdown;
+
+  // Match closed <<<FOLLOW_UPS>>>...<<<END_FOLLOW_UPS>>> blocks
+  working = working.replace(
+    /<<<\s*FOLLOW_UPS\s*>>>([\s\S]*?)<<<\s*END_FOLLOW_UPS\s*>>>/gi,
+    (_match, inner: string) => {
+      rawLines.push(...inner.split(/\r?\n/));
+      return "";
+    }
+  );
+
+  // Match unclosed <<<FOLLOW_UPS>>> block at end of output so raw markers never leak
+  working = working.replace(/<<<\s*FOLLOW_UPS\s*>>>([\s\S]*)$/i, (_match, inner: string) => {
+    rawLines.push(...inner.split(/\r?\n/));
+    return "";
+  });
+
+  // Strip any stray lone markers
+  working = working.replace(/<<<\s*(?:END_)?FOLLOW_UPS\s*>>>/gi, "");
+
+  const cleanedMarkdown = working.replace(/\n{3,}/g, "\n\n").trim();
+  const followUps = normalizeSuggestedFollowUps(rawLines);
+  return { cleanedMarkdown, followUps };
+}
+
 export async function handleLiveCoReaderAsk(
   request: Request,
   env: Env,
-  forceSummaryMode: boolean = false
+  forceSummaryMode: boolean = false,
+  ctx?: Pick<ExecutionContext, "waitUntil">
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
       article_title?: string;
       question?: string;
       mode?: "qa" | "summary";
+      force_refresh?: boolean;
       allow_external_context?: boolean;
       response_language?: string;
       history?: Array<{ role?: string; content?: string; text?: string }>;
@@ -566,6 +915,51 @@ export async function handleLiveCoReaderAsk(
 
     // Summary mode: dedicated systemInstruction, JSON output, NO Google Search (low latency & cost)
     if (isSummaryMode) {
+      const bucket = env.CONTENT_BUCKET;
+      const canUseSummaryCache = Boolean(bucket) && history.length === 0;
+      const summaryLang = responseLanguage || "default";
+      let summaryCacheKey: string | null = null;
+
+      if (canUseSummaryCache) {
+        const first1500Chars = normalizeCacheText(
+          blocks.map((b) => (b.plain_text || b.text || "").trim()).join(" ")
+        ).slice(0, 1500);
+        const articleTitleNorm = normalizeCacheText(body.article_title || "");
+        const hash = await sha256Hex(
+          `${FOLIO_SUMMARY_PROMPT_VERSION}|${summaryLang}|${articleTitleNorm}|${first1500Chars}`
+        );
+        summaryCacheKey = `cache/summaries/v1/${summaryLang}/${hash}.json`;
+
+        if (body.force_refresh !== true && bucket) {
+          try {
+            const cachedObj = await bucket.get(summaryCacheKey);
+            if (cachedObj) {
+              const cached = (await cachedObj.json()) as {
+                provider_model?: string;
+                answer_markdown?: string;
+                citations?: Array<{ locator_id: string; quoted_text?: string }>;
+              };
+              if (cached.answer_markdown?.trim()) {
+                return Response.json(
+                  {
+                    provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
+                    mode: "summary",
+                    answer_markdown: cached.answer_markdown,
+                    citations: (cached.citations || []).filter((c) => validIds.has(c.locator_id)),
+                    grounding_used: false,
+                    grounding_sources: [],
+                    cached: true,
+                  },
+                  { headers: { "X-ReaderPod-Cache": "HIT" } }
+                );
+              }
+            }
+          } catch {
+            // Ignore R2 read errors and fall through to live summary generation
+          }
+        }
+      }
+
       const summaryInstruction = buildSummarySystemInstruction(languageDirective);
       const raw = await callVertexGemini(env, summaryInstruction, userPrompt, "application/json", undefined, "LOW");
       const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
@@ -573,14 +967,36 @@ export async function handleLiveCoReaderAsk(
         citations?: Array<{ locator_id: string; quoted_text?: string }>;
       };
       const groundedCitations = (parsed.citations || []).filter((c) => validIds.has(c.locator_id));
-      return Response.json({
-        provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
-        mode: "summary",
-        answer_markdown: parsed.answer_markdown || "",
-        citations: groundedCitations,
-        grounding_used: false,
-        grounding_sources: [],
-      });
+      const answerMarkdown = parsed.answer_markdown || "";
+
+      if (bucket && summaryCacheKey && answerMarkdown.trim()) {
+        await scheduleR2Write(
+          ctx,
+          bucket.put(
+            summaryCacheKey,
+            JSON.stringify({
+              provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+              answer_markdown: answerMarkdown,
+              citations: groundedCitations,
+              cached_at: new Date().toISOString(),
+            }),
+            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          )
+        );
+      }
+
+      return Response.json(
+        {
+          provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
+          mode: "summary",
+          answer_markdown: answerMarkdown,
+          citations: groundedCitations,
+          grounding_used: false,
+          grounding_sources: [],
+          cached: false,
+        },
+        { headers: { "X-ReaderPod-Cache": "MISS" } }
+      );
     }
 
     // Folio Q&A mode: enable Vertex AI Grounding with Google Search (unless explicitly disabled)
@@ -593,7 +1009,8 @@ export async function handleLiveCoReaderAsk(
           temperature: 0.25,
           enableGoogleSearch: true,
         });
-        const { cleanedMarkdown, citations } = extractInlineLocatorCitations(grounded.text, blockTextById);
+        const { cleanedMarkdown: withoutFollowUps, followUps } = extractSuggestedFollowUps(grounded.text);
+        const { cleanedMarkdown, citations } = extractInlineLocatorCitations(withoutFollowUps, blockTextById);
         return Response.json({
           provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
           mode: "qa",
@@ -602,6 +1019,7 @@ export async function handleLiveCoReaderAsk(
           grounding_used: grounded.groundingUsed,
           grounding_queries: grounded.groundingQueries,
           grounding_sources: grounded.groundingSources,
+          suggested_follow_ups: followUps,
         });
       } catch {
         // Graceful fallback without Google Search so Folio Q&A never fails
@@ -613,16 +1031,21 @@ export async function handleLiveCoReaderAsk(
     const parsed = JSON.parse(stripJsonCodeFences(raw)) as {
       answer_markdown?: string;
       citations?: Array<{ locator_id: string; quoted_text?: string }>;
+      suggested_follow_ups?: unknown;
     };
     const groundedCitations = (parsed.citations || []).filter((c) => validIds.has(c.locator_id));
+    const { cleanedMarkdown, followUps: markerFollowUps } = extractSuggestedFollowUps(parsed.answer_markdown || "");
+    const structuredFollowUps = normalizeSuggestedFollowUps(parsed.suggested_follow_ups);
+    const suggestedFollowUps = structuredFollowUps.length > 0 ? structuredFollowUps : markerFollowUps;
 
     return Response.json({
       provider_model: `google-vertex-ai/${VERTEX_MODEL}`,
       mode: "qa",
-      answer_markdown: parsed.answer_markdown || "",
+      answer_markdown: cleanedMarkdown,
       citations: groundedCitations,
       grounding_used: false,
       grounding_sources: [],
+      suggested_follow_ups: suggestedFollowUps,
     });
   } catch (err) {
     return Response.json(
@@ -896,16 +1319,373 @@ async function handleDiscoverySearch(request: Request, env: Env): Promise<Respon
   }
 }
 
+function decodeBase64ToUint8Array(base64Input: string): Uint8Array {
+  const cleaned = base64Input.replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function synthesizeViaVercelFishS3Pro(
+  env: Env,
+  text: string,
+  voice: string
+): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+  const token = (env.CF_AIG_TOKEN || "").trim();
+  if (!token) return null;
+
+  const accountId = env.CF_ACCOUNT_ID || env.CF_AI_GATEWAY_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
+  const gatewayId = env.CF_AIG_GATEWAY_ID || env.CF_AI_GATEWAY_ID || "readerpod-ai-gateway";
+  const endpoint = `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/custom-vercel-ai-gateway/v4/ai/speech-model`;
+
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "cf-aig-authorization": `Bearer ${token}`,
+    "ai-gateway-protocol-version": "0.0.1",
+    "ai-speech-model-specification-version": "4",
+    "ai-model-id": "fish-audio/s3-pro",
+  };
+  if (env.CF_AIG_BYOK_ALIAS) {
+    headers["cf-aig-byok-alias"] = env.CF_AIG_BYOK_ALIAS;
+  }
+
+  const payload: Record<string, unknown> = {
+    text,
+    outputFormat: "mp3",
+  };
+  if (voice && !voice.startsWith("fish_official_")) {
+    payload.voice = voice;
+  }
+
+  try {
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) {
+      return null;
+    }
+
+    const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+    if (rawContentType.includes("application/json")) {
+      const data = (await resp.json()) as {
+        audio?: string | { base64?: string; data?: string };
+        base64?: string;
+        data?: string;
+      };
+      const base64Audio =
+        typeof data.audio === "string"
+          ? data.audio
+          : typeof data.audio?.base64 === "string"
+            ? data.audio.base64
+            : typeof data.audio?.data === "string"
+              ? data.audio.data
+              : typeof data.base64 === "string"
+                ? data.base64
+                : typeof data.data === "string"
+                  ? data.data
+                  : null;
+      if (!base64Audio) return null;
+      const decoded = decodeBase64ToUint8Array(base64Audio);
+      if (decoded.byteLength === 0) return null;
+      return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
+    }
+
+    const rawBytes = await resp.arrayBuffer();
+    if (rawBytes.byteLength === 0) return null;
+
+    // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
+    const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
+    if (firstByte === 0x7b) {
+      try {
+        const textBody = new TextDecoder().decode(rawBytes);
+        const data = JSON.parse(textBody) as {
+          audio?: string | { base64?: string; data?: string };
+          base64?: string;
+          data?: string;
+        };
+        const base64Audio =
+          typeof data.audio === "string"
+            ? data.audio
+            : typeof data.audio?.base64 === "string"
+              ? data.audio.base64
+              : typeof data.audio?.data === "string"
+                ? data.audio.data
+                : typeof data.base64 === "string"
+                  ? data.base64
+                  : typeof data.data === "string"
+                    ? data.data
+                    : null;
+        if (base64Audio) {
+          const decoded = decodeBase64ToUint8Array(base64Audio);
+          if (decoded.byteLength > 0) {
+            return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
+          }
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+
+    const contentType = rawContentType.startsWith("audio/")
+      ? rawContentType.split(";")[0].trim()
+      : "audio/mpeg";
+    return { bytes: rawBytes, contentType };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchWithStrictTimeout(
+  fetcher: (req: Request) => Promise<Response>,
+  req: Request,
+  timeoutMs: number
+): Promise<{ bytes: ArrayBuffer; contentType: string; status: number } | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const work = (async () => {
+      const resp = await fetcher(req);
+      if (!resp.ok) return null;
+      const bytes = await resp.arrayBuffer();
+      if (bytes.byteLength === 0) return null;
+      return {
+        bytes,
+        contentType: resp.headers.get("Content-Type") || "audio/mpeg",
+        status: resp.status,
+      };
+    })();
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    return await Promise.race([work, timeout]);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+export async function handleCachedTtsSynthesize(
+  request: Request,
+  env: Env,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  upstreamFetcher?: (req: Request) => Promise<Response>
+): Promise<Response> {
+  const rawBody = await request.text();
+  interface TtsProxyBody {
+    text?: string;
+    provider?: string;
+    voice_id?: string;
+    voice?: string;
+    language?: string;
+    lang?: string;
+    speed?: number | string;
+  }
+
+  let parsedBody: TtsProxyBody | null = null;
+
+  try {
+    parsedBody = JSON.parse(rawBody) as TtsProxyBody | null;
+  } catch {
+    parsedBody = null;
+  }
+
+  const normalizedText = normalizeCacheText(parsedBody?.text || "");
+  const bucket = env.CONTENT_BUCKET;
+  let r2Key: string | null = null;
+
+  if (bucket && normalizedText) {
+    const provider = (parsedBody?.provider || "edge_tts").trim();
+    const voice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
+    const lang = (parsedBody?.language || parsedBody?.lang || "").trim();
+    const speed =
+      parsedBody?.speed !== undefined && parsedBody?.speed !== null ? String(parsedBody.speed) : "1";
+    const hash = await sha256Hex(`${provider}|${voice}|${lang}|${speed}|${normalizedText}`);
+    r2Key = `cache/tts/v1/${hash}.bin`;
+
+    try {
+      const cached = await bucket.get(r2Key);
+      if (cached) {
+        const hitHeaders: Record<string, string> = {
+          "Content-Type": cached.httpMetadata?.contentType || "audio/mpeg",
+          "X-ReaderPod-Cache": "HIT",
+          "Cache-Control": "public, max-age=86400",
+        };
+        const cachedProvider = cached.customMetadata?.ttsProvider;
+        if (cachedProvider) {
+          hitHeaders["X-ReaderPod-TTS-Provider"] = cachedProvider;
+        }
+        return new Response(cached.body, {
+          status: 200,
+          headers: hitHeaders,
+        });
+      }
+    } catch {
+      // Fall through to TTS synthesis on R2 read error
+    }
+  }
+
+  const requestedProvider = (parsedBody?.provider || "edge_tts").trim();
+  const requestedVoice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
+
+  const resolveEdgeTtsFallbackVoice = (voiceId: string, text: string): string => {
+    const knownMap: Record<string, string> = {
+      "933563129e564b19a115bedd57b7406a": "en-US-AriaNeural",
+      "b545c585f631496c914815291da4e893": "en-US-JennyNeural",
+      "8ef4a238714b45718ce04243307c57a7": "en-US-EmmaNeural",
+      "802e3bc2b27e49c2995d23ef70e6ac89": "en-GB-SoniaNeural",
+      "54a5170264694bfc8e9ad98df7bd89c3": "zh-CN-XiaoxiaoNeural",
+      "59cb5986671546eaa6ca8ae6f29f6d22": "zh-CN-YunxiNeural",
+    };
+    if (knownMap[voiceId]) return knownMap[voiceId];
+    if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN-XiaoxiaoNeural";
+    if (/[\u3040-\u30ff]/.test(text)) return "ja-JP-NanamiNeural";
+    if (/[\uac00-\ud7af]/.test(text)) return "ko-KR-SunHiNeural";
+    return "en-US-AriaNeural";
+  };
+
+  const fetchUpstream = (req: Request): Promise<Response> =>
+    upstreamFetcher ? upstreamFetcher(req) : getContainer(env.DJANGO_BACKEND, "primary").fetch(req);
+
+  const persistAndReturn = async (
+    audioBytes: ArrayBuffer,
+    contentType: string,
+    ttsProvider: string,
+    status = 200
+  ): Promise<Response> => {
+    if (bucket && r2Key && audioBytes.byteLength > 0) {
+      await scheduleR2Write(
+        ctx,
+        bucket.put(r2Key, audioBytes, {
+          httpMetadata: { contentType },
+          customMetadata: { ttsProvider },
+        })
+      );
+    }
+    return new Response(audioBytes, {
+      status,
+      headers: {
+        "Content-Type": contentType,
+        "X-ReaderPod-Cache": "MISS",
+        "X-ReaderPod-TTS-Provider": ttsProvider,
+      },
+    });
+  };
+
+  const buildEdgeFallbackRequest = (text: string): Request => {
+    const fallbackVoice = resolveEdgeTtsFallbackVoice(requestedVoice, text);
+    const fallbackPayload = JSON.stringify({
+      text,
+      provider: "edge_tts",
+      voice_id: fallbackVoice,
+    });
+    const fallbackHeaders = new Headers(request.headers);
+    fallbackHeaders.set("Content-Type", "application/json");
+    return new Request(request.url, {
+      method: "POST",
+      headers: fallbackHeaders,
+      body: fallbackPayload,
+    });
+  };
+
+  // 3-Tier TTS Priority Chain for `fish_audio`:
+  //   Tier 1 (Primary): Vercel AI Gateway `fish-audio/s3-pro` via CF AI Gateway BYOK (8s timeout)
+  //   Tier 2 (Secondary): Fish Audio official free model (`s3-pro-free`) via Django container (strict 6s timeout)
+  //   Tier 3 (Final Fallback): Neural `edge_tts` via Django container
+  if (requestedProvider === "fish_audio" && parsedBody?.text) {
+    // Tier 1: Vercel AI Gateway `fish-audio/s3-pro` (8s timeout)
+    if (env.CF_AIG_TOKEN) {
+      const vercelResult = await synthesizeViaVercelFishS3Pro(env, parsedBody.text, requestedVoice);
+      if (vercelResult && vercelResult.bytes.byteLength > 0) {
+        return persistAndReturn(vercelResult.bytes, vercelResult.contentType, "vercel_fish_s3_pro");
+      }
+    }
+
+    // Tier 2: Fish Audio official free model (`s3-pro-free`) via Django container (strict 6s timeout)
+    const tier2Req = new Request(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: rawBody,
+      signal: AbortSignal.timeout(6000),
+    });
+    const fishFreeResult = await fetchWithStrictTimeout(fetchUpstream, tier2Req, 6000);
+    if (fishFreeResult && fishFreeResult.bytes.byteLength > 0) {
+      return persistAndReturn(
+        fishFreeResult.bytes,
+        fishFreeResult.contentType,
+        "fish_audio_free",
+        fishFreeResult.status
+      );
+    }
+
+    // Tier 3: Neural `edge_tts` fallback
+    const fallbackResp = await fetchUpstream(buildEdgeFallbackRequest(parsedBody.text));
+    if (!fallbackResp.ok) {
+      return fallbackResp;
+    }
+    const fallbackBytes = await fallbackResp.arrayBuffer();
+    return persistAndReturn(
+      fallbackBytes,
+      fallbackResp.headers.get("Content-Type") || "audio/mpeg",
+      "edge_tts_fallback",
+      fallbackResp.status
+    );
+  }
+
+  const forwarded = new Request(request.url, {
+    method: request.method,
+    headers: request.headers,
+    body: rawBody,
+  });
+
+  let upstream: Response | null = await fetchUpstream(forwarded);
+  let usedFallback = false;
+
+  if ((!upstream || !upstream.ok) && requestedProvider !== "edge_tts" && parsedBody?.text) {
+    upstream = await fetchUpstream(buildEdgeFallbackRequest(parsedBody.text));
+    usedFallback = true;
+  }
+
+  if (!upstream) {
+    return Response.json(
+      { code: "TTS_UPSTREAM_TIMEOUT", message: "TTS synthesis timed out." },
+      { status: 504 }
+    );
+  }
+
+  if (!upstream.ok) {
+    return upstream;
+  }
+
+  const contentType = upstream.headers.get("Content-Type") || "audio/mpeg";
+  const audioBytes = await upstream.arrayBuffer();
+  const ttsProvider = usedFallback ? "edge_tts_fallback" : requestedProvider;
+  return persistAndReturn(audioBytes, contentType, ttsProvider, upstream.status);
+}
+
 export class DjangoBackendContainer extends Container<Env> {
   defaultPort = 8000;
   sleepAfter = "10m";
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    const workerSharedSecret = getConfiguredWorkerSecret(env);
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
+      ...(workerSharedSecret
+        ? {
+            WORKER_SHARED_SECRET: workerSharedSecret,
+            INTERNAL_WORKER_SECRET: workerSharedSecret,
+          }
+        : {}),
       ...(env.DATABASE_URL ? { DATABASE_URL: env.DATABASE_URL } : {}),
       ...(env.POSTHOG_PROJECT_TOKEN ? { POSTHOG_PROJECT_TOKEN: env.POSTHOG_PROJECT_TOKEN } : {}),
       ...(env.POSTHOG_HOST ? { POSTHOG_HOST: env.POSTHOG_HOST } : {}),
@@ -951,18 +1731,63 @@ export default {
     if (url.pathname === "/v1/ops/canary") {
       return handleOpsCanary(request, env, ctx);
     }
-    if (request.method === "GET" || request.method === "HEAD") {
-      const publicPage = handlePublicSiteRoute(url.pathname);
-      if (publicPage) {
-        if (request.method === "HEAD") {
-          return new Response(null, {
-            status: publicPage.status,
-            headers: publicPage.headers,
-          });
-        }
-        return publicPage;
+    if (request.method === "POST" && url.pathname === "/v1/ops/discover/prewarm") {
+      const body = (await request.json().catch(() => ({}))) as {
+        url?: string;
+        enqueue_top?: number;
+        force?: boolean;
+        skip_tts?: boolean;
+      };
+      const handlers: PrewarmHandlers = {
+        extract: (req) => handleWebExtract(req, env, ctx),
+        summarize: (req) => handleLiveCoReaderAsk(req, env, true, ctx),
+        translate: (req) => handleLiveBlockTranslation(req, env, ctx),
+        synthesizeTts: (req) => handleCachedTtsSynthesize(req, env, ctx),
+      };
+      if (body.url && body.url.trim()) {
+        const result = await prewarmDiscoverArticle(body.url.trim(), env.CONTENT_BUCKET, handlers, {
+          force: body.force === true,
+          skipTts: body.skip_tts === true,
+        });
+        return Response.json(result, { status: result.status === "error" ? 502 : 200 });
       }
+      const catalog = await refreshDiscoverCatalog(env, ctx);
+      const urls = catalog.items.map((item) => item.canonical_url);
+      const queued = await enqueueDiscoverPrewarmUrls(urls, env, {
+        limit: typeof body.enqueue_top === "number" ? body.enqueue_top : 30,
+        force: body.force === true,
+      });
+      return Response.json(
+        {
+          status: "queued",
+          catalog_items: catalog.items.length,
+          ...queued,
+        },
+        { status: 202 }
+      );
     }
+    if (!isBackendReservedPath(url.pathname)) {
+      return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
+    }
+
+    let verifiedApiUserId: string | undefined;
+    if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
+      const verified = await verifyPersonalApiToken(request, env);
+      if (!verified.ok || !verified.userId) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token" },
+          {
+            status: 401,
+            headers: {
+              "WWW-Authenticate": 'Bearer error="invalid_token"',
+              "Cache-Control": "no-store",
+            },
+          }
+        );
+      }
+      verifiedApiUserId = verified.userId;
+    }
+
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const tpl = (url.searchParams.get("template") || "welcome") as EmailTemplateName;
       const samplePayloads: EmailTemplatePayloads = {
@@ -988,32 +1813,77 @@ export default {
     if (request.method === "POST" && url.pathname === "/v1/email/send-template") {
       return handleSendTemplateEmail(request, env);
     }
+    if (request.method === "GET" && (url.pathname === "/v1/library" || url.pathname === "/v1/library/")) {
+      const hasWorkerSecret = hasValidWorkerSecret(request, env);
+      const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
+      if (!hasWorkerSecret && !hasAuthHeader) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Authorization Bearer token is required" },
+          { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
+        );
+      }
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+
+      if (!env.DJANGO_BACKEND && !containerFetchOverride) {
+        return Response.json(
+          {
+            code: "BACKEND_UNAVAILABLE",
+            message: "Django backend container binding is not configured.",
+          },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+
+      const forwarded = buildContainerForwardRequest(request, {
+        pathname: "/v1/library/items",
+        verifiedApiUserId: auth.authType === "personal_api_token" ? auth.userId : undefined,
+        workerSecret: getConfiguredWorkerSecret(env),
+      });
+      try {
+        return await fetchDjangoContainer(env, forwarded);
+      } catch (err) {
+        return Response.json(
+          {
+            code: "BACKEND_UNAVAILABLE",
+            message: err instanceof Error ? err.message : "Django backend request failed.",
+          },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+    }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
-      const auth = verifyOptionalEdgeAuth(request, env);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
-      return handleLiveBlockTranslation(request, env);
+      return handleLiveBlockTranslation(request, env, ctx);
     }
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
     ) {
-      const auth = verifyOptionalEdgeAuth(request, env);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
-      return handleLiveCoReaderAsk(request, env, false);
+      return handleLiveCoReaderAsk(request, env, false, ctx);
     }
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/co-reader/co-reader/summary" || url.pathname === "/v1/ai/coreader/summary")
     ) {
-      const auth = verifyOptionalEdgeAuth(request, env);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
-      return handleLiveCoReaderAsk(request, env, true);
+      return handleLiveCoReaderAsk(request, env, true, ctx);
+    }
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/v1/reader-audio/audio/synthesize" || url.pathname === "/v1/tts")
+    ) {
+      return handleCachedTtsSynthesize(request, env, ctx);
     }
     if (
       request.method === "GET" &&
@@ -1025,32 +1895,71 @@ export default {
       return handleAuthorResolve(request, ctx, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
-      const auth = verifyOptionalEdgeAuth(request, env);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "entities");
       if (limited) return limited;
       return handleEntityResolve(request, env, callVertexGemini);
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
-      const auth = verifyOptionalEdgeAuth(request, env);
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
       return handleWebExtract(request, env, ctx);
     }
+    if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "classify");
+      if (limited) return limited;
+      return handleClassifyArticle(request, env, ctx);
+    }
+    if (url.pathname.startsWith("/v1/integrations/")) {
+      const normalizedPath = url.pathname.replace(/\/+$/, "");
+      const isPublicOAuthCallback =
+        request.method === "GET" && normalizedPath === "/v1/integrations/gmail/callback";
+      if (!isPublicOAuthCallback) {
+        const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+        if (!auth.ok) return auth.response;
+      }
+      const limited = checkEdgeRateLimit(request, env, "integrations");
+      if (limited) return limited;
+      const integrationResp = await handleIntegrationsRoute(request, env);
+      if (integrationResp) return integrationResp;
+    }
     if (request.method === "POST" && url.pathname === "/v1/discovery/search") {
       return handleDiscoverySearch(request, env);
     }
+    if (request.method === "GET" && url.pathname === "/v1/discover/feed") {
+      return handleDiscoverFeed(request, env, ctx);
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/v1/discover/sections/")) {
+      const slug = decodeURIComponent(url.pathname.slice("/v1/discover/sections/".length)).replace(/\/+$/, "");
+      return handleDiscoverSectionPage(request, slug, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
+      return handleDiscoverSignals(request, env, ctx);
+    }
+    if (request.method === "GET" && url.pathname === "/v1/discover/related") {
+      return handleDiscoverRelated(request, env, ctx);
+    }
     if (request.method === "POST" && url.pathname === "/v1/stt/transcribe") {
-      const rewrittenUrl = new URL(request.url);
-      rewrittenUrl.pathname = "/v1/reader-audio/audio/transcribe";
-      const forwardedRequest = new Request(rewrittenUrl.toString(), request);
-      const container = getContainer(env.DJANGO_BACKEND, "primary");
-      return container.fetch(forwardedRequest);
+      const forwardedRequest = buildContainerForwardRequest(request, {
+        pathname: "/v1/reader-audio/audio/transcribe",
+        verifiedApiUserId,
+        workerSecret: getConfiguredWorkerSecret(env),
+      });
+      return fetchDjangoContainer(env, forwardedRequest);
     }
     // Route /v1/* and all backend paths to the Django Cloudflare Container
-    const container = getContainer(env.DJANGO_BACKEND, "primary");
-    return container.fetch(request);
+    return fetchDjangoContainer(
+      env,
+      buildContainerForwardRequest(request, {
+        verifiedApiUserId,
+        workerSecret: getConfiguredWorkerSecret(env),
+      })
+    );
   },
 
   async scheduled(
@@ -1067,8 +1976,18 @@ export default {
       idempotencyKey: `cron-rss-due-${bucket}`,
     });
 
-    // Run L3 synthetic canary every 30 minutes (on :00 and :30 cron ticks)
+    // Refresh live Discover RSS/Atom catalog & run L3 synthetic canary every 30 minutes (on :00 and :30 cron ticks)
     if (scheduledDate.getUTCMinutes() % 30 === 0) {
+      try {
+        const snapshot = await refreshDiscoverCatalog(env, ctx);
+        await enqueueDiscoverPrewarmUrls(
+          snapshot.items.map((item) => item.canonical_url),
+          env,
+          { limit: 30 }
+        );
+      } catch {
+        // Discover refresh/prewarm failures are reported via PostHog; never fail RSS polling cron
+      }
       try {
         await runScheduledSyntheticCanary(controller, env, ctx);
       } catch {
@@ -1078,10 +1997,57 @@ export default {
   },
 
   async queue(
-    batch: MessageBatch<IngestionQueueMessage>,
+    batch: MessageBatch<IngestionQueueMessage | DiscoverPrewarmQueueMessage>,
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    await handleIngestionQueue(batch, env, ctx);
+    const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
+    const ingestionMessages: Message<IngestionQueueMessage>[] = [];
+
+    for (const message of batch.messages) {
+      const body = message.body as { kind?: string } | null;
+      if (body && body.kind === "discover_prewarm") {
+        prewarmMessages.push(message as Message<DiscoverPrewarmQueueMessage>);
+      } else {
+        ingestionMessages.push(message as Message<IngestionQueueMessage>);
+      }
+    }
+
+    if (prewarmMessages.length > 0) {
+      const handlers: PrewarmHandlers = {
+        extract: (req) => handleWebExtract(req, env, ctx),
+        summarize: (req) => handleLiveCoReaderAsk(req, env, true, ctx),
+        translate: (req) => handleLiveBlockTranslation(req, env, ctx),
+        synthesizeTts: (req) => handleCachedTtsSynthesize(req, env, ctx),
+      };
+      for (const msg of prewarmMessages) {
+        try {
+          await prewarmDiscoverArticle(msg.body.url, env.CONTENT_BUCKET, handlers, {
+            force: msg.body.force === true,
+          });
+          msg.ack();
+        } catch {
+          msg.retry({ delaySeconds: 60 });
+        }
+      }
+    }
+
+    if (ingestionMessages.length > 0) {
+      const filteredBatch: MessageBatch<IngestionQueueMessage> = {
+        queue: batch.queue,
+        messages: ingestionMessages,
+        ackAll: () => ingestionMessages.forEach((m) => m.ack()),
+        retryAll: (opts) => ingestionMessages.forEach((m) => m.retry(opts)),
+      };
+      await handleIngestionQueue(filteredBatch, env, ctx);
+    }
+  },
+
+  async email(
+    message: InboundEmailMessage,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    await handleInboundForwardedEmail(message, env, ctx);
   },
 };

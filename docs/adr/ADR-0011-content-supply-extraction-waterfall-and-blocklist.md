@@ -1,8 +1,9 @@
-# ADR 0004: Content Supply, Extraction Waterfall, and Paywall Allowlist Policy (Issue #11 Phase A)
+# ADR-0011: Content Supply, Extraction Waterfall, and Paywall Allowlist Policy (Issue #11 Phase A)
 
 - **Status**: Accepted (Phase A Baseline + Paywall Allowlist Policy; Unverified Paid Providers Fail-Closed)
 - **Date**: 2026-12-08
-- **Related Issue / Spec**: `#11`, `#1`, `specs/001-article-import-and-library/spec.md`, `specs/002-discover-and-cold-start/spec.md`
+- **Related Issue**: `#11`
+- **Related Spec**: `#1`, `specs/001-article-import-and-library/spec.md`, `specs/002-discover-and-cold-start/spec.md`
 - **Extends**: `docs/adr/0004-planetscale-postgres-django-ninja-and-cf-gateway.md`, `docs/adr/0005-multi-source-content-acquisition-and-transcript-routing.md`
 - **Owners**: Backend / Content Extraction & Discovery Engineering
 

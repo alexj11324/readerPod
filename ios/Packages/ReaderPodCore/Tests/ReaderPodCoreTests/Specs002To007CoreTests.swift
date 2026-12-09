@@ -184,7 +184,7 @@ struct Specs002To007CoreTests {
             )
         ]
 
-        let message = CoReaderMessage(
+        let message = FolioMessage(
             id: "msg-1",
             threadID: "thr-1",
             role: .assistant,
@@ -192,13 +192,13 @@ struct Specs002To007CoreTests {
             responseLanguage: "en",
             contentMarkdown: "The article argues memory bandwidth dominates [1] and claims quantum speedup [2]. For background [3].",
             answerSections: [
-                CoReaderAnswerSection(
+                FolioAnswerSection(
                     evidenceKind: .inArticle,
                     bodyMarkdown: "The article argues memory bandwidth dominates [1] and claims quantum speedup [2].",
                     citationIndices: [1, 2],
                     unverifiedFlag: false
                 ),
-                CoReaderAnswerSection(
+                FolioAnswerSection(
                     evidenceKind: .externalKnowledge,
                     bodyMarkdown: "For background [3], see the Memory Wall paper.",
                     citationIndices: [3],
@@ -206,19 +206,19 @@ struct Specs002To007CoreTests {
                 )
             ],
             citations: [
-                CoReaderCitation(
+                FolioCitation(
                     citationIndex: 1,
                     locatorID: validBlockLocator,
                     evidenceKind: .inArticle,
                     quotedSnippet: "Memory bandwidth is the primary bottleneck."
                 ),
-                CoReaderCitation(
+                FolioCitation(
                     citationIndex: 2,
                     locatorID: hallucinatedLocator,
                     evidenceKind: .inArticle,
                     quotedSnippet: "Hallucinated quote."
                 ),
-                CoReaderCitation(
+                FolioCitation(
                     citationIndex: 3,
                     locatorID: nil,
                     evidenceKind: .externalKnowledge,
@@ -259,12 +259,12 @@ struct Specs002To007CoreTests {
     @Test("CitationGroundingValidator returns allVerified when every inArticle locator exists")
     func citationGroundingValidatorAllVerified() {
         let validLocator = LocatorBuilder.blockLocator(position: 1, plainText: "Verified paragraph.")
-        let message = CoReaderMessage(
+        let message = FolioMessage(
             threadID: "thr-2",
             role: .assistant,
             contentMarkdown: "Grounded claim [1].",
             citations: [
-                CoReaderCitation(citationIndex: 1, locatorID: validLocator, evidenceKind: .inArticle, quotedSnippet: "Verified paragraph.")
+                FolioCitation(citationIndex: 1, locatorID: validLocator, evidenceKind: .inArticle, quotedSnippet: "Verified paragraph.")
             ]
         )
 

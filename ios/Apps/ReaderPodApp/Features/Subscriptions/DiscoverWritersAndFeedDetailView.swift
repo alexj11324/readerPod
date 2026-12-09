@@ -15,7 +15,10 @@ struct DiscoverWritersView: View {
     @State private var searchText: String = ""
     @State private var feedErrorAlertMessage: String?
     @State private var localToastMessage: String?
-    @FocusState private var isSearchFocused: Bool
+    @State private var localToastUndoAction: (() -> Void)?
+    @State private var localToastDismissTask: Task<Void, Never>?
+    @State private var resolvingCustomURL: String?
+    @State private var discoveredFeedURLByInput: [String: String] = [:]
 
     init(
         store: ReaderPodAppStore,
@@ -63,42 +66,6 @@ struct DiscoverWritersView: View {
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 22) {
-                    // Search or add feed URL bar (Figma 32:1617 / 32:2077)
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
-
-                        TextField("Search or add feed URL", text: $searchText)
-                            .font(.subheadline)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.search)
-                            .focused($isSearchFocused)
-                            .onSubmit {
-                                isSearchFocused = false
-                            }
-
-                        if !searchText.isEmpty {
-                            Button {
-                                searchText = ""
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.tertiary)
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Clear search")
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: 44)
-                    .readerPodGlassCapsule(prominent: false)
-                    .padding(.horizontal, 16)
-
                     if let candidate = resolvedURLCandidate {
                         // Inline URL Feed Search Result (Figma 32:2077)
                         urlResultRow(domain: candidate.domain, feedURL: candidate.feedURL)
@@ -135,15 +102,35 @@ struct DiscoverWritersView: View {
             .background(surfaceBackground.ignoresSafeArea())
 
             if let localToastMessage {
-                DiscoverDarkToastBar(message: localToastMessage)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                DiscoverDarkToastBar(
+                    message: localToastMessage,
+                    undoTitle: localToastUndoAction != nil ? "Undo" : nil,
+                    onUndo: localToastUndoAction.map { undo in
+                        {
+                            self.localToastDismissTask?.cancel()
+                            undo()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                self.localToastMessage = nil
+                                self.localToastUndoAction = nil
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, store.audioPlayer.hasActiveSession ? 84 : 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .navigationTitle("Discover Writers")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "Search or add feed URL"
+        )
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .toolbarVisibility(.hidden, for: .tabBar)
         .alert(
             "Unable to Follow Feed",
             isPresented: Binding(
@@ -232,7 +219,7 @@ struct DiscoverWritersView: View {
                                     .font(.footnote.weight(.semibold))
                                     .foregroundStyle(followed ? Color.primary : Color(uiColor: .systemBackground))
                                     .frame(width: 96, height: 34)
-                                    .readerPodGlassCapsule(prominent: !followed)
+                                    .background(followed ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
                                     .frame(minHeight: 44)
                                     .contentShape(Rectangle())
                             }
@@ -247,20 +234,24 @@ struct DiscoverWritersView: View {
     }
 
     private func urlResultRow(domain: String, feedURL: String) -> some View {
-        let normalizedFeed = FeedURLMatcher.normalize(feedURL)
+        let effectiveFeedURL = discoveredFeedURLByInput[feedURL] ?? feedURL
+        let normalizedFeed = FeedURLMatcher.normalize(effectiveFeedURL)
+        let normalizedInput = FeedURLMatcher.normalize(feedURL)
         let cleanDomain = FeedURLMatcher.normalizeDomain(domain)
-        let isMultiAuthorCandidate = FeedURLMatcher.isMultiAuthorSource(domain: domain, feedURL: feedURL)
+        let isMultiAuthorCandidate = FeedURLMatcher.isMultiAuthorSource(domain: domain, feedURL: effectiveFeedURL)
         let existing = store.subscriptions.first {
-            FeedURLMatcher.normalize($0.feedURL) == normalizedFeed
+            let subNorm = FeedURLMatcher.normalize($0.feedURL)
+            return subNorm == normalizedFeed || subNorm == normalizedInput
         } ?? (isMultiAuthorCandidate || cleanDomain.isEmpty ? nil : store.subscriptions.first {
             !FeedURLMatcher.isMultiAuthorSource(domain: $0.siteDomain, feedURL: $0.feedURL)
                 && FeedURLMatcher.normalizeDomain($0.siteDomain) == cleanDomain
         })
+        let isResolving = resolvingCustomURL == feedURL
         return HStack(spacing: 12) {
             NavigationLink {
                 FeedDetailView(
                     store: store,
-                    target: .customURL(domain: domain, feedURL: feedURL),
+                    target: .customURL(domain: domain, feedURL: effectiveFeedURL),
                     usesSplitDetailSelection: usesSplitDetailSelection,
                     onToast: onToast
                 )
@@ -286,16 +277,33 @@ struct DiscoverWritersView: View {
             Button {
                 if let existing {
                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                    showLocalToast("Unfollowed \(domain)")
-                } else if store.subscribeFeed(urlString: feedURL, title: domain) {
-                    showLocalToast("Following \(domain)")
+                    showLocalToast("Unfollowed \(domain)") { store.restoreSubscription(existing) }
                 } else {
-                    feedErrorAlertMessage = "Couldn't subscribe to \"\(domain)\". Please verify the feed URL and try again."
+                    Task { @MainActor in
+                        await followCustomURL(domain: domain, inputURL: feedURL)
+                    }
                 }
             } label: {
-                SoftBlueFollowPill(isFollowing: existing != nil)
+                SoftBlueFollowPill(isFollowing: existing != nil, isLoading: isResolving)
             }
             .buttonStyle(.plain)
+            .disabled(isResolving)
+        }
+    }
+
+    @MainActor
+    private func followCustomURL(domain: String, inputURL: String) async {
+        guard resolvingCustomURL == nil else { return }
+        resolvingCustomURL = inputURL
+        defer { resolvingCustomURL = nil }
+
+        let candidateURL = discoveredFeedURLByInput[inputURL] ?? inputURL
+        switch await store.validateAndSubscribeFeed(urlString: candidateURL, title: domain) {
+        case .success(let subscription):
+            discoveredFeedURLByInput[inputURL] = subscription.feedURL
+            showLocalToast("Following \(subscription.title)")
+        case .failure(let error):
+            feedErrorAlertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
         }
     }
 
@@ -369,7 +377,7 @@ struct DiscoverWritersView: View {
     private func toggleFollow(_ writer: SuggestedWriter) {
         if let existing = matchingSubscription(for: writer) {
             store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-            showLocalToast("Unfollowed \(writer.name)")
+            showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
         } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
             showLocalToast("Following \(writer.name)")
         } else {
@@ -377,16 +385,19 @@ struct DiscoverWritersView: View {
         }
     }
 
-    private func showLocalToast(_ message: String) {
+    private func showLocalToast(_ message: String, undoAction: (() -> Void)? = nil) {
+        localToastDismissTask?.cancel()
         withAnimation(.easeInOut(duration: 0.2)) {
             localToastMessage = message
+            localToastUndoAction = undoAction
         }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.4))
+        let duration: Duration = undoAction != nil ? .seconds(3.5) : .seconds(2.4)
+        localToastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
-                if localToastMessage == message {
-                    localToastMessage = nil
-                }
+                localToastMessage = nil
+                localToastUndoAction = nil
             }
         }
     }
@@ -404,6 +415,8 @@ struct WriterCategoryListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedErrorAlertMessage: String?
     @State private var localToastMessage: String?
+    @State private var localToastUndoAction: (() -> Void)?
+    @State private var localToastDismissTask: Task<Void, Never>?
 
     init(
         category: WriterCategory,
@@ -467,7 +480,7 @@ struct WriterCategoryListView: View {
                             Button {
                                 if let existing {
                                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                                    showLocalToast("Unfollowed \(writer.name)")
+                                    showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
                                 } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name) {
                                     showLocalToast("Following \(writer.name)")
                                 } else {
@@ -488,15 +501,28 @@ struct WriterCategoryListView: View {
             .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
 
             if let localToastMessage {
-                DiscoverDarkToastBar(message: localToastMessage)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                DiscoverDarkToastBar(
+                    message: localToastMessage,
+                    undoTitle: localToastUndoAction != nil ? "Undo" : nil,
+                    onUndo: localToastUndoAction.map { undo in
+                        {
+                            self.localToastDismissTask?.cancel()
+                            undo()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                self.localToastMessage = nil
+                                self.localToastUndoAction = nil
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, store.audioPlayer.hasActiveSession ? 84 : 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .navigationTitle(category.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .toolbarVisibility(.hidden, for: .tabBar)
         .alert(
             "Unable to Follow Feed",
             isPresented: Binding(
@@ -512,16 +538,19 @@ struct WriterCategoryListView: View {
         }
     }
 
-    private func showLocalToast(_ message: String) {
+    private func showLocalToast(_ message: String, undoAction: (() -> Void)? = nil) {
+        localToastDismissTask?.cancel()
         withAnimation(.easeInOut(duration: 0.2)) {
             localToastMessage = message
+            localToastUndoAction = undoAction
         }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.4))
+        let duration: Duration = undoAction != nil ? .seconds(3.5) : .seconds(2.4)
+        localToastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
-                if localToastMessage == message {
-                    localToastMessage = nil
-                }
+                localToastMessage = nil
+                localToastUndoAction = nil
             }
         }
     }
@@ -529,16 +558,26 @@ struct WriterCategoryListView: View {
 
 struct SoftBlueFollowPill: View {
     let isFollowing: Bool
+    var isLoading: Bool = false
 
     var body: some View {
-        Text(isFollowing ? "Following" : "Follow")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
-            .padding(.horizontal, 16)
-            .frame(height: 36)
-            .readerPodGlassCapsule(prominent: !isFollowing)
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
+        Group {
+            if isLoading {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(Color(uiColor: .systemBackground))
+            } else {
+                Text(isFollowing ? "Following" : "Follow")
+                    .font(.subheadline.weight(.semibold))
+            }
+        }
+        .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
+        .padding(.horizontal, 16)
+        .frame(minWidth: 82)
+        .frame(height: 36)
+        .background(isFollowing ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 }
 
@@ -604,11 +643,16 @@ struct FeedDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedErrorAlertMessage: String?
     @State private var localToastMessage: String?
+    @State private var localToastUndoAction: (() -> Void)?
+    @State private var localToastDismissTask: Task<Void, Never>?
     @State private var previewEntries: [RSSFeedEntry] = []
     @State private var isLoadingPreview: Bool = false
+    @State private var isRetryingFeed: Bool = false
     @State private var previewErrorMessage: String?
+    @State private var resolvedFeedURL: String?
+    @State private var resolvedFeedTitle: String?
+    @State private var isResolvingFollow: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
-    @State private var quickSavedEntryKeys: Set<String> = []
 
     init(
         store: ReaderPodAppStore,
@@ -622,12 +666,23 @@ struct FeedDetailView: View {
         self.onToast = onToast
     }
 
+    private var effectiveFeedURL: String { resolvedFeedURL ?? target.feedURL }
+    private var effectiveTitle: String {
+        if case .customURL = target, let resolvedFeedTitle, !resolvedFeedTitle.isEmpty { return resolvedFeedTitle }
+        return target.title
+    }
+
     private var activeSubscription: FeedSubscriptionItem? {
+        let normalizedEffective = FeedURLMatcher.normalize(effectiveFeedURL)
         let normalizedTargetURL = FeedURLMatcher.normalize(target.feedURL)
 
         // 1. Always match strictly by normalized feedURL first so multi-author feeds never collide.
-        if !normalizedTargetURL.isEmpty,
-           let byFeedURL = store.subscriptions.first(where: { FeedURLMatcher.normalize($0.feedURL) == normalizedTargetURL }) {
+        if !normalizedEffective.isEmpty || !normalizedTargetURL.isEmpty,
+           let byFeedURL = store.subscriptions.first(where: {
+               let subNorm = FeedURLMatcher.normalize($0.feedURL)
+               return (!normalizedEffective.isEmpty && subNorm == normalizedEffective)
+                   || (!normalizedTargetURL.isEmpty && subNorm == normalizedTargetURL)
+           }) {
             return byFeedURL
         }
 
@@ -707,6 +762,10 @@ struct FeedDetailView: View {
         return code
     }
 
+    private var unifiedFeedError: String? {
+        activeSubscriptionError ?? previewErrorMessage
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
@@ -722,7 +781,7 @@ struct FeedDetailView: View {
                     .padding(.top, 24)
 
                     VStack(spacing: 4) {
-                        Text(target.title)
+                        Text(effectiveTitle)
                             .font(.system(size: 24, weight: .bold))
                             .foregroundStyle(.primary)
                             .multilineTextAlignment(.center)
@@ -738,40 +797,51 @@ struct FeedDetailView: View {
                     Button {
                         if let sub = activeSubscription {
                             store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
-                            showLocalToast("Unfollowed \(target.title)")
-                        } else if store.subscribeFeed(urlString: target.feedURL, title: target.title) {
-                            showLocalToast("Following \(target.title)")
+                            showLocalToast("Unfollowed \(effectiveTitle)") { store.restoreSubscription(sub) }
+                        } else if case .customURL = target {
+                            Task { @MainActor in
+                                await followCustomFeedWithDiscovery()
+                            }
+                        } else if store.subscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
+                            showLocalToast("Following \(effectiveTitle)")
                         } else {
-                            feedErrorAlertMessage = "Couldn't subscribe to \"\(target.title)\". Please verify the feed URL and try again."
+                            feedErrorAlertMessage = "Couldn't subscribe to \"\(effectiveTitle)\". Please verify the feed URL and try again."
                         }
                     } label: {
-                        Text(isFollowing ? "Following" : "Follow")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
-                            .padding(.horizontal, 26)
-                            .frame(height: 40)
-                            .readerPodGlassCapsule(prominent: !isFollowing)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                        Group {
+                            if isResolvingFollow {
+                                ProgressView().controlSize(.small).tint(Color(uiColor: .systemBackground))
+                            } else {
+                                Text(isFollowing ? "Following" : "Follow").font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .foregroundStyle(isFollowing ? Color.primary : Color(uiColor: .systemBackground))
+                        .padding(.horizontal, 26)
+                        .frame(minWidth: 110)
+                        .frame(height: 40)
+                        .background(isFollowing ? Color(.tertiarySystemFill) : Color.primary, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isResolvingFollow)
 
-                    if let subError = activeSubscriptionError {
-                        let isRetrying = store.isRefreshingFeeds || isLoadingPreview
+                    if let feedError = unifiedFeedError, !isLoadingPreview {
+                        let isRetrying = isRetryingFeed || isLoadingPreview
                         HStack(spacing: 10) {
                             Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(
-                                    colorScheme == .dark
-                                        ? Color(red: 1.0, green: 0.62, blue: 0.36)
-                                        : Color(red: 0.72, green: 0.24, blue: 0.04)
-                                )
-                            Text(subError)
+                                .foregroundStyle(.orange)
+                            Text(feedError)
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Button {
                                 Task {
-                                    _ = await store.refreshAllRSSFeeds()
+                                    isRetryingFeed = true
+                                    defer { isRetryingFeed = false }
+                                    if let sub = activeSubscription {
+                                        _ = await store.refreshRSSFeed(id: sub.id)
+                                    }
                                     await loadLiveFeedPreview()
                                 }
                             } label: {
@@ -780,7 +850,7 @@ struct FeedDetailView: View {
                                     .foregroundStyle(.primary)
                                     .padding(.horizontal, 12)
                                     .frame(minHeight: 36)
-                                    .readerPodGlassCapsule(prominent: false)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
                                     .frame(minHeight: 44)
                                     .contentShape(Rectangle())
                             }
@@ -829,28 +899,6 @@ struct FeedDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 16)
-                    } else if let previewErrorMessage {
-                        VStack(spacing: 10) {
-                            Text(previewErrorMessage)
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                            Button {
-                                Task {
-                                    await loadLiveFeedPreview()
-                                }
-                            } label: {
-                                Text("Retry")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBackground))
-                                    .padding(.horizontal, 18)
-                                    .frame(height: 44)
-                                    .readerPodGlassCapsule(prominent: true)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 16)
                     } else if !filteredPreviewEntries.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
                             Text(matchingItems.isEmpty ? "Latest from Feed" : "More from Feed")
@@ -860,8 +908,7 @@ struct FeedDetailView: View {
 
                             LazyVStack(spacing: 14) {
                                 ForEach(Array(filteredPreviewEntries.enumerated()), id: \.offset) { idx, entry in
-                                    let entryKey = previewEntryKey(for: entry, index: idx)
-                                    let isSaved = isPreviewEntrySaved(entry, key: entryKey)
+                                    let isSaved = isPreviewEntrySaved(entry, index: idx)
                                     HStack(alignment: .top, spacing: 8) {
                                         Button {
                                             openPreviewEntry(entry, index: idx)
@@ -904,29 +951,21 @@ struct FeedDetailView: View {
                                         Button {
                                             quickSavePreviewEntry(entry, index: idx)
                                         } label: {
-                                            let savedGreen = colorScheme == .dark
-                                                ? Color(red: 0.32, green: 0.82, blue: 0.46)
-                                                : Color(red: 0.08, green: 0.48, blue: 0.20)
-                                            Image(systemName: isSaved ? "checkmark" : "plus")
+                                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
                                                 .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(isSaved ? savedGreen : .primary)
-                                                .frame(width: 30, height: 30)
-                                                .background(
-                                                    Color(uiColor: .tertiarySystemFill),
-                                                    in: Circle()
-                                                )
+                                                .foregroundStyle(isSaved ? .primary : .secondary)
                                                 .frame(minWidth: 44, minHeight: 44)
                                                 .contentShape(Rectangle())
                                         }
                                         .buttonStyle(.plain)
-                                        .accessibilityLabel(isSaved ? "Saved to Queue" : "Save \(entry.title) to Queue")
+                                        .accessibilityLabel(isSaved ? "Remove \(entry.title) from Queue" : "Save \(entry.title) to Queue")
                                     }
                                 }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 16)
-                    } else if matchingItems.isEmpty {
+                    } else if matchingItems.isEmpty && unifiedFeedError == nil {
                         VStack(spacing: 12) {
                             Text("No articles from \(target.title) in your library yet.")
                                 .font(.subheadline.weight(.medium))
@@ -945,22 +984,44 @@ struct FeedDetailView: View {
             }
             .readerPodSoftScrollEdges()
             .refreshable {
+                if let sub = activeSubscription {
+                    _ = await store.refreshRSSFeed(id: sub.id)
+                }
                 await loadLiveFeedPreview()
             }
             .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
 
             if let localToastMessage {
-                DiscoverDarkToastBar(message: localToastMessage)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                DiscoverDarkToastBar(
+                    message: localToastMessage,
+                    undoTitle: localToastUndoAction != nil ? "Undo" : nil,
+                    onUndo: localToastUndoAction.map { undo in
+                        {
+                            self.localToastDismissTask?.cancel()
+                            undo()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                self.localToastMessage = nil
+                                self.localToastUndoAction = nil
+                            }
+                        }
+                    }
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, store.audioPlayer.hasActiveSession ? 84 : 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .navigationTitle("")
+        .navigationTitle(target.title)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden, for: .tabBar)
+        .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $activeReaderItem) { item in
-            ArticleReaderView(item: item, store: store)
+            if item.isTranscriptItem {
+                TranscriptReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            } else {
+                ArticleReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            }
         }
         .task(id: target.feedURL) {
             await loadLiveFeedPreview()
@@ -981,63 +1042,46 @@ struct FeedDetailView: View {
     }
 
     @MainActor
+    private func followCustomFeedWithDiscovery() async {
+        guard !isResolvingFollow else { return }
+        isResolvingFollow = true
+        defer { isResolvingFollow = false }
+        switch await store.validateAndSubscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
+        case .success(let subscription):
+            resolvedFeedURL = subscription.feedURL
+            resolvedFeedTitle = subscription.title
+            previewErrorMessage = nil
+            showLocalToast("Following \(subscription.title)")
+        case .failure(let error):
+            feedErrorAlertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
+        }
+    }
+
+    @MainActor
     private func loadLiveFeedPreview() async {
-        let feedURL = target.feedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let feedURL = effectiveFeedURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !feedURL.isEmpty else { return }
         isLoadingPreview = true
         previewErrorMessage = nil
         defer { isLoadingPreview = false }
-
         do {
-            let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: feedURL, maxEntries: 15)
+            let (parsed, discovered) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(from: feedURL, maxEntries: 15)
+            resolvedFeedURL = discovered.absoluteString
+            if let title = parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                resolvedFeedTitle = title
+            }
             previewEntries = parsed.entries
         } catch {
-            previewErrorMessage = Self.friendlyPreviewErrorMessage(for: error)
+            previewErrorMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
         }
-    }
-
-    private static func friendlyPreviewErrorMessage(for error: Error) -> String {
-        if let feedError = error as? RSSFeedFetcherError {
-            switch feedError {
-            case .invalidURL:
-                return "This feed address isn't valid. Check the URL and try again."
-            case .httpError(let status):
-                if status == 404 {
-                    return "This feed couldn't be found right now."
-                } else if status == 403 || status == 401 {
-                    return "This feed requires access permissions and couldn't be loaded."
-                } else if (500...599).contains(status) {
-                    return "The publisher's server is temporarily unavailable. Try again later."
-                }
-                return "Couldn't reach this feed right now. Try again later."
-            case .parseFailed:
-                return "This site didn't return a readable RSS or Atom feed."
-            }
-        }
-        if let urlError = error as? URLError {
-            switch urlError.code {
-            case .notConnectedToInternet, .networkConnectionLost:
-                return "You're offline. Connect to the internet to load this feed."
-            case .timedOut:
-                return "The feed took too long to respond. Try again."
-            default:
-                return "Couldn't load this feed right now. Check your connection and try again."
-            }
-        }
-        return "Couldn't load this feed right now. Try again later."
     }
 
     private func openLibraryItem(_ item: LibraryItemViewModel) {
-        if usesSplitDetailSelection {
+        if usesSplitDetailSelection, store.item(for: item.id) != nil {
             store.selectedArticleID = item.id
         } else {
             activeReaderItem = item
         }
-    }
-
-    private func previewEntryKey(for entry: RSSFeedEntry, index: Int) -> String {
-        let normLink = FeedURLMatcher.normalize(entry.link)
-        return normLink.isEmpty ? "feed-\(target.domain)-\(index)" : normLink
     }
 
     private func estimatedPreviewMinutes(for entry: RSSFeedEntry) -> Int {
@@ -1058,35 +1102,21 @@ struct FeedDetailView: View {
         return parts.joined(separator: " · ")
     }
 
-    private func isPreviewEntrySaved(_ entry: RSSFeedEntry, key: String) -> Bool {
-        if quickSavedEntryKeys.contains(key) { return true }
-        let normLink = FeedURLMatcher.normalize(entry.link)
-        if !normLink.isEmpty {
-            return store.items.contains { FeedURLMatcher.normalize($0.canonicalURL) == normLink }
-        }
-        return false
+    private func isPreviewEntrySaved(_ entry: RSSFeedEntry, index: Int) -> Bool {
+        store.isDiscoverCardSaved(makePreviewCard(for: entry, index: index))
     }
 
     private func makePreviewCard(for entry: RSSFeedEntry, index: Int) -> DiscoverCardItem {
-        let paragraphTexts = entry.paragraphs.isEmpty
-            ? (entry.summary.isEmpty ? [] : [entry.summary])
-            : entry.paragraphs
-        let blocks = paragraphTexts.enumerated().map { offset, text in
-            ContentBlock(
-                locatorID: "feed-\(index)-p-\(offset)",
-                position: offset,
-                blockType: "paragraph",
-                plainText: text
-            )
-        }
+        let blocks = entry.contentBlocks(idPrefix: "feed-\(index)")
+        let coverImageURL = entry.blocks.first(where: { $0.blockType == "image" })?.mediaRef
         let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedAuthor = (author?.isEmpty == false) ? author! : target.title
+        let resolvedAuthor = (author?.isEmpty == false) ? author! : effectiveTitle
         let stableID = entry.link.isEmpty ? "feed-\(target.domain)-\(index)" : "feed-\(entry.link)"
         return DiscoverCardItem(
             id: stableID,
             articleID: stableID,
             canonicalURL: entry.link,
-            sourceName: target.title,
+            sourceName: effectiveTitle,
             sourceDomain: target.domain,
             authors: [resolvedAuthor],
             title: entry.title,
@@ -1095,52 +1125,41 @@ struct FeedDetailView: View {
             translatedTitle: nil,
             translatedSummary: nil,
             readingTimeMinutes: max(1, min(60, estimatedPreviewMinutes(for: entry))),
-            coverImageURL: nil,
+            coverImageURL: coverImageURL,
             editorialTone: .slate,
             topics: [],
             reasonKind: .favoriteAuthor,
-            reasonLabel: "From \(target.title)",
+            reasonLabel: "From \(effectiveTitle)",
             publishedAt: entry.publishedAt ?? .distantPast,
             blocks: blocks
         )
     }
 
-    private func savePreviewEntry(_ entry: RSSFeedEntry, index: Int) -> LibraryItemViewModel {
-        let card = makePreviewCard(for: entry, index: index)
-        var saved = store.saveDiscoverCard(card)
-        if entry.publishedAt == nil,
-           let itemIdx = store.items.firstIndex(where: { $0.id == saved.id }),
-           store.items[itemIdx].publishedAt == .distantPast {
-            store.items[itemIdx].publishedAt = nil
-            saved.publishedAt = nil
-        }
-        return saved
-    }
-
     private func quickSavePreviewEntry(_ entry: RSSFeedEntry, index: Int) {
-        let key = previewEntryKey(for: entry, index: index)
         let card = makePreviewCard(for: entry, index: index)
-        let alreadySaved = isPreviewEntrySaved(entry, key: key) || store.isDiscoverCardSaved(card)
-        _ = savePreviewEntry(entry, index: index)
-        quickSavedEntryKeys.insert(key)
-        showLocalToast(alreadySaved ? "Already in Queue" : "Saved to Queue")
+        let saved = store.toggleDiscoverCardInQueue(card)
+        showLocalToast(saved ? "Saved to Queue" : "Removed from Queue")
     }
 
     private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {
-        let saved = savePreviewEntry(entry, index: index)
-        openLibraryItem(saved)
+        let card = makePreviewCard(for: entry, index: index)
+        let preview = store.makePreviewItem(from: card)
+        openLibraryItem(preview)
     }
 
-    private func showLocalToast(_ message: String) {
+    private func showLocalToast(_ message: String, undoAction: (() -> Void)? = nil) {
+        localToastDismissTask?.cancel()
         withAnimation(.easeInOut(duration: 0.2)) {
             localToastMessage = message
+            localToastUndoAction = undoAction
         }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.4))
+        let duration: Duration = undoAction != nil ? .seconds(3.5) : .seconds(2.4)
+        localToastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
-                if localToastMessage == message {
-                    localToastMessage = nil
-                }
+                localToastMessage = nil
+                localToastUndoAction = nil
             }
         }
     }

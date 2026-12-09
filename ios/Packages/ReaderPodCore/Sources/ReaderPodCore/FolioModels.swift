@@ -1,18 +1,18 @@
 import Foundation
 
-public enum CoReaderRole: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+public enum FolioRole: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case user
     case assistant
 }
 
-public enum CoReaderActionKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+public enum FolioActionKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case qa
     case explainTerm = "explain_term"
     case background
     case followup
 }
 
-public enum CoReaderEvidenceKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+public enum FolioEvidenceKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case inArticle = "in_article"
     case externalKnowledge = "external_knowledge"
     case externalRetrieval = "external_retrieval"
@@ -27,21 +27,21 @@ public enum CoReaderEvidenceKind: String, Codable, CaseIterable, Equatable, Hash
     }
 }
 
-public enum CoReaderMessageStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+public enum FolioMessageStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case streaming
     case completed
     case cancelled
     case failed
 }
 
-public enum CoReaderVerificationStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+public enum FolioVerificationStatus: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
     case allVerified = "all_verified"
     case strippedInvalid = "stripped_invalid"
     case noCitations = "no_citations"
     case notApplicable = "not_applicable"
 }
 
-public struct CoReaderCitation: Codable, Equatable, Hashable, Sendable, Identifiable {
+public struct FolioCitation: Codable, Equatable, Hashable, Sendable, Identifiable {
     public var id: String {
         let anchor = locatorID ?? url ?? title ?? "unknown"
         return "\(citationIndex)_\(evidenceKind.rawValue)_\(anchor)"
@@ -49,7 +49,7 @@ public struct CoReaderCitation: Codable, Equatable, Hashable, Sendable, Identifi
 
     public let citationIndex: Int
     public let locatorID: String?
-    public let evidenceKind: CoReaderEvidenceKind
+    public let evidenceKind: FolioEvidenceKind
     public let quotedSnippet: String
     public let title: String?
     public let url: String?
@@ -68,7 +68,7 @@ public struct CoReaderCitation: Codable, Equatable, Hashable, Sendable, Identifi
     public init(
         citationIndex: Int,
         locatorID: String? = nil,
-        evidenceKind: CoReaderEvidenceKind = .inArticle,
+        evidenceKind: FolioEvidenceKind = .inArticle,
         quotedSnippet: String = "",
         title: String? = nil,
         url: String? = nil,
@@ -84,8 +84,8 @@ public struct CoReaderCitation: Codable, Equatable, Hashable, Sendable, Identifi
     }
 }
 
-public struct CoReaderAnswerSection: Codable, Equatable, Sendable {
-    public let evidenceKind: CoReaderEvidenceKind
+public struct FolioAnswerSection: Codable, Equatable, Sendable {
+    public let evidenceKind: FolioEvidenceKind
     public let bodyMarkdown: String
     public let citationIndices: [Int]
     public let unverifiedFlag: Bool
@@ -98,7 +98,7 @@ public struct CoReaderAnswerSection: Codable, Equatable, Sendable {
     }
 
     public init(
-        evidenceKind: CoReaderEvidenceKind,
+        evidenceKind: FolioEvidenceKind,
         bodyMarkdown: String,
         citationIndices: [Int] = [],
         unverifiedFlag: Bool = false
@@ -111,26 +111,26 @@ public struct CoReaderAnswerSection: Codable, Equatable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.evidenceKind = try container.decode(CoReaderEvidenceKind.self, forKey: .evidenceKind)
+        self.evidenceKind = try container.decode(FolioEvidenceKind.self, forKey: .evidenceKind)
         self.bodyMarkdown = try container.decode(String.self, forKey: .bodyMarkdown)
         self.citationIndices = try container.decodeIfPresent([Int].self, forKey: .citationIndices) ?? []
         self.unverifiedFlag = try container.decodeIfPresent(Bool.self, forKey: .unverifiedFlag) ?? false
     }
 }
 
-public struct CoReaderMessage: Codable, Equatable, Sendable, Identifiable {
+public struct FolioMessage: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let threadID: String
-    public let role: CoReaderRole
-    public let actionKind: CoReaderActionKind
+    public let role: FolioRole
+    public let actionKind: FolioActionKind
     public let responseLanguage: String
     public let selectedLocatorIDs: [String]
     public let selectedQuote: String
     public let contentMarkdown: String
-    public let answerSections: [CoReaderAnswerSection]
-    public let citations: [CoReaderCitation]
-    public let status: CoReaderMessageStatus
-    public let verificationStatus: CoReaderVerificationStatus
+    public let answerSections: [FolioAnswerSection]
+    public let citations: [FolioCitation]
+    public let status: FolioMessageStatus
+    public let verificationStatus: FolioVerificationStatus
     public let strippedCitationCount: Int
     public let createdAt: Date
 
@@ -154,16 +154,16 @@ public struct CoReaderMessage: Codable, Equatable, Sendable, Identifiable {
     public init(
         id: String = UUID().uuidString.lowercased(),
         threadID: String,
-        role: CoReaderRole,
-        actionKind: CoReaderActionKind = .qa,
+        role: FolioRole,
+        actionKind: FolioActionKind = .qa,
         responseLanguage: String = "zh-Hans",
         selectedLocatorIDs: [String] = [],
         selectedQuote: String = "",
         contentMarkdown: String,
-        answerSections: [CoReaderAnswerSection] = [],
-        citations: [CoReaderCitation] = [],
-        status: CoReaderMessageStatus = .completed,
-        verificationStatus: CoReaderVerificationStatus = .allVerified,
+        answerSections: [FolioAnswerSection] = [],
+        citations: [FolioCitation] = [],
+        status: FolioMessageStatus = .completed,
+        verificationStatus: FolioVerificationStatus = .allVerified,
         strippedCitationCount: Int = 0,
         createdAt: Date = Date()
     ) {
@@ -187,16 +187,16 @@ public struct CoReaderMessage: Codable, Equatable, Sendable, Identifiable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decode(String.self, forKey: .id)
         self.threadID = try container.decode(String.self, forKey: .threadID)
-        self.role = try container.decode(CoReaderRole.self, forKey: .role)
-        self.actionKind = try container.decode(CoReaderActionKind.self, forKey: .actionKind)
+        self.role = try container.decode(FolioRole.self, forKey: .role)
+        self.actionKind = try container.decode(FolioActionKind.self, forKey: .actionKind)
         self.responseLanguage = try container.decode(String.self, forKey: .responseLanguage)
         self.selectedLocatorIDs = try container.decodeIfPresent([String].self, forKey: .selectedLocatorIDs) ?? []
         self.selectedQuote = try container.decodeIfPresent(String.self, forKey: .selectedQuote) ?? ""
         self.contentMarkdown = try container.decode(String.self, forKey: .contentMarkdown)
-        self.answerSections = try container.decodeIfPresent([CoReaderAnswerSection].self, forKey: .answerSections) ?? []
-        self.citations = try container.decodeIfPresent([CoReaderCitation].self, forKey: .citations) ?? []
-        self.status = try container.decode(CoReaderMessageStatus.self, forKey: .status)
-        self.verificationStatus = try container.decode(CoReaderVerificationStatus.self, forKey: .verificationStatus)
+        self.answerSections = try container.decodeIfPresent([FolioAnswerSection].self, forKey: .answerSections) ?? []
+        self.citations = try container.decodeIfPresent([FolioCitation].self, forKey: .citations) ?? []
+        self.status = try container.decode(FolioMessageStatus.self, forKey: .status)
+        self.verificationStatus = try container.decode(FolioVerificationStatus.self, forKey: .verificationStatus)
         self.strippedCitationCount = try container.decodeIfPresent(Int.self, forKey: .strippedCitationCount) ?? 0
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
     }
@@ -207,18 +207,18 @@ public struct CoReaderMessage: Codable, Equatable, Sendable, Identifiable {
 /// before SwiftUI rendering, strips hallucinated citations, and separates `inArticle` vs `externalKnowledge`.
 public enum CitationGroundingValidator: Sendable {
     public struct ValidationResult: Equatable, Sendable {
-        public let sanitizedMessage: CoReaderMessage
-        public let inArticleCitations: [CoReaderCitation]
-        public let externalKnowledgeCitations: [CoReaderCitation]
-        public let strippedCitations: [CoReaderCitation]
-        public let verificationStatus: CoReaderVerificationStatus
+        public let sanitizedMessage: FolioMessage
+        public let inArticleCitations: [FolioCitation]
+        public let externalKnowledgeCitations: [FolioCitation]
+        public let strippedCitations: [FolioCitation]
+        public let verificationStatus: FolioVerificationStatus
 
         public init(
-            sanitizedMessage: CoReaderMessage,
-            inArticleCitations: [CoReaderCitation],
-            externalKnowledgeCitations: [CoReaderCitation],
-            strippedCitations: [CoReaderCitation],
-            verificationStatus: CoReaderVerificationStatus
+            sanitizedMessage: FolioMessage,
+            inArticleCitations: [FolioCitation],
+            externalKnowledgeCitations: [FolioCitation],
+            strippedCitations: [FolioCitation],
+            verificationStatus: FolioVerificationStatus
         ) {
             self.sanitizedMessage = sanitizedMessage
             self.inArticleCitations = inArticleCitations
@@ -229,7 +229,7 @@ public enum CitationGroundingValidator: Sendable {
     }
 
     public static func validate(
-        message: CoReaderMessage,
+        message: FolioMessage,
         blocks: [ContentBlock],
         transcriptSegments: [TranscriptSegment] = []
     ) -> ValidationResult {
@@ -241,7 +241,7 @@ public enum CitationGroundingValidator: Sendable {
     }
 
     public static func validate(
-        message: CoReaderMessage,
+        message: FolioMessage,
         validLocatorIDs: Set<String>
     ) -> ValidationResult {
         guard message.role == .assistant else {
@@ -254,9 +254,9 @@ public enum CitationGroundingValidator: Sendable {
             )
         }
 
-        var verifiedInArticle: [CoReaderCitation] = []
-        var externalCitations: [CoReaderCitation] = []
-        var stripped: [CoReaderCitation] = []
+        var verifiedInArticle: [FolioCitation] = []
+        var externalCitations: [FolioCitation] = []
+        var stripped: [FolioCitation] = []
         var strippedIndices = Set<Int>()
 
         for citation in message.citations {
@@ -269,7 +269,7 @@ public enum CitationGroundingValidator: Sendable {
                !locatorID.isEmpty,
                validLocatorIDs.contains(locatorID)
             {
-                let grounded = CoReaderCitation(
+                let grounded = FolioCitation(
                     citationIndex: citation.citationIndex,
                     locatorID: locatorID,
                     evidenceKind: .inArticle,
@@ -286,11 +286,11 @@ public enum CitationGroundingValidator: Sendable {
         }
 
         let sanitizedMarkdown = stripCitationMarkers(from: message.contentMarkdown, indices: strippedIndices)
-        let sanitizedSections = message.answerSections.map { section -> CoReaderAnswerSection in
+        let sanitizedSections = message.answerSections.map { section -> FolioAnswerSection in
             let removedFromSection = section.citationIndices.contains(where: { strippedIndices.contains($0) })
             let filteredIndices = section.citationIndices.filter { !strippedIndices.contains($0) }
             let cleanedBody = stripCitationMarkers(from: section.bodyMarkdown, indices: strippedIndices)
-            return CoReaderAnswerSection(
+            return FolioAnswerSection(
                 evidenceKind: section.evidenceKind,
                 bodyMarkdown: cleanedBody,
                 citationIndices: filteredIndices,
@@ -299,7 +299,7 @@ public enum CitationGroundingValidator: Sendable {
         }
 
         let totalStripped = message.strippedCitationCount + stripped.count
-        let resolvedStatus: CoReaderVerificationStatus
+        let resolvedStatus: FolioVerificationStatus
         if totalStripped > 0 {
             resolvedStatus = .strippedInvalid
         } else if !verifiedInArticle.isEmpty {
@@ -308,7 +308,7 @@ public enum CitationGroundingValidator: Sendable {
             resolvedStatus = .noCitations
         }
 
-        let sanitizedMessage = CoReaderMessage(
+        let sanitizedMessage = FolioMessage(
             id: message.id,
             threadID: message.threadID,
             role: message.role,

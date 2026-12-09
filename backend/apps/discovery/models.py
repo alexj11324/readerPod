@@ -75,6 +75,9 @@ class CatalogItem(models.Model):
     last_checked_at = models.DateTimeField(null=True, blank=True)
     # Stored as float list for SQLite test parity & PlanetScale Postgres pgvector migration path
     embedding = models.JSONField(null=True, blank=True)
+    embedding_model = models.CharField(max_length=128, blank=True, default="")
+    embedding_updated_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    ranking_features = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

@@ -26,6 +26,7 @@ export type AuthorAvatarSource =
   | "og_image"
   | "unavatar_domain"
   | "apple_touch_icon"
+  | "fxtwitter_profile"
   | "multi_author_publication"
   | "none";
 
@@ -45,6 +46,7 @@ export interface PostHogEnv {
 
 export interface AuthorResolveEnv extends PostHogEnv {
   CONTENT_BUCKET?: R2Bucket;
+  EXA_API_KEY?: string;
 }
 
 export interface ResolvedAuthorArticle {
@@ -349,7 +351,7 @@ const WIKIPEDIA_PERSON_KEYWORDS = [
 const DOMAIN_REGEX =
   /^(?!\d+\.\d+\.\d+\.\d+$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
-// Multi-author publications whose site icons/logos must NEVER be returned as personal portraits.
+// Multi-author publications & shared-hosting platforms whose site icons/logos must NEVER be returned as personal portraits.
 const MULTI_AUTHOR_HOSTS = new Set<string>([
   "nytimes.com",
   "theatlantic.com",
@@ -375,6 +377,13 @@ const MULTI_AUTHOR_HOSTS = new Set<string>([
   "hbr.org",
   "forbes.com",
   "businessinsider.com",
+  "youtube.com",
+  "youtu.be",
+  "github.com",
+  "mp.weixin.qq.com",
+  "zhihu.com",
+  "reddit.com",
+  "linkedin.com",
 ]);
 
 // Apex-only platform hosts (their subdomains like <author>.substack.com are personal blogs).
@@ -385,6 +394,10 @@ const MULTI_AUTHOR_APEX_ONLY_HOSTS = new Set<string>([
   "wordpress.com",
   "blogspot.com",
   "github.io",
+  "notion.site",
+  "mirror.xyz",
+  "paragraph.xyz",
+  "beehiiv.com",
 ]);
 
 const RESERVED_GITHUB_PATHS = new Set<string>([
@@ -1858,6 +1871,7 @@ function inferDefaultAvatarLicense(source: AuthorAvatarSource): AvatarLicense | 
     case "github_profile_link":
     case "twitter_profile_link":
     case "unavatar_domain":
+    case "fxtwitter_profile":
       return "platform_profile";
     case "wikipedia_portrait":
       return "cc_by_sa";
@@ -1965,6 +1979,539 @@ function scheduleR2AvatarCache(
   }
 }
 
+export function isXHost(domain: string): boolean {
+  const clean = domain.trim().toLowerCase().replace(/^www\./, "");
+  return (
+    clean === "x.com" ||
+    clean.endsWith(".x.com") ||
+    clean === "twitter.com" ||
+    clean.endsWith(".twitter.com")
+  );
+}
+
+interface FxTwitterUser {
+  screenName: string;
+  name: string | null;
+  description: string | null;
+  avatarUrl: string | null;
+  websiteUrl: string | null;
+}
+
+interface ExaAuthorSearchResult {
+  title: string;
+  url: string;
+  author: string | null;
+  publishedAt: string | null;
+  summary: string | null;
+}
+
+function upgradeTwitterAvatarUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) return null;
+  if (trimmed.includes("pbs.twimg.com/profile_images/")) {
+    return trimmed.replace(/_normal(\.[a-z0-9]+)(\?.*)?$/i, "_400x400$1$2");
+  }
+  return trimmed;
+}
+
+async function fetchFxTwitterUser(handle: string): Promise<FxTwitterUser | null> {
+  const cleanHandle = normalizeTwitterHandle(handle);
+  if (!cleanHandle) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const resp = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(cleanHandle)}`, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": USER_AGENT,
+        Accept: "application/json",
+      },
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      code?: number;
+      user?: {
+        screen_name?: string;
+        name?: string;
+        description?: string;
+        avatar_url?: string;
+        website?: { url?: string | null } | null;
+      };
+    };
+    if (data.code !== 200 || !data.user) return null;
+    const websiteRaw = data.user.website?.url?.trim() || null;
+    const websiteUrl =
+      websiteRaw && (websiteRaw.startsWith("http://") || websiteRaw.startsWith("https://"))
+        ? websiteRaw
+        : null;
+    return {
+      screenName: normalizeTwitterHandle(data.user.screen_name) || cleanHandle,
+      name: data.user.name?.trim() || null,
+      description: data.user.description?.trim() || null,
+      avatarUrl: upgradeTwitterAvatarUrl(data.user.avatar_url),
+      websiteUrl,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function searchExaForAuthor(
+  query: string,
+  apiKey: string,
+  options: { numResults?: number; includeDomains?: string[] } = {}
+): Promise<ExaAuthorSearchResult[]> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const body: Record<string, unknown> = {
+      query,
+      numResults: options.numResults ?? 10,
+      type: "auto",
+      contents: {
+        highlights: {
+          numSentences: 2,
+        },
+      },
+    };
+    if (options.includeDomains && options.includeDomains.length > 0) {
+      body.includeDomains = options.includeDomains;
+    }
+    const resp = await fetch("https://api.exa.ai/search", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "x-api-key": apiKey,
+      },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as {
+      results?: Array<{
+        title?: string;
+        url?: string;
+        author?: string;
+        publishedDate?: string;
+        highlights?: string[];
+        text?: string;
+      }>;
+    };
+    const items: ExaAuthorSearchResult[] = [];
+    for (const r of data.results || []) {
+      const url = (r.url || "").trim();
+      const title = (r.title || "").replace(/\s+/g, " ").trim();
+      if (!url || !title) continue;
+      if (!url.startsWith("http://") && !url.startsWith("https://")) continue;
+      const snippetSource =
+        (Array.isArray(r.highlights) && r.highlights.length > 0 ? r.highlights.join(" ") : r.text || "")
+          .replace(/\s+/g, " ")
+          .trim();
+      const summary = snippetSource
+        ? snippetSource.length > 240
+          ? `${snippetSource.slice(0, 237).trimEnd()}...`
+          : snippetSource
+        : null;
+      let publishedAt: string | null = null;
+      if (r.publishedDate) {
+        const parsed = Date.parse(r.publishedDate);
+        if (Number.isFinite(parsed)) {
+          publishedAt = new Date(parsed).toISOString();
+        }
+      }
+      items.push({
+        title,
+        url,
+        author: r.author?.trim() || null,
+        publishedAt,
+        summary,
+      });
+    }
+    return items;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function extractXHandleFromAnyUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^mobile\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    if (segments.length === 0) return null;
+    return normalizeTwitterHandle(segments[0]);
+  } catch {
+    return null;
+  }
+}
+
+export function isArticleStrictlyForXAuthor(
+  articleUrl: string,
+  articleTitle: string,
+  articleAuthor: string | null | undefined,
+  targetHandle: string | null,
+  targetDisplayName: string,
+  personalDomain: string | null
+): boolean {
+  let host = "";
+  let pathname = "";
+  try {
+    const parsed = new URL(articleUrl);
+    host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    pathname = parsed.pathname.toLowerCase();
+  } catch {
+    return false;
+  }
+
+  // Never include profile homepages as articles
+  if (isXHost(host)) {
+    const urlHandle = extractXHandleFromAnyUrl(articleUrl);
+    if (!targetHandle || !urlHandle || urlHandle.toLowerCase() !== targetHandle.toLowerCase()) {
+      return false;
+    }
+    // Only include status/article posts, not bare profile URLs
+    return /\/(status|article)\//.test(pathname);
+  }
+
+  if (personalDomain && (host === personalDomain || host.endsWith(`.${personalDomain}`))) {
+    // Reject bare homepage URLs as articles
+    return pathname.length > 1 && pathname !== "/";
+  }
+
+  // On other multi-author / shared hosts, require explicit author or handle match
+  const lowerName = targetDisplayName.trim().toLowerCase();
+  const lowerHandle = targetHandle?.trim().toLowerCase() || "";
+  const lowerAuthor = (articleAuthor || "").trim().toLowerCase();
+  const lowerTitle = articleTitle.trim().toLowerCase();
+
+  if (lowerName && lowerAuthor && (lowerAuthor === lowerName || lowerAuthor.includes(lowerName))) {
+    return true;
+  }
+  if (lowerHandle && (pathname.includes(`/${lowerHandle}`) || pathname.includes(`/@${lowerHandle}`))) {
+    return true;
+  }
+  if (lowerName && lowerName.split(/\s+/).length >= 2 && lowerTitle.includes(lowerName)) {
+    return true;
+  }
+  return false;
+}
+
+function inferPersonalDomainFromResults(
+  results: ExaAuthorSearchResult[],
+  targetName: string,
+  targetHandle: string | null
+): string | null {
+  const nameTokens = targetName
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+  const handleLower = targetHandle?.toLowerCase() || "";
+
+  for (const r of results) {
+    const candidateDomain = normalizeDomain(null, r.url);
+    if (!candidateDomain || isXHost(candidateDomain) || isMultiAuthorHost(candidateDomain)) {
+      continue;
+    }
+    const domainBase = candidateDomain.split(".")[0] || "";
+    const matchesHandle = Boolean(handleLower && domainBase.includes(handleLower));
+    const matchesName =
+      nameTokens.length > 0 &&
+      (nameTokens.every((t) => domainBase.includes(t)) ||
+        (nameTokens.length >= 2 && domainBase.includes(nameTokens[nameTokens.length - 1]) && domainBase.length <= nameTokens[nameTokens.length - 1].length + 4));
+    if (matchesHandle || matchesName) {
+      return candidateDomain;
+    }
+  }
+  return null;
+}
+
+async function handleXAuthorResolve(
+  rawAuthor: string,
+  rawHandle: string | null,
+  rawArticleUrl: string | null,
+  bypassCache: boolean,
+  ctx?: ExecutionContext,
+  env?: AuthorResolveEnv
+): Promise<Response> {
+  const inlineHandleMatch = rawAuthor.match(/@([A-Za-z0-9_]{1,15})\b/);
+  let handle =
+    normalizeTwitterHandle(rawHandle) ||
+    (rawArticleUrl ? extractXHandleFromAnyUrl(rawArticleUrl) : null) ||
+    (inlineHandleMatch?.[1] ? normalizeTwitterHandle(inlineHandleMatch[1]) : null);
+
+  const cleanedAuthor = rawAuthor.replace(/\s*\(@[A-Za-z0-9_]{1,15}\)\s*$/i, "").trim();
+
+  if (!handle && !cleanedAuthor) {
+    const payload: AuthorResolvePayload = {
+      domain: "x.com",
+      display_name: "x.com",
+      is_personal_site: false,
+      avatar_url: null,
+      feed_url: null,
+      articles: [],
+      source: "multi_author_publication",
+      avatar_source: "multi_author_publication",
+      avatar_license: null,
+      avatar_attribution: null,
+      same_as: [],
+      bio: null,
+    };
+    return buildJsonResponse(payload, "MISS");
+  }
+
+  const cache = getEdgeCache();
+  const cacheKeyUrl = `https://authors-cache.readerpod.internal/v1/authors/resolve?v=5&domain=x.com&handle=${encodeURIComponent(
+    (handle || "").toLowerCase()
+  )}&author=${encodeURIComponent(cleanedAuthor.toLowerCase())}`;
+  const cacheKey = new Request(cacheKeyUrl, { method: "GET" });
+
+  if (cache && !bypassCache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const clonedHeaders = new Headers(cached.headers);
+      clonedHeaders.set("X-ReaderPod-Author-Cache", "HIT");
+      return new Response(cached.body, {
+        status: cached.status,
+        headers: clonedHeaders,
+      });
+    }
+  }
+
+  const exaKey = (env?.EXA_API_KEY || "").trim();
+  let fxUser: FxTwitterUser | null = handle ? await fetchFxTwitterUser(handle) : null;
+  let personalDomain: string | null = fxUser?.websiteUrl ? normalizeDomain(null, fxUser.websiteUrl) : null;
+  if (personalDomain && (isXHost(personalDomain) || isMultiAuthorHost(personalDomain))) {
+    personalDomain = null;
+  }
+
+  let exaDiscoveryResults: ExaAuthorSearchResult[] = [];
+  if (exaKey && (!handle || !personalDomain)) {
+    const discoveryTasks: Array<Promise<ExaAuthorSearchResult[]>> = [];
+    if (!handle && cleanedAuthor) {
+      discoveryTasks.push(
+        searchExaForAuthor(cleanedAuthor, exaKey, {
+          numResults: 5,
+          includeDomains: ["x.com", "twitter.com"],
+        })
+      );
+    }
+    const identityQuery = cleanedAuthor
+      ? handle
+        ? `"${cleanedAuthor}" OR "@${handle}"`
+        : `"${cleanedAuthor}" blog OR website`
+      : `"@${handle}"`;
+    discoveryTasks.push(searchExaForAuthor(identityQuery, exaKey, { numResults: 8 }));
+    const discoveryBatches = await Promise.all(discoveryTasks);
+    exaDiscoveryResults = discoveryBatches.flat();
+
+    if (!handle) {
+      for (const r of exaDiscoveryResults) {
+        const extracted = extractXHandleFromAnyUrl(r.url);
+        if (extracted) {
+          handle = extracted;
+          break;
+        }
+      }
+      if (handle && !fxUser) {
+        fxUser = await fetchFxTwitterUser(handle);
+        if (!personalDomain && fxUser?.websiteUrl) {
+          const candidate = normalizeDomain(null, fxUser.websiteUrl);
+          if (candidate && !isXHost(candidate) && !isMultiAuthorHost(candidate)) {
+            personalDomain = candidate;
+          }
+        }
+      }
+    }
+
+    if (!personalDomain) {
+      personalDomain = inferPersonalDomainFromResults(
+        exaDiscoveryResults,
+        fxUser?.name || cleanedAuthor,
+        handle
+      );
+    }
+  }
+
+  const displayName = fxUser?.name || cleanedAuthor || (handle ? `@${handle}` : "x.com");
+  let avatarUrl: string | null = fxUser?.avatarUrl || null;
+  let source: AuthorAvatarSource = avatarUrl ? "fxtwitter_profile" : "none";
+  let bio: string | null = fxUser?.description || null;
+  let feedUrl: string | null = null;
+  const sameAs = new Set<string>();
+  if (handle) {
+    sameAs.add(`https://x.com/${handle}`);
+  }
+  if (personalDomain) {
+    sameAs.add(`https://${personalDomain}`);
+  }
+
+  const articles: ResolvedAuthorArticle[] = [];
+  const seenUrls = new Set<string>();
+  const seenTitles = new Set<string>();
+  const appendArticle = (article: ResolvedAuthorArticle) => {
+    if (articles.length >= MAX_RESOLVED_ARTICLES) return;
+    const urlKey = article.url.trim().toLowerCase().replace(/\/+$/, "");
+    const titleKey = article.title.trim().toLowerCase();
+    if (!urlKey || !titleKey || seenUrls.has(urlKey) || seenTitles.has(titleKey)) return;
+    seenUrls.add(urlKey);
+    seenTitles.add(titleKey);
+    articles.push(article);
+  };
+
+  // If the X author has a personal site/blog, discover its RSS feed, HTML essays, avatar, and bio!
+  if (personalDomain) {
+    const homepagePage = await fetchHomepageWithFallback(personalDomain);
+    if (homepagePage) {
+      const siteSignals = extractSignalsFromHtml(homepagePage.html, homepagePage.finalUrl, displayName);
+      const siteOrigin = (() => {
+        try {
+          return new URL(homepagePage.finalUrl).origin;
+        } catch {
+          return `https://${personalDomain}`;
+        }
+      })();
+      if (!bio) {
+        bio = siteSignals.jsonLdAuthorBio || siteSignals.metaDescription || null;
+      }
+      if (!avatarUrl) {
+        if (siteSignals.jsonLdAuthorImage) {
+          avatarUrl = siteSignals.jsonLdAuthorImage;
+          source = "json_ld_author_image";
+        } else if (siteSignals.relMeGithubUser) {
+          avatarUrl = `https://github.com/${siteSignals.relMeGithubUser}.png?size=200`;
+          source = "rel_me_github";
+        } else if (siteSignals.htmlAvatarImgUrl) {
+          avatarUrl = siteSignals.htmlAvatarImgUrl;
+          source = "html_avatar_img";
+        }
+      }
+      if (!handle) {
+        const siteHandle =
+          siteSignals.relMeTwitterHandle ||
+          siteSignals.jsonLdTwitterHandle ||
+          siteSignals.twitterCreatorHandle ||
+          siteSignals.twitterProfileLinkHandle;
+        if (siteHandle) {
+          handle = siteHandle;
+          sameAs.add(`https://x.com/${siteHandle}`);
+        }
+      }
+      feedUrl = siteSignals.feedUrl || (await probeCommonFeedUrl(siteOrigin));
+      const siteArticles = await discoverHtmlIndexArticles(
+        siteOrigin,
+        homepagePage,
+        siteSignals.indexPageUrls,
+        personalDomain,
+        displayName
+      );
+      for (const a of siteArticles) {
+        appendArticle(a);
+      }
+    }
+  }
+
+  // Strictly scoped Exa search for other articles/posts written by this exact X author
+  if (exaKey) {
+    const exaQueries: Array<Promise<ExaAuthorSearchResult[]>> = [];
+    if (handle) {
+      exaQueries.push(
+        searchExaForAuthor(`site:x.com/${handle}`, exaKey, {
+          numResults: 8,
+          includeDomains: ["x.com", "twitter.com"],
+        })
+      );
+    }
+    if (personalDomain) {
+      exaQueries.push(
+        searchExaForAuthor(`site:${personalDomain}`, exaKey, {
+          numResults: 8,
+          includeDomains: [personalDomain],
+        })
+      );
+    } else if (cleanedAuthor && cleanedAuthor.split(/\s+/).length >= 2) {
+      exaQueries.push(
+        searchExaForAuthor(`"${cleanedAuthor}" blog OR article OR essay`, exaKey, { numResults: 8 })
+      );
+    }
+    const batches = await Promise.all(exaQueries);
+    const combinedExa = [...batches.flat(), ...exaDiscoveryResults];
+    for (const r of combinedExa) {
+      if (
+        !isArticleStrictlyForXAuthor(r.url, r.title, r.author, handle, displayName, personalDomain)
+      ) {
+        continue;
+      }
+      const entryHost = normalizeDomain(null, r.url);
+      appendArticle({
+        title: r.title,
+        url: r.url,
+        published_at: r.publishedAt,
+        summary: r.summary,
+        source_name: entryHost || displayName,
+      });
+    }
+  }
+
+  // Fallback to Google News RSS for multi-word author names if no articles found yet
+  if (articles.length === 0 && displayName.split(/\s+/).length >= 2) {
+    const newsArticles = await fetchGoogleNewsRssArticles(displayName);
+    for (const a of newsArticles) {
+      const host = normalizeDomain(null, a.url);
+      if (host && isXHost(host)) {
+        if (!isArticleStrictlyForXAuthor(a.url, a.title, null, handle, displayName, personalDomain)) {
+          continue;
+        }
+      }
+      appendArticle(a);
+    }
+  }
+
+  // Verified unavatar.io/x/<handle> fallback if fxtwitter + personal site yielded no avatar
+  if (!avatarUrl && handle) {
+    const unavatarX = `https://unavatar.io/x/${encodeURIComponent(handle)}?fallback=false`;
+    if (await headCheckImageUrl(unavatarX, EXTERNAL_CHECK_TIMEOUT_MS)) {
+      avatarUrl = unavatarX;
+      source = "rel_me_x";
+    }
+  }
+
+  const payload: AuthorResolvePayload = {
+    domain: personalDomain || "x.com",
+    display_name: displayName,
+    is_personal_site: true,
+    avatar_url: avatarUrl,
+    feed_url: feedUrl,
+    articles,
+    source,
+    avatar_source: source,
+    avatar_license: inferDefaultAvatarLicense(source),
+    avatar_attribution: null,
+    same_as: Array.from(sameAs).slice(0, 10),
+    bio,
+  };
+
+  const response = buildJsonResponse(payload, "MISS");
+  if (cache) {
+    const putPromise = cache.put(cacheKey, response.clone()).catch(() => {});
+    if (ctx) {
+      ctx.waitUntil(putPromise);
+    } else {
+      await putPromise;
+    }
+  }
+  return response;
+}
+
 export async function handleAuthorResolve(
   request: Request,
   ctx?: ExecutionContext,
@@ -1973,6 +2520,7 @@ export async function handleAuthorResolve(
   const reqUrl = new URL(request.url);
   const rawDomain = reqUrl.searchParams.get("domain");
   const rawAuthor = (reqUrl.searchParams.get("author") || "").trim();
+  const rawHandle = reqUrl.searchParams.get("handle");
   const rawArticleUrl = reqUrl.searchParams.get("url");
   const bypassCache = reqUrl.searchParams.get("refresh") === "1";
 
@@ -1985,6 +2533,11 @@ export async function handleAuthorResolve(
       },
       { status: 400 }
     );
+  }
+
+  // Dedicated X / Twitter author resolution (fxtwitter + personal blog discovery + strictly scoped search)
+  if (isXHost(domain)) {
+    return handleXAuthorResolve(rawAuthor, rawHandle, rawArticleUrl, bypassCache, ctx, env);
   }
 
   // Multi-author publication guard: never return publication logos as personal portraits.

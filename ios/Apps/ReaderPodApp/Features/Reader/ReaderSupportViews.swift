@@ -45,19 +45,11 @@ public struct AccessStateBannerView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if let reason = fallbackReason?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !reason.isEmpty {
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
             HStack(spacing: 10) {
                 Button {
                     onOpenOriginal()
                 } label: {
-                    Label("Open Original in Safari", systemImage: "safari")
+                    Label("Open in Safari", systemImage: "safari")
                         .font(.footnote.weight(.semibold))
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -195,6 +187,8 @@ struct ArticleHeroBannerView: View {
     let caption: String?
     let theme: ReaderTheme
     let horizontalPadding: CGFloat
+    var onImageLoadFailed: (() -> Void)? = nil
+    var onOpenFullScreen: ((URL) -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -206,6 +200,7 @@ struct ArticleHeroBannerView: View {
                 cornerRadius: 0,
                 contentMode: .fill,
                 enableFullScreenTap: true,
+                onOpenFullScreen: onOpenFullScreen,
                 placeholder: {
                     ZStack {
                         theme.secondarySurfaceColor(for: systemColorScheme)
@@ -213,7 +208,10 @@ struct ArticleHeroBannerView: View {
                     }
                 },
                 failure: {
-                    EmptyView()
+                    Color.clear
+                        .onAppear {
+                            onImageLoadFailed?()
+                        }
                 }
             )
             .frame(maxWidth: .infinity)
@@ -234,10 +232,12 @@ struct ArticleReaderHeaderView: View {
     let item: LibraryItemViewModel
     let languageMode: ReaderLanguageMode
     let targetLanguage: SupportedLanguage
+    var detectedArticleLanguage: ArticleLanguageCode = "en"
     let appearance: ReaderAppearanceSettings
     let authorDisplayName: String
     let authorProfile: AuthorEntityProfile?
     let formattedPublishDate: String
+    var isSummaryExpanded: Bool = false
     let onTapAuthor: () -> Void
     var onTapSummary: (() -> Void)? = nil
 
@@ -283,29 +283,28 @@ struct ArticleReaderHeaderView: View {
             .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
 
             VStack(spacing: 12) {
-                Text(
-                    languageMode == .fullTranslation
-                        ? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
-                        : item.title
-                )
-                .font(appearance.fontFamily.titleFont(size: 32).bold())
-                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                .multilineTextAlignment(.center)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity)
-                .accessibilityAddTraits(.isHeader)
+                let translatedTitle = LiveTranslationCache.shared.translatedTitle(
+                    for: item.articleID,
+                    targetLanguage: targetLanguage
+                ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
 
-                if languageMode == .bilingual && targetLanguage != .en {
-                    let translated = ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
-                    if translated != item.title {
-                        Text(translated)
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity)
-                    }
+                let primaryTitle = languageMode == .fullTranslation ? translatedTitle : item.title
+                Text(appearance.pairedTitleAttributed(primaryTitle, size: 32))
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityAddTraits(.isHeader)
+
+                if languageMode == .bilingual
+                    && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
+                    && translatedTitle != item.title {
+                    Text(appearance.pairedTitleAttributed(translatedTitle, size: 21))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
                 }
 
                 if let onTapSummary {
@@ -315,6 +314,9 @@ struct ArticleReaderHeaderView: View {
                                 .font(.footnote.weight(.semibold))
                             Text("Summary")
                                 .font(.subheadline.weight(.medium))
+                            Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         }
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                         .padding(.horizontal, 16)
@@ -325,7 +327,7 @@ struct ArticleReaderHeaderView: View {
                     }
                     .buttonStyle(.plain)
                     .padding(.top, 4)
-                    .accessibilityLabel("Article Summary")
+                    .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
                 }
             }
             .padding(.top, 20)
@@ -341,6 +343,7 @@ struct EmbeddedTweetCardView: View {
     let translatedText: String?
     let showBilingual: Bool
     let theme: ReaderTheme
+    var onOpenFullScreen: ((URL) -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
@@ -447,9 +450,7 @@ struct EmbeddedTweetCardView: View {
                             Text(isExpanded ? "Show less" : "Show more")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBlue))
-                                .padding(.top, 2)
-                                .padding(.bottom, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -487,7 +488,8 @@ struct EmbeddedTweetCardView: View {
                                 url: imgURL,
                                 cornerRadius: 10,
                                 maxHeight: 420,
-                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                                onOpenFullScreen: onOpenFullScreen
                             )
                         }
                     }
@@ -571,13 +573,13 @@ struct EmbeddedTweetCardView: View {
                                 cornerRadius: 0,
                                 contentMode: .fill,
                                 placeholder: {
-                                    Color(white: 0.14)
+                                    theme.secondarySurfaceColor(for: systemColorScheme)
                                 },
                                 failure: { EmptyView() }
                             )
                             .overlay(alignment: .bottom) {
                                 LinearGradient(
-                                    colors: [.clear, Color(white: 0.09)],
+                                    colors: [.clear, theme.secondarySurfaceColor(for: systemColorScheme)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
@@ -588,18 +590,18 @@ struct EmbeddedTweetCardView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("𝕏 Article")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.82))
+                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
 
                             Text(articleTitle)
                                 .font(.title3.weight(.bold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
 
                             if let preview = quoted.articlePreview, !preview.isEmpty {
                                 Text(preview)
                                     .font(.subheadline)
-                                    .foregroundStyle(.white.opacity(0.75))
+                                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                                     .multilineTextAlignment(.leading)
                                     .lineLimit(2)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -610,7 +612,7 @@ struct EmbeddedTweetCardView: View {
                         .padding(.bottom, 14)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .background(Color(white: 0.09))
+                    .background(theme.secondarySurfaceColor(for: systemColorScheme))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
@@ -639,7 +641,8 @@ struct EmbeddedTweetCardView: View {
                     url: imgURL,
                     cornerRadius: 8,
                     maxHeight: 280,
-                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
+                    surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                    onOpenFullScreen: onOpenFullScreen
                 )
             }
         }
@@ -670,6 +673,7 @@ public struct PaywallPreviewHandoffSection: View {
     public let onRemoveFromQueue: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var isConfirmingDelete: Bool = false
 
     public init(
         item: LibraryItemViewModel,
@@ -698,7 +702,7 @@ public struct PaywallPreviewHandoffSection: View {
     }
 
     private var bodyFont: Font {
-        appearance.fontFamily.bodyFont(size: appearance.fontSize)
+        appearance.pairedBodyFont(size: appearance.fontSize)
     }
 
     public var body: some View {
@@ -783,12 +787,12 @@ public struct PaywallPreviewHandoffSection: View {
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
 
-                    Button {
-                        onRemoveFromQueue()
+                    Button(role: .destructive) {
+                        isConfirmingDelete = true
                     } label: {
-                        Text("Remove from Queue")
+                        Text("Delete")
                             .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Colors.destructive)
                             .frame(minHeight: 44)
                             .padding(.horizontal, 8)
                             .contentShape(Rectangle())
@@ -801,7 +805,7 @@ public struct PaywallPreviewHandoffSection: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
+                theme.secondarySurfaceColor(for: systemColorScheme),
                 in: RoundedRectangle(cornerRadius: 22, style: .continuous)
             )
             .overlay(
@@ -812,6 +816,18 @@ public struct PaywallPreviewHandoffSection: View {
                     )
             )
             .accessibilityElement(children: .contain)
+            .confirmationDialog(
+                "Delete article?",
+                isPresented: $isConfirmingDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Article", role: .destructive) {
+                    onRemoveFromQueue()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This permanently removes the article from your library.")
+            }
         }
     }
 }
@@ -872,14 +888,14 @@ public struct PaywallDirectHandoffView: View {
             HStack(spacing: 5) {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 11, weight: .semibold))
-                Text("\(cleanHost) · Paywalled")
+                Text("\(cleanHost) · Subscriber-Only")
                     .font(.caption.weight(.medium))
             }
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
+                theme.secondarySurfaceColor(for: systemColorScheme),
                 in: Capsule()
             )
             .overlay(
@@ -916,7 +932,7 @@ public struct PaywallDirectHandoffView: View {
                         .foregroundStyle(.primary)
                 }
 
-                Text("ReaderPod respects publisher paywalls. Open this article in Safari View to read with your subscription automatically.")
+                Text("ReaderPod respects publisher paywalls. Open this article in Safari to read with your subscription automatically.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -925,7 +941,7 @@ public struct PaywallDirectHandoffView: View {
                     onOpenOriginal()
                 } label: {
                     HStack(spacing: 6) {
-                        Text("Open in Safari View")
+                        Text("Open in Safari")
                             .font(.subheadline.weight(.semibold))
                         Image(systemName: "arrow.up.right")
                             .font(.system(size: 13, weight: .semibold))
@@ -942,7 +958,7 @@ public struct PaywallDirectHandoffView: View {
                 Button {
                     onKeepInQueue()
                 } label: {
-                    Text("Keep link in Queue")
+                    Text("Keep in Queue")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity)
@@ -955,7 +971,7 @@ public struct PaywallDirectHandoffView: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
+                theme.secondarySurfaceColor(for: systemColorScheme),
                 in: RoundedRectangle(cornerRadius: 22, style: .continuous)
             )
             .overlay(
@@ -1000,100 +1016,102 @@ public struct PaywallSavedNoticeSheet: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 12) {
-                SourceFaviconView(
-                    domain: item.sourceDomain,
-                    fallbackTitle: publisherName,
-                    size: 44,
-                    cornerRadius: 12
-                )
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 12) {
+                    SourceFaviconView(
+                        domain: item.sourceDomain,
+                        fallbackTitle: publisherName,
+                        size: 44,
+                        cornerRadius: 12
+                    )
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Saved as Safari Link")
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Text("\(publisherName) · Subscriber-Only")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Text("ReaderPod respects publisher paywalls. This article is saved to your Queue so you can open it in Safari View with your subscription login.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(item.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        Text(cleanHost)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Saved to Queue")
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text("\(publisherName) · Subscriber-Only")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-
-                        Text("Safari ↗")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: Capsule())
                     }
                 }
-                Spacer(minLength: 0)
-            }
-            .padding(14)
-            .background(
-                Color(uiColor: .secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(
-                        Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
-                        lineWidth: 0.5
-                    )
-            )
 
-            VStack(spacing: 6) {
-                Button {
-                    onOpenInSafari()
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("Open Now in Safari")
+                Text("ReaderPod respects publisher paywalls. This article is saved to your Queue so you can open it in Safari with your subscription login.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
                             .font(.subheadline.weight(.semibold))
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        HStack(spacing: 6) {
+                            Text(cleanHost)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
 
-                Button {
-                    onKeepInQueue()
-                } label: {
-                    Text("Keep in Queue")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                            Text("Safari ↗")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), in: Capsule())
+                        }
+                    }
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
+                .padding(14)
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(
+                            Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08),
+                            lineWidth: 0.5
+                        )
+                )
+
+                VStack(spacing: 6) {
+                    Button {
+                        onOpenInSafari()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Open in Safari")
+                                .font(.subheadline.weight(.semibold))
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(Color(uiColor: .systemBackground))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(Color.primary, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        onKeepInQueue()
+                    } label: {
+                        Text("Keep in Queue")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 22)
+            .padding(.bottom, 16)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 22)
-        .padding(.bottom, 16)
-        .presentationDetents([.height(370), .medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 }

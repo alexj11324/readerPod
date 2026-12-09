@@ -19,7 +19,7 @@ public struct LibraryFilterPopover: View {
         NavigationStack {
             Form {
                 Section("Display") {
-                    Picker("Preview Style", selection: $previewStyle) {
+                    Picker("View As", selection: $previewStyle) {
                         ForEach(ListPreviewStyle.allCases) { style in
                             Text(style.label).tag(style)
                         }
@@ -36,7 +36,7 @@ public struct LibraryFilterPopover: View {
                 }
 
                 Section("Filter") {
-                    Picker("Reading Progress", selection: $filter.readStatus) {
+                    Picker("Read Status", selection: $filter.readStatus) {
                         ForEach(ReadStatusFilter.allCases) { status in
                             Text(status.label).tag(status)
                         }
@@ -49,11 +49,11 @@ public struct LibraryFilterPopover: View {
                         }
                     }
 
-                    Picker("Max Length", selection: $filter.maxMinutes) {
+                    Picker("Reading Time", selection: $filter.maxMinutes) {
                         Text("Any Length").tag(Int?.none)
-                        Text("Under 5 min").tag(Int?.some(5))
-                        Text("Under 15 min").tag(Int?.some(15))
-                        Text("Under 30 min").tag(Int?.some(30))
+                        Text("Under 5 Min").tag(Int?.some(5))
+                        Text("Under 15 Min").tag(Int?.some(15))
+                        Text("Under 30 Min").tag(Int?.some(30))
                     }
 
                     Toggle("Favorites Only", isOn: $filter.favoritesOnly)
@@ -70,7 +70,7 @@ public struct LibraryFilterPopover: View {
 
                 if filter.isActive {
                     Section {
-                        Button("Reset Filters", role: .destructive) {
+                        Button("Clear Filters", role: .destructive) {
                             filter.reset()
                         }
                     }
@@ -84,7 +84,6 @@ public struct LibraryFilterPopover: View {
                 }
             }
         }
-        .frame(minWidth: 300, minHeight: 420)
     }
 }
 
@@ -205,42 +204,46 @@ public struct UndoToastBar: View {
     public let message: String
     public let onUndo: () -> Void
     public let onDismiss: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     public var body: some View {
         HStack(spacing: 12) {
             Text(message)
-                .font(.footnote.weight(.medium))
-                .foregroundStyle(.primary)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white)
                 .lineLimit(1)
 
             Spacer()
 
             Button(action: onUndo) {
                 Text("Undo")
-                    .font(.footnote.weight(.bold))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(DesignTokens.Colors.toastAction)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.tint)
-            .padding(.vertical, -10)
 
             Button {
                 onDismiss()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.white.opacity(0.7))
                     .frame(width: 44, height: 44, alignment: .trailing)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .padding(.vertical, -10)
             .accessibilityLabel("Dismiss undo banner")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .readerPodGlassRoundedRect(cornerRadius: 14, interactive: true)
+        .padding(.vertical, 4)
+        .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.24), radius: 12, y: 4)
     }
 }
 
@@ -271,9 +274,9 @@ public struct ArchiveListView: View {
 
             if archivedItems.isEmpty {
                 ContentUnavailableView(
-                    "Archive is Empty",
+                    "No Archived Articles",
                     systemImage: "archivebox",
-                    description: Text("Finished or dismissed items from Inbox and Queue appear here.")
+                    description: Text("Articles you archive from Inbox or Queue appear here.")
                 )
             } else {
                 List {
@@ -328,6 +331,7 @@ public struct ArchiveListView: View {
                                     systemImage: isRead ? "envelope.badge" : "checkmark.circle"
                                 )
                             }
+                            Divider()
                             Button(role: .destructive) {
                                 store.deleteItem(item.id)
                             } label: {
@@ -338,7 +342,7 @@ public struct ArchiveListView: View {
                             Button {
                                 store.moveItem(item.id, to: .queue)
                             } label: {
-                                Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                Label("Queue", systemImage: "square.3.layers.3d.top.filled")
                             }
                             .tint(.blue)
                         }
@@ -348,6 +352,7 @@ public struct ArchiveListView: View {
                             } label: {
                                 Label("Delete", systemImage: "trash")
                             }
+                            .tint(DesignTokens.Colors.destructive)
                         }
                     }
                 }
@@ -370,8 +375,15 @@ public struct ArchiveListView: View {
             }
         }
         .navigationTitle("Archive")
+        .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $activeReaderItem) { item in
-            ArticleReaderView(item: item, store: store)
+            if item.isTranscriptItem {
+                TranscriptReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            } else {
+                ArticleReaderView(item: item, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            }
         }
     }
 }

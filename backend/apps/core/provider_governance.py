@@ -107,6 +107,26 @@ PROVIDER_POLICIES: dict[str, ProviderModelPolicy] = {
         max_concurrency=8,
         timeout_seconds=25.0,
     ),
+    "vercel_ai_gateway:fish-audio/s3-pro": ProviderModelPolicy(
+        provider="vercel_ai_gateway",
+        model_id="fish-audio/s3-pro",
+        modality="tts",
+        billing_tier=BillingTier.TIME_LIMITED_FREE,
+        billing_unit="1m_bytes",
+        unit_price=15.0,
+        currency="USD",
+        quota_note=(
+            "Routes via Cloudflare AI Gateway BYOK -> custom-vercel-ai-gateway (/v4/ai/speech-model) "
+            "at $0 promo unit cost until 2027-01-01 08:00 UTC; falls back to fish_audio:s3-pro-free (6s cap) "
+            "then edge_tts:neural"
+        ),
+        promo_expires_at=datetime(2027, 1, 1, 8, 0, 0, tzinfo=timezone.utc),
+        source_url="https://vercel.com/ai-gateway",
+        verified_at="2026-12-07",
+        commercial_status=CommercialStatus.VERIFIED_COMMERCIAL,
+        max_concurrency=10,
+        timeout_seconds=8.0,
+    ),
     "fish_audio:s3-pro-free": ProviderModelPolicy(
         provider="fish_audio",
         model_id="s3-pro-free",

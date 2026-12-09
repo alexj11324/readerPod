@@ -384,6 +384,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let cornerRadius: CGFloat
     private let contentMode: ContentMode
     private let enableFullScreenTap: Bool
+    private let onOpenFullScreen: ((URL) -> Void)?
     private let placeholder: () -> Placeholder
     private let failure: () -> Failure
 
@@ -396,6 +397,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         cornerRadius: CGFloat = 0,
         contentMode: ContentMode = .fill,
         enableFullScreenTap: Bool = false,
+        onOpenFullScreen: ((URL) -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -405,6 +407,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.cornerRadius = cornerRadius
         self.contentMode = contentMode
         self.enableFullScreenTap = enableFullScreenTap
+        self.onOpenFullScreen = onOpenFullScreen
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -415,6 +418,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         cornerRadius: CGFloat = 0,
         contentMode: ContentMode = .fill,
         enableFullScreenTap: Bool = false,
+        onOpenFullScreen: ((URL) -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -424,6 +428,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.cornerRadius = cornerRadius
         self.contentMode = contentMode
         self.enableFullScreenTap = enableFullScreenTap
+        self.onOpenFullScreen = onOpenFullScreen
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -436,6 +441,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         cornerRadius: CGFloat = 0,
         contentMode: ContentMode = .fill,
         enableFullScreenTap: Bool = false,
+        onOpenFullScreen: ((URL) -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -445,12 +451,13 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.cornerRadius = cornerRadius
         self.contentMode = contentMode
         self.enableFullScreenTap = enableFullScreenTap
+        self.onOpenFullScreen = onOpenFullScreen
         self.placeholder = placeholder
         self.failure = failure
     }
 
     public var body: some View {
-        geometryContainer
+        let baseImage = geometryContainer
             .overlay {
                 if let url {
                     CachedRemoteImage(
@@ -469,19 +476,29 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .matchedTransitionSource(id: "zoom-\(url?.absoluteString ?? "none")", in: imageZoomNamespace)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if enableFullScreenTap, url != nil {
-                    isShowingFullScreen = true
-                }
+
+        if enableFullScreenTap, let url {
+            if let onOpenFullScreen {
+                baseImage
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onOpenFullScreen(url)
+                    }
+            } else {
+                baseImage
+                    .matchedTransitionSource(id: "zoom-\(url.absoluteString)", in: imageZoomNamespace)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isShowingFullScreen = true
+                    }
+                    .fullScreenCover(isPresented: $isShowingFullScreen) {
+                        FullScreenImageViewer(url: url)
+                            .navigationTransition(.zoom(sourceID: "zoom-\(url.absoluteString)", in: imageZoomNamespace))
+                    }
             }
-            .fullScreenCover(isPresented: $isShowingFullScreen) {
-                if let url {
-                    FullScreenImageViewer(url: url)
-                        .navigationTransition(.zoom(sourceID: "zoom-\(url.absoluteString)", in: imageZoomNamespace))
-                }
-            }
+        } else {
+            baseImage
+        }
     }
 
     @ViewBuilder
@@ -506,6 +523,7 @@ public struct NaturalFitRemoteImage: View {
     public var cornerRadius: CGFloat = 10
     public var maxHeight: CGFloat = 440
     public var surfaceColor: Color = Color.secondary.opacity(0.12)
+    public var onOpenFullScreen: ((URL) -> Void)? = nil
 
     @State private var isShowingFullScreen: Bool = false
     @Namespace private var naturalZoomNamespace
@@ -514,16 +532,18 @@ public struct NaturalFitRemoteImage: View {
         url: URL,
         cornerRadius: CGFloat = 10,
         maxHeight: CGFloat = 440,
-        surfaceColor: Color = Color.secondary.opacity(0.12)
+        surfaceColor: Color = Color.secondary.opacity(0.12),
+        onOpenFullScreen: ((URL) -> Void)? = nil
     ) {
         self.url = url
         self.cornerRadius = cornerRadius
         self.maxHeight = maxHeight
         self.surfaceColor = surfaceColor
+        self.onOpenFullScreen = onOpenFullScreen
     }
 
     public var body: some View {
-        CachedRemoteImage(
+        let remoteImage = CachedRemoteImage(
             url: url,
             content: { image in
                 image
@@ -533,7 +553,11 @@ public struct NaturalFitRemoteImage: View {
                     .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                     .contentShape(Rectangle())
                     .onTapGesture {
-                        isShowingFullScreen = true
+                        if let onOpenFullScreen {
+                            onOpenFullScreen(url)
+                        } else {
+                            isShowingFullScreen = true
+                        }
                     }
             },
             placeholder: {
@@ -557,10 +581,16 @@ public struct NaturalFitRemoteImage: View {
                 .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
         )
-        .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
-        .fullScreenCover(isPresented: $isShowingFullScreen) {
-            FullScreenImageViewer(url: url)
-                .navigationTransition(.zoom(sourceID: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace))
+
+        if onOpenFullScreen != nil {
+            remoteImage
+        } else {
+            remoteImage
+                .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
+                .fullScreenCover(isPresented: $isShowingFullScreen) {
+                    FullScreenImageViewer(url: url)
+                        .navigationTransition(.zoom(sourceID: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace))
+                }
         }
     }
 }
@@ -600,10 +630,6 @@ public struct FullScreenImageViewer: View {
 
     public var body: some View {
         ZStack {
-            Color.black
-                .opacity(max(0.35, 1.0 - abs(dismissDragY) / 360.0))
-                .ignoresSafeArea()
-
             CachedRemoteImage(
                 url: url,
                 placeholderDelay: .milliseconds(150),
@@ -688,14 +714,16 @@ public struct FullScreenImageViewer: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .overlay(alignment: .top) {
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 ShareLink(item: url) {
                     Image(systemName: "square.and.arrow.up")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .readerPodGlassCircle(interactive: true)
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("Share image")
 
@@ -708,13 +736,20 @@ public struct FullScreenImageViewer: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .readerPodGlassCircle(interactive: true)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close image viewer")
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+        }
+        .background {
+            Color.black
+                .opacity(max(0.35, 1.0 - abs(dismissDragY) / 360.0))
+                .ignoresSafeArea()
         }
         .preferredColorScheme(.dark)
     }

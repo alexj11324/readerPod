@@ -1,0 +1,185 @@
+// Transparent reverse proxy from https://getreaderpod.app -> Ploy production origin
+// while keeping all backend/API routes (/v1/*, /admin/*, /health, /.well-known/*) on the Cloudflare Worker.
+
+import { handlePublicSiteRoute } from "./legal-pages";
+
+export const DEFAULT_PLOY_SITE_ORIGIN = "https://my-site-267c9698.ploy.build";
+export const PUBLIC_SITE_ORIGIN = "https://getreaderpod.app";
+const PLOY_PROXY_TIMEOUT_MS = 8_000;
+
+export function isBackendReservedPath(pathname: string): boolean {
+  return (
+    pathname === "/health" ||
+    pathname === "/v1" ||
+    pathname.startsWith("/v1/") ||
+    pathname === "/admin" ||
+    pathname.startsWith("/admin/") ||
+    pathname.startsWith("/.well-known/")
+  );
+}
+
+function isRewritableTextContentType(contentType: string): boolean {
+  const lower = contentType.toLowerCase();
+  return (
+    lower.includes("text/html") ||
+    lower.includes("application/xml") ||
+    lower.includes("text/xml") ||
+    lower.includes("text/plain")
+  );
+}
+
+export function rewritePloyOriginText(body: string, ployOrigin: string, publicOrigin: string): string {
+  const cleanPloy = ployOrigin.replace(/\/+$/, "");
+  const cleanPublic = publicOrigin.replace(/\/+$/, "");
+  let result = body.split(cleanPloy).join(cleanPublic);
+  try {
+    const ployHost = new URL(cleanPloy).host;
+    const publicHost = new URL(cleanPublic).host;
+    if (ployHost && publicHost && ployHost !== publicHost) {
+      result = result.split(ployHost).join(publicHost);
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return result;
+}
+
+export async function handlePloySiteProxy(
+  request: Request,
+  ployOriginRaw?: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<Response> {
+  const incomingUrl = new URL(request.url);
+  const ployOrigin = (ployOriginRaw || DEFAULT_PLOY_SITE_ORIGIN).trim().replace(/\/+$/, "");
+  const publicOrigin =
+    incomingUrl.hostname === "getreaderpod.app" || incomingUrl.hostname === "www.getreaderpod.app"
+      ? `${incomingUrl.protocol}//${incomingUrl.host}`
+      : PUBLIC_SITE_ORIGIN;
+
+  const upstreamUrl = new URL(incomingUrl.pathname + incomingUrl.search, ployOrigin);
+
+  const forwardHeaders = new Headers();
+  const passthroughHeaders = [
+    "accept",
+    "accept-language",
+    "content-type",
+    "if-none-match",
+    "if-modified-since",
+    "range",
+    "referer",
+    "user-agent",
+    "cookie",
+  ];
+  // Intentionally omit `Origin` when proxying to *.ploy.build so Ploy's analytics &
+  // visitor-enrichment endpoints do not reject beacons due to an origin mismatch.
+  for (const name of passthroughHeaders) {
+    const val = request.headers.get(name);
+    if (val) forwardHeaders.set(name, val);
+  }
+
+  const clientIp =
+    (request.headers.get("CF-Connecting-IP") || "").trim() ||
+    (request.headers.get("X-Forwarded-For") || "").split(",")[0]?.trim() ||
+    "";
+  if (clientIp) {
+    forwardHeaders.set("X-Forwarded-For", clientIp);
+    forwardHeaders.set("X-Real-IP", clientIp);
+  }
+  forwardHeaders.set("X-Forwarded-Host", incomingUrl.host);
+  forwardHeaders.set("X-Forwarded-Proto", incomingUrl.protocol.replace(":", ""));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PLOY_PROXY_TIMEOUT_MS);
+
+  let upstreamResponse: Response;
+  try {
+    const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    upstreamResponse = await fetchImpl(upstreamUrl.toString(), {
+      method: request.method,
+      headers: forwardHeaders,
+      body: hasBody ? request.body : undefined,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+  } catch {
+    clearTimeout(timer);
+    const fallback =
+      request.method === "GET" || request.method === "HEAD"
+        ? handlePublicSiteRoute(incomingUrl.pathname)
+        : null;
+    if (fallback) {
+      if (request.method === "HEAD") {
+        return new Response(null, { status: fallback.status, headers: fallback.headers });
+      }
+      return fallback;
+    }
+    return new Response("Upstream site temporarily unavailable", { status: 502 });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (upstreamResponse.status >= 500 && (request.method === "GET" || request.method === "HEAD")) {
+    const fallback = handlePublicSiteRoute(incomingUrl.pathname);
+    if (fallback) {
+      if (request.method === "HEAD") {
+        return new Response(null, { status: fallback.status, headers: fallback.headers });
+      }
+      return fallback;
+    }
+  }
+
+  const responseHeaders = new Headers();
+  const ployHost = (() => {
+    try {
+      return new URL(ployOrigin).host;
+    } catch {
+      return "";
+    }
+  })();
+
+  upstreamResponse.headers.forEach((value, key) => {
+    const lowerKey = key.toLowerCase();
+    // Skip hop-by-hop and upstream-domain cookies (e.g. Cloudflare __cf_bm for ploy.build)
+    if (
+      lowerKey === "transfer-encoding" ||
+      lowerKey === "content-length" ||
+      lowerKey === "content-encoding"
+    ) {
+      return;
+    }
+    if (lowerKey === "set-cookie" && ployHost && value.toLowerCase().includes("ploy.build")) {
+      return;
+    }
+    if (lowerKey === "location") {
+      responseHeaders.set(key, rewritePloyOriginText(value, ployOrigin, publicOrigin));
+      return;
+    }
+    responseHeaders.append(key, value);
+  });
+  responseHeaders.set("X-ReaderPod-Site-Origin", "ploy");
+
+  if (request.method === "HEAD" || upstreamResponse.status === 304) {
+    return new Response(null, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers: responseHeaders,
+    });
+  }
+
+  const contentType = responseHeaders.get("content-type") || "";
+  if (isRewritableTextContentType(contentType)) {
+    const rawText = await upstreamResponse.text();
+    const rewritten = rewritePloyOriginText(rawText, ployOrigin, publicOrigin);
+    return new Response(rewritten, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers: responseHeaders,
+    });
+  }
+
+  return new Response(upstreamResponse.body, {
+    status: upstreamResponse.status,
+    statusText: upstreamResponse.statusText,
+    headers: responseHeaders,
+  });
+}

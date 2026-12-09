@@ -14,7 +14,7 @@ struct FeatureFlagsTests {
     @Test func unconfiguredProviderFallsBackToSafeLocalDefaults() {
         let evaluator = FeatureFlagEvaluator(provider: nil)
 
-        #expect(evaluator.isEnabled(.aiCoReaderEnabled) == true)
+        #expect(evaluator.isEnabled(.aiFolioEnabled) == true)
         #expect(evaluator.isEnabled(.bilingualTranslationEnabled) == true)
         #expect(evaluator.isEnabled(.extractionApifyFallback) == false)
         #expect(evaluator.isEnabled(.liquidGlassChrome) == true)
@@ -22,7 +22,7 @@ struct FeatureFlagsTests {
 
     @Test func remoteKillSwitchDisablesEveryFlagWhenOff() {
         let provider = MockFeatureFlagProvider(values: [
-            ReaderPodFeatureFlag.aiCoReaderEnabled.rawValue: .bool(false),
+            ReaderPodFeatureFlag.aiFolioEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.bilingualTranslationEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.extractionApifyFallback.rawValue: .bool(false),
             ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .bool(false)
@@ -36,7 +36,7 @@ struct FeatureFlagsTests {
 
     @Test func remoteFlagsEnableEveryFlagWhenOn() {
         let provider = MockFeatureFlagProvider(values: [
-            ReaderPodFeatureFlag.aiCoReaderEnabled.rawValue: .bool(true),
+            ReaderPodFeatureFlag.aiFolioEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.bilingualTranslationEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.extractionApifyFallback.rawValue: .bool(true),
             ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .bool(true)
@@ -50,14 +50,14 @@ struct FeatureFlagsTests {
 
     @Test func stringVariantsAndMalformedRemotePayloadsDegradeSafely() {
         let provider = MockFeatureFlagProvider(values: [
-            ReaderPodFeatureFlag.aiCoReaderEnabled.rawValue: .string("off"),
+            ReaderPodFeatureFlag.aiFolioEnabled.rawValue: .string("off"),
             ReaderPodFeatureFlag.extractionApifyFallback.rawValue: .string("enabled"),
             ReaderPodFeatureFlag.bilingualTranslationEnabled.rawValue: .string("unexpected-variant"),
             ReaderPodFeatureFlag.liquidGlassChrome.rawValue: .string("FALSE")
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 
-        #expect(evaluator.isEnabled(.aiCoReaderEnabled) == false)
+        #expect(evaluator.isEnabled(.aiFolioEnabled) == false)
         #expect(evaluator.isEnabled(.extractionApifyFallback) == true)
         // Unrecognized variant falls back to local defaultValue (true)
         #expect(evaluator.isEnabled(.bilingualTranslationEnabled) == true)
@@ -66,18 +66,18 @@ struct FeatureFlagsTests {
 
     @Test func localOverrideTakesPrecedenceOverRemoteValue() {
         let provider = MockFeatureFlagProvider(values: [
-            ReaderPodFeatureFlag.aiCoReaderEnabled.rawValue: .bool(true),
+            ReaderPodFeatureFlag.aiFolioEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.extractionApifyFallback.rawValue: .bool(false)
         ])
         let evaluator = FeatureFlagEvaluator(
             provider: provider,
             overrides: [
-                .aiCoReaderEnabled: false,
+                .aiFolioEnabled: false,
                 .extractionApifyFallback: true
             ]
         )
 
-        #expect(evaluator.isEnabled(.aiCoReaderEnabled) == false)
+        #expect(evaluator.isEnabled(.aiFolioEnabled) == false)
         #expect(evaluator.isEnabled(.extractionApifyFallback) == true)
     }
 

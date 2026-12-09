@@ -35,12 +35,13 @@ jobs:
       - name: Check for hardcoded local machine paths in tracked files
         run: |
           set -euo pipefail
-          # Ignore this workflow file itself and AGENTS.md/PR template examples that warn against /Users/
+          # Ignore this workflow file itself, AGENTS.md/PR template examples that warn against /Users/,
+          # and Amazon's official Manage Your Content & Devices URL fragment (#/home/settings/pdoc).
           matches=$(git grep -nE '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\)' -- \
             ':!.github/workflows/sdd-governance-check.yml' \
             ':!AGENTS.md' \
             ':!.github/pull_request_template.md' \
-            ':!.specify/memory/constitution.md' || true)
+            ':!.specify/memory/constitution.md' | grep -v 'amazon.com/hz/mycd/myx#/home/settings/pdoc' || true)
           if [ -n "$matches" ]; then
             echo "ERROR: Hardcoded local machine paths detected:"
             echo "$matches"
@@ -80,7 +81,12 @@ jobs:
             exit 1
           fi
 
-      - name: Run iOS Architecture Guard (36 static rules)
+      - name: Run ADR GitHub Issue-Binding & Zero-Collision Gate
+        run: |
+          set -euo pipefail
+          bash scripts/adr-governance-check.sh
+
+      - name: Run iOS Architecture Guard (49 static rules)
         run: |
           set -euo pipefail
           if [ -f "scripts/ios-architecture-guard.sh" ]; then

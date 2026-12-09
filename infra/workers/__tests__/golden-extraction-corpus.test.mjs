@@ -9,6 +9,7 @@ import {
   extractArticleFromHtml,
   handleWebExtract,
 } from "../extract.ts";
+import { buildSectionItems, isVideoOnlyUrl } from "../discover.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, "fixtures");
@@ -490,5 +491,104 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     // Confirm corpus contains >= 15 fixture files
     const fixtureFiles = fs.readdirSync(FIXTURES_DIR).filter((f) => !f.startsWith("."));
     assert.ok(fixtureFiles.length >= 15, `Expected >= 15 fixtures, found ${fixtureFiles.length}`);
+  });
+
+  it("Fixture 18 (Aeon video hero): extracts playable video block at blocks[0] with embed_url, poster, duration_seconds, zero static cover, and excludes video URLs from Discover text-reading sections", async () => {
+    const html = loadFixture("aeon-video.html");
+    const url = "https://aeon.co/videos/dexterity-yields-beauty-in-the-ancient-indigenous-art-of-grass-weaving";
+
+    const response = await handleWebExtract(makeExtractRequest({ url, html }));
+    assert.equal(response.status, 200);
+    const data = await response.json();
+
+    assert.equal(data.title, "The Roots Weaver");
+    assert.equal(data.content_type, "video");
+    assert.equal(data.hero_video_provider, "vimeo");
+    assert.equal(data.hero_video_duration_seconds, 750);
+    assert.ok(data.hero_video_embed_url?.includes("player.vimeo.com/video/470078466"));
+    assert.ok(data.hero_video_url?.includes("player.vimeo.com/video/470078466"));
+    assert.ok(data.hero_video_poster_url?.includes("the-roots-weaver-landscape-1.jpg"));
+
+    assert.ok(data.blocks.length >= 2, `Expected video block + editorial prose, got ${data.blocks.length}`);
+    assert.equal(data.blocks[0].type, "video");
+    assert.equal(data.blocks[0].block_type, "video");
+    assert.ok(data.blocks[0].embed_url?.includes("player.vimeo.com/video/470078466"));
+    assert.ok(data.blocks[0].poster?.includes("the-roots-weaver-landscape-1.jpg"));
+    assert.ok(data.blocks[0].image_url?.includes("the-roots-weaver-landscape-1.jpg"));
+    assert.equal(data.blocks[0].duration_seconds, 750);
+    assert.equal(data.blocks[0].provider, "vimeo");
+
+    // ZERO static cover block when hero video is present
+    assert.equal(
+      data.blocks.filter((b) => b.block_type === "cover").length,
+      0,
+      "Video hero page must NOT emit a static cover block"
+    );
+
+    // Quality signals must count video poster as visual media (no false extraction_image_drop)
+    assert.ok(data.quality_signals.extracted_image_count >= 1);
+    assert.equal(data.quality_signals.has_cover_image, true);
+    assert.ok(data.quality_signals.image_retention_ratio > 0);
+
+    // Discover classification: exclude video-only URLs from deep_reads and five_min_reads
+    assert.equal(isVideoOnlyUrl(url), true);
+    assert.equal(isVideoOnlyUrl("https://www.youtube.com/watch?v=abc123"), true);
+    assert.equal(isVideoOnlyUrl("https://vimeo.com/470078466"), true);
+    assert.equal(isVideoOnlyUrl("https://aeon.co/essays/how-maps-invented-modern-memory"), false);
+
+    const nowIso = new Date().toISOString();
+    const mkItem = (overrides) => ({
+      id: overrides.id,
+      canonical_url: overrides.url,
+      title: overrides.title,
+      summary: "Sample summary text.",
+      author_name: "Staff",
+      author_slug: "staff",
+      source_slug: "aeon",
+      source_name: "Aeon",
+      source_domain: "aeon.co",
+      cover_image_url: null,
+      detected_language: "en",
+      topics: ["culture"],
+      reading_time_minutes: overrides.minutes,
+      word_count: overrides.minutes * 225,
+      published_at: nowIso,
+      quality_weight: 0.98,
+    });
+    const catalog = [
+      mkItem({ id: "vid-1", url, title: "The Roots Weaver", minutes: 14 }),
+      mkItem({ id: "vid-2", url: "https://www.youtube.com/watch?v=shortfilm", title: "Short Film", minutes: 2 }),
+      mkItem({ id: "vid-3", url: "https://vimeo.com/470078466", title: "Vimeo Doc", minutes: 3 }),
+      mkItem({ id: "essay-1", url: "https://aeon.co/essays/long-essay-1", title: "Long Essay 1", minutes: 14 }),
+      mkItem({ id: "essay-2", url: "https://worksinprogress.co/issue/long-2", title: "Long Essay 2", minutes: 16 }),
+      mkItem({ id: "essay-3", url: "https://quantamagazine.org/long-3", title: "Long Essay 3", minutes: 12 }),
+      mkItem({ id: "essay-4", url: "https://noemamag.com/long-4", title: "Long Essay 4", minutes: 15 }),
+      mkItem({ id: "short-1", url: "https://simonwillison.net/short-1", title: "Short 1", minutes: 4 }),
+      mkItem({ id: "short-2", url: "https://jvns.ca/short-2", title: "Short 2", minutes: 5 }),
+      mkItem({ id: "short-3", url: "https://fs.blog/short-3", title: "Short 3", minutes: 5 }),
+      mkItem({ id: "short-4", url: "https://marginalrevolution.com/short-4", title: "Short 4", minutes: 3 }),
+    ];
+
+    const deepReads = buildSectionItems("deep_reads", catalog, {
+      nowMs: Date.now(),
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    const fiveMinReads = buildSectionItems("five_min_reads", catalog, {
+      nowMs: Date.now(),
+      preferredTopics: new Set(),
+      profile: null,
+    });
+
+    assert.equal(
+      deepReads.some((entry) => isVideoOnlyUrl(entry.item.canonical_url)),
+      false,
+      "deep_reads must exclude video-only URLs"
+    );
+    assert.equal(
+      fiveMinReads.some((entry) => isVideoOnlyUrl(entry.item.canonical_url)),
+      false,
+      "five_min_reads must exclude video-only URLs"
+    );
   });
 });

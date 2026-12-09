@@ -51,29 +51,33 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "save_link"]
         app.launch()
 
-        let urlField = app.textFields.firstMatch
-        XCTAssertTrue(urlField.waitForExistence(timeout: 8), "Save Link URL field should appear")
+        let saveAlert = app.alerts["Save a link to your Queue"]
+        XCTAssertTrue(saveAlert.waitForExistence(timeout: 8), "Native Save Link alert should appear")
+
+        let urlField = saveAlert.textFields.firstMatch
+        XCTAssertTrue(urlField.waitForExistence(timeout: 5), "Save Link URL field should appear")
         urlField.tap()
         urlField.typeText("not-a-url")
-        app.buttons["Save Link"].firstMatch.tap()
+        saveAlert.buttons["Save Link"].tap()
 
-        let alert = app.alerts["Invalid Link"]
-        XCTAssertTrue(alert.waitForExistence(timeout: 5), "Invalid URL should trigger native 'Invalid Link' alert")
+        let invalidAlert = app.alerts["Invalid Link"]
+        XCTAssertTrue(invalidAlert.waitForExistence(timeout: 5), "Invalid URL should trigger native 'Invalid Link' alert")
         snap("p01_invalid_alert")
-        alert.buttons["OK"].tap()
-        waitForElementToDisappear(alert, timeout: 4)
+        invalidAlert.buttons["OK"].tap()
+        waitForElementToDisappear(invalidAlert, timeout: 4)
 
-        // Clear and enter real URL
-        urlField.tap()
+        // Native Save Link alert re-opens with previous input preserved; clear and enter real URL
+        XCTAssertTrue(saveAlert.waitForExistence(timeout: 5), "Save Link alert should reopen after dismissing Invalid Link")
+        let retryField = saveAlert.textFields.firstMatch
+        retryField.tap()
         let selectAll = app.menuItems["Select All"]
         if selectAll.waitForExistence(timeout: 1) { selectAll.tap() }
-        urlField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 15))
-        urlField.typeText("https://paulgraham.com/read.html")
+        retryField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 15))
+        retryField.typeText("https://paulgraham.com/read.html")
         snap("p01_valid_url_typed")
 
-        let saveButton = app.buttons["Save Link"].firstMatch
-        saveButton.tap()
-        waitForElementToDisappear(saveButton, timeout: 6)
+        saveAlert.buttons["Save Link"].tap()
+        waitForElementToDisappear(saveAlert, timeout: 6)
         snap("p01_after_save")
     }
 
@@ -182,10 +186,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         snap("p05_search_results")
     }
 
-    // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Co-Reader
+    // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Folio
 
     @MainActor
-    func testPage06_Reader_Bilingual_Audio_CoReader() throws {
+    func testPage06_Reader_Bilingual_Audio_Folio() throws {
         app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
         app.launch()
 
@@ -206,15 +210,18 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
             snap("p06_audio_mini")
         }
 
-        // Open Co-Reader and ask a question
+        // Open Folio and ask a question
         let moreMenu = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
-        let coReaderBtn = app.buttons["Folio"].firstMatch
-        if coReaderBtn.waitForExistence(timeout: 3) {
-            coReaderBtn.tap()
+        let folioBtn = app.buttons["reader.toolbar.folio"].firstMatch
+        let folioLabelBtn = app.buttons["Folio"].firstMatch
+        if folioBtn.waitForExistence(timeout: 3) {
+            folioBtn.tap()
+        } else if folioLabelBtn.waitForExistence(timeout: 2) {
+            folioLabelBtn.tap()
         } else if moreMenu.waitForExistence(timeout: 3) {
             moreMenu.tap()
-            let coReaderMenu = app.buttons["Ask Folio"].firstMatch
-            if coReaderMenu.waitForExistence(timeout: 3) { coReaderMenu.tap() }
+            let folioMenu = app.buttons["Ask Folio"].firstMatch
+            if folioMenu.waitForExistence(timeout: 3) { folioMenu.tap() }
         }
 
         let qBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'argument' OR label CONTAINS[c] 'ideas'")).firstMatch
@@ -228,7 +235,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
                 app.staticTexts["Broader Editorial & Technical Context"].exists,
                 "Fake self-referencing external link must never appear"
             )
-            snap("p06_coreader_answer")
+            snap("p06_folio_answer")
         }
     }
 

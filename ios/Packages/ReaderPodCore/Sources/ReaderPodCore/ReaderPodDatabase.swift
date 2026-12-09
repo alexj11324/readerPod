@@ -872,6 +872,24 @@ public final class ReaderPodDatabase: Sendable {
         }
     }
 
+    /// Atomically deletes all rows across every local SQLite table inside a single write transaction.
+    public func wipeAllTables() throws {
+        try dbWriter.write { db in
+            let tables = [
+                "local_library_items",
+                "local_content_blocks",
+                "local_transcript_segments",
+                "local_highlights",
+                "local_translations",
+                "local_sync_cursor",
+                "pending_import_queue"
+            ]
+            for table in tables {
+                try db.execute(sql: "DELETE FROM \(table)")
+            }
+        }
+    }
+
     // MARK: - Internal Helpers
 
     private static func aggregateCachedText(db: Database, articleID: String) throws -> String {

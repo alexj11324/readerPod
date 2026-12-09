@@ -273,11 +273,11 @@ public enum SupportedLanguage: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct LanguageAudioPreferences: Equatable, Sendable {
-    public var preferredReadLanguage: SupportedLanguage = .zhHans
+    public var preferredReadLanguage: SupportedLanguage = LanguagePreferences.defaultPreferredLanguage()
     public var autoTranslateArticles: Bool = false
     public var translateDiscoverCards: Bool = false
     public var ttsFollowsReadingLanguage: Bool = true
-    public var preferredAudioLanguage: SupportedLanguage = .zhHans
+    public var preferredAudioLanguage: SupportedLanguage = LanguagePreferences.defaultPreferredLanguage()
 }
 
 // MARK: - 004 Reader Appearance & Annotations
@@ -425,12 +425,30 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
     case ebGaramond = "eb_garamond"
     case vollkorn
 
-    public static let serifGroup: [ReaderFontFamily] = [.newsreader, .literata, .sourceSerif4, .charter, .newYork]
-    public static let sansGroup: [ReaderFontFamily] = [.inter, .sfPro, .avenirNext, .atkinson, .mono]
-    public static let globalGroup: [ReaderFontFamily] = [
-        .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang,
-        .shipporiMincho, .gowunBatang, .ebGaramond, .vollkorn
-    ]
+    public static let latinSerifGroup: [ReaderFontFamily] = [.newsreader, .literata, .sourceSerif4, .charter, .newYork]
+    public static let latinSansGroup: [ReaderFontFamily] = [.inter, .sfPro, .avenirNext, .atkinson]
+    public static let serifGroup: [ReaderFontFamily] = latinSerifGroup
+    public static let sansGroup: [ReaderFontFamily] = latinSansGroup
+
+    /// Migrates legacy single-picker CJK choices cleanly into the dedicated Chinese script slot.
+    public var migratedChineseFont: ReaderChineseFontFamily? {
+        switch self {
+        case .notoSerifSC: return .notoSerifSC
+        case .lxgwWenKai: return .lxgwWenKai
+        case .zhuqueFangsong: return .zhuqueFangsong
+        case .pingFang: return .pingFang
+        default: return nil
+        }
+    }
+
+    public var isLatinScript: Bool {
+        switch self {
+        case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang, .shipporiMincho, .gowunBatang:
+            return false
+        default:
+            return true
+        }
+    }
 
     public var id: String { rawValue }
 
@@ -462,8 +480,6 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
         case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang: return "中文"
         case .shipporiMincho: return "日本語"
         case .gowunBatang: return "한국어"
-        case .ebGaramond: return "Français"
-        case .vollkorn: return "Deutsch"
         default: return nil
         }
     }
@@ -597,13 +613,187 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum ReaderChineseFontFamily: String, CaseIterable, Identifiable, Sendable {
+    case notoSerifSC = "noto_serif_sc"
+    case lxgwWenKai = "lxgw_wenkai"
+    case zhuqueFangsong = "zhuque_fangsong"
+    case pingFang = "ping_fang"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .notoSerifSC: return "思源宋体"
+        case .lxgwWenKai: return "霞鹜文楷"
+        case .zhuqueFangsong: return "朱雀仿宋"
+        case .pingFang: return "苹方"
+        }
+    }
+
+    public var styleDescriptor: String {
+        switch self {
+        case .notoSerifSC: return "衬线 · 杂志长文"
+        case .lxgwWenKai: return "楷体 · 温和书卷"
+        case .zhuqueFangsong: return "仿宋 · 典雅清秀"
+        case .pingFang: return "无衬线 · 现代清晰"
+        }
+    }
+
+    public var regularPostScriptName: String {
+        switch self {
+        case .notoSerifSC: return "NotoSerifSC-Regular"
+        case .lxgwWenKai: return "LXGWWenKaiTC-Regular"
+        case .zhuqueFangsong: return "ZhuqueFangsong-Regular"
+        case .pingFang: return "PingFangSC-Regular"
+        }
+    }
+
+    public var boldPostScriptName: String {
+        switch self {
+        case .notoSerifSC: return "NotoSerifSC-Bold"
+        case .lxgwWenKai: return "LXGWWenKaiTC-Regular"
+        case .zhuqueFangsong: return "ZhuqueFangsong-Regular"
+        case .pingFang: return "PingFangSC-Semibold"
+        }
+    }
+
+    public func sampleFont(size: CGFloat) -> Font {
+        .custom(regularPostScriptName, size: size, relativeTo: .body)
+    }
+
+    public func bodyFont(size: CGFloat) -> Font {
+        .custom(regularPostScriptName, size: size, relativeTo: .body)
+    }
+
+    public func titleFont(size: CGFloat) -> Font {
+        .custom(boldPostScriptName, size: size, relativeTo: .title)
+    }
+}
+
 public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var theme: ReaderTheme = .matchSystem
     public var brightness: Double = 1.0
     public var fontFamily: ReaderFontFamily = .newsreader
+    public var chineseFontFamily: ReaderChineseFontFamily = .notoSerifSC
     public var fontSize: Double = 19
     public var lineSpacing: Double = 8
     public var marginWidth: ReaderMarginWidth = .standard
+
+    /// Optical size for Chinese/CJK blocks relative to Latin body size (square CJK glyphs appear ~10% larger at equal point size).
+    public var opticalChineseBodySize: CGFloat {
+        max(13.5, (CGFloat(fontSize) * 0.90 * 2).rounded() / 2)
+    }
+
+    /// Slightly airier line spacing for dense CJK paragraphs.
+    public var opticalChineseLineSpacing: CGFloat {
+        CGFloat(lineSpacing) + 2
+    }
+
+    public func fontPairingSummary(includeChinese: Bool = true) -> String {
+        includeChinese ? "\(fontFamily.label) · \(chineseFontFamily.label)" : fontFamily.label
+    }
+
+    /// Applies explicit per-script `Font` runs (`fontFamily` on Latin/ASCII, `chineseFontFamily` on CJK)
+    /// to an `AttributedString`, bypassing SwiftUI's `Font(uiFont)` cascade-list stripping so CJK glyphs
+    /// always render in the authentic bundled Chinese typeface (default: 思源宋体 / NotoSerifSC-Regular).
+    public func applyPairedFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        latinFont: Font,
+        chineseFont: Font
+    ) {
+        attr.font = latinFont
+        guard fontFamily.isLatinScript else { return }
+        let cjkRanges = ScriptFontRunDetector.cjkCharacterRanges(in: sourceText)
+        guard !cjkRanges.isEmpty else { return }
+        for range in cjkRanges {
+            if let attrStart = AttributedString.Index(range.lowerBound, within: attr),
+               let attrEnd = AttributedString.Index(range.upperBound, within: attr),
+               attrStart < attrEnd {
+                attr[attrStart..<attrEnd].font = chineseFont
+            }
+        }
+    }
+
+    public func applyPairedBodyFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        size: CGFloat? = nil
+    ) {
+        let baseSize = size ?? CGFloat(fontSize)
+        let cjkSize = max(12.5, (baseSize * 0.92 * 2).rounded() / 2)
+        applyPairedFonts(
+            to: &attr,
+            sourceText: sourceText,
+            latinFont: fontFamily.bodyFont(size: baseSize),
+            chineseFont: chineseFontFamily.bodyFont(size: cjkSize)
+        )
+    }
+
+    public func applyPairedTranslationFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        size: CGFloat? = nil
+    ) {
+        let baseSize = size ?? CGFloat(fontSize)
+        let latinSize = max(14, baseSize - 0.5)
+        let cjkSize = size != nil
+            ? max(12.5, (baseSize * 0.90 * 2).rounded() / 2)
+            : opticalChineseBodySize
+        applyPairedFonts(
+            to: &attr,
+            sourceText: sourceText,
+            latinFont: fontFamily.bodyFont(size: latinSize),
+            chineseFont: chineseFontFamily.bodyFont(size: cjkSize)
+        )
+    }
+
+    public func applyPairedTitleFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        size: CGFloat
+    ) {
+        let cjkSize = max(15, (size * 0.93 * 2).rounded() / 2)
+        applyPairedFonts(
+            to: &attr,
+            sourceText: sourceText,
+            latinFont: fontFamily.titleFont(size: size),
+            chineseFont: chineseFontFamily.titleFont(size: cjkSize)
+        )
+    }
+
+    public func applyPairedHeadingFonts(
+        to attr: inout AttributedString,
+        sourceText: String,
+        level: Int,
+        baseSize: CGFloat
+    ) {
+        let multiplier: CGFloat
+        switch level {
+        case 1: multiplier = 1.42
+        case 2: multiplier = 1.22
+        default: multiplier = 1.10
+        }
+        applyPairedTitleFonts(to: &attr, sourceText: sourceText, size: baseSize * multiplier)
+    }
+
+    public func pairedBodyAttributed(_ text: String, size: CGFloat? = nil) -> AttributedString {
+        var attr = AttributedString(text)
+        applyPairedBodyFonts(to: &attr, sourceText: text, size: size)
+        return attr
+    }
+
+    public func pairedTranslationAttributed(_ text: String, size: CGFloat? = nil) -> AttributedString {
+        var attr = AttributedString(text)
+        applyPairedTranslationFonts(to: &attr, sourceText: text, size: size)
+        return attr
+    }
+
+    public func pairedTitleAttributed(_ text: String, size: CGFloat) -> AttributedString {
+        var attr = AttributedString(text)
+        applyPairedTitleFonts(to: &attr, sourceText: text, size: size)
+        return attr
+    }
 }
 
 public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
@@ -785,39 +975,18 @@ public final class LiveTranslationCache {
     private static let maxCachedArticles = 100
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
 
-    private struct ArticleTranslationBucket: Codable {
-        var lastAccessedAt: Date
-        var blocks: [String: String]
-    }
-
-    private struct DiskTranslationEnvelope: Codable {
-        var schemaVersion: Int
-        var articles: [String: ArticleTranslationBucket]
-    }
+    private struct ArticleTranslationBucket: Codable { var lastAccessedAt: Date; var blocks: [String: String] }
+    private struct DiskTranslationEnvelope: Codable { var schemaVersion: Int; var articles: [String: ArticleTranslationBucket] }
 
     public private(set) var translations: [String: String]
     public private(set) var inFlightArticleKeys: Set<String> = []
     public private(set) var failedArticleKeys: Set<String> = []
+    private var pendingViewportLocatorByFlightKey: [String: String] = [:]
     private var articleBuckets: [String: ArticleTranslationBucket] = [:]
 
     private static var cacheFileURL: URL {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        return base
-            .appendingPathComponent("ReaderPod", isDirectory: true)
-            .appendingPathComponent("translations_v1.json", isDirectory: false)
-    }
-
-    private struct ArticleTranslationResponseDTO: Decodable {
-        struct BlockDTO: Decodable {
-            let locator_id: String
-            let status: String
-            let is_passthrough: Bool
-            let translated_text: String?
-        }
-
-        let status: String
-        let blocks: [BlockDTO]
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("ReaderPod", isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
     }
 
     public init() {
@@ -842,58 +1011,38 @@ public final class LiveTranslationCache {
         }
     }
 
-    private static func pruneBuckets(
-        _ buckets: [String: ArticleTranslationBucket]
-    ) -> [String: ArticleTranslationBucket] {
+    private static func pruneBuckets(_ buckets: [String: ArticleTranslationBucket]) -> [String: ArticleTranslationBucket] {
         guard buckets.count > maxCachedArticles else { return buckets }
-        let kept = buckets
-            .sorted { $0.value.lastAccessedAt > $1.value.lastAccessedAt }
-            .prefix(maxCachedArticles)
-        var result: [String: ArticleTranslationBucket] = [:]
-        result.reserveCapacity(maxCachedArticles)
-        for (key, value) in kept {
-            result[key] = value
-        }
-        return result
+        let kept = buckets.sorted { $0.value.lastAccessedAt > $1.value.lastAccessedAt }.prefix(maxCachedArticles)
+        return Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
     }
 
     private static func flattenBuckets(_ buckets: [String: ArticleTranslationBucket]) -> [String: String] {
-        var flat: [String: String] = [:]
-        for bucket in buckets.values {
-            for (key, value) in bucket.blocks {
-                flat[key] = value
-            }
+        buckets.values.reduce(into: [:]) { flat, bucket in
+            for (key, value) in bucket.blocks { flat[key] = value }
         }
-        return flat
     }
 
     private static func persistBuckets(_ buckets: [String: ArticleTranslationBucket]) {
         let fileURL = cacheFileURL
         do {
-            try FileManager.default.createDirectory(
-                at: fileURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let envelope = DiskTranslationEnvelope(schemaVersion: 1, articles: buckets)
-            let data = try JSONEncoder().encode(envelope)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(DiskTranslationEnvelope(schemaVersion: 1, articles: buckets))
             try data.write(to: fileURL, options: .atomic)
         } catch {
             logger.error("Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    public func cacheKey(locatorID: String, targetLanguage: SupportedLanguage) -> String {
-        "\(targetLanguage.rawValue)::\(locatorID)"
+    public func cacheKey(locatorID: String, targetLanguage: SupportedLanguage) -> String { "\(targetLanguage.rawValue)::\(locatorID)" }
+    public func titleLocatorID(for articleID: String) -> String { "title::\(articleID)" }
+
+    public func translatedTitle(for articleID: String, targetLanguage: SupportedLanguage) -> String? {
+        translations[cacheKey(locatorID: titleLocatorID(for: articleID), targetLanguage: targetLanguage)]
     }
 
-    public func translatedText(
-        for block: ContentBlock,
-        targetLanguage: SupportedLanguage
-    ) -> String? {
-        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
-            return nil
-        }
-        guard targetLanguage != .en else { return nil }
+    public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
+        if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
     }
 
@@ -905,49 +1054,76 @@ public final class LiveTranslationCache {
         failedArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
     }
 
+    public func clearAll() {
+        translations = [:]
+        articleBuckets = [:]
+        inFlightArticleKeys = []
+        failedArticleKeys = []
+        pendingViewportLocatorByFlightKey = [:]
+        try? FileManager.default.removeItem(at: Self.cacheFileURL)
+        UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
+    }
+
     public func requestArticleTranslation(
         articleID: String,
         blocks: [ContentBlock],
         targetLanguage: SupportedLanguage,
         articleTitle: String = "",
-        priorityLocatorID: String? = nil
+        priorityLocatorID: String? = nil,
+        sourceLanguage: ArticleLanguageCode? = nil
     ) async {
-        guard targetLanguage != .en else { return }
-
-        // Viewport-first ordering: prioritize paragraphs around the reader's current position
-        // so the visible viewport translates in Batch 1 (~2-3s), then backfill the rest.
-        let orderedBlocks: [ContentBlock] = {
-            guard let priorityLocatorID,
-                  let anchorIdx = blocks.firstIndex(where: { $0.locatorID == priorityLocatorID }) else {
-                return blocks
-            }
-            let start = max(0, anchorIdx - 1)
-            let forward = Array(blocks[start...])
-            let preceding = start > 0 ? Array(blocks[0..<start].reversed()) : []
-            return forward + preceding
-        }()
-
-        let untranslatedBlocks = orderedBlocks.filter { block in
-            guard block.blockType != "code",
-                  block.blockType != "formula",
-                  block.blockType != "divider",
-                  block.blockType != "image",
-                  block.blockType != "video",
-                  !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return false
-            }
-            if translatedText(for: block, targetLanguage: targetLanguage) != nil {
-                return false
-            }
-            return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) == block.plainText
+        let detectedSource = sourceLanguage
+            ?? LanguagePreferences.detectArticleLanguage(title: articleTitle, blocks: blocks)
+        guard LanguagePreferences.needsTranslation(from: detectedSource, to: targetLanguage) else {
+            return
         }
+
+        guard !blocks.isEmpty else { return }
+
+        // Proactive ReadFrog sliding lookahead window (TranslationViewportPlanner):
+        // - Scans strictly forward from anchorIdx (never anchorIdx - N, zero above-viewport CLS)
+        // - Skips images, videos, code, formulas, and dividers so media/bullets never starve lookahead
+        // - Keeps ~2-3 phone screens translated ahead and proactively refills when < 8 blocks remain
+        let anchorIdx = priorityLocatorID.flatMap { id in
+            blocks.firstIndex(where: { $0.locatorID == id })
+        } ?? 0
+        let windowStart = anchorIdx
+        let descriptors = blocks.map { block -> TranslationViewportBlockDescriptor in
+            let isTranslatable = block.blockType != "code"
+                && block.blockType != "formula"
+                && block.blockType != "divider"
+                && block.blockType != "image"
+                && block.blockType != "video"
+                && !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let isTranslated = !isTranslatable
+                || translatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+            return TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: isTranslatable,
+                isTranslated: isTranslated
+            )
+        }
+        let viewportPlan = TranslationViewportPlanner.plan(blocks: descriptors, anchorIndex: windowStart)
+        let targetLocatorSet = Set(viewportPlan.locatorIDsToTranslate)
+        let untranslatedBlocks = blocks[windowStart...].filter { targetLocatorSet.contains($0.locatorID) }
+        let trimmedTitle = articleTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsTitleTranslation = !trimmedTitle.isEmpty
+            && translatedTitle(for: articleID, targetLanguage: targetLanguage) == nil
+            && ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) == trimmedTitle
         let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
-        guard !untranslatedBlocks.isEmpty else {
+        guard !untranslatedBlocks.isEmpty || needsTitleTranslation else {
             failedArticleKeys.remove(flightKey)
             return
         }
 
-        guard !inFlightArticleKeys.contains(flightKey) else { return }
+        guard !inFlightArticleKeys.contains(flightKey) else {
+            if let priorityLocatorID {
+                pendingViewportLocatorByFlightKey[flightKey] = priorityLocatorID
+            }
+            return
+        }
+        pendingViewportLocatorByFlightKey.removeValue(forKey: flightKey)
         failedArticleKeys.remove(flightKey)
         inFlightArticleKeys.insert(flightKey)
         defer { inFlightArticleKeys.remove(flightKey) }
@@ -965,55 +1141,39 @@ public final class LiveTranslationCache {
                 .prefix(600)
         )
 
-        // ReadFrog / Immersive-Translate style parallel batch pipeline:
-        // - Batch 1 is compact (<=4 blocks / 1000 chars) for ~1s first-viewport render.
-        // - Up to 4 batches run concurrently via Swift 6 TaskGroup, streaming results onto the UI as each lands.
         let url = LiveServicesManager.apiBaseURL
             .appending(path: "translations/blocks")
         let bearerToken = try? await ClerkAuthTokenProvider().bearerToken()
 
-        struct EdgeBlockInputDTO: Encodable, Sendable {
-            let locator_id: String
-            let text: String
-        }
+        struct EdgeBlockInputDTO: Encodable, Sendable { let locator_id: String; let text: String }
         struct EdgeTranslationRequestDTO: Encodable, Sendable {
-            let target_lang: String
-            let article_title: String
-            let article_context: String
-            let blocks: [EdgeBlockInputDTO]
+            let target_lang: String; let article_title: String; let article_context: String; let blocks: [EdgeBlockInputDTO]
         }
-        struct EdgeBlockTranslationDTO: Decodable, Sendable {
-            let locator_id: String
-            let translated_text: String?
-        }
-        struct EdgeTranslationResponseDTO: Decodable, Sendable {
-            let blocks: [EdgeBlockTranslationDTO]
-        }
+        struct EdgeBlockTranslationDTO: Decodable, Sendable { let locator_id: String; let translated_text: String? }
+        struct EdgeTranslationResponseDTO: Decodable, Sendable { let blocks: [EdgeBlockTranslationDTO] }
 
         var batches: [[EdgeBlockInputDTO]] = []
         var currentBatch: [EdgeBlockInputDTO] = []
         var currentChars = 0
-
+        if needsTitleTranslation {
+            currentBatch.append(EdgeBlockInputDTO(locator_id: titleLocatorID(for: articleID), text: trimmedTitle))
+            currentChars += trimmedTitle.count
+        }
         for block in untranslatedBlocks {
-            let isFirstBatch = batches.isEmpty
-            let maxBlocks = isFirstBatch ? 4 : 6
-            let maxChars = isFirstBatch ? 1000 : 1800
             let len = block.plainText.count
-            if !currentBatch.isEmpty && (currentBatch.count >= maxBlocks || currentChars + len > maxChars) {
-                batches.append(currentBatch)
-                currentBatch = []
-                currentChars = 0
+            let isFastFirstBatch = viewportPlan.hasVisibleUntranslated && batches.isEmpty
+            let batchBlockCap = isFastFirstBatch ? 6 : 10
+            let batchCharCap = isFastFirstBatch ? 2200 : 3400
+            if !currentBatch.isEmpty && (currentBatch.count >= batchBlockCap || currentChars + len > batchCharCap) {
+                batches.append(currentBatch); currentBatch = []; currentChars = 0
             }
             currentBatch.append(EdgeBlockInputDTO(locator_id: block.locatorID, text: block.plainText))
             currentChars += len
         }
-        if !currentBatch.isEmpty {
-            batches.append(currentBatch)
-        }
+        if !currentBatch.isEmpty { batches.append(currentBatch) }
 
         let targetLangCode = targetLanguage.rawValue
         let fallbackPrefix = "[\(targetLangCode)] "
-        let maxConcurrency = 4
         let logger = Self.logger
 
         @Sendable func translateBatch(_ batch: [EdgeBlockInputDTO]) async -> ([(String, String)], Bool) {
@@ -1062,50 +1222,40 @@ public final class LiveTranslationCache {
             }
         }
 
-        var nextBatchIndex = 0
         var didModifyAny = false
         var anyBatchFailed = false
 
-        await withTaskGroup(of: ([(String, String)], Bool).self) { group in
-            let initialCount = min(maxConcurrency, batches.count)
-            for _ in 0..<initialCount {
-                let batch = batches[nextBatchIndex]
-                nextBatchIndex += 1
-                group.addTask {
-                    await translateBatch(batch)
+        func commitBatchPairs(_ pairs: [(String, String)]) -> Bool {
+            guard !pairs.isEmpty else { return false }
+            var updated = translations
+            var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+            var didAdd = false
+            for (locatorID, rawText) in pairs {
+                let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+                if updated[key] != rawText {
+                    updated[key] = rawText
+                    didAdd = true
                 }
+                bucket.blocks[key] = rawText
             }
+            bucket.lastAccessedAt = Date()
+            articleBuckets[flightKey] = bucket
+            if didAdd {
+                translations = updated
+            }
+            return didAdd
+        }
 
-            for await (pairs, batchFailed) in group {
-                if batchFailed {
-                    anyBatchFailed = true
-                }
-                if !pairs.isEmpty {
-                    var updated = translations
-                    var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
-                    var didAdd = false
-                    for (locatorID, rawText) in pairs {
-                        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-                        if updated[key] != rawText {
-                            updated[key] = rawText
-                            didAdd = true
-                        }
-                        bucket.blocks[key] = rawText
-                    }
-                    bucket.lastAccessedAt = Date()
-                    articleBuckets[flightKey] = bucket
-                    if didAdd {
-                        translations = updated
-                        didModifyAny = true
-                    }
-                }
-                if !Task.isCancelled && nextBatchIndex < batches.count {
-                    let batch = batches[nextBatchIndex]
-                    nextBatchIndex += 1
-                    group.addTask {
-                        await translateBatch(batch)
-                    }
-                }
+        // Translate only the 1-2 small viewport batches sequentially (zero background blast).
+        for batch in batches {
+            if Task.isCancelled { break }
+            let (pairs, batchFailed) = await translateBatch(batch)
+            if batchFailed {
+                anyBatchFailed = true
+            }
+            if commitBatchPairs(pairs) {
+                didModifyAny = true
+                Self.persistBuckets(articleBuckets)
             }
         }
 
@@ -1123,6 +1273,18 @@ public final class LiveTranslationCache {
             }
             Self.persistBuckets(articleBuckets)
         }
+
+        if !Task.isCancelled, let queuedLocator = pendingViewportLocatorByFlightKey.removeValue(forKey: flightKey) {
+            inFlightArticleKeys.remove(flightKey)
+            await requestArticleTranslation(
+                articleID: articleID,
+                blocks: blocks,
+                targetLanguage: targetLanguage,
+                articleTitle: articleTitle,
+                priorityLocatorID: queuedLocator,
+                sourceLanguage: sourceLanguage
+            )
+        }
     }
 }
 
@@ -1138,9 +1300,6 @@ public enum ArticleTranslationHelper {
         if block.blockType == "code" || block.blockType == "formula" || block.blockType == "divider" {
             return block.plainText
         }
-        if targetLanguage == .en {
-            return block.plainText
-        }
         if targetLanguage == .zhHans, let curated = curatedZhHansBlocks[block.plainText] {
             return curated
         }
@@ -1152,7 +1311,6 @@ public enum ArticleTranslationHelper {
         _ originalTitle: String,
         targetLanguage: SupportedLanguage
     ) -> String {
-        if targetLanguage == .en { return originalTitle }
         if targetLanguage == .zhHans {
             if let curated = curatedZhHansTitles[originalTitle] {
                 return curated

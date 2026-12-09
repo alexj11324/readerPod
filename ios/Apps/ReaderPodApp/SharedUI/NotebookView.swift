@@ -45,10 +45,24 @@ public struct NotebookView: View {
                 } else {
                     pushedArticle = targetItem
                 }
+            },
+            onOpenArticle: { targetItem in
+                if usesSplitDetailSelection {
+                    store.selectedArticleID = targetItem.id
+                    onJumpCompleted?()
+                } else {
+                    pushedArticle = targetItem
+                }
             }
         )
         .navigationDestination(item: $pushedArticle) { article in
-            ArticleReaderView(item: article, store: store)
+            if article.isTranscriptItem {
+                TranscriptReaderView(item: article, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            } else {
+                ArticleReaderView(item: article, store: store)
+                    .toolbarVisibility(.hidden, for: .tabBar)
+            }
         }
     }
 }
@@ -72,17 +86,19 @@ public struct ArticleNotebookSheetView: View {
     }
 
     public var body: some View {
-        ArticleNotebookContentView(
-            item: item,
-            store: store,
-            isPresentedAsSheet: true,
-            onJumpToHighlight: { ann in
-                dismiss()
-                onJumpToLocator(ann.locatorID)
-            }
-        )
+        NavigationStack {
+            ArticleNotebookContentView(
+                item: item,
+                store: store,
+                isPresentedAsSheet: true,
+                onJumpToHighlight: { ann in
+                    dismiss()
+                    onJumpToLocator(ann.locatorID)
+                }
+            )
+        }
         .presentationDetents([.large])
-        .presentationDragIndicator(.hidden)
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -93,12 +109,15 @@ private struct ArticleNotebookContentView: View {
     @Bindable var store: ReaderPodAppStore
     let isPresentedAsSheet: Bool
     let onJumpToHighlight: (ReaderAnnotation) -> Void
+    var onOpenArticle: ((LibraryItemViewModel) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
     @State private var articleNoteDraft: String = ""
+    @State private var autoSavedItemID: String? = nil
     @FocusState private var isArticleNoteFocused: Bool
     @State private var editingAnnotation: ReaderAnnotation? = nil
+    @State private var editingArticleNoteItem: LibraryItemViewModel? = nil
     @State private var isConfirmingClearHighlights: Bool = false
     @State private var toastState: NotebookToastState? = nil
 
@@ -111,18 +130,21 @@ private struct ArticleNotebookContentView: View {
         enum UndoAction: Equatable {
             case restoreAnnotation(ReaderAnnotation)
             case restoreNote(annotationID: String, previousNote: String)
+            case restoreArticleNote(itemID: String, previousNote: String)
         }
     }
 
     private var liveItem: LibraryItemViewModel? {
+        if let autoSavedItemID,
+           let saved = store.items.first(where: { $0.id == autoSavedItemID }) {
+            return saved
+        }
         guard let item else { return nil }
-        return store.items.first(where: { $0.id == item.id }) ?? item
+        return store.resolvedLibraryItem(for: item)
     }
 
     private var surfaceBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.11, green: 0.11, blue: 0.12)
-            : Color(red: 0.96, green: 0.96, blue: 0.965)
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
     }
 
     private struct ArticleHighlightGroup: Identifiable {
@@ -130,6 +152,7 @@ private struct ArticleNotebookContentView: View {
         let articleTitle: String
         let sourceDomain: String
         let item: LibraryItemViewModel?
+        let articleNote: String
         let annotations: [ReaderAnnotation]
     }
 
@@ -144,6 +167,14 @@ private struct ArticleNotebookContentView: View {
         return sortedInDocumentOrder(matching, for: target)
     }
 
+    private var hasCopyableContent: Bool {
+        if isPresentedAsSheet {
+            let hasArticleNote = !(liveItem?.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return !scopedAnnotations.isEmpty || hasArticleNote
+        }
+        return !scopedAnnotations.isEmpty || groupedAnnotations.contains(where: { !$0.articleNote.isEmpty })
+    }
+
     private var groupedAnnotations: [ArticleHighlightGroup] {
         var order: [String] = []
         var byKey: [String: [ReaderAnnotation]] = [:]
@@ -156,19 +187,42 @@ private struct ArticleNotebookContentView: View {
             byKey[key, default: []].append(ann)
         }
 
-        return order.compactMap { key in
+        var groups: [ArticleHighlightGroup] = order.compactMap { key in
             guard let groupAnns = byKey[key], let first = groupAnns.first else { return nil }
             let matchedItem = store.items.first(where: { $0.id == first.itemID || $0.articleID == first.articleID })
             let title = matchedItem?.title ?? (first.articleTitle.isEmpty ? "Untitled Article" : first.articleTitle)
             let domain = matchedItem?.sourceDomain ?? first.sourceDomain
+            let trimmedNote = matchedItem?.note.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return ArticleHighlightGroup(
                 id: key,
                 articleTitle: title,
                 sourceDomain: domain,
                 item: matchedItem,
+                articleNote: trimmedNote,
                 annotations: sortedInDocumentOrder(groupAnns, for: matchedItem)
             )
         }
+
+        let coveredItemIDs = Set(groups.compactMap { $0.item?.id })
+        let coveredArticleIDs = Set(groups.compactMap { $0.item?.articleID })
+        for candidate in store.items {
+            let trimmedNote = candidate.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedNote.isEmpty else { continue }
+            guard !coveredItemIDs.contains(candidate.id), !coveredArticleIDs.contains(candidate.articleID) else { continue }
+            let key = candidate.articleID.isEmpty ? candidate.id : candidate.articleID
+            groups.append(
+                ArticleHighlightGroup(
+                    id: key,
+                    articleTitle: candidate.title.isEmpty ? "Untitled Article" : candidate.title,
+                    sourceDomain: candidate.sourceDomain,
+                    item: candidate,
+                    articleNote: trimmedNote,
+                    annotations: []
+                )
+            )
+        }
+
+        return groups
     }
 
     private func blockIndex(for ann: ReaderAnnotation, in blocks: [ContentBlock]) -> Int {
@@ -208,93 +262,57 @@ private struct ArticleNotebookContentView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            VStack(spacing: 0) {
-                if isPresentedAsSheet {
-                    // Centered Header: Notebook + Article Title Subtitle + Top-Right Circular `...`
-                    ZStack {
-                        VStack(spacing: 3) {
-                            Text("Notebook")
-                                .font(.headline.weight(.bold))
+        ScrollView {
+            if !isPresentedAsSheet && groupedAnnotations.isEmpty {
+                ContentUnavailableView(
+                    "No Highlights or Notes Yet",
+                    systemImage: "highlighter",
+                    description: Text("Highlights and notes you capture across your library will appear here.")
+                )
+                .frame(maxWidth: .infinity)
+                .containerRelativeFrame(.vertical)
+                .padding(.horizontal, 18)
+            } else {
+                VStack(alignment: .leading, spacing: 22) {
+                    if isPresentedAsSheet {
+                        // Top Article-Level Note Field (`| Take a note...`)
+                        HStack(alignment: .center, spacing: 10) {
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(Color.secondary.opacity(0.65))
+                                .frame(width: 2.5, height: 20)
+
+                            TextField("Add a note about this article…", text: $articleNoteDraft, axis: .vertical)
+                                .font(.body)
                                 .foregroundStyle(.primary)
-
-                            if let current = liveItem {
-                                Text(current.title)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                                .lineLimit(1...4)
+                                .focused($isArticleNoteFocused)
                         }
-                        .padding(.horizontal, 54)
+                        .frame(minHeight: 44)
 
-                        HStack {
-                            Button {
-                                dismiss()
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 34, height: 34)
-                                    .readerPodGlassCircle()
-                                    .frame(minWidth: 44, minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Close Notebook")
-
-                            Spacer()
-
-                            notebookOptionsMenu
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.top, 18)
-                    .padding(.bottom, 16)
-                }
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        if isPresentedAsSheet {
-                            // Top Article-Level Note Field (`| Take a note...`)
-                            HStack(alignment: .center, spacing: 10) {
-                                RoundedRectangle(cornerRadius: 1.5)
-                                    .fill(Color.secondary.opacity(0.65))
-                                    .frame(width: 2.5, height: 20)
-
-                                TextField("Take a note...", text: $articleNoteDraft, axis: .vertical)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1...4)
-                                    .focused($isArticleNoteFocused)
-                            }
-                            .frame(minHeight: 44)
-
-                            if scopedAnnotations.isEmpty {
-                                ContentUnavailableView(
-                                    "No Highlights Yet",
-                                    systemImage: "highlighter",
-                                    description: Text("Highlight any passage in the article to capture quotes and margin notes here.")
-                                )
-                                .padding(.top, 24)
-                            } else {
-                                ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
-                                    highlightEntryRow(
-                                        ann,
-                                        percent: readingPercent(for: ann, in: liveItem, index: index),
-                                        canJump: liveItem != nil
-                                    )
-                                }
-                            }
-                        } else if groupedAnnotations.isEmpty {
+                        if scopedAnnotations.isEmpty {
                             ContentUnavailableView(
                                 "No Highlights Yet",
                                 systemImage: "highlighter",
-                                description: Text("Highlights and notes you capture across your library will appear here.")
+                                description: Text("Highlight any passage in the article to capture quotes and margin notes here.")
                             )
-                            .padding(.top, 48)
+                            .padding(.top, 24)
                         } else {
-                            ForEach(groupedAnnotations) { group in
-                                VStack(alignment: .leading, spacing: 16) {
+                            ForEach(Array(scopedAnnotations.enumerated()), id: \.element.id) { index, ann in
+                                highlightEntryRow(
+                                    ann,
+                                    percent: readingPercent(for: ann, in: liveItem, index: index),
+                                    canJump: liveItem != nil
+                                )
+                            }
+                        }
+                    } else {
+                        ForEach(groupedAnnotations) { group in
+                            VStack(alignment: .leading, spacing: 16) {
+                                Button {
+                                    if let targetItem = group.item {
+                                        onOpenArticle?(targetItem)
+                                    }
+                                } label: {
                                     HStack(spacing: 10) {
                                         SourceFaviconView(
                                             domain: group.sourceDomain,
@@ -308,6 +326,7 @@ private struct ArticleNotebookContentView: View {
                                                 .font(.headline.weight(.bold))
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
 
                                             if !group.sourceDomain.isEmpty {
                                                 Text(group.sourceDomain)
@@ -319,26 +338,98 @@ private struct ArticleNotebookContentView: View {
 
                                         Spacer(minLength: 8)
                                     }
-
-                                    ForEach(Array(group.annotations.enumerated()), id: \.element.id) { index, ann in
-                                        highlightEntryRow(
-                                            ann,
-                                            percent: readingPercent(for: ann, in: group.item, index: index),
-                                            canJump: group.item != nil
-                                        )
-                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                .padding(.bottom, 8)
+                                .buttonStyle(.plain)
+                                .disabled(group.item == nil || onOpenArticle == nil)
+
+                                if !group.articleNote.isEmpty {
+                                    HStack(alignment: .top, spacing: 10) {
+                                        RoundedRectangle(cornerRadius: 1.5)
+                                            .fill(DesignTokens.Colors.accent.opacity(0.7))
+                                            .frame(width: 2.5)
+
+                                        Button {
+                                            if let targetItem = group.item {
+                                                editingArticleNoteItem = targetItem
+                                            }
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text("Article Note")
+                                                    .font(DesignTokens.Typography.captionSemibold)
+                                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                                Text(group.articleNote)
+                                                    .font(DesignTokens.Typography.subheadline)
+                                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                                    .multilineTextAlignment(.leading)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(group.item == nil)
+
+                                        if let targetItem = group.item {
+                                            Menu {
+                                                Button {
+                                                    editingArticleNoteItem = targetItem
+                                                } label: {
+                                                    Label("Edit Note", systemImage: "pencil")
+                                                }
+
+                                                Button {
+                                                    #if canImport(UIKit)
+                                                    UIPasteboard.general.string = group.articleNote
+                                                    #endif
+                                                    showToast(icon: "doc.on.doc", message: "Article note copied")
+                                                } label: {
+                                                    Label("Copy Note", systemImage: "doc.on.doc")
+                                                }
+
+                                                Button(role: .destructive) {
+                                                    let previousNote = group.articleNote
+                                                    store.updateNote("", for: targetItem.id)
+                                                    showToast(
+                                                        icon: "trash",
+                                                        message: "Article note deleted",
+                                                        undoAction: .restoreArticleNote(itemID: targetItem.id, previousNote: previousNote)
+                                                    )
+                                                } label: {
+                                                    Label("Delete Note", systemImage: "trash")
+                                                }
+                                            } label: {
+                                                Image(systemName: "ellipsis")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.secondary)
+                                                    .frame(minWidth: 44, minHeight: 44)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .accessibilityLabel("Article note actions")
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+
+                                ForEach(Array(group.annotations.enumerated()), id: \.element.id) { index, ann in
+                                    highlightEntryRow(
+                                        ann,
+                                        percent: readingPercent(for: ann, in: group.item, index: index),
+                                        canJump: group.item != nil
+                                    )
+                                }
                             }
+                            .padding(.bottom, 8)
                         }
                     }
-                    .padding(.horizontal, 18)
-                    .padding(.top, isPresentedAsSheet ? 6 : 12)
-                    .padding(.bottom, 32)
                 }
-                .scrollDismissesKeyboard(.interactively)
+                .padding(.horizontal, 18)
+                .padding(.top, isPresentedAsSheet ? 6 : 12)
+                .padding(.bottom, 32)
             }
-
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if let toast = toastState {
                 DiscoverDarkToastBar(
                     systemImage: toast.icon,
@@ -354,12 +445,13 @@ private struct ArticleNotebookContentView: View {
                     }
                 )
                 .padding(.horizontal, 16)
-                .padding(.bottom, 16)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .background(surfaceBackground.ignoresSafeArea())
-        .navigationTitle(isPresentedAsSheet ? "" : "Highlights")
+        .navigationTitle(isPresentedAsSheet ? "Notebook" : "Highlights")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
@@ -369,28 +461,34 @@ private struct ArticleNotebookContentView: View {
                 }
                 .fontWeight(.semibold)
             }
-            if !isPresentedAsSheet {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            copyAllHighlights()
-                        } label: {
-                            Label("Copy all highlights", systemImage: "doc.on.doc")
+            if isPresentedAsSheet {
+                if let current = liveItem {
+                    ToolbarItem(placement: .principal) {
+                        VStack(spacing: 1) {
+                            Text("Notebook")
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Text(current.title)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
-                        .disabled(scopedAnnotations.isEmpty)
-
-                        if !scopedAnnotations.isEmpty {
-                            Button(role: .destructive) {
-                                isConfirmingClearHighlights = true
-                            } label: {
-                                Label("Clear all highlights", systemImage: "trash")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.body.weight(.semibold))
                     }
-                    .accessibilityLabel("Highlights options")
+                }
+                if hasCopyableContent {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        notebookOptionsMenu
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            } else if hasCopyableContent {
+                ToolbarItem(placement: .topBarTrailing) {
+                    notebookOptionsMenu
                 }
             }
         }
@@ -398,19 +496,31 @@ private struct ArticleNotebookContentView: View {
             articleNoteDraft = liveItem?.note ?? ""
         }
         .onChange(of: item?.id) { _, _ in
+            autoSavedItemID = nil
             articleNoteDraft = liveItem?.note ?? ""
         }
         .onChange(of: articleNoteDraft) { _, newValue in
-            if let itemID = liveItem?.id, newValue != liveItem?.note {
-                store.updateNote(newValue, for: itemID)
+            guard let target = liveItem else { return }
+            let trimmedNew = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let currentSaved = target.note.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmedNew != currentSaved else { return }
+            let persistedItem: LibraryItemViewModel
+            if store.items.contains(where: { $0.id == target.id }) {
+                persistedItem = target
+            } else {
+                guard !trimmedNew.isEmpty else { return }
+                let saved = store.savePreviewItemToQueue(target, suppressBanner: true)
+                autoSavedItemID = saved.id
+                persistedItem = saved
             }
+            store.updateNote(newValue, for: persistedItem.id)
         }
         .confirmationDialog(
-            "Clear all highlights?",
+            "Delete All Highlights?",
             isPresented: $isConfirmingClearHighlights,
             titleVisibility: .visible
         ) {
-            Button("Clear All Highlights", role: .destructive) {
+            Button("Delete All Highlights", role: .destructive) {
                 for ann in scopedAnnotations {
                     store.deleteAnnotation(id: ann.id)
                 }
@@ -431,6 +541,15 @@ private struct ArticleNotebookContentView: View {
                 }
             )
         }
+        .sheet(item: $editingArticleNoteItem) { targetItem in
+            ArticleNoteEditSheet(
+                articleTitle: targetItem.title,
+                initialNote: store.item(for: targetItem.id)?.note ?? targetItem.note,
+                onSave: { updatedNote in
+                    store.updateNote(updatedNote, for: targetItem.id)
+                }
+            )
+        }
     }
 
     private var notebookOptionsMenu: some View {
@@ -438,27 +557,22 @@ private struct ArticleNotebookContentView: View {
             Button {
                 copyAllHighlights()
             } label: {
-                Label("Copy all highlights", systemImage: "doc.on.doc")
+                Label("Copy All", systemImage: "doc.on.doc")
             }
-            .disabled(scopedAnnotations.isEmpty)
+            .disabled(!hasCopyableContent)
 
             if !scopedAnnotations.isEmpty {
                 Button(role: .destructive) {
                     isConfirmingClearHighlights = true
                 } label: {
-                    Label("Clear all highlights", systemImage: "trash")
+                    Label("Delete All Highlights", systemImage: "trash")
                 }
             }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.primary)
-                .frame(width: 34, height: 34)
-                .readerPodGlassCircle()
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+                .font(.body.weight(.semibold))
         }
-        .accessibilityLabel("Notebook options")
+        .accessibilityLabel(isPresentedAsSheet ? "Notebook options" : "Highlights options")
     }
 
     private func highlightEntryRow(_ ann: ReaderAnnotation, percent: Int?, canJump: Bool) -> some View {
@@ -477,7 +591,7 @@ private struct ArticleNotebookContentView: View {
                     Button {
                         onJumpToHighlight(ann)
                     } label: {
-                        Label("Go to highlight", systemImage: "arrow.turn.up.right")
+                        Label("Go to Highlight", systemImage: "arrow.turn.up.right")
                     }
                     .disabled(!canJump)
 
@@ -485,9 +599,9 @@ private struct ArticleNotebookContentView: View {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = ann.quotedText
                         #endif
-                        showToast(icon: "doc.on.doc", message: "Copied highlight")
+                        showToast(icon: "doc.on.doc", message: "Highlight copied")
                     } label: {
-                        Label("Copy highlight", systemImage: "doc.on.doc")
+                        Label("Copy Highlight", systemImage: "doc.on.doc")
                     }
 
                     Button(role: .destructive) {
@@ -499,39 +613,41 @@ private struct ArticleNotebookContentView: View {
                             undoAction: .restoreAnnotation(deleted)
                         )
                     } label: {
-                        Label("Delete highlight", systemImage: "trash")
+                        Label("Delete Highlight", systemImage: "trash")
                     }
 
                     Divider()
 
-                    Button {
-                        #if canImport(UIKit)
-                        UIPasteboard.general.string = ann.noteBody
-                        #endif
-                        showToast(icon: "doc.on.doc", message: "Copied note")
-                    } label: {
-                        Label("Copy note", systemImage: "doc.on.doc")
+                    if !ann.noteBody.isEmpty {
+                        Button {
+                            #if canImport(UIKit)
+                            UIPasteboard.general.string = ann.noteBody
+                            #endif
+                            showToast(icon: "doc.on.doc", message: "Note copied")
+                        } label: {
+                            Label("Copy Note", systemImage: "doc.on.doc")
+                        }
                     }
-                    .disabled(ann.noteBody.isEmpty)
 
                     Button {
                         editingAnnotation = ann
                     } label: {
-                        Label("Edit note", systemImage: "pencil")
+                        Label(ann.noteBody.isEmpty ? "Add Note" : "Edit Note", systemImage: "pencil")
                     }
 
-                    Button(role: .destructive) {
-                        let previousNote = ann.noteBody
-                        store.updateAnnotationNote(id: ann.id, noteBody: "")
-                        showToast(
-                            icon: "trash",
-                            message: "Note deleted",
-                            undoAction: .restoreNote(annotationID: ann.id, previousNote: previousNote)
-                        )
-                    } label: {
-                        Label("Delete note", systemImage: "trash")
+                    if !ann.noteBody.isEmpty {
+                        Button(role: .destructive) {
+                            let previousNote = ann.noteBody
+                            store.updateAnnotationNote(id: ann.id, noteBody: "")
+                            showToast(
+                                icon: "trash",
+                                message: "Note deleted",
+                                undoAction: .restoreNote(annotationID: ann.id, previousNote: previousNote)
+                            )
+                        } label: {
+                            Label("Delete Note", systemImage: "trash")
+                        }
                     }
-                    .disabled(ann.noteBody.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.subheadline)
@@ -566,6 +682,7 @@ private struct ArticleNotebookContentView: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
+                    .frame(minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -581,7 +698,7 @@ private struct ArticleNotebookContentView: View {
                         .fill(Color.secondary.opacity(0.65))
                         .frame(width: 2.5, height: 18)
 
-                    Text(ann.noteBody.isEmpty ? "Notes" : ann.noteBody)
+                    Text(ann.noteBody.isEmpty ? "Add a note…" : ann.noteBody)
                         .font(.body)
                         .foregroundStyle(ann.noteBody.isEmpty ? .secondary : .primary)
                         .multilineTextAlignment(.leading)
@@ -597,13 +714,39 @@ private struct ArticleNotebookContentView: View {
     }
 
     private func copyAllHighlights() {
-        let joined = scopedAnnotations.map { ann in
-            ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
-        }.joined(separator: "\n\n")
+        var sections: [String] = []
+        if isPresentedAsSheet {
+            let trimmedArticleNote = liveItem?.note.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedArticleNote.isEmpty {
+                sections.append("Article Note: \(trimmedArticleNote)")
+            }
+            for ann in scopedAnnotations {
+                sections.append(
+                    ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
+                )
+            }
+        } else {
+            for group in groupedAnnotations {
+                var groupLines: [String] = []
+                if !group.articleNote.isEmpty {
+                    groupLines.append("Article Note: \(group.articleNote)")
+                }
+                for ann in group.annotations {
+                    groupLines.append(
+                        ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
+                    )
+                }
+                if !groupLines.isEmpty {
+                    sections.append("\(group.articleTitle)\n" + groupLines.joined(separator: "\n\n"))
+                }
+            }
+        }
+        let joined = sections.joined(separator: "\n\n")
+        guard !joined.isEmpty else { return }
         #if canImport(UIKit)
         UIPasteboard.general.string = joined
         #endif
-        showToast(icon: "doc.on.doc", message: "Copied")
+        showToast(icon: "doc.on.doc", message: "Copied to clipboard")
     }
 
     private func showToast(
@@ -633,7 +776,123 @@ private struct ArticleNotebookContentView: View {
             }
         case .restoreNote(let annotationID, let previousNote):
             store.updateAnnotationNote(id: annotationID, noteBody: previousNote)
+        case .restoreArticleNote(let itemID, let previousNote):
+            store.updateNote(previousNote, for: itemID)
         }
+    }
+}
+
+private struct ArticleNoteEditSheet: View {
+    let articleTitle: String
+    let initialNote: String
+    let onSave: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var noteText: String
+    @State private var isConfirmingDiscard: Bool = false
+    @FocusState private var isNoteFocused: Bool
+
+    init(articleTitle: String, initialNote: String, onSave: @escaping (String) -> Void) {
+        self.articleTitle = articleTitle
+        self.initialNote = initialNote
+        self.onSave = onSave
+        self._noteText = State(initialValue: initialNote)
+    }
+
+    private var hasUnsavedChanges: Bool {
+        noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+            != initialNote.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top, spacing: 12) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(DesignTokens.Colors.accent.opacity(0.75))
+                        .frame(width: 3)
+
+                    Text(articleTitle.isEmpty ? "Untitled Article" : articleTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(14)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+
+                ZStack(alignment: .topLeading) {
+                    if noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("Write a note about this article…")
+                            .font(.body)
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 14)
+                            .allowsHitTesting(false)
+                    }
+
+                    TextEditor(text: $noteText)
+                        .font(.body)
+                        .scrollContentBackground(.hidden)
+                        .focused($isNoteFocused)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                }
+                .frame(minHeight: 150)
+                .background(
+                    Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                )
+
+                if !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button(role: .destructive) {
+                        onSave("")
+                        dismiss()
+                    } label: {
+                        Label("Clear Note", systemImage: "trash")
+                            .font(.subheadline.weight(.medium))
+                            .frame(minHeight: 44)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .background(Color(.systemGroupedBackground).ignoresSafeArea())
+            .navigationTitle("Article Note")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        if hasUnsavedChanges {
+                            isConfirmingDiscard = true
+                        } else {
+                            dismiss()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        onSave(noteText.trimmingCharacters(in: .whitespacesAndNewlines))
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .confirmationDialog("Discard note changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+                Button("Discard Changes", role: .destructive) { dismiss() }
+                Button("Keep Editing", role: .cancel) {}
+            }
+            .onAppear {
+                isNoteFocused = true
+            }
+        }
+        .interactiveDismissDisabled(hasUnsavedChanges)
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }
 
@@ -706,7 +965,7 @@ private struct NotebookNoteEditSheet: View {
             }
             .padding(16)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("Edit Note")
+            .navigationTitle(annotation.noteBody.isEmpty ? "Add Note" : "Edit Note")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

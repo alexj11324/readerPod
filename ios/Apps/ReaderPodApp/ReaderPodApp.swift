@@ -12,11 +12,58 @@ struct ReaderPodApp: App {
     @AppStorage("readerpod.appearance.appTheme") private var appThemeMode: String = "system"
     @AppStorage("readerpod.customize.keepScreenAwake") private var keepScreenAwake: Bool = false
     @State private var shouldPresentProPaywallAfterOnboardingDismiss: Bool = false
-    @State private var paywallSafariTarget: PaywallSafariTarget? = nil
+    @State private var activeSheet: RootSheet? = nil
+    @State private var lastPresentedSheet: RootSheet? = nil
+    @State private var pendingSheetAfterDismiss: RootSheet? = nil
+    @State private var activeFullScreenCover: RootFullScreenCover? = nil
+    @State private var lastPresentedCover: RootFullScreenCover? = nil
+    @State private var pendingCoverAfterDismiss: RootFullScreenCover? = nil
+    @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
+    @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
+    @State private var saveLinkInput: String = ""
+    @State private var invalidLinkErrorMessage: String?
+    @State private var isPendingInvalidLinkAlert: Bool = false
+    @State private var invalidLinkAlertTask: Task<Void, Never>?
+    @State private var isSheetContentMounted: Bool = false
+    @State private var sheetWatchdogTask: Task<Void, Never>?
+    @State private var signInPresentationTask: Task<Void, Never>?
+    @State private var isSceneActive: Bool = true
 
-    private struct PaywallSafariTarget: Identifiable {
-        let id = UUID()
-        let url: URL
+    private var isShowingInvalidLinkAlert: Binding<Bool> {
+        Binding(
+            get: { invalidLinkErrorMessage != nil },
+            set: { if !$0 { invalidLinkErrorMessage = nil } }
+        )
+    }
+
+    private enum RootSheet: Identifiable, Equatable {
+        case paywallNotice(LibraryItemViewModel)
+        case paywallSafari(URL)
+        case proPaywall
+        case subscriptions
+        case signIn(reauthenticate: Bool)
+
+        var id: String {
+            switch self {
+            case .paywallNotice(let item):
+                return "paywallNotice-\(item.id)"
+            case .paywallSafari(let url):
+                return "paywallSafari-\(url.absoluteString)"
+            case .proPaywall:
+                return "proPaywall"
+            case .subscriptions:
+                return "subscriptions"
+            case .signIn(let reauthenticate):
+                return reauthenticate ? "signIn-reauth" : "signIn"
+            }
+        }
+    }
+
+    private enum RootFullScreenCover: String, Identifiable, Equatable {
+        case profile
+        case onboardingReplay
+
+        var id: String { rawValue }
     }
 
     init() {
@@ -43,28 +90,47 @@ struct ReaderPodApp: App {
             AdaptiveRootView(store: store)
                 .preferredColorScheme(preferredAppColorScheme)
                 .onAppear {
-                    #if canImport(UIKit)
-                    UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
-                    #endif
+                    updateIdleTimer()
+                    isSceneActive = (scenePhase == .active)
+                    store.reconcileAuthenticationState()
                     store.ingestSharedPendingImports()
+                    syncModalsFromStore()
                 }
-                .onChange(of: keepScreenAwake) { _, newValue in
-                    #if canImport(UIKit)
-                    UIApplication.shared.isIdleTimerDisabled = newValue
-                    #endif
+                .onChange(of: keepScreenAwake) { _, _ in
+                    updateIdleTimer()
+                }
+                .onChange(of: store.activeReaderDepth) { _, _ in
+                    updateIdleTimer()
                 }
                 .onChange(of: scenePhase) { _, newPhase in
+                    isSceneActive = (newPhase == .active)
                     if newPhase == .active {
+                        updateIdleTimer()
+                        store.reconcileAuthenticationState()
                         store.ingestSharedPendingImports()
                         Task {
                             _ = await store.flushPendingImports()
                             await store.healIncompleteQueueItems()
                         }
+                    } else if newPhase == .background {
+                        Task { @MainActor in
+                            await ReaderPodDailyReminderScheduler.rescheduleIfEnabled(store: store)
+                        }
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
+                    guard activeFullScreenCover != .profile else { return }
+                    let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
+                    scheduleSignInPresentation(reauthenticate: reauth)
+                }
                 .task {
+                    await LiveServicesManager.syncAuthenticatedIdentity()
+                    store.reconcileAuthenticationState()
                     // Self-heal any legacy placeholder or numeric-ID (e.g. Id1674008350) items automatically
                     await store.healIncompleteQueueItems()
+                    Task {
+                        await store.backfillMissingAutoTagsIfNeeded()
+                    }
                     // Reinstall RevenueCat repair: if StoreKit 2 holds an active entitlement but RevenueCat
                     // created a fresh anonymous ID on reinstall, silently syncPurchases() without showing a login prompt.
                     let activePro = await LiveServicesManager.refreshProEntitlementWithReinstallRepair()
@@ -76,16 +142,32 @@ struct ReaderPodApp: App {
                     }
                 }
                 .task {
+                    var wasOffline: Bool?
+                    var reconnectFlushTask: Task<Void, Never>?
+                    defer { reconnectFlushTask?.cancel() }
                     for await isOffline in Self.networkOfflineStream() {
+                        let transitionedToOnline = (wasOffline == true && !isOffline)
+                        wasOffline = isOffline
                         store.isOfflineMode = isOffline
+                        if transitionedToOnline && isSceneActive {
+                            reconnectFlushTask?.cancel()
+                            reconnectFlushTask = Task { @MainActor in
+                                _ = await store.flushPendingImports()
+                            }
+                        }
                     }
                 }
                 .onOpenURL { url in
-                    guard url.scheme == "readerpod" else { return }
-                    if url.host == "debug" || url.host == "screen" {
+                    guard url.scheme?.lowercased() == "readerpod" else { return }
+                    let host = url.host?.lowercased()
+                    if host == "debug" || host == "screen" {
                         return
                     }
-                    guard url.host == "save",
+                    if host == "oauth" {
+                        handleOAuthCallbackURL(url)
+                        return
+                    }
+                    guard host == "save",
                           let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
                           let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
                           !targetURL.isEmpty else {
@@ -102,12 +184,27 @@ struct ReaderPodApp: App {
                     let isArchived = components.queryItems?.first(where: { $0.name == "archive" })?.value == "1"
                     let idempotencyKey = components.queryItems?.first(where: { $0.name == "idempotencyKey" })?.value
 
+                    invalidLinkAlertTask?.cancel()
+                    signInPresentationTask?.cancel()
+                    sheetWatchdogTask?.cancel()
+                    invalidLinkErrorMessage = nil
+                    isPendingInvalidLinkAlert = false
+                    pendingSheetAfterDismiss = nil
+                    pendingCoverAfterDismiss = nil
+                    pendingSheetAfterCoverDismiss = nil
+                    pendingCoverAfterSheetDismiss = nil
+                    shouldPresentProPaywallAfterOnboardingDismiss = false
+                    store.pendingPaywallNoticeItem = nil
                     store.isPresentingProfileSheet = false
                     store.isPresentingProPaywall = false
                     store.isPresentingSubscriptions = false
                     store.isPresentingSaveLinkSheet = false
                     store.isPresentingOnboardingReplay = false
                     store.isPresentingRootAudioSheet = false
+                    if activeSheet == nil { lastPresentedSheet = nil }
+                    if activeFullScreenCover == nil { lastPresentedCover = nil }
+                    activeSheet = nil
+                    activeFullScreenCover = nil
                     store.selectedPrimaryTab = .queue
                     store.selectedSidebarDestination = .primary(.queue)
                     if let (saved, _) = store.saveURL(
@@ -128,96 +225,509 @@ struct ReaderPodApp: App {
                         if isArchived {
                             store.bulkArchive([saved.id])
                         }
-                        if store.hasCompletedOnboarding && store.isAuthenticated {
+                        if store.hasCompletedOnboarding {
                             store.selectedArticleID = saved.id
                         } else {
                             store.bannerMessage = "Saved to your Queue — finish signing in to read."
                         }
                     }
                 }
-                .sheet(isPresented: $store.isPresentingSaveLinkSheet) {
-                    SaveLinkSheet(store: store)
+                .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
+                    TextField("Enter or paste a URL", text: $saveLinkInput)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("Cancel", role: .cancel) {
+                        invalidLinkAlertTask?.cancel()
+                        isPendingInvalidLinkAlert = false
+                        saveLinkInput = ""
+                    }
+                    Button("Save Link") {
+                        attemptSaveLink(saveLinkInput)
+                    }
+                    .disabled(saveLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                .sheet(item: $store.pendingPaywallNoticeItem) { paywallItem in
-                    PaywallSavedNoticeSheet(
-                        item: paywallItem,
-                        onOpenInSafari: {
-                            let targetURL = URL(string: paywallItem.canonicalURL)
-                            store.pendingPaywallNoticeItem = nil
-                            if let targetURL {
-                                Task { @MainActor in
+                .background(
+                    Color.clear
+                        .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
+                            Button("Edit Link") {
+                                isPendingInvalidLinkAlert = true
+                                invalidLinkErrorMessage = nil
+                                invalidLinkAlertTask?.cancel()
+                                invalidLinkAlertTask = Task { @MainActor in
                                     try? await Task.sleep(for: .milliseconds(350))
-                                    paywallSafariTarget = PaywallSafariTarget(url: targetURL)
+                                    guard !Task.isCancelled else { return }
+                                    isPendingInvalidLinkAlert = false
+                                    store.isPresentingSaveLinkSheet = true
                                 }
                             }
-                        },
-                        onKeepInQueue: {
-                            store.pendingPaywallNoticeItem = nil
-                        }
-                    )
-                }
-                .sheet(item: $paywallSafariTarget) { target in
-                    SafariFallbackView(url: target.url)
-                        .ignoresSafeArea()
-                }
-                .sheet(isPresented: $store.isPresentingProPaywall) {
-                    ProPaywallView(
-                        isProEntitled: store.isProEntitled,
-                        onActivatePro: {
-                            store.isProEntitled = true
-                            store.isPresentingProPaywall = false
-                            if !store.hasCompletedOnboarding {
-                                store.completeOnboarding()
+                            Button("Cancel", role: .cancel) {
+                                invalidLinkAlertTask?.cancel()
+                                isPendingInvalidLinkAlert = false
+                                invalidLinkErrorMessage = nil
+                                saveLinkInput = ""
                             }
-                        },
-                        onDismiss: {
-                            store.isPresentingProPaywall = false
+                        } message: {
+                            Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
                         }
-                    )
+                )
+                .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresented in
+                    if !isPresented && invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
+                        saveLinkInput = ""
+                    }
                 }
-                .sheet(isPresented: $store.isPresentingSubscriptions) {
-                    NavigationStack {
-                        SubscriptionsView(store: store)
-                            .toolbar {
-                                ToolbarItem(placement: .cancellationAction) {
-                                    Button("Done") {
-                                        store.isPresentingSubscriptions = false
+                .onChange(of: store.pendingPaywallNoticeItem) { _, newItem in
+                    if let newItem {
+                        presentSheet(.paywallNotice(newItem))
+                    } else {
+                        if case .paywallNotice = pendingSheetAfterDismiss {
+                            pendingSheetAfterDismiss = nil
+                        }
+                        if case .paywallNotice = pendingSheetAfterCoverDismiss {
+                            pendingSheetAfterCoverDismiss = nil
+                        }
+                        if case .paywallNotice = activeSheet {
+                            activeSheet = nil
+                        }
+                    }
+                }
+                .onChange(of: store.isPresentingProPaywall) { _, isPresenting in
+                    if isPresenting {
+                        presentSheet(.proPaywall)
+                    } else {
+                        if pendingSheetAfterDismiss == .proPaywall {
+                            pendingSheetAfterDismiss = nil
+                        }
+                        if pendingSheetAfterCoverDismiss == .proPaywall {
+                            pendingSheetAfterCoverDismiss = nil
+                        }
+                        if activeSheet == .proPaywall {
+                            activeSheet = nil
+                        }
+                    }
+                }
+                .onChange(of: store.isPresentingSubscriptions) { _, isPresenting in
+                    if isPresenting {
+                        presentSheet(.subscriptions)
+                    } else {
+                        if pendingSheetAfterDismiss == .subscriptions {
+                            pendingSheetAfterDismiss = nil
+                        }
+                        if pendingSheetAfterCoverDismiss == .subscriptions {
+                            pendingSheetAfterCoverDismiss = nil
+                        }
+                        if activeSheet == .subscriptions {
+                            activeSheet = nil
+                        }
+                    }
+                }
+                .onChange(of: store.isPresentingProfileSheet) { _, isPresenting in
+                    if isPresenting {
+                        presentCover(.profile)
+                    } else {
+                        if pendingCoverAfterDismiss == .profile {
+                            pendingCoverAfterDismiss = nil
+                        }
+                        if pendingCoverAfterSheetDismiss == .profile {
+                            pendingCoverAfterSheetDismiss = nil
+                        }
+                        if activeFullScreenCover == .profile {
+                            activeFullScreenCover = nil
+                        }
+                    }
+                }
+                .onChange(of: store.isPresentingOnboardingReplay) { _, isPresenting in
+                    if isPresenting {
+                        presentCover(.onboardingReplay)
+                    } else {
+                        if pendingCoverAfterDismiss == .onboardingReplay {
+                            pendingCoverAfterDismiss = nil
+                        }
+                        if pendingCoverAfterSheetDismiss == .onboardingReplay {
+                            pendingCoverAfterSheetDismiss = nil
+                        }
+                        if activeFullScreenCover == .onboardingReplay {
+                            activeFullScreenCover = nil
+                        }
+                    }
+                }
+                .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
+                    Group {
+                        switch sheet {
+                        case .paywallNotice(let paywallItem):
+                            PaywallSavedNoticeSheet(
+                                item: paywallItem,
+                                onOpenInSafari: {
+                                    let targetURL = URL(string: paywallItem.canonicalURL)
+                                    store.pendingPaywallNoticeItem = nil
+                                    if let targetURL {
+                                        pendingSheetAfterDismiss = .paywallSafari(targetURL)
                                     }
+                                    activeSheet = nil
+                                },
+                                onKeepInQueue: {
+                                    store.pendingPaywallNoticeItem = nil
+                                    activeSheet = nil
                                 }
+                            )
+                        case .paywallSafari(let url):
+                            SafariFallbackView(url: url)
+                                .ignoresSafeArea()
+                        case .proPaywall:
+                            ProPaywallView(
+                                isProEntitled: store.isProEntitled,
+                                onActivatePro: {
+                                    store.isProEntitled = true
+                                    store.isPresentingProPaywall = false
+                                    activeSheet = nil
+                                    if !store.hasCompletedOnboarding {
+                                        store.completeOnboarding()
+                                    }
+                                },
+                                onDismiss: {
+                                    store.isPresentingProPaywall = false
+                                    activeSheet = nil
+                                }
+                            )
+                        case .subscriptions:
+                            NavigationStack {
+                                SubscriptionsView(store: store)
+                                    .toolbar {
+                                        ToolbarItem(placement: .cancellationAction) {
+                                            Button("Done") {
+                                                store.isPresentingSubscriptions = false
+                                                activeSheet = nil
+                                            }
+                                        }
+                                    }
                             }
-                    }
-                }
-                .sheet(isPresented: $store.isPresentingProfileSheet) {
-                    ProfileSheetView(store: store)
-                }
-                .fullScreenCover(
-                    isPresented: $store.isPresentingOnboardingReplay,
-                    onDismiss: {
-                        if shouldPresentProPaywallAfterOnboardingDismiss {
-                            shouldPresentProPaywallAfterOnboardingDismiss = false
-                            store.isPresentingProPaywall = true
+                        case .signIn(let reauthenticate):
+                            SignInSheet(store: store, reauthenticate: reauthenticate) {
+                                activeSheet = nil
+                            }
                         }
                     }
-                ) {
-                    OnboardingView(
-                        onContinue: {
-                            store.completeOnboarding()
-                        },
-                        onExplorePro: {
-                            shouldPresentProPaywallAfterOnboardingDismiss = true
-                            store.isPresentingOnboardingReplay = false
-                        },
-                        onImportEntries: { entries in
-                            _ = store.importParsedEntries(entries)
-                        },
-                        onDismiss: {
-                            store.isPresentingOnboardingReplay = false
-                        }
-                    )
+                    .onAppear {
+                        isSheetContentMounted = true
+                        sheetWatchdogTask?.cancel()
+                    }
+                }
+                .fullScreenCover(item: $activeFullScreenCover, onDismiss: handleCoverDismiss) { cover in
+                    switch cover {
+                    case .profile:
+                        ProfileSheetView(store: store)
+                    case .onboardingReplay:
+                        OnboardingView(
+                            onContinue: {
+                                store.completeOnboarding()
+                                activeFullScreenCover = nil
+                            },
+                            onExplorePro: {
+                                shouldPresentProPaywallAfterOnboardingDismiss = true
+                                store.isPresentingOnboardingReplay = false
+                                activeFullScreenCover = nil
+                            },
+                            onImportEntries: { entries in
+                                _ = store.importParsedEntries(entries)
+                            },
+                            onDismiss: {
+                                store.isPresentingOnboardingReplay = false
+                                activeFullScreenCover = nil
+                            }
+                        )
+                    }
                 }
         }
         .commands {
             ReaderPodCommands(store: store)
+        }
+    }
+
+    private func syncModalsFromStore() {
+        if store.isPresentingOnboardingReplay {
+            presentCover(.onboardingReplay)
+        } else if store.isPresentingProfileSheet {
+            presentCover(.profile)
+        } else if let paywallItem = store.pendingPaywallNoticeItem {
+            presentSheet(.paywallNotice(paywallItem))
+        } else if store.isPresentingProPaywall {
+            presentSheet(.proPaywall)
+        } else if store.isPresentingSubscriptions {
+            presentSheet(.subscriptions)
+        }
+    }
+
+    private func scheduleSignInPresentation(reauthenticate: Bool) {
+        signInPresentationTask?.cancel()
+        signInPresentationTask = Task { @MainActor in
+            if store.isPresentingRootAudioSheet {
+                store.isPresentingRootAudioSheet = false
+                try? await Task.sleep(for: .milliseconds(380))
+            }
+            await waitForUIKitModalSettleIfNeeded()
+            guard !Task.isCancelled, activeFullScreenCover != .profile else { return }
+            presentSheet(.signIn(reauthenticate: reauthenticate))
+        }
+    }
+
+    @MainActor
+    private func waitForUIKitModalSettleIfNeeded() async {
+        #if canImport(UIKit)
+        for _ in 0..<12 {
+            let presented = activeKeyWindowRootViewController()?.presentedViewController
+            if let presented, presented.isBeingDismissed || presented is UIAlertController {
+                try? await Task.sleep(for: .milliseconds(50))
+            } else {
+                break
+            }
+        }
+        #endif
+    }
+
+    #if canImport(UIKit)
+    private func activeKeyWindowRootViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.flatMap(\.windows).first(where: \.isKeyWindow)?.rootViewController
+            ?? scenes.flatMap(\.windows).first?.rootViewController
+    }
+    #endif
+
+    private func presentSheet(_ sheet: RootSheet, allowRetryOnDrop: Bool = true) {
+        if activeFullScreenCover != nil || lastPresentedCover != nil {
+            pendingSheetAfterCoverDismiss = sheet
+            activeFullScreenCover = nil
+            return
+        }
+        if activeSheet?.id == sheet.id {
+            return
+        }
+        if activeSheet != nil || lastPresentedSheet != nil {
+            pendingSheetAfterDismiss = sheet
+            activeSheet = nil
+            armDismissFallbackWatchdog()
+            return
+        }
+        isSheetContentMounted = false
+        lastPresentedSheet = sheet
+        activeSheet = sheet
+        armPresentationWatchdog(for: sheet, allowRetryOnDrop: allowRetryOnDrop)
+    }
+
+    private func armPresentationWatchdog(for sheet: RootSheet, allowRetryOnDrop: Bool) {
+        sheetWatchdogTask?.cancel()
+        sheetWatchdogTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            guard activeSheet?.id == sheet.id, !isSheetContentMounted else { return }
+            // UIKit dropped the presentation (e.g., concurrent child alert/sheet dismissal).
+            // Reset stale state so `lastPresentedSheet` never wedges future modals.
+            activeSheet = nil
+            lastPresentedSheet = nil
+            if allowRetryOnDrop {
+                await waitForUIKitModalSettleIfNeeded()
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, activeSheet == nil, lastPresentedSheet == nil else { return }
+                presentSheet(sheet, allowRetryOnDrop: false)
+            } else {
+                syncModalsFromStore()
+            }
+        }
+    }
+
+    private func armDismissFallbackWatchdog() {
+        sheetWatchdogTask?.cancel()
+        sheetWatchdogTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled else { return }
+            if activeSheet == nil && lastPresentedSheet != nil {
+                handleSheetDismiss()
+            }
+        }
+    }
+
+    private func presentCover(_ cover: RootFullScreenCover) {
+        if activeFullScreenCover == cover {
+            return
+        }
+        if activeSheet != nil || lastPresentedSheet != nil {
+            pendingCoverAfterSheetDismiss = cover
+            activeSheet = nil
+            armDismissFallbackWatchdog()
+            return
+        }
+        if activeFullScreenCover != nil || lastPresentedCover != nil {
+            pendingCoverAfterDismiss = cover
+            activeFullScreenCover = nil
+            return
+        }
+        lastPresentedCover = cover
+        activeFullScreenCover = cover
+    }
+
+    private func handleSheetDismiss() {
+        sheetWatchdogTask?.cancel()
+        isSheetContentMounted = false
+        let dismissedSheet = lastPresentedSheet
+        lastPresentedSheet = nil
+
+        switch dismissedSheet {
+        case .paywallNotice(let item):
+            if store.pendingPaywallNoticeItem?.id == item.id {
+                store.pendingPaywallNoticeItem = nil
+            }
+        case .paywallSafari:
+            break
+        case .proPaywall:
+            if pendingSheetAfterDismiss != .proPaywall {
+                store.isPresentingProPaywall = false
+            }
+        case .subscriptions:
+            if pendingSheetAfterDismiss != .subscriptions {
+                store.isPresentingSubscriptions = false
+            }
+        case .signIn, nil:
+            break
+        }
+
+        if let nextSheet = pendingSheetAfterDismiss {
+            pendingSheetAfterDismiss = nil
+            presentSheet(nextSheet)
+            return
+        }
+
+        if let nextCover = pendingCoverAfterSheetDismiss {
+            pendingCoverAfterSheetDismiss = nil
+            presentCover(nextCover)
+            return
+        }
+
+        syncModalsFromStore()
+    }
+
+    private func handleCoverDismiss() {
+        let dismissedCover = lastPresentedCover
+        lastPresentedCover = nil
+
+        switch dismissedCover {
+        case .profile:
+            if pendingCoverAfterDismiss != .profile {
+                store.isPresentingProfileSheet = false
+            }
+        case .onboardingReplay:
+            if pendingCoverAfterDismiss != .onboardingReplay {
+                store.isPresentingOnboardingReplay = false
+            }
+        case nil:
+            break
+        }
+
+        if dismissedCover == .onboardingReplay, shouldPresentProPaywallAfterOnboardingDismiss {
+            shouldPresentProPaywallAfterOnboardingDismiss = false
+            store.isPresentingProPaywall = true
+            presentSheet(.proPaywall)
+            return
+        }
+
+        if let nextCover = pendingCoverAfterDismiss {
+            pendingCoverAfterDismiss = nil
+            presentCover(nextCover)
+            return
+        }
+
+        if let nextSheet = pendingSheetAfterCoverDismiss {
+            pendingSheetAfterCoverDismiss = nil
+            presentSheet(nextSheet)
+            return
+        }
+
+        syncModalsFromStore()
+    }
+
+    private func handleOAuthCallbackURL(_ url: URL) {
+        let pathComponents = url.pathComponents
+            .filter { $0 != "/" }
+            .map { $0.lowercased() }
+        guard pathComponents.isEmpty || pathComponents.first == "gmail" else {
+            store.bannerMessage = "Unsupported ReaderPod link."
+            return
+        }
+
+        switch GmailOAuthCallbackParser.parse(url) {
+        case .token(let token):
+            let payload = GmailOAuthCallbackParser.parseTokenPayload(url)
+            if let payload {
+                IntegrationsService.storeGmailTokens(payload)
+            } else {
+                IntegrationCredentialStore.save(token, for: .gmailAccessToken)
+            }
+            NotificationCenter.default.post(
+                name: Notification.Name("app.readerpod.gmailAuthDidChange"),
+                object: nil
+            )
+            if let email = payload?.accountEmail, !email.isEmpty {
+                store.bannerMessage = "Connected Gmail (\(email))."
+            } else {
+                store.bannerMessage = "Gmail connected."
+                let accessToken = payload?.accessToken ?? token
+                Task { @MainActor in
+                    if let fetchedEmail = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: accessToken) {
+                        IntegrationCredentialStore.save(fetchedEmail, for: .gmailAccountEmail)
+                        NotificationCenter.default.post(
+                            name: Notification.Name("app.readerpod.gmailAuthDidChange"),
+                            object: nil
+                        )
+                    }
+                }
+            }
+        case .error(let message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            store.bannerMessage = trimmed.isEmpty
+                ? "Gmail sign-in didn’t complete. Please try again."
+                : "Gmail sign-in failed: \(trimmed)"
+        case .missingToken:
+            store.bannerMessage = "Gmail sign-in didn’t complete. Please try again."
+        }
+    }
+
+    private func updateIdleTimer() {
+        #if canImport(UIKit)
+        UIApplication.shared.isIdleTimerDisabled = keepScreenAwake && store.activeReaderDepth > 0
+        #endif
+    }
+
+    private func attemptSaveLink(_ raw: String) {
+        var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else {
+            saveLinkInput = ""
+            return
+        }
+        if !candidate.contains("://") {
+            candidate = "https://\(candidate)"
+        }
+        if let saved = store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) {
+            invalidLinkAlertTask?.cancel()
+            isPendingInvalidLinkAlert = false
+            saveLinkInput = ""
+            let isPaywallLink = saved.item.accessState == .paywallPreview
+                || URL(string: candidate).map(LiveWebArticleExtractor.isNonAllowlistedPaywallURL) == true
+            if isPaywallLink {
+                let savedItem = saved.item
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    store.pendingPaywallNoticeItem = savedItem
+                }
+            }
+        } else {
+            store.bannerMessage = nil
+            isPendingInvalidLinkAlert = true
+            invalidLinkAlertTask?.cancel()
+            invalidLinkAlertTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+                invalidLinkErrorMessage = "Please enter a valid web address."
+                isPendingInvalidLinkAlert = false
+            }
         }
     }
 
@@ -239,6 +749,7 @@ struct ReaderPodApp: App {
 private struct AdaptiveRootView: View {
     @Bindable var store: ReaderPodAppStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     #if DEBUG
     @State private var debugRoute: String? = {
@@ -265,7 +776,9 @@ private struct AdaptiveRootView: View {
             #endif
         }
         .overlay(alignment: .bottom) {
-            if let banner = store.bannerMessage {
+            if let banner = store.bannerMessage,
+               store.undoSnapshot == nil,
+               !store.isAddingArticleToastVisible {
                 Button {
                     withAnimation(.easeOut(duration: 0.2)) {
                         store.bannerMessage = nil
@@ -278,7 +791,7 @@ private struct AdaptiveRootView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
-                        .background(Color(red: 0.12, green: 0.12, blue: 0.14).opacity(0.95), in: Capsule())
+                        .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
                         .overlay(
                             Capsule()
                                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
@@ -290,13 +803,16 @@ private struct AdaptiveRootView: View {
                 .padding(.horizontal, 20)
                 .padding(
                     .bottom,
-                    store.hasCompletedOnboarding && store.isAuthenticated && store.activeReaderDepth == 0 ? 78 : 28
+                    store.hasCompletedOnboarding && store.activeReaderDepth == 0 ? 78 : 28
                 )
                 .transition(.move(edge: .bottom).combined(with: .opacity))
                 .accessibilityLabel("Dismiss notification: \(banner)")
             }
         }
         .animation(.smooth(duration: 0.22), value: store.bannerMessage)
+        .onChange(of: colorScheme) { _, newScheme in
+            store.syncThemeForSystemColorScheme(newScheme)
+        }
         .task(id: store.bannerMessage) {
             guard let message = store.bannerMessage else { return }
             try? await Task.sleep(for: .seconds(3))
@@ -310,34 +826,18 @@ private struct AdaptiveRootView: View {
         #if DEBUG
         .onAppear {
             DebugNavigationBridge.shared.onRouteChange = { target in
-                if target != "reader_audio" {
-                    store.audioPlayer.stop()
-                }
-                store.isPresentingProfileSheet = false
-                store.isPresentingProPaywall = false
-                store.isPresentingSubscriptions = false
-                store.isPresentingSaveLinkSheet = false
-                debugRoute = (target == "live" || target == "reset") ? nil : target
+                if target != "reader_audio" { store.audioPlayer.stop() }
+                applyDebugRoute(target)
             }
             DebugNavigationBridge.shared.startListeningIfNeeded()
         }
         .onOpenURL { url in
-            guard url.scheme == "readerpod" else { return }
+            guard url.scheme?.lowercased() == "readerpod" else { return }
             let pathComponents = url.pathComponents.filter { $0 != "/" }
-            // Supports readerpod://debug/screen/<name> or readerpod://screen/<name>
-            if url.host == "debug", pathComponents.count >= 2, pathComponents[0] == "screen" {
-                let target = pathComponents[1]
-                store.isPresentingProfileSheet = false
-                store.isPresentingProPaywall = false
-                store.isPresentingSubscriptions = false
-                store.isPresentingSaveLinkSheet = false
-                debugRoute = (target == "live" || target == "reset") ? nil : target
-            } else if url.host == "screen", let target = pathComponents.first {
-                store.isPresentingProfileSheet = false
-                store.isPresentingProPaywall = false
-                store.isPresentingSubscriptions = false
-                store.isPresentingSaveLinkSheet = false
-                debugRoute = (target == "live" || target == "reset") ? nil : target
+            if url.host?.lowercased() == "debug", pathComponents.count >= 2, pathComponents[0] == "screen" {
+                applyDebugRoute(pathComponents[1])
+            } else if url.host?.lowercased() == "screen", let target = pathComponents.first {
+                applyDebugRoute(target)
             }
         }
         #endif
@@ -345,7 +845,7 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private var standardRootView: some View {
-        if !store.hasCompletedOnboarding || !store.isAuthenticated {
+        if !store.hasCompletedOnboarding {
             OnboardingView(
                 onContinue: {
                     store.completeOnboarding()
@@ -357,14 +857,29 @@ private struct AdaptiveRootView: View {
                     _ = store.importParsedEntries(entries)
                 }
             )
-        } else if horizontalSizeClass == .regular {
-            iPadRootSplitView(store: store)
         } else {
-            MainTabView(store: store)
+            Group {
+                if horizontalSizeClass == .regular {
+                    iPadRootSplitView(store: store)
+                } else {
+                    MainTabView(store: store)
+                }
+            }
+            .clipboardLinkPrompt(store: store)
         }
     }
 
     #if DEBUG
+    private func applyDebugRoute(_ target: String) {
+        store.pendingPaywallNoticeItem = nil
+        store.isPresentingProfileSheet = false
+        store.isPresentingProPaywall = false
+        store.isPresentingSubscriptions = false
+        store.isPresentingSaveLinkSheet = false
+        store.isPresentingOnboardingReplay = false
+        debugRoute = (target == "live" || target == "reset") ? nil : target
+    }
+
     private func applyDebugTabScreen(_ screen: String) {
         store.hasCompletedOnboarding = true
         store.selectedArticleID = nil
@@ -419,6 +934,7 @@ private struct AdaptiveRootView: View {
                 NavigationStack {
                     ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original)
                 }
+                .id(screen)
             }
         case "reader_bilingual":
             let bilingualItem = store.items.first(where: { $0.id == "item-queue-4" })
@@ -428,6 +944,7 @@ private struct AdaptiveRootView: View {
                 NavigationStack {
                     ArticleReaderView(item: bilingualItem, store: store, initialLanguageMode: .bilingual)
                 }
+                .id(screen)
             }
         case "reader_audio":
             if let firstItem {
@@ -441,18 +958,21 @@ private struct AdaptiveRootView: View {
                             )
                         }
                 }
+                .id(screen)
             }
         case "reader_appearance":
             if let firstItem {
                 NavigationStack {
                     ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original, initialShowAppearance: true)
                 }
+                .id(screen)
             }
-        case "reader_coreader":
+        case "reader_folio":
             if let firstItem {
                 NavigationStack {
-                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original, initialShowCoReader: true)
+                    ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original, initialShowFolio: true)
                 }
+                .id(screen)
             }
         case "notebook":
             NavigationStack {
@@ -466,6 +986,39 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 ConnectionsSettingsView(store: store)
             }
+        case "gmail_connect":
+            NavigationStack {
+                GmailConnectionDetailView(
+                    store: store,
+                    forwardingAddress: store.newsletterForwardingAddress,
+                    previewConnectedOverride: false
+                )
+            }
+        case "gmail_manage":
+            NavigationStack {
+                GmailConnectionDetailView(
+                    store: store,
+                    forwardingAddress: store.newsletterForwardingAddress,
+                    previewConnectedOverride: true
+                )
+            }
+        case "kindle_sync":
+            NavigationStack {
+                SendToKindleDetailView(store: store)
+            }
+        case "notion_sync":
+            NavigationStack {
+                HighlightSyncProviderView(
+                    store: store,
+                    providerName: "Notion",
+                    brandAsset: "BrandNotion",
+                    kind: .notion
+                )
+            }
+        case "api_cli":
+            NavigationStack {
+                APIAndCLISettingsView()
+            }
         case "language_audio":
             NavigationStack {
                 LanguageAudioSettingsView(store: store)
@@ -474,6 +1027,11 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 AppAppearanceSettingsView(store: store)
             }
+        case "font_picker", "font_picker_zh":
+            NavigationStack {
+                FontPickerListView(settings: $store.appearance, showChineseScript: true, initialShowChineseTab: screen == "font_picker_zh")
+            }
+            .id(screen)
         case "customize":
             NavigationStack {
                 CustomizeSettingsView(store: store)
@@ -489,12 +1047,40 @@ private struct AdaptiveRootView: View {
                 SubscriptionsView(store: store)
             }
         case "save_link":
-            SaveLinkSheet(store: store)
+            NavigationStack {
+                QueueListView(store: store)
+            }
+            .onAppear {
+                store.isPresentingSaveLinkSheet = true
+            }
         case "transcript":
             if let transcriptItem = store.items.first(where: { $0.isTranscriptItem }) ?? firstItem {
                 NavigationStack {
                     TranscriptReaderView(item: transcriptItem, store: store)
                 }
+            }
+        case "video_player":
+            if let embedURL = URL(string: "https://player.vimeo.com/video/1012826397"),
+               let canonicalURL = URL(string: "https://aeon.co/videos/dexterity-yields-beauty-in-the-ancient-indigenous-art-of-grass-weaving") {
+                EmbeddedVideoPlayerSheet(
+                    embedURL: embedURL,
+                    canonicalURL: canonicalURL,
+                    title: "Dexterity yields beauty in the ancient Indigenous art of grass weaving"
+                )
+            }
+        case "image_viewer":
+            if let imageURL = URL(string: "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e3/Paul_Graham_2014.jpg/640px-Paul_Graham_2014.jpg") {
+                FullScreenImageViewer(url: imageURL)
+            }
+        case "subscription_status":
+            NavigationStack {
+                SubscriptionStatusView(store: store, onRequestProPaywall: {
+                    store.isPresentingProPaywall = true
+                })
+            }
+        case "notifications":
+            NavigationStack {
+                NotificationsOverviewView(store: store)
             }
         default:
             standardRootView
@@ -545,7 +1131,7 @@ private struct ReaderPodCommands: Commands {
     @Bindable var store: ReaderPodAppStore
 
     private var commandsDisabled: Bool {
-        !store.hasCompletedOnboarding || !store.isAuthenticated
+        !store.hasCompletedOnboarding
     }
 
     private func dismissModals() {
