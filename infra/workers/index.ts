@@ -14,6 +14,7 @@ import {
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
 import { handleEntityResolve } from "./entity-resolver";
 import {
+  handleAuthorArticlesPage,
   handleAuthorAvatarServe,
   handleAuthorById,
   handleAuthorEnrichQueue,
@@ -3312,6 +3313,19 @@ export default {
     }
     if (request.method === "GET" && url.pathname.startsWith("/v1/authors/")) {
       const subPath = url.pathname.slice("/v1/authors/".length).replace(/\/+$/, "");
+      if (subPath.endsWith("/articles")) {
+        const authorId = subPath.slice(0, -"/articles".length).replace(/\/+$/, "");
+        if (
+          authorId &&
+          !authorId.includes("/") &&
+          authorId !== "resolve" &&
+          authorId !== "enrich" &&
+          authorId !== "upsert" &&
+          authorId !== "avatar"
+        ) {
+          return handleAuthorArticlesPage(request, authorId, ctx, env);
+        }
+      }
       if (
         subPath &&
         !subPath.includes("/") &&

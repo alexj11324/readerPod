@@ -17,8 +17,11 @@ import {
   type RssHubEnv,
 } from "./author-rsshub";
 import {
+  FIRECRAWL_TRIGGER_MIN_ARTICLES,
   enrichAuthorViaFirecrawl,
+  fetchNextAuthorArchivePagesViaFirecrawl,
   isFirecrawlConfigured,
+  shouldTriggerFirecrawlFallback,
   type FirecrawlEnv,
 } from "./author-firecrawl";
 import {
@@ -171,7 +174,7 @@ export interface IncrementalArchiveFetchResult {
   finalUrl: string;
   articles: ResolvedAuthorArticle[];
   discoveredNextUrls: string[];
-  method: "feed" | "html" | "custom_hook" | "failed";
+  method: "feed" | "html" | "firecrawl" | "custom_hook" | "failed";
 }
 
 export type IncrementalArchivePageFetcher = (
@@ -3412,9 +3415,16 @@ async function enrichXAuthor(
     }
   }
 
-  // Layer 2: Firecrawl Cloud fallback ONLY when missing avatar OR < 20 articles (ZERO Exa!)
+  // Append verified free Apple iTunes podcast episodes BEFORE deciding Layer 2 Firecrawl trigger
+  const xPodcastEpisodes = await podcastPromise;
+  for (const ep of xPodcastEpisodes) appendArticle(ep);
+
+  // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works (ZERO credits when Layer 1 already found >= 5!)
   let usedFirecrawl = false;
-  if ((!avatarUrl || articles.length < MIN_SUFFICIENT_ARTICLES) && isFirecrawlConfigured(env)) {
+  if (
+    shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
+    isFirecrawlConfigured(env)
+  ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
         authorName: displayName,
@@ -3422,13 +3432,18 @@ async function enrichXAuthor(
         isPersonalSite: Boolean(personalDomain),
         profileUrl: personalDomain ? `https://${personalDomain}/` : handle ? `https://x.com/${handle}` : null,
         handle,
+        bio,
         existingAvatarUrl: avatarUrl,
         existingArticlesCount: articles.length,
+        fetchedPageUrls,
+        existingArticleUrls: articles.map((a) => a.url),
       },
       env
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      fetchedPageUrls.push(...fc.fetchedPageUrls);
+      nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!avatarUrl && fc.avatarUrl) {
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
@@ -3452,10 +3467,6 @@ async function enrichXAuthor(
       }
     }
   }
-
-  // Append verified free Apple iTunes podcast episodes for this author
-  const xPodcastEpisodes = await podcastPromise;
-  for (const ep of xPodcastEpisodes) appendArticle(ep);
 
   // Fallback to Google News RSS only if zero articles found
   if (articles.length === 0 && displayName.split(/\s+/).length >= 2) {
@@ -3746,10 +3757,12 @@ async function enrichMultiAuthorWriter(
     if (wikiLookup.result.pageUrl) sameAs.add(wikiLookup.result.pageUrl);
   }
 
-  // 8. Layer 2: Firecrawl Cloud fallback whenever missing avatar OR < 20 articles!
-  //    (Eliminates the legacy `if (articles.length === 0)` deadlock!)
+  // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works (0 credits when Layer 1 already found >= 5!)
   let usedFirecrawl = false;
-  if ((!avatarUrl || articles.length < MIN_SUFFICIENT_ARTICLES) && isFirecrawlConfigured(env)) {
+  if (
+    shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
+    isFirecrawlConfigured(env)
+  ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
         authorName: rawAuthor,
@@ -3757,13 +3770,18 @@ async function enrichMultiAuthorWriter(
         isPersonalSite: false,
         articleUrl: safeArticleUrl,
         profileUrl: publisherAuthorProfileUrl,
+        bio,
         existingAvatarUrl: avatarUrl,
         existingArticlesCount: articles.length,
+        fetchedPageUrls,
+        existingArticleUrls: articles.map((a) => a.url),
       },
       env
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      fetchedPageUrls.push(...fc.fetchedPageUrls);
+      nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!avatarUrl && fc.avatarUrl) {
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
@@ -4088,14 +4106,13 @@ async function enrichPersonalSiteAuthor(
   // Append verified free Apple iTunes podcast episodes
   for (const ep of personalPodcasts) appendArticle(ep);
 
-  // Layer 2: Firecrawl Cloud fallback when missing avatar OR insufficient articles.
-  // Skip Firecrawl if a verified personal site already returned a complete native RSS/RSSHub feed + avatar.
+  // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 5 works (0 credits when Layer 1 already returned >= 5 + avatar!)
   const personalLayer1Complete =
-    layer1.layer !== "none" && Boolean(avatarUrl) && articles.length >= MIN_COMPLETED_ARTICLES;
+    layer1.layer !== "none" && Boolean(avatarUrl) && articles.length >= FIRECRAWL_TRIGGER_MIN_ARTICLES;
   let usedFirecrawl = false;
   if (
     !personalLayer1Complete &&
-    (!avatarUrl || articles.length < MIN_SUFFICIENT_ARTICLES) &&
+    shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: articles.length }) &&
     isFirecrawlConfigured(env)
   ) {
     const fc = await enrichAuthorViaFirecrawl(
@@ -4105,13 +4122,18 @@ async function enrichPersonalSiteAuthor(
         isPersonalSite: true,
         articleUrl: safeArticleUrl,
         profileUrl: homepagePage?.finalUrl || `${canonicalOrigin}/`,
+        bio,
         existingAvatarUrl: avatarUrl,
         existingArticlesCount: articles.length,
+        fetchedPageUrls,
+        existingArticleUrls: articles.map((a) => a.url),
       },
       env
     );
     if (fc.usedFirecrawl) {
       usedFirecrawl = true;
+      fetchedPageUrls.push(...fc.fetchedPageUrls);
+      nextArchiveUrls.push(...fc.nextArchiveUrls);
       if (!avatarUrl && fc.avatarUrl) {
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
@@ -4420,7 +4442,7 @@ export async function fetchIncrementalArchivePage(
     domain: string;
     isPersonalSite: boolean;
   },
-  _env?: AuthorResolveEnv
+  env?: AuthorResolveEnv
 ): Promise<IncrementalArchiveFetchResult> {
   const cleanUrl = (pageUrl || "").trim();
   if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
@@ -4432,6 +4454,38 @@ export async function fetchIncrementalArchivePage(
       method: "failed",
     };
   }
+
+  const tryFirecrawlFallback = async (
+    fallbackFinalUrl: string
+  ): Promise<IncrementalArchiveFetchResult | null> => {
+    if (!isFirecrawlConfigured(env)) return null;
+    const fcPage = await fetchNextAuthorArchivePagesViaFirecrawl(env, [cleanUrl], {
+      authorName: context.authorName,
+      domain: context.domain,
+      isPersonalSite: context.isPersonalSite,
+      maxPages: 1,
+    });
+    if (!fcPage.ok || fcPage.articles.length === 0) return null;
+    return {
+      pageUrl: cleanUrl,
+      finalUrl: fallbackFinalUrl,
+      articles: fcPage.articles.map((a) =>
+        normalizeRegistryArticle({
+          title: a.title,
+          url: a.url,
+          published_at: a.published_at,
+          summary: a.summary,
+          cover_image_url: a.cover_image_url,
+          source_domain: a.source_domain || extractArticleOwnDomain(a.url, context.domain),
+          source_name: a.source_name || extractArticleOwnDomain(a.url, context.domain) || context.domain,
+          content_kind: a.content_kind,
+          audio_url: a.audio_url ?? null,
+        })
+      ),
+      discoveredNextUrls: fcPage.nextArchiveUrls,
+      method: "firecrawl",
+    };
+  };
 
   const pageDomain = extractArticleOwnDomain(cleanUrl, context.domain) || context.domain;
   const controller = new AbortController();
@@ -4449,6 +4503,8 @@ export async function fetchIncrementalArchivePage(
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
+      const fcFallback = await tryFirecrawlFallback(resp.url || cleanUrl);
+      if (fcFallback) return fcFallback;
       return {
         pageUrl: cleanUrl,
         finalUrl: resp.url || cleanUrl,
@@ -4511,6 +4567,10 @@ export async function fetchIncrementalArchivePage(
       context.isPersonalSite ? context.authorName : pageDomain
     ).map(normalizeRegistryArticle);
     const discoveredNextUrls = extractPaginationLinksFromHtml(rawText, finalUrl, pageDomain);
+    if (extracted.length === 0) {
+      const fcFallback = await tryFirecrawlFallback(finalUrl);
+      if (fcFallback) return fcFallback;
+    }
     return {
       pageUrl: cleanUrl,
       finalUrl,
@@ -4519,6 +4579,8 @@ export async function fetchIncrementalArchivePage(
       method: "html",
     };
   } catch {
+    const fcFallback = await tryFirecrawlFallback(cleanUrl);
+    if (fcFallback) return fcFallback;
     return {
       pageUrl: cleanUrl,
       finalUrl: cleanUrl,

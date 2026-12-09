@@ -544,6 +544,13 @@ def test_layer1_rsshub_radar_enrichment_skips_firecrawl_when_sufficient():
           <description>Rewilding metropolitan squares.</description>
           <pubDate>Tue, 03 Nov 2026 10:00:00 GMT</pubDate>
         </item>
+        <item>
+          <title>Timber Bridges and Public Commons</title>
+          <link>https://open-press.example/articles/timber-bridges</link>
+          <author>Maya Lin</author>
+          <description>Low-carbon civic infrastructure at scale.</description>
+          <pubDate>Mon, 26 Oct 2026 10:00:00 GMT</pubDate>
+        </item>
       </channel>
     </rss>
     """
@@ -584,12 +591,12 @@ def test_layer1_rsshub_radar_enrichment_skips_firecrawl_when_sufficient():
     assert job.status == AuthorEnrichmentJob.Status.COMPLETED
     assert job.layer_used == "rsshub"
     assert job.firecrawl_endpoints_used == []
-    assert job.articles_discovered == 4
+    assert job.articles_discovered == 5
     assert payload is not None
     assert set(payload.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
     assert payload["avatar_url"] == "https://cdn.open-press.example/avatars/maya-lin.jpg"
-    assert payload["article_count"] == 4
-    assert len(payload["articles"]) == 4
+    assert payload["article_count"] == 5
+    assert len(payload["articles"]) == 5
     assert payload["enrichment_layer"] == "rsshub"
     assert payload["enrichment_status"] == "ready"
 
@@ -678,17 +685,14 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
 
     def handler(request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
-        if url_str.startswith("https://api.firecrawl.dev/v1/"):
+        if url_str.startswith("https://api.firecrawl.dev/v2/"):
             assert request.headers.get("Authorization") == "Bearer fc-live-test-key"
             body = json.loads(request.content.decode("utf-8")) if request.content else {}
-            path = url_str.replace("https://api.firecrawl.dev/v1", "")
+            path = url_str.replace("https://api.firecrawl.dev/v2", "")
             recorded_calls.append((request.method, path, body))
 
             if path == "/search":
-                assert "site:essay-house.example" in body["query"]
-                assert body.get("tbs") == "qdr:y"
-                assert body.get("categories") == ["news"]
-                assert "scrapeOptions" in body
+                assert body.get("limit", 0) <= 10
                 return httpx.Response(
                     200,
                     json={
@@ -708,27 +712,29 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
                     },
                 )
             if path == "/scrape":
-                assert "json" in body["formats"]
-                assert "jsonOptions" in body
+                assert "markdown" in body["formats"]
                 return httpx.Response(
                     200,
                     json={
                         "success": True,
                         "data": {
-                            "json": {
-                                "display_name": "Nadia Cho",
-                                "bio": "Energy and infrastructure correspondent.",
-                                "avatar_url": "https://cdn.essay-house.example/portraits/nadia-cho.jpg",
-                                "same_as": ["https://x.com/nadiacho"],
-                                "articles": [
-                                    {
-                                        "title": "High-Voltage Interconnects",
-                                        "url": "https://essay-house.example/2026/hvdc-lines",
-                                        "summary": "Why transmission bottlenecks dominate clean energy.",
-                                        "published_at": "2026-11-18T09:00:00Z",
-                                    }
-                                ],
-                            }
+                            "markdown": (
+                                "# Nadia Cho\n\n"
+                                "![Nadia Cho portrait](https://cdn.essay-house.example/portraits/nadia-cho.jpg)\n\n"
+                                "Energy and infrastructure correspondent.\n\n"
+                                "- [High-Voltage Interconnects](https://essay-house.example/2026/hvdc-lines) — "
+                                "Why transmission bottlenecks dominate clean energy.\n"
+                                "[X](https://x.com/nadiacho)\n"
+                            ),
+                            "links": [
+                                "https://essay-house.example/2026/hvdc-lines",
+                                "https://x.com/nadiacho",
+                            ],
+                            "metadata": {
+                                "title": "Nadia Cho",
+                                "description": "Energy and infrastructure correspondent.",
+                                "ogImage": "https://cdn.essay-house.example/portraits/nadia-cho.jpg",
+                            },
                         },
                     },
                 )
@@ -752,9 +758,18 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
                         "status": "completed",
                         "data": [
                             {
-                                "json": {
-                                    "articles": [],
-                                }
+                                "markdown": (
+                                    "- [Geothermal Deep Drilling](https://essay-house.example/2026/geothermal-deep)\n"
+                                    "- [Long-Duration Iron-Air Storage](https://essay-house.example/2026/iron-air-storage)\n"
+                                    "- [Subsea HVDC Interconnectors](https://essay-house.example/2026/subsea-hvdc)\n"
+                                    "- [Grid Batteries Reach Inflection](https://essay-house.example/2026/grid-batteries)\n"
+                                ),
+                                "links": [
+                                    "https://essay-house.example/2026/geothermal-deep",
+                                    "https://essay-house.example/2026/iron-air-storage",
+                                    "https://essay-house.example/2026/subsea-hvdc",
+                                    "https://essay-house.example/2026/grid-batteries",
+                                ],
                             }
                         ],
                     },
@@ -768,16 +783,8 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
                         "status": "completed",
                         "data": [
                             {
-                                "json": {
-                                    "articles": [
-                                        {
-                                            "title": "Geothermal Deep Drilling",
-                                            "url": "https://essay-house.example/2026/geothermal-deep",
-                                            "summary": "Next-generation enhanced geothermal plants.",
-                                            "published_at": "2026-10-15T15:00:00Z",
-                                        }
-                                    ]
-                                }
+                                "markdown": "- [Deep Crawl Essay](https://essay-house.example/2026/deep-crawl)\n",
+                                "links": ["https://essay-house.example/2026/deep-crawl"],
                             }
                         ],
                     },
@@ -801,7 +808,7 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         http_client=mock_client,
     )
 
-    # Also test Firecrawl Cloud Search image + time filtering directly
+    # Also test Firecrawl Cloud Search + Crawl helpers directly
     img_resp = fc_client.search(
         query='"Nadia Cho"',
         domain="essay-house.example",
@@ -810,6 +817,8 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         scrape_options={"formats": ["markdown"]},
     )
     assert img_resp is not None
+    crawl_pages = fc_client.crawl_archive("https://essay-house.example/writers/nadia-cho")
+    assert len(crawl_pages) == 1
 
     recorded_calls.clear()
     job, payload = enrich_author(
@@ -828,14 +837,13 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         "scrape",
         "map",
         "batch_scrape",
-        "crawl",
         "monitor",
     ]
-    assert job.articles_discovered == 3
+    assert job.articles_discovered == 5
     assert payload is not None
     assert payload["avatar_url"] == "https://cdn.essay-house.example/portraits/nadia-cho.jpg"
     assert payload["bio"] == "Energy and infrastructure correspondent."
-    assert payload["article_count"] == 3
+    assert payload["article_count"] == 5
     assert all(a["acquisition_layer"] == "firecrawl" for a in payload["articles"])
 
     monitor_meta = fc_client.build_monitor_hook_metadata(
@@ -843,7 +851,7 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         author_name="Nadia Cho",
         domain="essay-house.example",
     )
-    assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v1/scrape"
+    assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v2/scrape"
     assert "changeTracking" in monitor_meta["formats"]
 
 
@@ -897,7 +905,7 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_requests.append((str(request.url), {k.lower(): v for k, v in request.headers.items()}))
-        if str(request.url).endswith("/v1/search"):
+        if str(request.url).endswith("/v2/search"):
             return httpx.Response(
                 200,
                 json={
@@ -910,18 +918,19 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
                     ],
                 },
             )
-        if str(request.url).endswith("/v1/scrape"):
+        if str(request.url).endswith("/v2/scrape"):
             return httpx.Response(
                 200,
                 json={
                     "success": True,
                     "data": {
-                        "json": {
-                            "display_name": "Kai Chen",
-                            "bio": "Systems writer.",
-                            "avatar_url": "https://byok-journal.example/kai.jpg",
-                            "articles": [],
-                        }
+                        "markdown": "# Kai Chen\n\nSystems writer.\n",
+                        "links": [],
+                        "metadata": {
+                            "title": "Kai Chen",
+                            "description": "Systems writer.",
+                            "ogImage": "https://byok-journal.example/kai.jpg",
+                        },
                     },
                 },
             )
@@ -942,7 +951,7 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
     assert byok_client.routing_mode == "cf_ai_gateway_byok"
     assert (
         byok_client.base_url
-        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1"
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2"
     )
 
     search_res = byok_client.search(query='"Kai Chen"', domain="byok-journal.example")
@@ -955,11 +964,11 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
     scrape_url, scrape_headers = seen_requests[1]
     assert (
         search_url
-        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/search"
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/search"
     )
     assert (
         scrape_url
-        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/scrape"
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/scrape"
     )
     for hdrs in (search_headers, scrape_headers):
         assert hdrs.get("cf-aig-authorization") == "Bearer aig-secret-token"
@@ -975,13 +984,13 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
     direct_client = FirecrawlCloudAuthorClient(http_client=mock_client)
     assert direct_client.is_configured is True
     assert direct_client.routing_mode == "direct_cloud"
-    assert direct_client.base_url == "https://api.firecrawl.dev/v1"
+    assert direct_client.base_url == "https://api.firecrawl.dev/v2"
 
     fallback_res = direct_client.search(query='"Kai Chen"', domain="byok-journal.example")
     assert fallback_res is not None
     assert len(seen_requests) == 1
     direct_url, direct_headers = seen_requests[0]
-    assert direct_url == "https://api.firecrawl.dev/v1/search"
+    assert direct_url == "https://api.firecrawl.dev/v2/search"
     assert direct_headers.get("authorization") == "Bearer fc-direct-fallback-key"
     assert "cf-aig-authorization" not in direct_headers
 

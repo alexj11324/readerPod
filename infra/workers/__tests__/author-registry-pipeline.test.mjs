@@ -692,7 +692,7 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
     }
   });
 
-  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 3 articles", async () => {
+  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 5 articles", async () => {
     const originalFetch = globalThis.fetch;
     let firecrawlCalls = 0;
     try {
@@ -720,6 +720,8 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
               <item><title>Post One</title><link>https://complete-blog.example/p1</link><dc:creator>Sora Patel</dc:creator></item>
               <item><title>Post Two</title><link>https://complete-blog.example/p2</link><dc:creator>Sora Patel</dc:creator></item>
               <item><title>Post Three</title><link>https://complete-blog.example/p3</link><dc:creator>Sora Patel</dc:creator></item>
+              <item><title>Post Four</title><link>https://complete-blog.example/p4</link><dc:creator>Sora Patel</dc:creator></item>
+              <item><title>Post Five</title><link>https://complete-blog.example/p5</link><dc:creator>Sora Patel</dc:creator></item>
             </channel></rss>`,
             { status: 200, headers: { "Content-Type": "application/rss+xml" } }
           );
@@ -736,10 +738,10 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       );
       assert.equal(resp.status, 200);
       const data = await resp.json();
-      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + 3 articles");
+      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + >= 5 articles");
       assert.equal(data.enrichment_layer, "native_rss");
       assert.equal(data.enrichment_status, "completed");
-      assert.equal(data.articles.length, 3);
+      assert.equal(data.articles.length, 5);
       assert.equal(data.avatar_url, "https://complete-blog.example/sora.png");
     } finally {
       globalThis.fetch = originalFetch;
