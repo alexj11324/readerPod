@@ -58,10 +58,12 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
                                         ▼
            ┌──────────────────────────────────────────────────────────┐
            │  Layer 2: Unified Fallback — Firecrawl Cloud             │
-           │  • Single provider: https://api.firecrawl.dev/v1/        │
+           │  • Primary: CF AI Gateway Custom Provider BYOK           │
+           │    (custom-firecrawl on readerpod-ai-gateway)            │
+           │  • Fallback: direct https://api.firecrawl.dev/v1/        │
            │  • Search, Scrape (JSON Mode), Map, Batch Scrape,        │
            │    Crawl, and Monitor change-tracking metadata           │
-           │  • Fail-closed cleanly when FIRECRAWL_API_KEY is unset   │
+           │  • Fail-closed cleanly when neither path is configured   │
            └────────────────────────────┬─────────────────────────────┘
                                         │ Verify, deduplicate, Jev disambiguate
                                         ▼
@@ -77,14 +79,17 @@ Discover Feed / POST /v1/extract / GET /v1/authors/{author_id} / GET /v1/authors
 #### Layer 2: Unified Fallback (`Firecrawl Cloud`)
 - **Bounded Fallback Policy** (`infra/workers/author-firecrawl.ts`, `backend/apps/discovery/author_enrichment.py`):
   - Invoked **exclusively** when Layer 1 is unsupported or returns insufficient data (specifically: `avatar_url` is missing OR fewer than 3 deduplicated articles were discovered). This permanently eliminates the legacy `if (articles.length === 0)` deadlock.
-  - Uses **Firecrawl Cloud** (`https://api.firecrawl.dev/v1/`, authenticated with `Bearer FIRECRAWL_API_KEY`) as the single unified fallback provider across six structured capabilities:
+  - Uses **Firecrawl Cloud** as the single unified fallback provider with strict **Cloudflare AI Gateway BYOK primary routing**:
+    - **Primary (CF AI Gateway Custom Provider BYOK)**: When `CF_AIG_TOKEN` and `CF_AIG_FIRECRAWL_PROVIDER` (slug `custom-firecrawl` on `readerpod-ai-gateway`, upstream base URL `https://api.firecrawl.dev`, BYOK key alias `default`) are set, requests route to `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/{provider}/v1/{endpointPath}` with `cf-aig-authorization: Bearer <CF_AIG_TOKEN>` (and optional `cf-aig-byok-alias`) — **strictly omitting the `Authorization` header** so Cloudflare AI Gateway injects the stored BYOK Firecrawl key centrally (consistent with ReaderPod's `custom-fish-audio` gateway pattern).
+    - **Direct Fallback**: When AI Gateway BYOK is unconfigured but `FIRECRAWL_API_KEY` is set, requests fall back directly to `https://api.firecrawl.dev/v1/{endpointPath}` with `Authorization: Bearer <FIRECRAWL_API_KEY>`.
+    - **Six Structured Capabilities**:
     1. **Search (`POST /v1/search`)**: Domain/time/news/image filtering with optional inline `scrapeOptions` to locate author profile pages and recent bylines.
     2. **Scrape + JSON Mode (`POST /v1/scrape`, `formats: ["json"]`)**: Schema-constrained structured extraction of `display_name`, `bio`, `avatar_url`, `feed_url`, `same_as`, and `articles[]`.
     3. **Map (`POST /v1/map`)**: Discovers author profile subpaths and archive pagination URLs.
     4. **Batch Scrape (`POST /v1/batch/scrape`)**: Extracts paginated author archive pages in a bounded batch.
     5. **Crawl (`POST /v1/crawl`)**: Crawls multi-page author archives when Map indicates paginated archive structure.
     6. **Monitor**: Stores change-tracking metadata/configuration for monitoring author profile updates.
-  - **Fail-Closed Discipline**: When `FIRECRAWL_API_KEY` is unset, exhausted, or returns upstream errors, Layer 2 returns a non-fatal `null` / `partial` result so Layer 1 / cached data still serves cleanly with zero crashes and zero fallback to banned providers.
+  - **Fail-Closed Discipline**: When neither AI Gateway BYOK (`CF_AIG_TOKEN` + `CF_AIG_FIRECRAWL_PROVIDER`) nor `FIRECRAWL_API_KEY` is configured — or when upstream errors/quotas occur — Layer 2 makes zero network calls (when unconfigured) and returns a non-fatal `null` / `partial` result so Layer 1 / cached data still serves cleanly with zero crashes and zero fallback to banned providers.
   - **Scope Separation from `ADR-0011`**: Firecrawl Cloud remains **disabled by default for Discover article ingestion** (`ADR-0011`); it is explicitly authorized **only** as the bounded, cache-backed Layer 2 fallback inside the Author Registry enrichment module.
 
 #### Layer 3: Persistent Author Registry, Multi-Author Isolation & `<100ms` SWR Read-Through
@@ -185,12 +190,12 @@ Additive optional fields alongside all existing `scripts/contract-check.sh` cont
 ## Verification Plan & Permanent Anti-Regression Guards
 
 1. **ADR & SDD Governance**: `bash scripts/adr-governance-check.sh` passes with 0 violations; zero local machine paths or secrets committed.
-2. **Backend Author Registry V2**: `python manage.py check`, `python manage.py makemigrations --check --dry-run`, `ruff check apps/discovery readerpod`, and `pytest apps/discovery/tests/` pass 100%, verifying `0005_author_registry_v2`, strict multi-author isolation, Layer 1 -> Layer 2 fallback, fail-closed Firecrawl handling, and Discover card `author_id`/`author_avatar_url` hydration.
-3. **Edge Worker Pipeline & Contracts**: `cd infra && npx tsc --noEmit`, `author-registry-pipeline.test.mjs`, `authors.test.mjs`, `architecture-guard.test.mjs` (zero hardcoded editorial domains, zero Exa), `bash scripts/extraction-regression-gate.sh`, and `bash scripts/contract-check.sh` pass 100%.
+2. **Backend Author Registry V2**: `python manage.py check`, `python manage.py makemigrations --check --dry-run`, `ruff check apps/discovery readerpod`, and `pytest apps/discovery/tests/` pass 100%, verifying `0005_author_registry_v2`, strict multi-author isolation, Layer 1 -> Layer 2 fallback, `custom-firecrawl` BYOK routing (no `Authorization` header) + direct `FIRECRAWL_API_KEY` fallback + fail-closed unset handling, and Discover card `author_id`/`author_avatar_url` hydration.
+3. **Edge Worker Pipeline & Contracts**: `cd infra && npx tsc --noEmit`, `author-registry-pipeline.test.mjs` (including `custom-firecrawl` BYOK routing + direct `FIRECRAWL_API_KEY` fallback), `authors.test.mjs`, `architecture-guard.test.mjs` (zero hardcoded editorial domains, zero Exa), `bash scripts/extraction-regression-gate.sh`, and `bash scripts/contract-check.sh` pass 100%.
 4. **iOS Isolation, Migration & Frame-0 Avatars**: `bash scripts/ios-architecture-guard.sh` (including Rule 54 banning unguarded `AuthorDirectory.profile(forDomain:)` fallback with an author name), `swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread` (verifying two writers on the same multi-author domain never collide, `v2 -> v3` purges poisoned bare-domain entries, and Frame-0 hydration works), and clean `xcodebuild` simulator build with zero Swift 6 concurrency errors.
 
 ## Consequences
 
 - **Positive**: Permanently eliminates cross-author cache poisoning across iOS, Edge, and PostgreSQL; enables `< 100ms` Author Detail opens and Frame-0 real portraits on Discover cards & Reader headers; consolidates paid fallback onto a single clean provider (Firecrawl Cloud) invoked only when free Layer 1 (`RSSHub / Native RSS`) is insufficient; removes Exa and all per-site scraper maintenance; preserves Discover V2's zero-background-generative-AI budget guarantees.
-- **Trade-offs**: Introduces `FIRECRAWL_API_KEY` metered usage strictly on Layer 1 misses/insufficient results (mitigated by 24h R2 + PostgreSQL persistence, idempotent `AuthorEnrichmentJob` keys, and fail-closed degradation when unset); self-hosted `RSSHUB_BASE_URL` is optional and requires operational provisioning when enabled, while Native RSS/Atom discovery functions out of the box with zero extra infrastructure.
+- **Trade-offs**: Introduces Firecrawl Cloud metered usage strictly on Layer 1 misses/insufficient results (mitigated by centralized Cloudflare AI Gateway `custom-firecrawl` BYOK metering/logging, 24h R2 + PostgreSQL persistence, idempotent `AuthorEnrichmentJob` keys, and fail-closed degradation when unconfigured); self-hosted `RSSHUB_BASE_URL` is optional and requires operational provisioning when enabled, while Native RSS/Atom discovery functions out of the box with zero extra infrastructure.
 - **Exit / Migration Path**: All new wire fields are strictly additive and optional (`author_id`, `author_avatar_url`, `enrichment_*`, `stale_while_revalidate`), PostgreSQL migration `0005_author_registry_v2` is purely additive (expand-only), and Layer 2 sits behind a narrow Firecrawl Cloud adapter (`author-firecrawl.ts` / `author_enrichment.py`) that can be disabled or replaced without altering Layer 3 schemas or iOS clients.
