@@ -33,6 +33,7 @@ public struct FolioSheetView: View {
 
     // Live Q&A State
     @State private var isSending: Bool = false
+    @State private var streamingMessageID: String? = nil
     @State private var activeSendTask: Task<Void, Never>? = nil
     @State private var activeRequestID: UUID? = nil
     @State private var activeBackendThreadID: String? = nil
@@ -407,13 +408,13 @@ public struct FolioSheetView: View {
                 .id(message.id)
             }
 
-            if isSending {
+            if isSending && streamingMessageID == nil {
                 HStack(alignment: .center, spacing: 0) {
                     FolioThinkingDots(isChineseUI: isChineseUI)
                         .padding(.vertical, 6)
                     Spacer(minLength: 0)
                 }
-            } else if let errorMessage {
+            } else if !isSending, let errorMessage {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.subheadline)
@@ -764,10 +765,20 @@ public struct FolioSheetView: View {
     }
 
     /// Quietly stops active generation without surfacing any orange error banner.
+    /// Keeps any already-streamed partial text; removes an empty streaming bubble cleanly if 0 chars arrived.
     private func cancelActiveSend() {
         activeRequestID = nil
         activeSendTask?.cancel()
         activeSendTask = nil
+        if let streamID = streamingMessageID {
+            var updated = store.folioThreads[item.id] ?? []
+            if let idx = updated.lastIndex(where: { $0.id == streamID }),
+               updated[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.remove(at: idx)
+                store.folioThreads[item.id] = updated
+            }
+        }
+        streamingMessageID = nil
         isSending = false
         errorMessage = nil
         failedPrompt = nil
@@ -781,6 +792,7 @@ public struct FolioSheetView: View {
         activeSendTask?.cancel()
         let requestID = UUID()
         activeRequestID = requestID
+        streamingMessageID = nil
         isSending = true
         let targetItem = item
         let targetBlock = selectedBlock
@@ -796,13 +808,42 @@ public struct FolioSheetView: View {
                 allowExternalContext: true,
                 responseLanguage: responseLanguage,
                 existingThreadID: existingThreadID,
-                history: priorHistory
+                history: priorHistory,
+                onDelta: { partial in
+                    guard activeRequestID == requestID, !Task.isCancelled else { return }
+                    guard !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    var updated = store.folioThreads[targetItem.id] ?? []
+                    if let streamID = streamingMessageID,
+                       let idx = updated.lastIndex(where: { $0.id == streamID }) {
+                        let existingCreatedAt = updated[idx].createdAt
+                        updated[idx] = FolioMessage(
+                            id: streamID,
+                            isUser: false,
+                            text: partial,
+                            evidenceKind: .inArticle,
+                            createdAt: existingCreatedAt
+                        )
+                    } else {
+                        let newID = UUID().uuidString.lowercased()
+                        streamingMessageID = newID
+                        updated.append(
+                            FolioMessage(
+                                id: newID,
+                                isUser: false,
+                                text: partial,
+                                evidenceKind: .inArticle
+                            )
+                        )
+                    }
+                    store.folioThreads[targetItem.id] = updated
+                }
             )
 
             guard activeRequestID == requestID else { return }
 
             guard !Task.isCancelled else {
                 activeRequestID = nil
+                streamingMessageID = nil
                 isSending = false
                 activeSendTask = nil
                 return
@@ -812,15 +853,42 @@ public struct FolioSheetView: View {
             case .success(let liveResult):
                 activeBackendThreadID = liveResult.threadID
                 var updated = store.folioThreads[targetItem.id] ?? []
-                updated.append(liveResult.message)
+                if let streamID = streamingMessageID,
+                   let idx = updated.lastIndex(where: { $0.id == streamID }) {
+                    let existingCreatedAt = updated[idx].createdAt
+                    updated[idx] = FolioMessage(
+                        id: streamID,
+                        isUser: false,
+                        text: liveResult.message.text,
+                        selectedQuote: liveResult.message.selectedQuote,
+                        evidenceKind: liveResult.message.evidenceKind,
+                        citations: liveResult.message.citations,
+                        externalSources: liveResult.message.externalSources,
+                        suggestedFollowUps: liveResult.message.suggestedFollowUps,
+                        strippedCitationCount: liveResult.message.strippedCitationCount,
+                        isOnDeviceFallback: liveResult.message.isOnDeviceFallback,
+                        createdAt: existingCreatedAt
+                    )
+                } else {
+                    updated.append(liveResult.message)
+                }
                 store.folioThreads[targetItem.id] = updated
             case .failure(let error):
+                if let streamID = streamingMessageID {
+                    var updated = store.folioThreads[targetItem.id] ?? []
+                    if let idx = updated.lastIndex(where: { $0.id == streamID }),
+                       updated[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        updated.remove(at: idx)
+                        store.folioThreads[targetItem.id] = updated
+                    }
+                }
                 if error != .cancelled {
                     errorMessage = error.userFacingMessage(isChineseUI: useChineseUI)
                     failedPrompt = prompt
                 }
             }
             activeRequestID = nil
+            streamingMessageID = nil
             isSending = false
             activeSendTask = nil
         }

@@ -1,6 +1,6 @@
 from typing import Literal
 
-from django.http import HttpResponse
+from django.http import StreamingHttpResponse
 from ninja import NinjaAPI, Schema
 from pydantic import Field
 
@@ -66,18 +66,31 @@ class SynthesizeSpeechRequest(Schema):
 
 @api.post("/reader-audio/audio/synthesize", auth=None, tags=["reader-audio"])
 def synthesize_speech_clip(request, payload: SynthesizeSpeechRequest):
-    """Synthesize a paragraph via Fish Audio / Xiaomi MiMo (Cloudflare AI Gateway) or Edge TTS."""
+    """Stream synthesized speech chunks via Fish Audio, Xiaomi MiMo (CF AI Gateway), or Edge TTS."""
     from apps.audio.tts_providers import UnifiedTTSService
 
     service = UnifiedTTSService()
     try:
         if payload.provider == "fish_audio":
-            audio_bytes = service.synthesize_fish_audio(payload.text, reference_id=payload.voice_id)
+            chunk_iter = iter(service.stream_fish_audio(payload.text, reference_id=payload.voice_id))
         elif payload.provider == "xiaomi_mimo":
-            audio_bytes = service.synthesize_mimo_tts(payload.text, voice_id=payload.voice_id)
+            chunk_iter = iter(service.stream_mimo_tts(payload.text, voice_id=payload.voice_id))
         else:
-            audio_bytes = service.synthesize_edge_tts(payload.text, voice_id=payload.voice_id)
-        return HttpResponse(audio_bytes, content_type="audio/mpeg")
+            chunk_iter = iter(service.stream_edge_tts(payload.text, voice_id=payload.voice_id))
+
+        # Eagerly pull the first audio chunk before committing to HTTP 200 so upstream failures
+        # return a clean HTTP 502 JSON error instead of an empty 200 stream.
+        first_chunk = next(chunk_iter, None)
+        if not first_chunk:
+            raise RuntimeError("Upstream TTS returned an empty audio stream.")
+
+        def _body():
+            yield first_chunk
+            yield from chunk_iter
+
+        response = StreamingHttpResponse(_body(), content_type="audio/mpeg")
+        response["X-Accel-Buffering"] = "no"
+        return response
     except Exception as exc:
         return api.create_response(
             request,

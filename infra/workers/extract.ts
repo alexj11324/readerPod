@@ -3,6 +3,13 @@ import Defuddle from "defuddle";
 import { parseHTML } from "linkedom/worker";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
+  computeCompositeAuthorId,
+  enqueueAuthorEnrichJob,
+  lookupAuthorRegistry,
+  normalizeRegistryDomain,
+  resolvePublicAvatarUrl,
+} from "./author-registry";
+import {
   formatMarkdownToContentBlocks,
   runApifyWebsiteCrawler,
   type ApifyEnv,
@@ -34,6 +41,8 @@ export type ExtractorProvider =
   | "paywall_allowlist_policy";
 
 export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv {
+  IMPORT_QUEUE?: Queue<unknown>;
+  PUBLIC_API_ORIGIN?: string;
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
   FIRECRAWL_LOCAL_URL?: string;
@@ -282,7 +291,9 @@ export interface ExtractionQualitySignals {
 export interface WebExtractResponse {
   title: string;
   authors: string[];
+  author_id?: string | null;
   author_avatar_url: string | null;
+  author_profile_url?: string | null;
   summary: string;
   hero_image_url: string | null;
   hero_video_url?: string | null;
@@ -338,6 +349,7 @@ interface HeroVideoMetadata {
 interface JsonLdMetadata {
   authorNames: string[];
   authorAvatarUrl: string | null;
+  authorProfileUrl: string | null;
   publisherName: string | null;
   publishedAt: string | null;
   videoObject: JsonLdVideoObject | null;
@@ -706,6 +718,7 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
   const result: JsonLdMetadata = {
     authorNames: [],
     authorAvatarUrl: null,
+    authorProfileUrl: null,
     publisherName: null,
     publishedAt: null,
     videoObject: null,
@@ -731,6 +744,9 @@ function extractJsonLdMetadata(doc: Document, baseUrl: string): JsonLdMetadata {
       const obj = authorNode as Record<string, unknown>;
       if (typeof obj.name === "string") {
         visitAuthor(obj.name);
+      }
+      if (!result.authorProfileUrl && typeof obj.url === "string") {
+        result.authorProfileUrl = resolveHttpUrl(obj.url, baseUrl);
       }
       if (!result.authorAvatarUrl) {
         const img = obj.image ?? obj.logo;
@@ -2118,6 +2134,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     title: resolvedTitle,
     authors,
     author_avatar_url: authorAvatarUrl,
+    author_profile_url: jsonLd.authorProfileUrl,
     summary,
     hero_image_url: effectiveHeroImage,
     ...(heroVideo
@@ -3454,6 +3471,102 @@ async function unwrapTechmemePermalinkIfNeeded(parsedUrl: URL): Promise<URL | nu
   return null;
 }
 
+function extractXHandleFromExtractedUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/^mobile\./, "");
+    if (host !== "x.com" && host !== "twitter.com") return null;
+    const segs = parsed.pathname.split("/").filter(Boolean);
+    if (segs.length === 0) return null;
+    const handle = segs[0].replace(/^@+/, "");
+    return /^[a-zA-Z0-9_]{1,15}$/.test(handle) ? handle : null;
+  } catch {
+    return null;
+  }
+}
+
+async function hydrateExtractAuthorMetadata(
+  payload: WebExtractResponse,
+  effectiveUrl: string,
+  requestUrl: string,
+  env?: ExtractEnv,
+  ctx?: ExecutionContext
+): Promise<WebExtractResponse> {
+  const domain = normalizeRegistryDomain(effectiveUrl);
+  const rawPrimaryAuthor = Array.isArray(payload.authors) ? (payload.authors[0] || "").trim() : "";
+  const handle = extractXHandleFromExtractedUrl(effectiveUrl);
+
+  if (!domain || (!rawPrimaryAuthor && !handle)) {
+    return {
+      ...payload,
+      author_id: payload.author_id ?? null,
+      author_profile_url: payload.author_profile_url ?? null,
+    };
+  }
+
+  let authorId: string | null = payload.author_id ?? null;
+  let authorAvatarUrl: string | null = payload.author_avatar_url ?? null;
+  let authorProfileUrl: string | null = payload.author_profile_url ?? null;
+
+  const lookup = env?.CONTENT_BUCKET
+    ? await lookupAuthorRegistry(env, {
+        domain,
+        authorName: rawPrimaryAuthor || undefined,
+        handle: handle || undefined,
+      })
+    : { hit: false, record: null, isFresh: false, isStale: false, matchedBy: "none" as const };
+
+  if (lookup.hit && lookup.record) {
+    authorId = lookup.record.author_id;
+    const registryAvatar = resolvePublicAvatarUrl(lookup.record, requestUrl, env);
+    if (registryAvatar) {
+      authorAvatarUrl = registryAvatar;
+    }
+    if (!authorProfileUrl && lookup.record.profile_url) {
+      authorProfileUrl = lookup.record.profile_url;
+    }
+  } else {
+    authorId =
+      authorId ||
+      (await computeCompositeAuthorId(domain, rawPrimaryAuthor || undefined, false, handle));
+  }
+
+  // Enqueue async Layer 1 -> Layer 2 -> Layer 3 author enrichment via ctx.waitUntil (non-blocking!)
+  const shouldEnqueue =
+    Boolean(env?.IMPORT_QUEUE) &&
+    (!lookup.hit ||
+      lookup.isStale ||
+      !lookup.record?.avatar_r2_key ||
+      (lookup.record?.articles?.length || 0) < 3);
+
+  if (shouldEnqueue && env?.IMPORT_QUEUE) {
+    const enqueuePromise = enqueueAuthorEnrichJob(
+      env,
+      {
+        authorId: authorId || undefined,
+        domain,
+        authorName: rawPrimaryAuthor,
+        articleUrl: effectiveUrl,
+        handle,
+        trigger: "extract",
+      },
+      ctx
+    ).catch(() => {});
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(enqueuePromise);
+    } else {
+      await enqueuePromise;
+    }
+  }
+
+  return {
+    ...payload,
+    author_id: authorId,
+    author_avatar_url: authorAvatarUrl,
+    author_profile_url: authorProfileUrl,
+  };
+}
+
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
@@ -3527,7 +3640,14 @@ export async function handleWebExtract(
               Array.isArray(cachedPayload.blocks) &&
               cachedPayload.blocks.length > 0
             ) {
-              return Response.json(cachedPayload, {
+              const hydratedCached = await hydrateExtractAuthorMetadata(
+                cachedPayload,
+                cachedPayload.canonical_url || effectiveUrl,
+                request.url,
+                env,
+                ctx
+              );
+              return Response.json(hydratedCached, {
                 status: 200,
                 headers: {
                   "Cache-Control": "public, max-age=300",
@@ -3556,11 +3676,17 @@ export async function handleWebExtract(
           { status: 502, headers: { "Cache-Control": "no-store" } }
         );
       }
-      const fxPayload: WebExtractResponse = {
-        ...fxResult,
-        paywall_policy: activePolicy.paywallPolicy,
-        is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
-      };
+      const fxPayload: WebExtractResponse = await hydrateExtractAuthorMetadata(
+        {
+          ...fxResult,
+          paywall_policy: activePolicy.paywallPolicy,
+          is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
+        },
+        effectiveUrl,
+        request.url,
+        env,
+        ctx
+      );
       if (bucket && extractCacheKey && fxPayload.blocks.length > 0) {
         await scheduleR2Write(
           ctx,
@@ -3746,17 +3872,23 @@ export async function handleWebExtract(
       }
     }
 
-    const finalPayload: WebExtractResponse = {
-      ...bestResult,
-      quality_signals: qualitySignals,
-      canonical_url: effectiveUrl,
-      access_state: "public_full",
-      paywall_policy: activePolicy.paywallPolicy,
-      is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
-      extractor_provider: bestResult.extractor_provider || "dom_readability",
-      ...(skippedProviders.length > 0 ? { skipped_providers: skippedProviders } : {}),
-      ...(suggestedTags.length > 0 ? { suggested_tags: suggestedTags } : {}),
-    };
+    const finalPayload: WebExtractResponse = await hydrateExtractAuthorMetadata(
+      {
+        ...bestResult,
+        quality_signals: qualitySignals,
+        canonical_url: effectiveUrl,
+        access_state: "public_full",
+        paywall_policy: activePolicy.paywallPolicy,
+        is_paywall_allowlisted: activePolicy.isPaywallAllowlisted,
+        extractor_provider: bestResult.extractor_provider || "dom_readability",
+        ...(skippedProviders.length > 0 ? { skipped_providers: skippedProviders } : {}),
+        ...(suggestedTags.length > 0 ? { suggested_tags: suggestedTags } : {}),
+      },
+      effectiveUrl,
+      request.url,
+      env,
+      ctx
+    );
 
     const domain = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
     if (

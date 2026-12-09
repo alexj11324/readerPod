@@ -1856,4 +1856,101 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("handleLiveCoReaderAsk streams SSE delta + done events for Q&A and Summary with R2 caching", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    let vertexCalls = 0;
+
+    globalThis.fetch = async (url) => {
+      vertexCalls += 1;
+      const target = String(url);
+      assert.ok(target.includes(":streamGenerateContent?alt=sse"), `Expected SSE Vertex endpoint, got ${target}`);
+      if (vertexCalls === 1) {
+        return makeVertexSseResponse([
+          makeVertexSseFrame([{ text: "核心结论：海底光缆承担了全球 99% 的跨洲数据流量 [[s1]]。" }]),
+          makeVertexSseFrame([
+            { text: "\n<<<FOLLOW_UPS>>>\n光缆断裂如何修复？\n卫星网络能否替代？\n<<<END_FOLLOW_UPS>>>" },
+          ]),
+        ]);
+      }
+      return makeVertexSseResponse([
+        makeVertexSseFrame([{ text: "- 海底光缆承载全球 99% 的跨洲流量 [[s1]]。\n" }]),
+        makeVertexSseFrame([{ text: "- 现代云基础设施高度依赖海底光缆韧性。" }]),
+      ]);
+    };
+
+    try {
+      // 1. Folio Q&A SSE stream
+      const qaReq = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+        body: JSON.stringify({
+          article_title: "Subsea Cables",
+          question: "核心结论是什么？",
+          response_language: "zh-Hans",
+          blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+        }),
+      });
+      const qaResp = await handleLiveCoReaderAsk(qaReq, { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }, false);
+      assert.equal(qaResp.status, 200);
+      assert.match(qaResp.headers.get("Content-Type") || "", /text\/event-stream/);
+      const qaEvents = await parseSseEvents(qaResp);
+      const qaDeltas = qaEvents.filter((e) => e.type === "delta");
+      const qaDone = qaEvents.find((e) => e.type === "done");
+      assert.ok(qaDeltas.length >= 1, "Expected at least one live SSE delta for Q&A");
+      assert.ok(!qaDeltas.some((d) => String(d.markdown || "").includes("<<<FOLLOW_UPS>>>")));
+      assert.ok(!qaDeltas.some((d) => String(d.markdown || "").includes("[[s1]]")));
+      assert.equal(qaDone.mode, "qa");
+      assert.equal(qaDone.citations.length, 1);
+      assert.equal(qaDone.citations[0].locator_id, "s1");
+      assert.deepEqual(qaDone.suggested_follow_ups, ["光缆断裂如何修复？", "卫星网络能否替代？"]);
+
+      // 2. Folio Summary SSE stream -> writes R2 via waitUntil -> 2nd SSE request returns instant HIT
+      const bg = [];
+      const ctx = { waitUntil: (p) => bg.push(p) };
+      const makeSummarySseReq = () =>
+        new Request("https://api.readerpod.app/v1/co-reader/co-reader/summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+          body: JSON.stringify({
+            article_title: "Subsea Cables",
+            response_language: "zh-Hans",
+            blocks: [{ locator_id: "s1", plain_text: "Subsea cables carry 99% of intercontinental traffic." }],
+          }),
+        });
+
+      const sumResp1 = await handleLiveCoReaderAsk(
+        makeSummarySseReq(),
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        true,
+        ctx
+      );
+      assert.equal(sumResp1.status, 200);
+      assert.equal(sumResp1.headers.get("X-ReaderPod-Cache"), "MISS");
+      const sumEvents1 = await parseSseEvents(sumResp1);
+      await Promise.all(bg);
+      const sumDone1 = sumEvents1.find((e) => e.type === "done");
+      assert.equal(sumDone1.mode, "summary");
+      assert.equal(sumDone1.cached, false);
+      assert.equal(sumDone1.citations[0].locator_id, "s1");
+      assert.equal(vertexCalls, 2);
+
+      const sumResp2 = await handleLiveCoReaderAsk(
+        makeSummarySseReq(),
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        true,
+        ctx
+      );
+      assert.equal(sumResp2.status, 200);
+      assert.equal(sumResp2.headers.get("X-ReaderPod-Cache"), "HIT");
+      const sumEvents2 = await parseSseEvents(sumResp2);
+      const sumDone2 = sumEvents2.find((e) => e.type === "done");
+      assert.equal(sumDone2.cached, true);
+      assert.equal(sumDone2.answer_markdown, sumDone1.answer_markdown);
+      assert.equal(vertexCalls, 2, "Cached SSE summary replay must not invoke Vertex AI again");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
