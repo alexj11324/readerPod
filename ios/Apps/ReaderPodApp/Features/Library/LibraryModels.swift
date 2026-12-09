@@ -210,6 +210,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var transcriptSegments: [TranscriptSegment]
     public var authorID: String? = nil
     public var authorAvatarURL: String? = nil
+    public var savedVia: SavedVia = .manual
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -239,6 +240,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             fallbackReason: fallbackReason,
             progressLocatorID: progressLocatorID,
             progressRatio: progressRatio,
+            savedVia: savedVia.rawValue,
             importStatus: importStatus,
             wordCount: max(1, estimatedMinutes * 220),
             publishedAt: publishedAt,
@@ -265,7 +267,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.blocks.count == rhs.blocks.count &&
             lhs.transcriptSegments.count == rhs.transcriptSegments.count &&
             lhs.authorID == rhs.authorID &&
-            lhs.authorAvatarURL == rhs.authorAvatarURL
+            lhs.authorAvatarURL == rhs.authorAvatarURL &&
+            lhs.savedVia == rhs.savedVia
     }
 
     public func hash(into hasher: inout Hasher) {
@@ -337,7 +340,8 @@ public extension LibraryItemViewModel {
             progressRatio: record.progressRatio,
             blocks: blocks,
             transcriptMetadata: resolvedTranscriptMetadata,
-            transcriptSegments: transcriptSegments
+            transcriptSegments: transcriptSegments,
+            savedVia: SavedVia(rawValue: record.savedVia) ?? .manual
         )
     }
 }

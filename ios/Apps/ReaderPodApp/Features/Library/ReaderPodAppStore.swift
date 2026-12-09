@@ -1098,7 +1098,8 @@ public final class ReaderPodAppStore {
                 )
             ],
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            savedVia: savedVia
         ))
 
         items.insert(newItem, at: 0)
