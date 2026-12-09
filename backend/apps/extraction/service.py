@@ -635,11 +635,14 @@ class FirecrawlLocalProvider:
         self,
         *,
         base_url: str | None = None,
+        token: str | None = None,
         client: httpx.Client | None = None,
         resolve_dns: bool = False,
     ) -> None:
         raw = base_url if base_url is not None else os.environ.get("FIRECRAWL_LOCAL_URL", "")
         self.base_url = raw.strip().rstrip("/")
+        raw_token = token if token is not None else os.environ.get("FIRECRAWL_LOCAL_TOKEN", "")
+        self.token = raw_token.strip()
         self._client = client
         self.resolve_dns = resolve_dns
 
@@ -647,6 +650,12 @@ class FirecrawlLocalProvider:
     def is_cloud_host(url: str) -> bool:
         host = (urlsplit(url.strip()).hostname or "").lower()
         return not host or host == "api.firecrawl.dev" or host.endswith(".firecrawl.dev")
+
+    @staticmethod
+    def resolve_scrape_url(base_url: str) -> str:
+        """Resolve Firecrawl Local v2 `/v2/scrape` endpoint (official `firecrawl-local` serves v2 only)."""
+        normalized = re.sub(r"/v[12](?:/scrape)?$", "", base_url.strip().rstrip("/"), flags=re.IGNORECASE)
+        return f"{normalized}/v2/scrape"
 
     @property
     def is_configured(self) -> bool:
@@ -668,10 +677,16 @@ class FirecrawlLocalProvider:
             )
         owns_client = self._client is None
         client = self._client or httpx.Client(timeout=timeout_seconds)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
         try:
             resp = client.post(
-                f"{self.base_url}/v1/scrape",
-                headers={"Content-Type": "application/json"},
+                self.resolve_scrape_url(self.base_url),
+                headers=headers,
                 json={"url": canonical_url, "formats": ["html", "markdown"], "onlyMainContent": True},
             )
             latency_ms = int((time.monotonic() - started) * 1000)
