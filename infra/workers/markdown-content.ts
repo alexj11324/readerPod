@@ -1602,15 +1602,32 @@ function escapeLegacyParagraphLine(line: string): string {
 
 export function stripHtmlCommentsSafely(raw: string): string {
   let current = raw;
-  let prev: string;
-  do {
-    prev = current;
-    current = current
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<!--/g, "")
-      .replace(/-->/g, "");
-  } while (current !== prev);
-  return current;
+  const openToken = "<" + "!--";
+  const closeTokenA = "--" + ">";
+  const closeTokenB = "--!" + ">";
+  while (true) {
+    const start = current.indexOf(openToken);
+    if (start === -1) break;
+    const searchFrom = start + openToken.length;
+    const endA = current.indexOf(closeTokenA, searchFrom);
+    const endB = current.indexOf(closeTokenB, searchFrom);
+    let endIdx = -1;
+    let closeLen = 0;
+    if (endA !== -1 && (endB === -1 || endA <= endB)) {
+      endIdx = endA;
+      closeLen = closeTokenA.length;
+    } else if (endB !== -1) {
+      endIdx = endB;
+      closeLen = closeTokenB.length;
+    }
+    if (endIdx !== -1) {
+      current = current.slice(0, start) + current.slice(endIdx + closeLen);
+    } else {
+      // Unclosed comment start: drop the opening marker and continue scanning
+      current = current.slice(0, start) + current.slice(searchFrom);
+    }
+  }
+  return current.split(closeTokenB).join("").split(closeTokenA).join("");
 }
 
 function serializeLegacyTableMarkdown(
