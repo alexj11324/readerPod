@@ -147,6 +147,7 @@ class ImportRequestSchema(Schema):
     tags: list[str] = Field(default_factory=list)
     note: str = Field(default="", max_length=4000)
     x_save_mode: Literal["post", "linked_article"] | None = None
+    original_url: str | None = None
     preextracted_content: PreextractedContentSchema | None = None
 
 
@@ -277,7 +278,11 @@ def _apply_preextracted_content(
         for blk in preextracted.blocks
         if blk.block_type in ALLOWED_BLOCK_TYPES
     ]
-    if not raw_blocks and preextracted.access_state != "paywall_preview":
+    if not raw_blocks and preextracted.access_state not in (
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        CanonicalArticle.AccessState.FETCH_FAILED,
+    ):
         return False
 
     built_blocks = build_content_blocks(raw_blocks)
@@ -341,18 +346,25 @@ def _apply_preextracted_content(
         ]
     )
 
+    is_failed = preextracted.access_state == CanonicalArticle.AccessState.FETCH_FAILED
     is_fallback = preextracted.access_state in (
         CanonicalArticle.AccessState.PAYWALL_PREVIEW,
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
     )
-    item.import_status = (
-        LibraryItem.ImportStatus.FALLBACK if is_fallback else LibraryItem.ImportStatus.READY
-    )
+    if is_failed:
+        item.import_status = LibraryItem.ImportStatus.FAILED
+        job.status = ImportJob.Status.FAILED
+        job.error_category = (preextracted.fallback_reason or "fetch_failed")[:64]
+    elif is_fallback:
+        item.import_status = LibraryItem.ImportStatus.FALLBACK
+        job.status = ImportJob.Status.FALLBACK
+    else:
+        item.import_status = LibraryItem.ImportStatus.READY
+        job.status = ImportJob.Status.COMPLETED
     item.save(update_fields=["import_status"])
-    job.status = ImportJob.Status.FALLBACK if is_fallback else ImportJob.Status.COMPLETED
     job.provider_used = (preextracted.extractor_provider or "edge_preextracted")[:64]
     job.completed_at = timezone.now()
-    job.save(update_fields=["status", "provider_used", "completed_at"])
+    job.save(update_fields=["status", "provider_used", "error_category", "completed_at"])
     return True
 
 

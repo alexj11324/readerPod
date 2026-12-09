@@ -71,3 +71,31 @@ def test_zone_c_r2_prefix_and_tenant_isolation():
     assert_can_read_article(visibility_zone="private", owner_user_id=u1, requesting_user_id=u1)
     with pytest.raises(TenantIsolationError):
         assert_can_read_article(visibility_zone="private", owner_user_id=u1, requesting_user_id=u2)
+
+
+def test_classify_access_state_rejects_apple_news_interstitial():
+    from apps.extraction.service import FetchedDocument, ParsedDocument, classify_access_state
+
+    fetched = FetchedDocument(
+        url="https://apple.news/Aj1Vhu_eaTdOYit8XfIzPpA",
+        canonical_url="https://apple.news/Aj1Vhu_eaTdOYit8XfIzPpA",
+        source_domain="apple.news",
+        status_code=200,
+        content_type="text/html",
+        html="<html><body><h1>Opening story…</h1><p>Click here Tap here if the story doesn't open.</p><p>Learn more about Apple News</p></body></html>",
+        provider_used="direct_http",
+    )
+    parsed = ParsedDocument(
+        title="Analysis | OpenAI and Anthropic — The Wall Street Journal",
+        authors=["The Wall Street Journal"],
+        published_at=None,
+        detected_language="en",
+        blocks=[],
+        word_count=22,
+        outbound_links=[],
+        raw_text_lower="opening story click here tap here if the story doesn't open after a few seconds learn more about apple news",
+    )
+    access_state, reason = classify_access_state(fetched=fetched, parsed=parsed, source_type="web")
+    assert access_state == "fetch_failed"
+    assert reason == "apple_news_interstitial"
+
