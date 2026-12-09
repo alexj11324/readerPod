@@ -327,7 +327,11 @@ public enum AuthorDirectory {
         enrichmentLayer: String? = nil,
         staleWhileRevalidate: Bool = false,
         cachedAt: String? = nil,
-        identityConflict: Bool = false
+        identityConflict: Bool = false,
+        hasMore: Bool? = nil,
+        nextCursor: String? = nil,
+        contentKinds: [String]? = nil,
+        sourceDomains: [String]? = nil
     ) {
         guard isPersonalSite else { return }
         cacheStore.recordDiscovered(
@@ -345,7 +349,11 @@ public enum AuthorDirectory {
             enrichmentLayer: enrichmentLayer,
             staleWhileRevalidate: staleWhileRevalidate,
             cachedAt: cachedAt,
-            identityConflict: identityConflict
+            identityConflict: identityConflict,
+            hasMore: hasMore,
+            nextCursor: nextCursor,
+            contentKinds: contentKinds,
+            sourceDomains: sourceDomains
         )
     }
 
@@ -442,6 +450,67 @@ public enum AuthorDirectory {
             )
         } catch {
             logger.debug("Fast author registry read failed for id=\(trimmedID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    // MARK: - Paginated Author Works (`GET /v1/authors/{author_id}/articles`)
+
+    /// Fetches a cursor-paginated page of works for `authorID` (optionally filtered by `kind`:
+    /// `"all" | "article" | "podcast"`) and persists appended articles into the local v3 cache so
+    /// returning to this author renders all already-loaded pages immediately.
+    public static func fetchArticlesPage(
+        authorID rawAuthorID: String,
+        cursor: String? = nil,
+        limit: Int = 20,
+        kind: String = "all",
+        fallbackDomain: String? = nil,
+        fallbackAuthorName: String? = nil
+    ) async -> AuthorArticlesPageResponseDTO? {
+        let trimmedID = rawAuthorID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return nil }
+
+        let clampedLimit = max(1, min(50, limit))
+        let normalizedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveKind = normalizedKind.isEmpty ? "all" : normalizedKind
+
+        let endpointBase = LiveServicesManager.apiBaseURL
+            .appendingPathComponent("authors")
+            .appendingPathComponent(trimmedID)
+            .appendingPathComponent("articles")
+        var components = URLComponents(url: endpointBase, resolvingAgainstBaseURL: false)
+        var queryItems: [URLQueryItem] = []
+        if let cleanCursor = cursor?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanCursor.isEmpty {
+            queryItems.append(URLQueryItem(name: "cursor", value: cleanCursor))
+        }
+        queryItems.append(URLQueryItem(name: "limit", value: String(clampedLimit)))
+        queryItems.append(URLQueryItem(name: "kind", value: effectiveKind))
+        components?.queryItems = queryItems
+        guard let endpoint = components?.url else { return nil }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 18
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                logger.warning("Author articles page HTTP \(status) for id=\(trimmedID, privacy: .public)")
+                return nil
+            }
+            let decoded = try JSONDecoder().decode(AuthorArticlesPageResponseDTO.self, from: data)
+            cacheStore.appendPaginatedArticles(
+                authorID: decoded.authorID.isEmpty ? trimmedID : decoded.authorID,
+                domain: fallbackDomain,
+                authorName: fallbackAuthorName,
+                page: decoded,
+                updatePaginationCursor: effectiveKind == "all"
+            )
+            return decoded
+        } catch {
+            logger.debug("Author articles page fetch failed for id=\(trimmedID, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
@@ -589,7 +658,11 @@ public enum AuthorDirectory {
                 enrichmentLayer: entityProfile.enrichmentLayer,
                 staleWhileRevalidate: entityProfile.staleWhileRevalidate,
                 cachedAt: entityProfile.cachedAt,
-                identityConflict: entityProfile.identityConflict
+                identityConflict: entityProfile.identityConflict,
+                hasMore: entityProfile.hasMore,
+                nextCursor: entityProfile.nextCursor,
+                contentKinds: entityProfile.contentKinds,
+                sourceDomains: entityProfile.sourceDomains
             )
         }
 
@@ -619,7 +692,11 @@ public enum AuthorDirectory {
                 enrichmentLayer: entityProfile.enrichmentLayer,
                 staleWhileRevalidate: entityProfile.staleWhileRevalidate,
                 cachedAt: entityProfile.cachedAt,
-                identityConflict: entityProfile.identityConflict
+                identityConflict: entityProfile.identityConflict,
+                hasMore: entityProfile.hasMore,
+                nextCursor: entityProfile.nextCursor,
+                contentKinds: entityProfile.contentKinds,
+                sourceDomains: entityProfile.sourceDomains
             )
         } else {
             recordWriterProfile(
@@ -745,6 +822,66 @@ public enum AuthorDirectory {
         return results
     }
 
+    /// Converts a resolved registry article or podcast episode into a `DiscoverCardItem`,
+    /// strictly preserving the item's OWN `sourceDomain`, `sourceName`, `contentKind`, and `audioURL`.
+    public nonisolated static func makeDiscoverCard(
+        from article: AuthorResolvedArticle,
+        index: Int,
+        fallbackAuthor: String,
+        fallbackDomain: String,
+        authorID: String? = nil,
+        avatarURL: String? = nil
+    ) -> DiscoverCardItem {
+        let entryDomain: String = {
+            let resolved = article.resolvedSourceDomain
+            if !resolved.isEmpty { return resolved }
+            return normalizedDomain(from: fallbackDomain)
+        }()
+        let entrySource: String = {
+            if let raw = article.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+            if !entryDomain.isEmpty {
+                return entryDomain
+            }
+            return fallbackAuthor
+        }()
+        let parsedDate: Date = {
+            guard let raw = article.publishedAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return .distantPast
+            }
+            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+                ?? (try? Date.ISO8601FormatStyle().parse(raw))
+                ?? .distantPast
+        }()
+        let stableID = article.url.isEmpty ? "resolved-\(fallbackDomain)-\(index)" : "resolved-\(article.url)"
+        return DiscoverCardItem(
+            id: stableID,
+            articleID: stableID,
+            canonicalURL: article.url,
+            sourceName: entrySource,
+            sourceDomain: entryDomain,
+            authors: [fallbackAuthor],
+            primaryAuthorID: authorID,
+            authorAvatarURL: avatarURL,
+            title: article.title,
+            summary: article.summary ?? "",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: max(1, article.readingTimeMinutes ?? 8),
+            coverImageURL: article.coverImageURL,
+            editorialTone: .slate,
+            topics: [],
+            reasonKind: .favoriteAuthor,
+            reasonLabel: "From \(fallbackAuthor)",
+            publishedAt: parsedDate,
+            blocks: [],
+            contentKind: article.normalizedContentKind,
+            audioURL: article.audioURL
+        )
+    }
+
     public nonisolated static func makeDiscoverCard(
         from entry: RSSFeedEntry,
         index: Int,
@@ -797,6 +934,530 @@ public enum AuthorDirectory {
             publishedAt: entry.publishedAt ?? .distantPast,
             blocks: blocks
         )
+    }
+
+    // MARK: - Author Detail Presentation & Pagination Helpers
+
+    public nonisolated static func validHTTPURL(_ raw: String) -> URL? {
+        guard !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        return url
+    }
+
+    public nonisolated static func normalizeFeedURL(_ raw: String) -> String {
+        var normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        while normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    public nonisolated static func isMultiAuthorFeedURL(_ feedURL: String) -> Bool {
+        let lower = feedURL.lowercased()
+        return lower.contains("/author/")
+            || lower.contains("/authors/")
+            || lower.contains("/profile/")
+            || lower.contains("/column/")
+    }
+
+    public nonisolated static func makeDiscoverCards(
+        from articles: [AuthorResolvedArticle],
+        fallbackAuthor: String,
+        fallbackDomain: String,
+        authorID: String? = nil,
+        avatarURL: String? = nil
+    ) -> [DiscoverCardItem] {
+        articles.enumerated().map { idx, article in
+            makeDiscoverCard(
+                from: article,
+                index: idx,
+                fallbackAuthor: fallbackAuthor,
+                fallbackDomain: fallbackDomain,
+                authorID: authorID,
+                avatarURL: avatarURL
+            )
+        }
+    }
+
+    public nonisolated static func appendUniqueResolvedArticles(
+        _ articles: [AuthorResolvedArticle],
+        into cards: inout [DiscoverCardItem],
+        fallbackAuthor: String,
+        fallbackDomain: String,
+        authorID: String?,
+        avatarURL: String?
+    ) -> Int {
+        var existingURLKeys = Set(cards.map { AuthorRegistryCacheStore.canonicalArticleURLKey($0.canonicalURL) })
+        var appendedCount = 0
+        for (offset, article) in articles.enumerated() {
+            let urlKey = AuthorRegistryCacheStore.canonicalArticleURLKey(article.url)
+            if !urlKey.isEmpty && existingURLKeys.contains(urlKey) {
+                continue
+            }
+            if !urlKey.isEmpty {
+                existingURLKeys.insert(urlKey)
+            }
+            cards.append(
+                makeDiscoverCard(
+                    from: article,
+                    index: cards.count + offset,
+                    fallbackAuthor: fallbackAuthor,
+                    fallbackDomain: fallbackDomain,
+                    authorID: authorID,
+                    avatarURL: avatarURL
+                )
+            )
+            appendedCount += 1
+        }
+        return appendedCount
+    }
+
+    public nonisolated static func deduplicatedEssays(_ pools: [[DiscoverCardItem]]) -> [DiscoverCardItem] {
+        var seenURLs: Set<String> = []
+        var seenTitles: Set<String> = []
+        var merged: [DiscoverCardItem] = []
+
+        for pool in pools {
+            for essay in pool {
+                let urlKey = AuthorRegistryCacheStore.canonicalArticleURLKey(essay.canonicalURL)
+                let titleKey = essay.title
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if !urlKey.isEmpty && seenURLs.contains(urlKey) { continue }
+                if !titleKey.isEmpty && seenTitles.contains(titleKey) { continue }
+                if !urlKey.isEmpty { seenURLs.insert(urlKey) }
+                if !titleKey.isEmpty { seenTitles.insert(titleKey) }
+                merged.append(essay)
+            }
+        }
+        return merged
+    }
+
+    public nonisolated static func distinctSourceDomains(
+        primaryDomain: String,
+        profileDomains: [String]?,
+        essays: [DiscoverCardItem]
+    ) -> [String] {
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        let cleanPrimary = normalizedDomain(from: primaryDomain)
+        if !cleanPrimary.isEmpty && seen.insert(cleanPrimary).inserted {
+            ordered.append(cleanPrimary)
+        }
+        for raw in profileDomains ?? [] {
+            let clean = normalizedDomain(from: raw)
+            if !clean.isEmpty && seen.insert(clean).inserted {
+                ordered.append(clean)
+            }
+        }
+        for essay in essays {
+            let clean = normalizedDomain(from: essay.sourceDomain.isEmpty ? essay.canonicalURL : essay.sourceDomain)
+            if !clean.isEmpty && seen.insert(clean).inserted {
+                ordered.append(clean)
+            }
+        }
+        return ordered
+    }
+
+    public nonisolated static func availableContentKinds(
+        profileKinds: [String]?,
+        essays: [DiscoverCardItem]
+    ) -> Set<String> {
+        var kinds = Set(
+            (profileKinds ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        for essay in essays {
+            kinds.insert(essay.normalizedContentKind)
+        }
+        return kinds
+    }
+
+    public nonisolated static func headerSubtitle(
+        distinctDomains: [String],
+        displayedCount: Int,
+        hasMore: Bool
+    ) -> String {
+        var parts: [String] = []
+        if let primary = distinctDomains.first {
+            parts.append(primary)
+            let extraPlatforms = distinctDomains.count - 1
+            if extraPlatforms > 0 {
+                parts.append(extraPlatforms == 1 ? "+1 platform" : "+\(extraPlatforms) platforms")
+            }
+        }
+        if displayedCount > 0 {
+            if hasMore {
+                parts.append("\(displayedCount)+ works")
+            } else {
+                parts.append(displayedCount == 1 ? "1 work" : "\(displayedCount) works")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public nonisolated static func rowSourceLabel(
+        sourceName: String,
+        sourceDomain: String,
+        displayAuthorName: String
+    ) -> String {
+        let trimmedSource = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSource.isEmpty {
+            let isRedundantAuthorFallback = !sourceDomain.isEmpty
+                && AuthorRegistryCacheStore.isAuthorNameCompatible(requested: displayAuthorName, candidate: trimmedSource)
+                && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: sourceDomain)
+            if !isRedundantAuthorFallback {
+                return trimmedSource
+            }
+        }
+        return sourceDomain.isEmpty ? displayAuthorName : sourceDomain
+    }
+
+    public nonisolated static func essayMetadataLine(for essay: DiscoverCardItem, sourceLabel: String) -> String {
+        var parts: [String] = []
+        if !sourceLabel.isEmpty {
+            parts.append(sourceLabel)
+        }
+        if essay.publishedAt != .distantPast {
+            parts.append(essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year()))
+        }
+        parts.append("\(essay.readingTimeMinutes) min")
+        return parts.joined(separator: " · ")
+    }
+
+    public static func resolveTargetXHandle(
+        authorName: String,
+        displayAuthorName: String,
+        sourceArticleURLHint: String?,
+        targetAuthorNames: Set<String>,
+        store: ReaderPodAppStore
+    ) -> String? {
+        if let hintURL = sourceArticleURLHint,
+           let handle = AuthorIdentityMatcher.extractXHandle(from: hintURL) {
+            return handle
+        }
+        if let inline = AuthorIdentityMatcher.extractInlineXHandle(from: authorName)
+            ?? AuthorIdentityMatcher.extractInlineXHandle(from: displayAuthorName) {
+            return inline
+        }
+        for item in store.items {
+            guard AuthorIdentityMatcher.isXHost(item.sourceDomain) || AuthorIdentityMatcher.isXHost(item.canonicalURL),
+                  let handle = AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL) else {
+                continue
+            }
+            if AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetAuthorNames,
+                targetDomain: "x.com",
+                targetXHandle: nil,
+                isMultiAuthorHost: true,
+                itemAuthors: item.authors,
+                itemAuthorsDisplay: item.authorsDisplay,
+                itemDomain: item.sourceDomain,
+                itemCanonicalURL: item.canonicalURL
+            ) {
+                return handle
+            }
+        }
+        return nil
+    }
+
+    public static func resolvePrimaryDomain(
+        profile compatibleProfile: AuthorEntityProfile?,
+        sourceDomainHint: String?,
+        authorID: String?,
+        authorName: String,
+        store: ReaderPodAppStore
+    ) -> String {
+        if let profileDomain = compatibleProfile?.domain, !profileDomain.isEmpty {
+            return profileDomain
+        }
+        if let hint = sourceDomainHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !hint.isEmpty,
+           !isSharedHostingDomain(hint) {
+            return hint
+        }
+        if let localProfile = profile(forAuthorID: authorID, authorName: authorName, domain: sourceDomainHint),
+           !localProfile.domain.isEmpty {
+            return localProfile.domain
+        }
+        if let libraryDomain = store.items.first(where: {
+            $0.authorsDisplay.caseInsensitiveCompare(authorName) == .orderedSame
+                || $0.authors.contains(where: { $0.caseInsensitiveCompare(authorName) == .orderedSame })
+        })?.sourceDomain, !libraryDomain.isEmpty {
+            return libraryDomain
+        }
+        let curated = ArticleEditorialMetadata.authorEssays(for: authorName)
+        if let essayDomain = curated.first(where: { card in
+            card.authors.contains(where: { $0.localizedCaseInsensitiveContains(authorName) })
+        })?.sourceDomain, !essayDomain.isEmpty {
+            return essayDomain
+        }
+        let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ") {
+            return trimmedAuthor
+        }
+        if let subDomain = store.subscriptions.first(where: {
+            $0.title.caseInsensitiveCompare(authorName) == .orderedSame
+        })?.siteDomain, !subDomain.isEmpty {
+            return subDomain
+        }
+        return ""
+    }
+
+    public static func matchingLocalEssays(
+        store: ReaderPodAppStore,
+        targetAuthorNames: Set<String>,
+        normalizedDomain: String,
+        targetXHandle: String?,
+        isMultiAuthorHost: Bool,
+        displayAuthorName: String,
+        effectiveAuthorID: String?,
+        resolvedAvatarURL: URL?
+    ) -> [DiscoverCardItem] {
+        let libraryMatches: [DiscoverCardItem] = store.items.compactMap { item in
+            guard AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetAuthorNames,
+                targetDomain: normalizedDomain,
+                targetXHandle: targetXHandle,
+                isMultiAuthorHost: isMultiAuthorHost,
+                itemAuthors: item.authors,
+                itemAuthorsDisplay: item.authorsDisplay,
+                itemDomain: item.sourceDomain,
+                itemCanonicalURL: item.canonicalURL
+            ) else {
+                return nil
+            }
+            let rowArtworkURL = ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString
+                ?? item.authorAvatarURL
+                ?? AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain)?.absoluteString
+            let itemContentKind: String = switch item.sourceType {
+            case .podcast: "podcast"
+            case .xArticle: "x_article"
+            case .youtube: "video"
+            default: "article"
+            }
+            return DiscoverCardItem(
+                id: "local-\(item.id)",
+                articleID: item.articleID,
+                canonicalURL: item.canonicalURL,
+                sourceName: item.authorsDisplay.isEmpty ? displayAuthorName : item.authorsDisplay,
+                sourceDomain: item.sourceDomain,
+                authors: item.authors.isEmpty ? [displayAuthorName] : item.authors,
+                primaryAuthorID: item.authorID ?? effectiveAuthorID,
+                authorAvatarURL: item.authorAvatarURL ?? resolvedAvatarURL?.absoluteString,
+                title: item.title,
+                summary: item.summary,
+                detectedLanguage: "en",
+                translatedTitle: nil,
+                translatedSummary: nil,
+                readingTimeMinutes: max(1, item.estimatedMinutes),
+                coverImageURL: rowArtworkURL,
+                editorialTone: .slate,
+                topics: item.tags,
+                reasonKind: .favoriteAuthor,
+                reasonLabel: "From \(displayAuthorName)",
+                publishedAt: item.publishedAt ?? item.savedAt,
+                blocks: item.blocks,
+                contentKind: itemContentKind,
+                audioURL: item.sourceType == .podcast ? item.canonicalURL : nil
+            )
+        }
+        let discoverPool = store.liveDiscoverSections.flatMap(\.items) + store.discoverCatalog.flatMap(\.items)
+        let discoverMatches = discoverPool.filter { card in
+            AuthorIdentityMatcher.matchesArticle(
+                targetAuthorNames: targetAuthorNames,
+                targetDomain: normalizedDomain,
+                targetXHandle: targetXHandle,
+                isMultiAuthorHost: isMultiAuthorHost,
+                itemAuthors: card.authors,
+                itemAuthorsDisplay: card.primaryAuthor,
+                itemDomain: card.sourceDomain,
+                itemCanonicalURL: card.canonicalURL
+            )
+        }
+        return libraryMatches + discoverMatches
+    }
+
+    public static func resolveRowArtworkURL(
+        for essay: DiscoverCardItem,
+        rowDomain: String,
+        displayAuthorName: String,
+        normalizedDomain: String,
+        targetAuthorNames: Set<String>,
+        targetXHandle: String?,
+        isMultiAuthorHost: Bool,
+        effectiveAuthorID: String?,
+        resolvedAvatarURL: URL?
+    ) -> URL? {
+        if let cover = essay.coverImageURL, let coverURL = URL(string: cover) {
+            return coverURL
+        }
+        if essay.isPodcast
+            || isMultiAuthorHost
+            || AuthorIdentityMatcher.isSharedHostingDomain(rowDomain)
+            || !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: rowDomain) {
+            return nil
+        }
+        if let cachedRowAvatar = AuthorAvatarCache.url(
+            authorID: essay.primaryAuthorID ?? effectiveAuthorID,
+            itemID: essay.articleID,
+            authorName: essay.primaryAuthor,
+            domain: rowDomain
+        ) {
+            return cachedRowAvatar
+        }
+        let isVerifiedAuthorArticle = AuthorIdentityMatcher.matchesArticle(
+            targetAuthorNames: targetAuthorNames,
+            targetDomain: normalizedDomain,
+            targetXHandle: targetXHandle,
+            isMultiAuthorHost: isMultiAuthorHost,
+            itemAuthors: essay.authors,
+            itemAuthorsDisplay: essay.primaryAuthor,
+            itemDomain: rowDomain,
+            itemCanonicalURL: essay.canonicalURL
+        )
+        return isVerifiedAuthorArticle ? resolvedAvatarURL : nil
+    }
+
+    public static func fetchColdFallbackEssays(
+        feedURLs: [URL],
+        fallbackAuthor: String,
+        fallbackDomain: String,
+        authorID: String?,
+        avatarURL: String?
+    ) async -> (cards: [DiscoverCardItem], discoveredFeedURL: String?, lastError: Error?) {
+        var lastError: Error? = nil
+        for feedURL in feedURLs {
+            if Task.isCancelled { return ([], nil, nil) }
+            if feedURL.pathExtension.lowercased() == "html" {
+                do {
+                    let htmlCards = try await fetchHTMLEssayIndex(
+                        url: feedURL,
+                        fallbackAuthor: fallbackAuthor,
+                        fallbackDomain: fallbackDomain
+                    )
+                    if !htmlCards.isEmpty {
+                        return (htmlCards, nil, nil)
+                    }
+                } catch {
+                    lastError = error
+                    logger.debug("HTML essay index fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+                continue
+            }
+            do {
+                let (parsed, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
+                    from: feedURL.absoluteString,
+                    maxEntries: 20
+                )
+                if !parsed.entries.isEmpty {
+                    let cards = parsed.entries.enumerated().map { idx, entry in
+                        makeDiscoverCard(
+                            from: entry,
+                            index: idx,
+                            fallbackAuthor: fallbackAuthor,
+                            fallbackDomain: fallbackDomain,
+                            authorID: authorID,
+                            avatarURL: avatarURL
+                        )
+                    }
+                    return (cards, resolvedURL.absoluteString, nil)
+                }
+            } catch {
+                lastError = error
+                logger.debug("Live RSS fetch failed for \(feedURL.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return ([], nil, lastError)
+    }
+
+    public nonisolated static func isMultiAuthorHost(
+        normalizedDomain: String,
+        displayAuthorName: String,
+        profile: AuthorEntityProfile?
+    ) -> Bool {
+        if AuthorIdentityMatcher.isSharedHostingDomain(normalizedDomain) {
+            return true
+        }
+        if let profile {
+            if !profile.isPersonalSite { return true }
+            if let profileFeed = profile.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !profileFeed.isEmpty,
+               isMultiAuthorFeedURL(profileFeed) {
+                return true
+            }
+            return false
+        }
+        return !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: normalizedDomain)
+    }
+
+    public static func resolvedAvatarURL(
+        profile: AuthorEntityProfile?,
+        avatarHint: String?,
+        authorID: String?,
+        displayAuthorName: String,
+        normalizedDomain: String,
+        sourceDomainHint: String?
+    ) -> URL? {
+        if let raw = profile?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = validHTTPURL(raw) {
+            return url
+        }
+        if let hint = avatarHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = validHTTPURL(hint) {
+            return url
+        }
+        return AuthorAvatarCache.url(
+            authorID: authorID,
+            itemID: "",
+            authorName: displayAuthorName,
+            domain: normalizedDomain.isEmpty ? sourceDomainHint : normalizedDomain
+        )
+    }
+
+    public static func findExistingSubscription(
+        in subscriptions: [FeedSubscriptionItem],
+        resolvedFeedURL: String?,
+        isMultiAuthorHost: Bool,
+        normalizedDomain: String,
+        displayAuthorName: String,
+        authorName: String
+    ) -> FeedSubscriptionItem? {
+        if let feedURL = resolvedFeedURL {
+            let normalizedTargetFeed = normalizeFeedURL(feedURL)
+            if !normalizedTargetFeed.isEmpty,
+               let byFeed = subscriptions.first(where: { normalizeFeedURL($0.feedURL) == normalizedTargetFeed }) {
+                return byFeed
+            }
+        }
+        return subscriptions.first { sub in
+            if !isMultiAuthorHost,
+               !normalizedDomain.isEmpty,
+               !isMultiAuthorFeedURL(sub.feedURL),
+               Self.normalizedDomain(from: sub.siteDomain) == normalizedDomain {
+                return true
+            }
+            return sub.title.caseInsensitiveCompare(displayAuthorName) == .orderedSame
+                || sub.title.caseInsensitiveCompare(authorName) == .orderedSame
+        }
+    }
+
+    public nonisolated static func reportIssueMailURL(authorName: String, domain: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = "support@getreaderpod.app"
+        components.queryItems = [
+            URLQueryItem(name: "subject", value: "ReaderPod Author Issue: \(authorName)"),
+            URLQueryItem(name: "body", value: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n")
+        ]
+        return components.url
     }
 }
 

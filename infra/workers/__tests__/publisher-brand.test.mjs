@@ -293,7 +293,7 @@ RGB: 226, 18, 33
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/custom-firecrawl/v1/scrape")) {
+      if (url.includes("/custom-firecrawl/v2/scrape")) {
         return Response.json({ data: { markdown: svgOnlyMarkdown } });
       }
       if (url.includes("/theme/light/logo.svg")) {
@@ -432,7 +432,7 @@ RGB: 226, 18, 33
         djangoUpsertBody = JSON.parse(String(init?.body || "{}"));
         return Response.json({ ok: true }, { status: 200 });
       }
-      if (url.includes("/custom-firecrawl/v1/scrape")) {
+      if (url.includes("/custom-firecrawl/v2/scrape")) {
         const hdrs = new Headers(init?.headers);
         assert.equal(hdrs.get("cf-aig-authorization"), "Bearer test-aig-token");
         assert.equal(hdrs.get("Authorization"), null, "BYOK must omit Authorization header");
@@ -903,7 +903,7 @@ RGB: 226, 18, 33
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/custom-firecrawl/v1/scrape")) {
+      if (url.includes("/custom-firecrawl/v2/scrape")) {
         return Response.json({
           data: {
             markdown: `# Type Foundry Weekly\n## Logos\n- ![Light Logo SVG](https://cdn.brandfetch.io/typefoundry.example/theme/light/logo.svg)\n`,

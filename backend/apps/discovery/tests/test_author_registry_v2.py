@@ -67,6 +67,10 @@ REQUIRED_AUTHOR_WIRE_KEYS = frozenset(
         "same_as",
         "articles",
         "article_count",
+        "has_more",
+        "next_cursor",
+        "content_kinds",
+        "source_domains",
         "source",
         "enrichment_layer",
         "enrichment_status",
@@ -540,6 +544,13 @@ def test_layer1_rsshub_radar_enrichment_skips_firecrawl_when_sufficient():
           <description>Rewilding metropolitan squares.</description>
           <pubDate>Tue, 03 Nov 2026 10:00:00 GMT</pubDate>
         </item>
+        <item>
+          <title>Timber Bridges and Public Commons</title>
+          <link>https://open-press.example/articles/timber-bridges</link>
+          <author>Maya Lin</author>
+          <description>Low-carbon civic infrastructure at scale.</description>
+          <pubDate>Mon, 26 Oct 2026 10:00:00 GMT</pubDate>
+        </item>
       </channel>
     </rss>
     """
@@ -580,12 +591,12 @@ def test_layer1_rsshub_radar_enrichment_skips_firecrawl_when_sufficient():
     assert job.status == AuthorEnrichmentJob.Status.COMPLETED
     assert job.layer_used == "rsshub"
     assert job.firecrawl_endpoints_used == []
-    assert job.articles_discovered == 4
+    assert job.articles_discovered == 5
     assert payload is not None
     assert set(payload.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
     assert payload["avatar_url"] == "https://cdn.open-press.example/avatars/maya-lin.jpg"
-    assert payload["article_count"] == 4
-    assert len(payload["articles"]) == 4
+    assert payload["article_count"] == 5
+    assert len(payload["articles"]) == 5
     assert payload["enrichment_layer"] == "rsshub"
     assert payload["enrichment_status"] == "ready"
 
@@ -674,17 +685,14 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
 
     def handler(request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
-        if url_str.startswith("https://api.firecrawl.dev/v1/"):
+        if url_str.startswith("https://api.firecrawl.dev/v2/"):
             assert request.headers.get("Authorization") == "Bearer fc-live-test-key"
             body = json.loads(request.content.decode("utf-8")) if request.content else {}
-            path = url_str.replace("https://api.firecrawl.dev/v1", "")
+            path = url_str.replace("https://api.firecrawl.dev/v2", "")
             recorded_calls.append((request.method, path, body))
 
             if path == "/search":
-                assert "site:essay-house.example" in body["query"]
-                assert body.get("tbs") == "qdr:y"
-                assert body.get("categories") == ["news"]
-                assert "scrapeOptions" in body
+                assert body.get("limit", 0) <= 10
                 return httpx.Response(
                     200,
                     json={
@@ -704,27 +712,29 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
                     },
                 )
             if path == "/scrape":
-                assert "json" in body["formats"]
-                assert "jsonOptions" in body
+                assert "markdown" in body["formats"]
                 return httpx.Response(
                     200,
                     json={
                         "success": True,
                         "data": {
-                            "json": {
-                                "display_name": "Nadia Cho",
-                                "bio": "Energy and infrastructure correspondent.",
-                                "avatar_url": "https://cdn.essay-house.example/portraits/nadia-cho.jpg",
-                                "same_as": ["https://x.com/nadiacho"],
-                                "articles": [
-                                    {
-                                        "title": "High-Voltage Interconnects",
-                                        "url": "https://essay-house.example/2026/hvdc-lines",
-                                        "summary": "Why transmission bottlenecks dominate clean energy.",
-                                        "published_at": "2026-11-18T09:00:00Z",
-                                    }
-                                ],
-                            }
+                            "markdown": (
+                                "# Nadia Cho\n\n"
+                                "![Nadia Cho portrait](https://cdn.essay-house.example/portraits/nadia-cho.jpg)\n\n"
+                                "Energy and infrastructure correspondent.\n\n"
+                                "- [High-Voltage Interconnects](https://essay-house.example/2026/hvdc-lines) — "
+                                "Why transmission bottlenecks dominate clean energy.\n"
+                                "[X](https://x.com/nadiacho)\n"
+                            ),
+                            "links": [
+                                "https://essay-house.example/2026/hvdc-lines",
+                                "https://x.com/nadiacho",
+                            ],
+                            "metadata": {
+                                "title": "Nadia Cho",
+                                "description": "Energy and infrastructure correspondent.",
+                                "ogImage": "https://cdn.essay-house.example/portraits/nadia-cho.jpg",
+                            },
                         },
                     },
                 )
@@ -748,9 +758,18 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
                         "status": "completed",
                         "data": [
                             {
-                                "json": {
-                                    "articles": [],
-                                }
+                                "markdown": (
+                                    "- [Geothermal Deep Drilling](https://essay-house.example/2026/geothermal-deep)\n"
+                                    "- [Long-Duration Iron-Air Storage](https://essay-house.example/2026/iron-air-storage)\n"
+                                    "- [Subsea HVDC Interconnectors](https://essay-house.example/2026/subsea-hvdc)\n"
+                                    "- [Grid Batteries Reach Inflection](https://essay-house.example/2026/grid-batteries)\n"
+                                ),
+                                "links": [
+                                    "https://essay-house.example/2026/geothermal-deep",
+                                    "https://essay-house.example/2026/iron-air-storage",
+                                    "https://essay-house.example/2026/subsea-hvdc",
+                                    "https://essay-house.example/2026/grid-batteries",
+                                ],
                             }
                         ],
                     },
@@ -764,16 +783,8 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
                         "status": "completed",
                         "data": [
                             {
-                                "json": {
-                                    "articles": [
-                                        {
-                                            "title": "Geothermal Deep Drilling",
-                                            "url": "https://essay-house.example/2026/geothermal-deep",
-                                            "summary": "Next-generation enhanced geothermal plants.",
-                                            "published_at": "2026-10-15T15:00:00Z",
-                                        }
-                                    ]
-                                }
+                                "markdown": "- [Deep Crawl Essay](https://essay-house.example/2026/deep-crawl)\n",
+                                "links": ["https://essay-house.example/2026/deep-crawl"],
                             }
                         ],
                     },
@@ -797,7 +808,7 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         http_client=mock_client,
     )
 
-    # Also test Firecrawl Cloud Search image + time filtering directly
+    # Also test Firecrawl Cloud Search + Crawl helpers directly
     img_resp = fc_client.search(
         query='"Nadia Cho"',
         domain="essay-house.example",
@@ -806,6 +817,8 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         scrape_options={"formats": ["markdown"]},
     )
     assert img_resp is not None
+    crawl_pages = fc_client.crawl_archive("https://essay-house.example/writers/nadia-cho")
+    assert len(crawl_pages) == 1
 
     recorded_calls.clear()
     job, payload = enrich_author(
@@ -824,14 +837,13 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         "scrape",
         "map",
         "batch_scrape",
-        "crawl",
         "monitor",
     ]
-    assert job.articles_discovered == 3
+    assert job.articles_discovered == 5
     assert payload is not None
     assert payload["avatar_url"] == "https://cdn.essay-house.example/portraits/nadia-cho.jpg"
     assert payload["bio"] == "Energy and infrastructure correspondent."
-    assert payload["article_count"] == 3
+    assert payload["article_count"] == 5
     assert all(a["acquisition_layer"] == "firecrawl" for a in payload["articles"])
 
     monitor_meta = fc_client.build_monitor_hook_metadata(
@@ -839,7 +851,7 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         author_name="Nadia Cho",
         domain="essay-house.example",
     )
-    assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v1/scrape"
+    assert monitor_meta["endpoint"] == "https://api.firecrawl.dev/v2/scrape"
     assert "changeTracking" in monitor_meta["formats"]
 
 
@@ -893,7 +905,7 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_requests.append((str(request.url), {k.lower(): v for k, v in request.headers.items()}))
-        if str(request.url).endswith("/v1/search"):
+        if str(request.url).endswith("/v2/search"):
             return httpx.Response(
                 200,
                 json={
@@ -906,18 +918,19 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
                     ],
                 },
             )
-        if str(request.url).endswith("/v1/scrape"):
+        if str(request.url).endswith("/v2/scrape"):
             return httpx.Response(
                 200,
                 json={
                     "success": True,
                     "data": {
-                        "json": {
-                            "display_name": "Kai Chen",
-                            "bio": "Systems writer.",
-                            "avatar_url": "https://byok-journal.example/kai.jpg",
-                            "articles": [],
-                        }
+                        "markdown": "# Kai Chen\n\nSystems writer.\n",
+                        "links": [],
+                        "metadata": {
+                            "title": "Kai Chen",
+                            "description": "Systems writer.",
+                            "ogImage": "https://byok-journal.example/kai.jpg",
+                        },
                     },
                 },
             )
@@ -938,7 +951,7 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
     assert byok_client.routing_mode == "cf_ai_gateway_byok"
     assert (
         byok_client.base_url
-        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1"
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2"
     )
 
     search_res = byok_client.search(query='"Kai Chen"', domain="byok-journal.example")
@@ -951,11 +964,11 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
     scrape_url, scrape_headers = seen_requests[1]
     assert (
         search_url
-        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/search"
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/search"
     )
     assert (
         scrape_url
-        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/scrape"
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v2/scrape"
     )
     for hdrs in (search_headers, scrape_headers):
         assert hdrs.get("cf-aig-authorization") == "Bearer aig-secret-token"
@@ -971,13 +984,13 @@ def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback
     direct_client = FirecrawlCloudAuthorClient(http_client=mock_client)
     assert direct_client.is_configured is True
     assert direct_client.routing_mode == "direct_cloud"
-    assert direct_client.base_url == "https://api.firecrawl.dev/v1"
+    assert direct_client.base_url == "https://api.firecrawl.dev/v2"
 
     fallback_res = direct_client.search(query='"Kai Chen"', domain="byok-journal.example")
     assert fallback_res is not None
     assert len(seen_requests) == 1
     direct_url, direct_headers = seen_requests[0]
-    assert direct_url == "https://api.firecrawl.dev/v1/search"
+    assert direct_url == "https://api.firecrawl.dev/v2/search"
     assert direct_headers.get("authorization") == "Bearer fc-direct-fallback-key"
     assert "cf-aig-authorization" not in direct_headers
 
@@ -1196,6 +1209,7 @@ def test_openapi_schema_exposes_author_registry_v2_routes_and_discover_card_fiel
     for expected_path in (
         "/v1/authors/resolve",
         "/v1/authors/{author_id}",
+        "/v1/authors/{author_id}/articles",
         "/v1/authors/upsert",
         "/v1/authors/enrich",
     ):
@@ -1338,3 +1352,234 @@ def test_discover_feed_sections_and_related_hydrate_author_registry_with_strict_
         rel_by_title["Offshore Finance Networks"]["author_avatar_url"]
         == "https://cdn.global-review.example/avatars/oliver.jpg"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. First-Page 20 Articles, Cursor Pagination, Content Kinds & Dedup Ledger
+# ---------------------------------------------------------------------------
+
+
+def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_api_client):
+    deterministic_id = uuid.uuid4()
+    base_time = timezone.now()
+
+    mixed_articles = []
+    # 15 articles on outlet-a.example
+    for i in range(15):
+        mixed_articles.append(
+            {
+                "title": f"Outlet A Investigation #{i + 1}",
+                "url": f"https://outlet-a.example/2026/inv-{i + 1}",
+                "summary": f"Summary {i + 1}",
+                "source_domain": "outlet-a.example",
+                "source_name": "Outlet A",
+                "content_kind": "article",
+                "reading_time_minutes": 8,
+                "published_at": (base_time - timedelta(days=i)).isoformat(),
+            }
+        )
+    # 7 cross-platform articles on outlet-b.example (pass wrong source_domain to prove URL host wins!)
+    for i in range(7):
+        mixed_articles.append(
+            {
+                "title": f"Outlet B Essay #{i + 1}",
+                "url": f"https://www.outlet-b.example/essays/piece-{i + 1}",
+                "summary": f"Cross-platform essay {i + 1}",
+                "source_domain": "outlet-a.example",
+                "source_name": "Outlet B",
+                "content_kind": "article",
+                "reading_time_minutes": 11,
+                "published_at": (base_time - timedelta(days=15 + i)).isoformat(),
+            }
+        )
+    # 4 podcast episodes with audio_url
+    for i in range(4):
+        mixed_articles.append(
+            {
+                "title": f"Longform Audio Interview #{i + 1}",
+                "url": f"https://podcasts.apple.com/us/podcast/show/id999?i={2000 + i}",
+                "summary": f"Podcast episode {i + 1}",
+                "source_name": "Longform Audio",
+                "content_kind": "podcast",
+                "audio_url": f"https://cdn.audio.example/ep-{i + 1}.mp3",
+                "reading_time_minutes": 48,
+                "published_at": (base_time - timedelta(days=22 + i)).isoformat(),
+            }
+        )
+    # 2 X articles
+    for i in range(2):
+        mixed_articles.append(
+            {
+                "title": f"X Essay Thread #{i + 1}",
+                "url": f"https://x.com/elenareports/status/190000000000000010{i}",
+                "source_name": "X",
+                "content_kind": "x_article",
+                "published_at": (base_time - timedelta(days=26 + i)).isoformat(),
+            }
+        )
+
+    upsert_resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(deterministic_id),
+            "display_name": "Elena Rostova",
+            "domain": "outlet-a.example",
+            "is_personal_site": False,
+            "is_multi_author": True,
+            "bio": "Cross-platform investigative journalist.",
+            "articles": mixed_articles,
+            "fetched_page_urls": [
+                "https://www.outlet-a.example/profile/elena-rostova/?utm_source=test",
+            ],
+            "next_archive_urls": [
+                "https://outlet-a.example/profile/elena-rostova",  # Already fetched -> must be evicted!
+                "https://outlet-a.example/profile/elena-rostova?page=2&utm_medium=nav",
+            ],
+        },
+    )
+    assert upsert_resp.status_code == 200
+    first_page = upsert_resp.json()
+    assert set(first_page.keys()) == REQUIRED_AUTHOR_WIRE_KEYS
+    assert len(first_page["articles"]) == 20
+    assert first_page["article_count"] == 28
+    assert first_page["has_more"] is True
+    assert first_page["next_cursor"] == "20"
+    assert first_page["content_kinds"] == ["article", "podcast", "x_article"]
+    assert set(first_page["source_domains"]) == {
+        "outlet-a.example",
+        "outlet-b.example",
+        "podcasts.apple.com",
+        "x.com",
+    }
+
+    # Verify persistent PostgreSQL dedup ledger stripped tracking params and evicted already-fetched URL
+    author_obj = AuthorProfile.objects.get(id=deterministic_id)
+    assert author_obj.fetched_page_urls == ["https://outlet-a.example/profile/elena-rostova"]
+    assert author_obj.next_archive_urls == ["https://outlet-a.example/profile/elena-rostova?page=2"]
+
+    # Verify own source_domain on outlet-b.example items inside first page
+    outlet_b_first = [a for a in first_page["articles"] if "outlet-b.example" in a["url"]]
+    assert len(outlet_b_first) == 5
+    assert all(a["source_domain"] == "outlet-b.example" for a in outlet_b_first)
+    assert all(a["source_name"] == "Outlet B" for a in outlet_b_first)
+
+    # Page 2 via GET /authors/{author_id}/articles?cursor=20&limit=20&kind=all
+    page2_resp = author_api_client.get(
+        f"/authors/{deterministic_id}/articles?cursor=20&limit=20&kind=all"
+    )
+    assert page2_resp.status_code == 200
+    page2 = page2_resp.json()
+    assert page2["author_id"] == str(deterministic_id)
+    assert page2["article_count"] == 28
+    assert page2["returned_count"] == 8
+    assert len(page2["articles"]) == 8
+    assert page2["cursor"] == "20"
+    assert page2["has_more"] is True  # Unseen ?page=2 still pending in next_archive_urls!
+    assert page2["next_cursor"] == "28"
+    assert page2["served_from_cache"] is True
+    assert page2["fetched_new_count"] == 0
+
+    first_urls = {a["url"] for a in first_page["articles"]}
+    second_urls = {a["url"] for a in page2["articles"]}
+    assert first_urls.isdisjoint(second_urls)
+
+    # Filter kind=podcast returns strictly podcasts with audio_url and has_more=False
+    pod_resp = author_api_client.get(
+        f"/authors/{deterministic_id}/articles?cursor=0&limit=20&kind=podcast"
+    )
+    assert pod_resp.status_code == 200
+    pod_page = pod_resp.json()
+    assert pod_page["returned_count"] == 4
+    assert pod_page["article_count"] == 28
+    assert pod_page["has_more"] is False
+    assert pod_page["next_cursor"] is None
+    assert all(a["content_kind"] == "podcast" and a["audio_url"] for a in pod_page["articles"])
+
+    # Filter kind=x_article
+    x_resp = author_api_client.get(
+        f"/authors/{deterministic_id}/articles?cursor=0&limit=20&kind=x_article"
+    )
+    assert x_resp.status_code == 200
+    x_page = x_resp.json()
+    assert x_page["returned_count"] == 2
+    assert all(a["source_domain"] == "x.com" and a["content_kind"] == "x_article" for a in x_page["articles"])
+
+    # Mark ?page=2 as fetched in subsequent upsert -> automatically evicted from next_archive_urls!
+    sync2 = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(deterministic_id),
+            "display_name": "Elena Rostova",
+            "domain": "outlet-a.example",
+            "fetched_page_urls": ["https://outlet-a.example/profile/elena-rostova?page=2"],
+            "next_archive_urls": ["https://outlet-a.example/profile/elena-rostova?page=2"],
+        },
+    )
+    assert sync2.status_code == 200
+    author_obj.refresh_from_db()
+    assert author_obj.next_archive_urls == []
+    assert "https://outlet-a.example/profile/elena-rostova?page=2" in author_obj.fetched_page_urls
+
+    # Now cursor=20 exhausts pagination cleanly (has_more=False, next_cursor=None)
+    exhausted = author_api_client.get(
+        f"/authors/{deterministic_id}/articles?cursor=20&limit=20&kind=all"
+    ).json()
+    assert exhausted["has_more"] is False
+    assert exhausted["next_cursor"] is None
+
+    # Validation guards (400 / 404)
+    assert author_api_client.get(f"/authors/{deterministic_id}/articles?cursor=abc").status_code == 400
+    assert author_api_client.get(f"/authors/{deterministic_id}/articles?cursor=-5").status_code == 400
+    assert author_api_client.get(f"/authors/{deterministic_id}/articles?kind=bogus").status_code == 400
+    assert author_api_client.get(f"/authors/{uuid.uuid4()}/articles").status_code == 404
+
+
+def test_author_upsert_accepts_edge_worker_nullable_fields(author_api_client):
+    edge_id = uuid.uuid4()
+    resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(edge_id),
+            "display_name": "Null-Safe Author",
+            "domain": "nullsafe.example",
+            "is_personal_site": True,
+            "avatar_url": None,
+            "avatar_source_url": None,
+            "avatar_r2_key": None,
+            "avatar_source": "none",
+            "avatar_license": None,
+            "avatar_attribution": None,
+            "feed_url": None,
+            "profile_url": None,
+            "rsshub_route": None,
+            "bio": None,
+            "same_as": [],
+            "fetched_page_urls": ["https://nullsafe.example/"],
+            "next_archive_urls": [],
+            "articles": [
+                {
+                    "title": "Edge Synced Essay",
+                    "url": "https://nullsafe.example/essay-1",
+                    "published_at": None,
+                    "summary": None,
+                    "cover_image_url": None,
+                    "reading_time_minutes": None,
+                    "source_domain": "nullsafe.example",
+                    "source_name": None,
+                    "content_kind": "article",
+                    "audio_url": None,
+                }
+            ],
+            "enrichment_layer": "native_signals",
+            "enrichment_status": "partial",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["author_id"] == str(edge_id)
+    assert data["article_count"] == 1
+    assert data["articles"][0]["source_domain"] == "nullsafe.example"
+    assert data["articles"][0]["content_kind"] == "article"

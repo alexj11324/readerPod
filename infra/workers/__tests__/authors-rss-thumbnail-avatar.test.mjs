@@ -523,7 +523,7 @@ describe("Author Registry V2 — Post-Firecrawl Profile Feedback Loop", () => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 
         // Layer 2 Firecrawl Search discovers non-standard `/contributors/e-klarreich/` + bare search snippets
-        if (url === "https://api.firecrawl.dev/v1/search") {
+        if (url === "https://api.firecrawl.dev/v2/search") {
           return Response.json({
             success: true,
             data: [
@@ -545,7 +545,7 @@ describe("Author Registry V2 — Post-Firecrawl Profile Feedback Loop", () => {
         }
 
         // Firecrawl Scrape returns sparse data (missing avatar, only 2 articles without covers/dates)
-        if (url === "https://api.firecrawl.dev/v1/scrape") {
+        if (url === "https://api.firecrawl.dev/v2/scrape") {
           return Response.json({
             success: true,
             data: {
@@ -566,7 +566,7 @@ describe("Author Registry V2 — Post-Firecrawl Profile Feedback Loop", () => {
           });
         }
 
-        if (url === "https://api.firecrawl.dev/v1/map") {
+        if (url === "https://api.firecrawl.dev/v2/map") {
           return Response.json({ success: true, links: [] });
         }
 
