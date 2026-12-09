@@ -1,0 +1,16 @@
+title = "ReaderPod Secret Scanning Policy"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow ephemeral local/CI Postgres test credentials and dummy CI placeholders only"
+paths = [
+  '''^\.github/workflows/(backend-ci|deploy-cloudflare|ios-release)\.yml$''',
+]
+regexes = [
+  '''POSTGRES_PASSWORD:\s*postgres''',
+  '''postgres://postgres:postgres@127\.0\.0\.1:5432/readerpod_test''',
+  '''ci-test-secret-key''',
+  '''(pk_live|phc_prod|appl_prod)_ci_placeholder''',
+]
