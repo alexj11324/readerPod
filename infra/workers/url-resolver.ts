@@ -64,8 +64,10 @@ export interface UrlResolutionResult {
   fallbackReason: string | null;
   interstitialDetected: boolean;
   wrapperMeta?: WrapperMetadata;
-  /** Reused by downstream extractor when the final URL returned HTTP 200 HTML. */
+  /** Reused by downstream extractor when the final URL returned HTTP 200 HTML or text/markdown. */
   prefetchedHtml?: string;
+  /** Content-Type header associated with `prefetchedHtml` (preserves direct text/markdown single-fetch). */
+  prefetchedContentType?: string;
   /** Reused by downstream extractor when Firecrawl fallback was needed, preventing double billing. */
   firecrawlScrapeData?: FirecrawlScrapePayload;
 }
@@ -820,7 +822,7 @@ async function fetchHopSafe(
       signal: controller.signal,
       headers: {
         "User-Agent": RESOLVER_DESKTOP_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,text/markdown;q=0.8,*/*;q=0.7",
         "Accept-Language": "en-US,en;q=0.9",
         "Cache-Control": "no-cache",
       },
@@ -1071,6 +1073,7 @@ export async function resolveCanonicalUrl(
   let wrapperMeta: WrapperMetadata | undefined;
   let interstitialDetected = false;
   let prefetchedHtml: string | undefined;
+  let prefetchedContentType: string | undefined;
   let status: UrlResolutionStatus = "direct";
   let fallbackReason: string | null = null;
   let creditsUsed = 0;
@@ -1207,6 +1210,15 @@ export async function resolveCanonicalUrl(
       !contentType ||
       contentType.includes("text/html") ||
       contentType.includes("application/xhtml+xml");
+    const isMarkdown =
+      contentType.includes("text/markdown") || contentType.includes("text/x-markdown");
+
+    if (isMarkdown) {
+      prefetchedHtml = await readBoundedHtml(resp, URL_RESOLVER_MAX_HTML_BYTES);
+      prefetchedContentType = contentType;
+      status = hops.length > 0 ? "resolved" : "direct";
+      break;
+    }
 
     if (!isHtml) {
       resp.body?.cancel().catch(() => {});
@@ -1290,6 +1302,7 @@ export async function resolveCanonicalUrl(
 
     // Final 200 HTML reached! Pass along to avoid double-fetching in extract.ts
     prefetchedHtml = html;
+    prefetchedContentType = contentType;
     status = hops.length > 0 ? "resolved" : "direct";
     break;
   }
@@ -1348,6 +1361,7 @@ export async function resolveCanonicalUrl(
     interstitialDetected,
     wrapperMeta,
     prefetchedHtml,
+    prefetchedContentType,
     firecrawlScrapeData,
   };
 

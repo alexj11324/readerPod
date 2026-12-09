@@ -242,7 +242,22 @@ public struct LocalContentBlockRecord: Codable, FetchableRecord, PersistableReco
         self.localMediaPath = localMediaPath
     }
 
-    public init(articleID: String, block: ContentBlock, richSpansJSON: String = "[]", localMediaPath: String? = nil) {
+    public init(
+        articleID: String,
+        block: ContentBlock,
+        richSpansJSON: String? = nil,
+        localMediaPath: String? = nil
+    ) {
+        let resolvedSpansJSON: String
+        if let richSpansJSON {
+            resolvedSpansJSON = richSpansJSON
+        } else if let spans = block.richSpans, !spans.isEmpty,
+                  let data = try? JSONEncoder().encode(spans),
+                  let json = String(data: data, encoding: .utf8) {
+            resolvedSpansJSON = json
+        } else {
+            resolvedSpansJSON = "[]"
+        }
         self.init(
             articleID: articleID,
             locatorID: block.locatorID,
@@ -250,21 +265,79 @@ public struct LocalContentBlockRecord: Codable, FetchableRecord, PersistableReco
             blockType: block.blockType,
             level: block.level,
             plainText: block.plainText,
-            richSpansJSON: richSpansJSON,
+            richSpansJSON: resolvedSpansJSON,
             mediaRef: block.mediaRef,
             localMediaPath: localMediaPath
         )
     }
 
     public func toContentBlock() -> ContentBlock {
-        ContentBlock(
+        let decodedSpans: [RichSpan]?
+        if richSpansJSON != "[]",
+           !richSpansJSON.isEmpty,
+           let data = richSpansJSON.data(using: .utf8),
+           let spans = try? JSONDecoder().decode([RichSpan].self, from: data),
+           !spans.isEmpty {
+            decodedSpans = spans
+        } else {
+            decodedSpans = nil
+        }
+        return ContentBlock(
             locatorID: locatorID,
             position: position,
             blockType: blockType,
             level: level,
             plainText: plainText,
-            mediaRef: mediaRef
+            mediaRef: mediaRef,
+            richSpans: decodedSpans
         )
+    }
+}
+
+public struct LocalArticleDocumentRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable {
+    public static let databaseTableName = "local_article_documents"
+
+    public var articleID: String
+    public var contentVersion: Int
+    public var contentFormat: String
+    public var markdownBody: String?
+    public var contentSha256: String?
+    public var sidecarJSON: String?
+    public var updatedAt: Date
+
+    public init(
+        articleID: String,
+        contentVersion: Int = 1,
+        contentFormat: String = "json_v1",
+        markdownBody: String? = nil,
+        contentSha256: String? = nil,
+        sidecarJSON: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.articleID = articleID
+        self.contentVersion = contentVersion
+        self.contentFormat = contentFormat
+        self.markdownBody = markdownBody
+        self.contentSha256 = contentSha256
+        self.sidecarJSON = sidecarJSON
+        self.updatedAt = updatedAt
+    }
+
+    public func decodedSidecar() -> MarkdownSidecar? {
+        guard let sidecarJSON,
+              !sidecarJSON.isEmpty,
+              let data = sidecarJSON.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(MarkdownSidecar.self, from: data)
+    }
+
+    public static func encodeSidecar(_ sidecar: MarkdownSidecar?) -> String? {
+        guard let sidecar,
+              let data = try? JSONEncoder().encode(sidecar) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
     }
 }
 
@@ -598,6 +671,17 @@ public final class ReaderPodDatabase: Sendable {
                 t.add(column: "isArchived", .boolean).notNull().defaults(to: false)
             }
         }
+        migrator.registerMigration("v5_markdown_content_cache") { db in
+            try db.create(table: "local_article_documents") { t in
+                t.primaryKey("articleID", .text)
+                t.column("contentVersion", .integer).notNull().defaults(to: 1)
+                t.column("contentFormat", .text).notNull().defaults(to: "json_v1")
+                t.column("markdownBody", .text)
+                t.column("contentSha256", .text)
+                t.column("sidecarJSON", .text)
+                t.column("updatedAt", .datetime).notNull()
+            }
+        }
         return migrator
     }
 
@@ -719,6 +803,40 @@ public final class ReaderPodDatabase: Sendable {
                 arguments: [articleID]
             )
             return records.map { $0.toTranscriptSegment() }
+        }
+    }
+
+    // MARK: - Canonical Markdown Content Cache (v5)
+
+    public func saveArticleDocument(_ document: LocalArticleDocumentRecord) throws {
+        try dbWriter.write { db in
+            try document.save(db)
+        }
+    }
+
+    public func saveArticleDocument(
+        articleID: String,
+        contentVersion: Int,
+        contentFormat: String,
+        markdownBody: String?,
+        contentSha256: String?,
+        sidecar: MarkdownSidecar?
+    ) throws {
+        let record = LocalArticleDocumentRecord(
+            articleID: articleID,
+            contentVersion: contentVersion,
+            contentFormat: contentFormat,
+            markdownBody: markdownBody,
+            contentSha256: contentSha256,
+            sidecarJSON: LocalArticleDocumentRecord.encodeSidecar(sidecar),
+            updatedAt: Date()
+        )
+        try saveArticleDocument(record)
+    }
+
+    public func fetchArticleDocument(articleID: String) throws -> LocalArticleDocumentRecord? {
+        try dbWriter.read { db in
+            try LocalArticleDocumentRecord.fetchOne(db, key: articleID)
         }
     }
 
@@ -878,6 +996,7 @@ public final class ReaderPodDatabase: Sendable {
             let tables = [
                 "local_library_items",
                 "local_content_blocks",
+                "local_article_documents",
                 "local_transcript_segments",
                 "local_highlights",
                 "local_translations",

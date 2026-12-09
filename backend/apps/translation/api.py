@@ -6,6 +6,7 @@ from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.accounts.models import UserProfile
+from apps.extraction.locators import LOCATOR_ANY_PATTERN
 from apps.library.api import ErrorResponseSchema
 from apps.library.models import CanonicalArticle
 from apps.library.storage import TenantIsolationError
@@ -30,7 +31,7 @@ TranslationStatusLiteral = Literal[
     "queued", "in_progress", "partial_failed", "completed", "cancelled", "failed"
 ]
 BlockStatusLiteral = Literal["pending", "completed", "failed", "skipped_passthrough"]
-RichSpanKindLiteral = Literal["link", "bold", "italic", "inline_code"]
+RichSpanKindLiteral = Literal["link", "bold", "italic", "inline_code", "code", "strike"]
 ErrorCategoryLiteral = Literal[
     "provider_timeout", "rate_limited", "quota_exceeded", "validation_failed", "cancelled"
 ]
@@ -74,7 +75,7 @@ class DiscoverCardTranslationResponseSchema(Schema):
 class ArticleTranslationRequestSchema(Schema):
     target_lang: str
     priority_locator_id: str | None = Field(
-        default=None, pattern=r"^(blk|trn)_v1_[0-9]{4}_[a-f0-9]{8}$"
+        default=None, pattern=LOCATOR_ANY_PATTERN
     )
     retry_failed_only: bool = False
 
@@ -122,6 +123,9 @@ class ArticleTranslationResponseSchema(Schema):
     disclosure_label: str
     job: TranslationJobSchema | None = None
     blocks: list[TranslatedBlockSchema]
+    content_format: str | None = None
+    translated_markdown: str | None = None
+    content_sha256: str | None = None
 
 
 def _get_current_user(request: Any) -> UserProfile:

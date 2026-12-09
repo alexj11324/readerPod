@@ -158,6 +158,63 @@ struct DatabaseMigrationAndStressTests {
         )
         try upgraded.upsertHighlight(highlight)
         #expect(try upgraded.fetchHighlights(libraryItemID: "legacy-item-1").count == 1)
+
+        // 7. Verify v5 local_article_documents + richSpansJSON round-trip & legacy v1 backward read.
+        let v1Blocks = try upgraded.fetchContentBlocks(articleID: "legacy-art-1")
+        #expect(v1Blocks.count == 1)
+        #expect(v1Blocks[0].richSpans == nil)
+
+        let richSpan = RichSpan(start: 0, end: 9, kind: "bold", href: nil)
+        let richLink = RichSpan(start: 17, end: 25, kind: "link", href: "https://example.org/frontier")
+        try upgraded.saveContentBlocks(
+            articleID: "legacy-art-1",
+            blocks: [
+                ContentBlock(
+                    locatorID: LocatorBuilder.blockLocator(position: 0, plainText: "Curiosity drives frontier discovery."),
+                    position: 0,
+                    blockType: "paragraph",
+                    plainText: "Curiosity drives frontier discovery.",
+                    richSpans: [richSpan, richLink]
+                )
+            ]
+        )
+        let richBlocks = try upgraded.fetchContentBlocks(articleID: "legacy-art-1")
+        #expect(richBlocks.count == 1)
+        #expect(richBlocks[0].richSpans == [richSpan, richLink])
+
+        let sidecar = MarkdownSidecar(
+            schemaVersion: 1,
+            contentFormat: "markdown_v1",
+            contentSha256: LocatorBuilder.sha256Hex("**Curiosity** drives [frontier](https://example.org/frontier) discovery."),
+            blocks: [
+                MarkdownSidecarBlock(
+                    locatorID: "blk_v1_0000_legacy01",
+                    position: 0,
+                    blockType: "paragraph",
+                    legacyV1LocatorID: "blk_v1_0000_legacy01"
+                )
+            ],
+            locatorAliases: ["blk_v1_0000_old": "blk_v1_0000_legacy01"]
+        )
+        try upgraded.saveArticleDocument(
+            articleID: "legacy-art-1",
+            contentVersion: 2,
+            contentFormat: "markdown_v1",
+            markdownBody: "**Curiosity** drives [frontier](https://example.org/frontier) discovery.",
+            contentSha256: sidecar.contentSha256,
+            sidecar: sidecar
+        )
+        let fetchedDoc = try #require(try upgraded.fetchArticleDocument(articleID: "legacy-art-1"))
+        #expect(fetchedDoc.contentFormat == "markdown_v1")
+        #expect(fetchedDoc.contentVersion == 2)
+        #expect(fetchedDoc.markdownBody?.contains("**Curiosity**") == true)
+        #expect(fetchedDoc.decodedSidecar()?.locatorAliases?["blk_v1_0000_old"] == "blk_v1_0000_legacy01")
+
+        // 8. Verify wipeAllTables() clears local_article_documents alongside all legacy tables.
+        try upgraded.wipeAllTables()
+        #expect(try upgraded.fetchItem(id: "legacy-item-1") == nil)
+        #expect(try upgraded.fetchContentBlocks(articleID: "legacy-art-1").isEmpty)
+        #expect(try upgraded.fetchArticleDocument(articleID: "legacy-art-1") == nil)
     }
 
     // MARK: - Concurrent WAL Read/Write Stress Test
@@ -203,9 +260,18 @@ struct DatabaseMigrationAndStressTests {
                                 locatorID: LocatorBuilder.blockLocator(position: 0, plainText: "Paragraph \(idx) verifying SQLite WAL durability."),
                                 position: 0,
                                 blockType: "paragraph",
-                                plainText: "Paragraph \(idx) verifying SQLite WAL durability."
+                                plainText: "Paragraph \(idx) verifying SQLite WAL durability.",
+                                richSpans: [RichSpan(start: 0, end: 9, kind: "bold", href: nil)]
                             )
                         ]
+                    )
+                    try database.saveArticleDocument(
+                        articleID: articleID,
+                        contentVersion: 1,
+                        contentFormat: "markdown_v1",
+                        markdownBody: "**Paragraph** \(idx) verifying SQLite WAL durability.",
+                        contentSha256: LocatorBuilder.sha256Hex("stress-\(idx)"),
+                        sidecar: nil
                     )
                     try database.enqueuePendingImport(
                         PendingImportRecord(
@@ -223,6 +289,7 @@ struct DatabaseMigrationAndStressTests {
                     _ = try database.searchOffline(query: "Stress")
                     _ = try database.fetchItem(id: "stress-item-\(idx % writerCount)")
                     _ = try database.fetchContentBlocks(articleID: "stress-art-\(idx % writerCount)")
+                    _ = try database.fetchArticleDocument(articleID: "stress-art-\(idx % writerCount)")
                     _ = try database.fetchPendingImports()
                 }
             }
@@ -236,6 +303,9 @@ struct DatabaseMigrationAndStressTests {
             #expect(item != nil)
             let blocks = try database.fetchContentBlocks(articleID: "stress-art-\(idx)")
             #expect(blocks.count == 1)
+            #expect(blocks[0].richSpans?.count == 1)
+            let doc = try database.fetchArticleDocument(articleID: "stress-art-\(idx)")
+            #expect(doc?.contentFormat == "markdown_v1")
         }
 
         let allPending = try database.fetchPendingImports()

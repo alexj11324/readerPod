@@ -52,7 +52,7 @@ class ImportJob(models.Model):
     source_type = models.CharField(
         max_length=24, choices=CanonicalArticle.SourceType.choices, default=CanonicalArticle.SourceType.WEB
     )
-    provider_used = models.CharField(max_length=32, blank=True, default="")
+    provider_used = models.CharField(max_length=64, blank=True, default="")
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
     retry_count = models.PositiveIntegerField(default=0)
     error_category = models.CharField(max_length=64, blank=True, default="")

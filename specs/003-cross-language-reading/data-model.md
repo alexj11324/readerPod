@@ -62,7 +62,11 @@ DiscoveryCatalogItem (catalog_item_id, content_version)
 | `completed_segments` | `INTEGER` | Default `0` | |
 | `failed_segment_indices` | `JSONB` | Default `[]` | Enables targeted `retry_failed_only` without re-translating completed segments |
 | `glossary_json` | `JSONB` | Default `{}` | Extracted `{ "source_term": "target_term" }` for cross-segment consistency |
-| `r2_translation_key` | `TEXT` | NOT NULL | Zone A: `public-translations/<article_id>/v<cv>/<lang>/<pv>.json`<br>Zone C: `private/<user_id>/translations/<article_id>/v<cv>/<lang>/<pv>.json` |
+| `r2_translation_key` | `TEXT` | NOT NULL | Legacy/rollback key (`public-translations/<article_id>/v<cv>/<lang>/<pv>.json` or `private/<user_id>/translations/...`) |
+| `content_format` | `VARCHAR(24)` | Default `'json_v1'` | `'markdown_v1'` (authoritative target per `ADR-0033`) \| `'json_v1'` (legacy/rollback) |
+| `r2_markdown_key` | `TEXT` | Default `''` | Authoritative translated UTF-8 Markdown (`.../<pv>.md`) |
+| `r2_sidecar_key` | `TEXT` | Default `''` | Minimal locator/segment alignment sidecar (`.../<pv>.sidecar.json`) |
+| `translation_sha256` | `CHAR(64)` | Default `''` | SHA-256 hex digest of authoritative translated UTF-8 Markdown |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
 
 **Uniqueness Constraints**:
@@ -71,8 +75,8 @@ DiscoveryCatalogItem (catalog_item_id, content_version)
 
 **Zone Isolation Invariant**: If `CanonicalArticle.visibility_zone = 'private'` OR `access_state != 'public_full'`, `ArticleTranslationCache` MUST be stored with `visibility_zone = 'private'`, `owner_user_id = request.user.id`, and under the `private/<user_id>/translations/...` R2 prefix. Queries for a private article MUST filter by `owner_user_id = request.user.id`.
 
-### `TranslatedBlock` (Cloudflare R2 Canonical JSON Payload, Schema `v1`)
-Stored at `ArticleTranslationCache.r2_translation_key` and mirrored locally into `GRDB.swift`:
+### Authoritative Translated Markdown & Derived `TranslatedBlock` DTO (`ADR-0033`)
+Authoritative translated body text is stored as versioned UTF-8 Markdown (`r2_markdown_key`) + minimal alignment sidecar (`r2_sidecar_key`) with 1:1 `locator_id` parity to `001`. Existing `r2_translation_key` JSON v1 objects remain untouched for instant rollback and offline conversion (zero forced re-translation). Edge block-level R2 caching writes to `cache/translations/v2/{lang}/{sha256(contentFormat|promptVersion|model|lang|contextDigest|normalizedText)}.json` after inline Markdown marker integrity verification, with read-only fallback to `cache/translations/v1/...` so pre-existing entries keep hitting without re-paying LLM inference. The `/v1/translations/articles/{id}` API envelope continues projecting backward-compatible `blocks[]` alongside additive `content_format`, `translated_markdown`, and `content_sha256`:
 ```json
 {
   "schema_version": 1,

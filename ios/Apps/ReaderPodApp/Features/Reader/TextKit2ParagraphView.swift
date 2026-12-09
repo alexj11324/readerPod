@@ -248,6 +248,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     var onListenFromHere: (() -> Void)? = nil
     var onTap: (() -> Void)? = nil
     var paragraphAnnotations: [ReaderAnnotation] = []
+    var richSpans: [RichSpan] = []
     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
     var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)? = nil
 
@@ -500,6 +501,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
         textView.adjustsFontForContentSizeCategory = true
+        textView.linkTextAttributes = [
+            .foregroundColor: UIColor.tintColor,
+            .underlineStyle: NSUnderlineStyle.single.rawValue
+        ]
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
         let editInteraction = UIEditMenuInteraction(delegate: context.coordinator)
@@ -545,6 +550,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         hasher.combine(highlightedQuote)
         hasher.combine(highlightFillColor)
         hasher.combine(isAudioPlayingBlock)
+        for span in richSpans {
+            hasher.combine(span.start)
+            hasher.combine(span.end)
+            hasher.combine(span.kind)
+            hasher.combine(span.href)
+        }
         for ann in effectiveAnnotations {
             hasher.combine(ann.id)
             hasher.combine(ann.quotedText)
@@ -573,6 +584,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 for range in ScriptFontRunDetector.cjkCharacterRanges(in: text) {
                     attributed.addAttribute(.font, value: cjkFont, range: NSRange(range, in: text))
                 }
+            }
+            if !richSpans.isEmpty {
+                applyRichSpans(to: attributed, baseFont: font)
             }
             let resolvedHighlights = resolveHighlights(in: attributed.string, annotations: effectiveAnnotations)
             applyInlineHighlights(to: attributed, highlights: resolvedHighlights)
@@ -900,6 +914,97 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 range: NSRange(location: spokenEnd, length: totalLength - spokenEnd)
             )
         }
+    }
+
+    private func applyRichSpans(to attributed: NSMutableAttributedString, baseFont: UIFont) {
+        let maxLength = attributed.length
+        guard maxLength > 0, !richSpans.isEmpty else { return }
+
+        for span in richSpans {
+            let start = max(0, min(span.start, maxLength))
+            let end = max(start, min(span.end, maxLength))
+            let length = end - start
+            guard length > 0 else { continue }
+            let range = NSRange(location: start, length: length)
+
+            switch span.kind {
+            case "bold":
+                var runs: [(NSRange, UIFont)] = []
+                attributed.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
+                    runs.append((subrange, (value as? UIFont) ?? baseFont))
+                }
+                for (subrange, currentFont) in runs {
+                    if let styled = fontWithAddedTrait(currentFont, trait: .traitBold) {
+                        attributed.addAttribute(.font, value: styled, range: subrange)
+                    } else {
+                        attributed.addAttribute(.strokeWidth, value: -2.0, range: subrange)
+                    }
+                }
+
+            case "italic":
+                var runs: [(NSRange, UIFont)] = []
+                attributed.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
+                    runs.append((subrange, (value as? UIFont) ?? baseFont))
+                }
+                for (subrange, currentFont) in runs {
+                    if let styled = fontWithAddedTrait(currentFont, trait: .traitItalic) {
+                        attributed.addAttribute(.font, value: styled, range: subrange)
+                    } else {
+                        attributed.addAttribute(.obliqueness, value: 0.16, range: subrange)
+                    }
+                }
+
+            case "code", "inline_code":
+                let monoSize = max(12, baseFont.pointSize * 0.88)
+                let monoFont = UIFont.monospacedSystemFont(ofSize: monoSize, weight: .regular)
+                attributed.addAttributes(
+                    [
+                        .font: monoFont,
+                        .backgroundColor: UIColor.secondarySystemFill
+                    ],
+                    range: range
+                )
+
+            case "strike":
+                attributed.addAttribute(
+                    .strikethroughStyle,
+                    value: NSUnderlineStyle.single.rawValue,
+                    range: range
+                )
+
+            case "link":
+                if let safeHref = MarkdownBlockProjector.sanitizedLinkURL(span.href),
+                   let url = URL(string: safeHref) {
+                    attributed.addAttributes(
+                        [
+                            .link: url,
+                            .underlineStyle: NSUnderlineStyle.single.rawValue
+                        ],
+                        range: range
+                    )
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func fontWithAddedTrait(
+        _ existingFont: UIFont,
+        trait: UIFontDescriptor.SymbolicTraits
+    ) -> UIFont? {
+        let descriptor = existingFont.fontDescriptor
+        let combined = descriptor.symbolicTraits.union(trait)
+        guard let styled = descriptor.withSymbolicTraits(combined) else {
+            return nil
+        }
+        if let cascade = descriptor.object(forKey: .cascadeList) as? [UIFontDescriptor],
+           !cascade.isEmpty {
+            let cascaded = styled.addingAttributes([.cascadeList: cascade])
+            return UIFont(descriptor: cascaded, size: existingFont.pointSize)
+        }
+        return UIFont(descriptor: styled, size: existingFont.pointSize)
     }
 }
 #endif

@@ -422,6 +422,32 @@ public final class LibraryStore: Sendable {
         try database.fetchTranscriptSegments(articleID: articleID)
     }
 
+    public func saveArticleDocument(_ document: LocalArticleDocumentRecord) throws {
+        try database.saveArticleDocument(document)
+    }
+
+    public func saveArticleDocument(
+        articleID: String,
+        contentVersion: Int,
+        contentFormat: String,
+        markdownBody: String?,
+        contentSha256: String?,
+        sidecar: MarkdownSidecar?
+    ) throws {
+        try database.saveArticleDocument(
+            articleID: articleID,
+            contentVersion: contentVersion,
+            contentFormat: contentFormat,
+            markdownBody: markdownBody,
+            contentSha256: contentSha256,
+            sidecar: sidecar
+        )
+    }
+
+    public func fetchArticleDocument(articleID: String) throws -> LocalArticleDocumentRecord? {
+        try database.fetchArticleDocument(articleID: articleID)
+    }
+
     // MARK: - Private Helpers
 
     private func mutateItem(
