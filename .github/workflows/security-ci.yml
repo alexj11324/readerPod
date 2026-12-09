@@ -17,6 +17,19 @@ on:
       - "infra/package.json"
       - "infra/package-lock.json"
       - "backend/pyproject.toml"
+      - "backend/uv.lock"
+      - "ios/Packages/ReaderPodCore/Package.swift"
+      - "ios/Packages/ReaderPodCore/Package.resolved"
+      - "ios/project.yml"
+      - "ios/Config/**"
+      - "ios/Apps/**/PrivacyInfo.xcprivacy"
+      - "ios/Apps/**/*.entitlements"
+      - "ios/Apps/**/Info.plist"
+      - "scripts/supply-chain-and-release-guard.sh"
+      - "scripts/ios-architecture-guard.sh"
+      - "scripts/test-gate-c-guards.mjs"
+      - "docs/governance/code-architecture-rule-registry.json"
+      - ".swiftlint.yml"
       - ".github/workflows/security-ci.yml"
       - ".gitleaks.toml"
   workflow_dispatch: {}
@@ -29,6 +42,31 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  supply-chain-and-release-guard:
+    name: Supply Chain, License & Release Constraints Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Run Supply Chain, Lockfile, License & Release Guard
+        run: |
+          set -euo pipefail
+          bash scripts/supply-chain-and-release-guard.sh
+          echo "- **Supply Chain, Lockfile, License & Release Guard**: PASS" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Gate C Guard Positive & Negative Proof Suite
+        run: |
+          set -euo pipefail
+          node scripts/test-gate-c-guards.mjs
+          echo "- **Gate C Guard Positive/Negative Proof Suite**: PASS" >> "$GITHUB_STEP_SUMMARY"
+
   codeql:
     name: CodeQL SAST (${{ matrix.language }})
     runs-on: ubuntu-latest
@@ -91,6 +129,7 @@ jobs:
           set -euo pipefail
           python -m pip install --upgrade pip
           pip install -e . pip-audit
+          bash ../scripts/supply-chain-and-release-guard.sh
           if pip-audit --desc on; then
             echo "- **backend pip-audit**: PASS (0 known vulnerabilities)" >> "$GITHUB_STEP_SUMMARY"
           else
