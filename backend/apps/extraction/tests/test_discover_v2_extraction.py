@@ -151,17 +151,37 @@ def test_fxtwitter_extracts_standard_x_post_with_quote_and_never_falls_back_to_p
 def test_firecrawl_local_rejects_cloud_host_and_runs_local_container_before_browser_run() -> None:
     # 1. FirecrawlLocalProvider MUST reject api.firecrawl.dev & *.firecrawl.dev
     assert FirecrawlLocalProvider.is_cloud_host("https://api.firecrawl.dev") is True
-    assert FirecrawlLocalProvider.is_cloud_host("https://eu.firecrawl.dev/v1/scrape") is True
+    assert FirecrawlLocalProvider.is_cloud_host("https://eu.firecrawl.dev/v2/scrape") is True
     assert FirecrawlLocalProvider.is_cloud_host("http://firecrawl-local.internal:3002") is False
+
+    # Official `firecrawl-local` serves Firecrawl v2 only (`/v2/scrape`); v0/v1 return 404.
+    assert (
+        FirecrawlLocalProvider.resolve_scrape_url("http://firecrawl-local.internal:3002")
+        == "http://firecrawl-local.internal:3002/v2/scrape"
+    )
+    assert (
+        FirecrawlLocalProvider.resolve_scrape_url("http://firecrawl-local.internal:3002/v2/")
+        == "http://firecrawl-local.internal:3002/v2/scrape"
+    )
+    assert (
+        FirecrawlLocalProvider.resolve_scrape_url("http://firecrawl-local.internal:3002/v2/scrape")
+        == "http://firecrawl-local.internal:3002/v2/scrape"
+    )
+    assert (
+        FirecrawlLocalProvider.resolve_scrape_url("http://firecrawl-local.internal:3002/v1/scrape")
+        == "http://firecrawl-local.internal:3002/v2/scrape"
+    )
 
     cloud_blocked = FirecrawlLocalProvider(base_url="https://api.firecrawl.dev")
     assert cloud_blocked.is_configured is False
 
-    # 2. Local container endpoint succeeds cleanly at $0 API cost
+    # 2. Local container endpoint succeeds cleanly at $0 API cost via /v2/scrape + Bearer token
     local_calls: list[str] = []
+    local_auth_headers: list[str | None] = []
 
     def local_handler(request: httpx.Request) -> httpx.Response:
         local_calls.append(str(request.url))
+        local_auth_headers.append(request.headers.get("authorization"))
         body = json.loads(request.content.decode("utf-8"))
         assert body["url"] == "https://spa-essay.example.org/post"
         return httpx.Response(
@@ -187,6 +207,7 @@ def test_firecrawl_local_rejects_cloud_host_and_runs_local_container_before_brow
     local_client = httpx.Client(transport=httpx.MockTransport(local_handler))
     local_provider = FirecrawlLocalProvider(
         base_url="http://firecrawl-local.internal:3002",
+        token="fc-local-secret",
         client=local_client,
     )
     browser_stub = _StubFetcher({}, provider_name="cf_browser_run")
@@ -214,7 +235,8 @@ def test_firecrawl_local_rejects_cloud_host_and_runs_local_container_before_brow
     res = service.extract("https://spa-essay.example.org/post")
     local_client.close()
 
-    assert local_calls == ["http://firecrawl-local.internal:3002/v1/scrape"]
+    assert local_calls == ["http://firecrawl-local.internal:3002/v2/scrape"]
+    assert local_auth_headers == ["Bearer fc-local-secret"]
     assert res.provider_used == "firecrawl_local"
     assert res.access_state == "public_full"
     assert res.cost_units == 0.0

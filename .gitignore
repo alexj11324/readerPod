@@ -9,6 +9,7 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+ios/Config/Local.xcconfig
 *.pem
 *.key
 *.p12

@@ -1,0 +1,19 @@
+# Default repository owner
+* @alexj11324
+
+# CI/CD, governance, and repository rules
+/.github/ @alexj11324
+/.mergify.yml @alexj11324
+/AGENTS.md @alexj11324
+/.specify/ @alexj11324
+/scripts/ @alexj11324
+
+# Architecture & specifications
+/docs/adr/ @alexj11324
+/specs/ @alexj11324
+
+# Application domains
+/ios/ @alexj11324
+/backend/ @alexj11324
+/infra/ @alexj11324
+/evals/ @alexj11324

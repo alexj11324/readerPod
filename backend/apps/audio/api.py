@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -29,6 +30,7 @@ from apps.audio.service import (
 )
 from apps.library.models import LibraryItem
 
+logger = logging.getLogger(__name__)
 router = Router(tags=["reader-audio"])
 
 AnnotationKindLiteral = Literal["highlight", "note", "bookmark"]
@@ -880,12 +882,13 @@ def transcribe_missing_transcript(
                     "message": exc.message,
                 }
             )
-        except Exception as exc:
+        except Exception:
+            logger.exception("Fish Audio transcribe-2-pro request failed")
             yield _sse_frame(
                 {
                     "type": "error",
                     "code": "STT_UPSTREAM_ERROR",
-                    "message": f"Fish Audio transcribe-2-pro request failed: {exc}",
+                    "message": "Fish Audio transcribe-2-pro request failed.",
                 }
             )
 

@@ -112,6 +112,7 @@ export interface Env
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
   FIRECRAWL_LOCAL_URL?: string;
+  FIRECRAWL_LOCAL_TOKEN?: string;
   CF_BROWSER_RUN_URL?: string;
   CF_BROWSER_RUN_TOKEN?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
@@ -3117,6 +3118,7 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.FIRECRAWL_API_KEY ? { FIRECRAWL_API_KEY: env.FIRECRAWL_API_KEY } : {}),
       ...(env.RSSHUB_BASE_URL ? { RSSHUB_BASE_URL: env.RSSHUB_BASE_URL } : {}),
       ...(env.FIRECRAWL_LOCAL_URL ? { FIRECRAWL_LOCAL_URL: env.FIRECRAWL_LOCAL_URL } : {}),
+      ...(env.FIRECRAWL_LOCAL_TOKEN ? { FIRECRAWL_LOCAL_TOKEN: env.FIRECRAWL_LOCAL_TOKEN } : {}),
       ...(env.CF_BROWSER_RUN_URL ? { CF_BROWSER_RUN_URL: env.CF_BROWSER_RUN_URL } : {}),
       ...(env.ALLOW_PAID_EXTRACTION_FALLBACK
         ? { ALLOW_PAID_EXTRACTION_FALLBACK: env.ALLOW_PAID_EXTRACTION_FALLBACK }

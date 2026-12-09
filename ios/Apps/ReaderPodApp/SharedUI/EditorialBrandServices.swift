@@ -258,15 +258,23 @@ public enum BrandfetchLogoService {
         clientID != nil
     }
 
-    /// Official Brandfetch Logo API URL for a horizontal light wordmark PNG (`fallback/404` for clean degradation).
-    public nonisolated static func wordmarkURL(for rawDomain: String) -> URL? {
+    public enum LogoTheme: String, Sendable {
+        /// Light-colored logo intended for dark backgrounds (e.g. brand-colored editorial mastheads).
+        case light
+        /// Dark-colored logo intended for light backgrounds (converted to crisp white on dark mastheads if transparent).
+        case dark
+    }
+
+    /// Official Brandfetch Logo API URL for a horizontal wordmark PNG sized by height (`h/84` = 3x Retina for 28pt),
+    /// preserving the logo's native aspect ratio with `fallback/404` for clean degradation.
+    public nonisolated static func wordmarkURL(for rawDomain: String, theme: LogoTheme = .light) -> URL? {
         guard let clientID,
               let domain = cleanLookupDomain(from: rawDomain),
               let encodedDomain = domain.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let encodedClient = clientID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return nil
         }
-        return URL(string: "https://cdn.brandfetch.io/domain/\(encodedDomain)/w/520/h/120/theme/light/fallback/404/logo.png?c=\(encodedClient)")
+        return URL(string: "https://cdn.brandfetch.io/domain/\(encodedDomain)/h/84/theme/\(theme.rawValue)/fallback/404/logo.png?c=\(encodedClient)")
     }
 
     /// Official Brandfetch Logo API URL for a crisp 128x128 square icon PNG (`fallback/404` for clean cascade to favicon).
@@ -295,15 +303,25 @@ public enum BrandfetchLogoService {
             case .missing: return nil
             }
         }
-        if let url = wordmarkURL(for: domain),
-           let cached = RemoteImageCache.shared.cachedImage(for: url) {
-            let resolved = ResolvedWordmark(image: cached, needsWhiteTint: imageNeedsWhiteTint(cached))
+        if let lightURL = wordmarkURL(for: domain, theme: .light),
+           let cachedLight = RemoteImageCache.shared.memoryImage(for: lightURL),
+           let resolved = evaluateMastheadWordmark(cachedLight, forceWhiteTintIfTransparent: false) {
+            lock.withLock { $0[domain] = .found(resolved) }
+            return resolved
+        }
+        if let darkURL = wordmarkURL(for: domain, theme: .dark),
+           let cachedDark = RemoteImageCache.shared.memoryImage(for: darkURL),
+           let resolved = evaluateMastheadWordmark(cachedDark, forceWhiteTintIfTransparent: true) {
             lock.withLock { $0[domain] = .found(resolved) }
             return resolved
         }
         return nil
     }
 
+    /// Resolves a horizontal wordmark following Brandfetch's documented dark-background pattern:
+    /// 1) Request `theme/light` (purpose-built light wordmark for dark mastheads).
+    /// 2) If missing (404), fall back to `theme/dark` and tint transparent artwork pure white
+    ///    (rejecting opaque non-transparent white boxes so we never render a solid white rectangle).
     public static func resolveWordmark(for rawDomain: String) async -> ResolvedWordmark? {
         guard let domain = cleanLookupDomain(from: rawDomain) else { return nil }
         if let state = lock.withLock({ $0[domain] }) {
@@ -312,22 +330,50 @@ public enum BrandfetchLogoService {
             case .missing: return nil
             }
         }
-        guard let url = wordmarkURL(for: domain) else { return nil }
-        guard let image = await RemoteImageCache.shared.image(for: url),
-              image.size.width >= 24,
-              image.size.height >= 10 else {
-            lock.withLock { $0[domain] = .missing }
-            return nil
+        guard let lightURL = wordmarkURL(for: domain, theme: .light) else { return nil }
+        if let lightImage = await RemoteImageCache.shared.image(for: lightURL),
+           let resolved = evaluateMastheadWordmark(lightImage, forceWhiteTintIfTransparent: false) {
+            lock.withLock { $0[domain] = .found(resolved) }
+            return resolved
         }
-        let resolved = ResolvedWordmark(image: image, needsWhiteTint: imageNeedsWhiteTint(image))
-        lock.withLock { $0[domain] = .found(resolved) }
-        return resolved
+        if let darkURL = wordmarkURL(for: domain, theme: .dark),
+           let darkImage = await RemoteImageCache.shared.image(for: darkURL),
+           let resolved = evaluateMastheadWordmark(darkImage, forceWhiteTintIfTransparent: true) {
+            lock.withLock { $0[domain] = .found(resolved) }
+            return resolved
+        }
+        lock.withLock { $0[domain] = .missing }
+        return nil
     }
 
-    /// Checks whether opaque pixels in a returned wordmark are predominantly dark (`luminance < 0.42`)
-    /// so dark-only publisher logos automatically render crisp white on dark editorial mastheads.
-    private static func imageNeedsWhiteTint(_ image: UIImage) -> Bool {
-        guard let cgImage = image.cgImage else { return false }
+    private static func evaluateMastheadWordmark(
+        _ image: UIImage,
+        forceWhiteTintIfTransparent: Bool
+    ) -> ResolvedWordmark? {
+        guard image.size.width >= 24, image.size.height >= 10 else { return nil }
+        let analysis = analyzeWordmarkPixels(image)
+        if forceWhiteTintIfTransparent {
+            // Never apply `.renderingMode(.template)` to an opaque non-transparent rectangle (would render solid white box).
+            guard analysis.hasTransparentBackdrop else { return nil }
+            return ResolvedWordmark(image: image, needsWhiteTint: true)
+        }
+        let needsWhiteTint = analysis.averageLuminance < 0.42 && analysis.hasTransparentBackdrop
+        // If `theme/light` is somehow an opaque dark-on-dark or dark-on-light box with no alpha, reject it cleanly.
+        if analysis.averageLuminance < 0.30 && !analysis.hasTransparentBackdrop {
+            return nil
+        }
+        return ResolvedWordmark(image: image, needsWhiteTint: needsWhiteTint)
+    }
+
+    private struct WordmarkPixelAnalysis {
+        let averageLuminance: Double
+        let hasTransparentBackdrop: Bool
+    }
+
+    private static func analyzeWordmarkPixels(_ image: UIImage) -> WordmarkPixelAnalysis {
+        guard let cgImage = image.cgImage else {
+            return WordmarkPixelAnalysis(averageLuminance: 1.0, hasTransparentBackdrop: false)
+        }
         let sampleW = 32
         let sampleH = 16
         let bytesPerRow = sampleW * 4
@@ -342,25 +388,42 @@ public enum BrandfetchLogoService {
                   space: colorSpace,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
-            return false
+            return WordmarkPixelAnalysis(averageLuminance: 1.0, hasTransparentBackdrop: false)
         }
         ctx.clear(CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
         var weightedLumaSum: Double = 0
         var opaqueCount: Double = 0
-        for i in stride(from: 0, to: pixels.count, by: 4) {
-            let alpha = pixels[i + 3]
-            guard alpha >= 180 else { continue }
-            let a = Double(alpha) / 255.0
-            let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
-            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
-            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
-            weightedLumaSum += (0.2126 * r + 0.7152 * g + 0.0722 * b)
-            opaqueCount += 1
+        var transparentBorderCount = 0
+        var totalBorderCount = 0
+
+        for y in 0..<sampleH {
+            for x in 0..<sampleW {
+                let i = (y * sampleW + x) * 4
+                let alpha = pixels[i + 3]
+                let isBorder = (x == 0 || x == sampleW - 1 || y == 0 || y == sampleH - 1)
+                if isBorder {
+                    totalBorderCount += 1
+                    if alpha < 120 {
+                        transparentBorderCount += 1
+                    }
+                }
+                guard alpha >= 180 else { continue }
+                let a = Double(alpha) / 255.0
+                let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
+                let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
+                let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
+                weightedLumaSum += (0.2126 * r + 0.7152 * g + 0.0722 * b)
+                opaqueCount += 1
+            }
         }
-        guard opaqueCount >= 6 else { return false }
-        return (weightedLumaSum / opaqueCount) < 0.42
+        let avgLuma = opaqueCount >= 6 ? (weightedLumaSum / opaqueCount) : 1.0
+        let hasTransparentBackdrop = totalBorderCount > 0 && (Double(transparentBorderCount) / Double(totalBorderCount)) >= 0.25
+        return WordmarkPixelAnalysis(
+            averageLuminance: avgLuma,
+            hasTransparentBackdrop: hasTransparentBackdrop
+        )
     }
     #endif
 }

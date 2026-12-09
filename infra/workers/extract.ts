@@ -46,6 +46,7 @@ export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv {
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
   FIRECRAWL_LOCAL_URL?: string;
+  FIRECRAWL_LOCAL_TOKEN?: string;
   CF_BROWSER_RUN_URL?: string;
   CF_BROWSER_RUN_TOKEN?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
@@ -2921,26 +2922,43 @@ export function isFirecrawlCloudEndpoint(rawUrl: string): boolean {
   }
 }
 
-async function fetchFirecrawlLocalFallback(
-  targetUrl: string,
-  localBaseUrl: string
-): Promise<WebExtractResponse | null> {
+export function resolveFirecrawlLocalScrapeUrl(localBaseUrl: string): string | null {
+  const trimmed = localBaseUrl.trim();
   // Strictly prohibit cloud calls from the Firecrawl Local tier (Issue #9 & #11, ADR-0011)
-  if (!localBaseUrl.trim() || isFirecrawlCloudEndpoint(localBaseUrl)) {
+  if (!trimmed || isFirecrawlCloudEndpoint(trimmed)) {
     return null;
   }
-  const endpoint = `${localBaseUrl.replace(/\/+$/, "")}/v1/scrape`;
+  const normalizedBase = trimmed
+    .replace(/\/+$/, "")
+    .replace(/\/v[12](?:\/scrape)?$/i, "");
+  return `${normalizedBase}/v2/scrape`;
+}
+
+async function fetchFirecrawlLocalFallback(
+  targetUrl: string,
+  localBaseUrl: string,
+  localToken?: string
+): Promise<WebExtractResponse | null> {
+  const endpoint = resolveFirecrawlLocalScrapeUrl(localBaseUrl);
+  if (!endpoint) {
+    return null;
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FIRECRAWL_LOCAL_TIMEOUT_MS);
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  const trimmedToken = (localToken || "").trim();
+  if (trimmedToken) {
+    headers.Authorization = `Bearer ${trimmedToken}`;
+  }
 
   try {
     const resp = await fetch(endpoint, {
       method: "POST",
       signal: controller.signal,
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
+      headers,
       body: JSON.stringify({
         url: targetUrl,
         formats: ["html", "markdown"],
@@ -3830,12 +3848,16 @@ export async function handleWebExtract(
     const skippedProviders: string[] = [];
 
     if (isThinExtraction(bestResult) && !suppliedHtml.trim()) {
-      // Stage 2a: Firecrawl Local (non-cloud container only)
+      // Stage 2a: Firecrawl Local v2 (non-cloud container only)
       const firecrawlLocalUrl = (env?.FIRECRAWL_LOCAL_URL || "").trim();
       if (!firecrawlLocalUrl || isFirecrawlCloudEndpoint(firecrawlLocalUrl)) {
         skippedProviders.push("firecrawl_local");
       } else {
-        const localResult = await fetchFirecrawlLocalFallback(effectiveUrl, firecrawlLocalUrl);
+        const localResult = await fetchFirecrawlLocalFallback(
+          effectiveUrl,
+          firecrawlLocalUrl,
+          env?.FIRECRAWL_LOCAL_TOKEN
+        );
         bestResult = pickRicherExtraction(bestResult, localResult);
       }
 

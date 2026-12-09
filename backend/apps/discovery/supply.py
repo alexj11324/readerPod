@@ -423,6 +423,13 @@ BROWSER_USER_AGENT = (
 )
 
 
+def _host_matches_domain(url: str, domain: str) -> bool:
+    """Return True only when the parsed URL hostname equals `domain` or is a strict subdomain."""
+    host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    target = domain.lower().lstrip(".")
+    return bool(host) and (host == target or host.endswith(f".{target}"))
+
+
 def default_conditional_fetch(
     url: str,
     etag: str | None = None,
@@ -431,7 +438,7 @@ def default_conditional_fetch(
 ) -> HttpConditionalResponse:
     """SSRF-guarded conditional HTTP GET honoring ETag / Last-Modified and byte cap."""
     safe_url = assert_safe_public_url(url)
-    is_xworkmind = (urlsplit(safe_url).hostname or "").lower().endswith("xworkmind.com")
+    is_xworkmind = _host_matches_domain(safe_url, "xworkmind.com")
     headers: dict[str, str] = {"User-Agent": BROWSER_USER_AGENT if is_xworkmind else USER_AGENT}
     if etag and not is_xworkmind:
         headers["If-None-Match"] = etag
@@ -495,11 +502,11 @@ def _unwrap_techmeme_link(link: str, raw_desc: str) -> str | None:
     )
     if headline_match:
         candidate = html.unescape(headline_match.group(1)).strip()
-        if candidate.startswith(("http://", "https://")) and "techmeme.com" not in candidate.lower():
+        if candidate.startswith(("http://", "https://")) and not _host_matches_domain(candidate, "techmeme.com"):
             return candidate
     for match in re.finditer(r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"']", raw_desc, re.I):
         candidate = html.unescape(match.group(1)).strip()
-        if candidate.startswith(("http://", "https://")) and "techmeme.com" not in candidate.lower():
+        if candidate.startswith(("http://", "https://")) and not _host_matches_domain(candidate, "techmeme.com"):
             parsed_cand = urlsplit(candidate)
             if parsed_cand.path and parsed_cand.path not in ("/", ""):
                 return candidate
@@ -514,7 +521,7 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
         link = str(entry.get("link") or "").strip()
         title = _strip_html(str(entry.get("title") or ""))
         raw_desc = str(entry.get("summary") or entry.get("description") or "")
-        if source.site_domain == "techmeme.com" or "techmeme.com/" in link.lower():
+        if source.site_domain == "techmeme.com" or _host_matches_domain(link, "techmeme.com"):
             unwrapped = _unwrap_techmeme_link(link, raw_desc)
             if not unwrapped:
                 continue

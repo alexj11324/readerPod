@@ -33,6 +33,7 @@ import {
   handleWebExtract,
   isFirecrawlCloudEndpoint,
   parseXStatusUrl,
+  resolveFirecrawlLocalScrapeUrl,
 } from "../extract.ts";
 import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
 
@@ -642,6 +643,87 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
       assert.equal(priv.ok, false);
       assert.equal(priv.unavailableReason, "privacy_violation");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("calls Firecrawl Local /v2/scrape (with Bearer token) on thin Stage 1 SPA pages and rejects cloud hosts", async () => {
+    assert.equal(resolveFirecrawlLocalScrapeUrl("https://api.firecrawl.dev"), null);
+    assert.equal(resolveFirecrawlLocalScrapeUrl("https://eu.firecrawl.dev/v2/scrape"), null);
+    assert.equal(
+      resolveFirecrawlLocalScrapeUrl("http://firecrawl-local.internal:3002"),
+      "http://firecrawl-local.internal:3002/v2/scrape"
+    );
+    assert.equal(
+      resolveFirecrawlLocalScrapeUrl("http://firecrawl-local.internal:3002/v2/"),
+      "http://firecrawl-local.internal:3002/v2/scrape"
+    );
+    assert.equal(
+      resolveFirecrawlLocalScrapeUrl("http://firecrawl-local.internal:3002/v2/scrape"),
+      "http://firecrawl-local.internal:3002/v2/scrape"
+    );
+    assert.equal(
+      resolveFirecrawlLocalScrapeUrl("http://firecrawl-local.internal:3002/v1/scrape"),
+      "http://firecrawl-local.internal:3002/v2/scrape"
+    );
+
+    const originalFetch = globalThis.fetch;
+    const calls = [];
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push({ url: target, method: init?.method || "GET", headers: init?.headers || {}, body: init?.body });
+      if (target === "https://spa-target.example.org/essay") {
+        return new Response("<html><body><div id='root'>Loading...</div></body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (target === "http://firecrawl-local.internal:3002/v2/scrape") {
+        return Response.json({
+          success: true,
+          data: {
+            html:
+              "<html><head><title>Firecrawl Local V2 Rendered Essay</title></head>" +
+              "<body><article><h1>Firecrawl Local V2 Rendered Essay</h1>" +
+              `<p>${"Substantive long-form engineering essay rendered by Firecrawl Local v2. ".repeat(20)}</p>` +
+              `<p>${"Second detailed paragraph confirming full body recovery after SPA shell. ".repeat(15)}</p>` +
+              "</article></body></html>",
+            metadata: {
+              title: "Firecrawl Local V2 Rendered Essay",
+              sourceURL: "https://spa-target.example.org/essay",
+              statusCode: 200,
+            },
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const resp = await handleWebExtract(
+        new Request("https://api.readerpod.app/v1/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://spa-target.example.org/essay", context: "discover" }),
+        }),
+        {
+          FIRECRAWL_LOCAL_URL: "http://firecrawl-local.internal:3002",
+          FIRECRAWL_LOCAL_TOKEN: "local-container-token",
+        }
+      );
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.extractor_provider, "firecrawl_local");
+      assert.equal(data.title, "Firecrawl Local V2 Rendered Essay");
+      const localCall = calls.find((c) => c.url.startsWith("http://firecrawl-local.internal:3002"));
+      assert.ok(localCall, "Expected Stage 2a Firecrawl Local v2 request");
+      assert.equal(localCall.url, "http://firecrawl-local.internal:3002/v2/scrape");
+      assert.equal(localCall.headers.Authorization, "Bearer local-container-token");
+      const parsedBody = JSON.parse(String(localCall.body));
+      assert.equal(parsedBody.url, "https://spa-target.example.org/essay");
+      assert.deepEqual(parsedBody.formats, ["html", "markdown"]);
+      assert.equal(parsedBody.onlyMainContent, true);
     } finally {
       globalThis.fetch = originalFetch;
     }

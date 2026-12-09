@@ -167,11 +167,11 @@ struct ArticlePublicationMastheadView: View {
                 .renderingMode(.template)
                 .scaledToFit()
                 .foregroundStyle(.white)
-                .frame(maxWidth: 220, maxHeight: 28)
+                .frame(maxWidth: 240, maxHeight: 28)
         } else {
             baseImage
                 .scaledToFit()
-                .frame(maxWidth: 220, maxHeight: 28)
+                .frame(maxWidth: 240, maxHeight: 28)
         }
     }
     #endif
