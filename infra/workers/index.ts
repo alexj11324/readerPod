@@ -527,7 +527,7 @@ export async function callVertexGeminiDetailed(
   };
 }
 
-const ALLOWED_VERTEX_REGIONS = new Set(["global", "us-central1", "us"]);
+const ALLOWED_VERTEX_REGIONS = new Set(["global", "us"]);
 
 function sanitizeVertexRegion(raw: string | undefined): string | undefined {
   const cleaned = (raw || "").trim().toLowerCase();
@@ -609,17 +609,15 @@ async function openHedgedVertexGeminiStream(
   systemInstruction: string,
   userPrompt: string,
   options: {
-    forcedRegion?: string;
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
   } = {}
 ): Promise<HedgedVertexStreamWinner> {
   const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
-  const hedgeRegion = sanitizeVertexRegion(env.CF_VERTEX_HEDGE_REGION) || primaryRegion;
-  const attemptRegions = options.forcedRegion
-    ? [options.forcedRegion]
-    : [primaryRegion, hedgeRegion, primaryRegion];
+  const defaultHedgeRegion = primaryRegion === "global" ? "us" : "global";
+  const hedgeRegion = sanitizeVertexRegion(env.CF_VERTEX_HEDGE_REGION) || defaultHedgeRegion;
+  const attemptRegions = [primaryRegion, hedgeRegion, primaryRegion];
   const maxAttempts = Math.min(STREAM_HEDGE_MAX_ATTEMPTS, attemptRegions.length);
 
   const configuredDelay = Number(env.TRANSLATION_HEDGE_DELAY_MS);
@@ -882,7 +880,6 @@ export async function handleLiveBlockTranslationStream(
     target_lang?: string;
     article_title?: string;
     article_context?: string;
-    vertex_region?: string;
     blocks?: Array<{ locator_id: string; text: string }>;
   };
   try {
@@ -897,7 +894,6 @@ export async function handleLiveBlockTranslationStream(
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
   const articleContext = (body.article_context || "").trim();
-  const forcedVertexRegion = sanitizeVertexRegion(body.vertex_region);
   const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
 
   const encoder = new TextEncoder();
@@ -995,8 +991,7 @@ export async function handleLiveBlockTranslationStream(
         const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
         let streamAttemptsLaunched = 0;
         let streamWinnerAttempt = 0;
-        let streamWinnerRegion = forcedVertexRegion || sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
-        let forcedRegionError: string | null = null;
+        let streamWinnerRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
 
         if (missBlocks.length > 0 && !closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
@@ -1036,7 +1031,6 @@ export async function handleLiveBlockTranslationStream(
               systemInstruction,
               userPrompt,
               {
-                forcedRegion: forcedVertexRegion,
                 thinkingLevel: "LOW",
                 signal: upstreamAbort.signal,
               }
@@ -1198,19 +1192,12 @@ export async function handleLiveBlockTranslationStream(
                 }
               }
             }
-          } catch (streamErr) {
-            if (forcedVertexRegion) {
-              forcedRegionError =
-                streamErr instanceof Error ? streamErr.message : String(streamErr);
-            }
+          } catch {
             // Fall through to individual retry for any unverified missBlocks when client is still connected
           }
 
           // Bounded individual fallback for any blocks missed or failing quality validation
-          // (skipped when caller explicitly probed a single `vertex_region` and it errored)
-          const failedBlocks = forcedRegionError
-            ? []
-            : missBlocks.filter((b) => !verified.has(b.locator_id));
+          const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
           if (!closed && failedBlocks.length > 0) {
             const retryTargets = failedBlocks.slice(0, 4);
             await Promise.all(
@@ -1277,12 +1264,6 @@ export async function handleLiveBlockTranslationStream(
                   attempts: streamAttemptsLaunched,
                   winner_attempt: streamWinnerAttempt,
                   winner_region: streamWinnerRegion,
-                }
-              : {}),
-            ...(forcedVertexRegion
-              ? {
-                  requested_region: forcedVertexRegion,
-                  ...(forcedRegionError ? { region_error: forcedRegionError } : {}),
                 }
               : {}),
           })

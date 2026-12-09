@@ -1716,7 +1716,8 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       assert.equal(attemptCount, 2);
       assert.equal(attempt1Aborted, true, "Stalled Attempt 1 must be aborted immediately once Attempt 2 wins");
       assert.deepEqual(seenSkipCacheHeaders, ["true", "true"]);
-      assert.ok(seenUrls.every((u) => u.includes("gemini-3.8-flash:streamGenerateContent?alt=sse")));
+      assert.ok(seenUrls[0].includes("/locations/global/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"));
+      assert.ok(seenUrls[1].includes("/locations/us/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"));
 
       const blockEvent = events.find((e) => e.type === "block");
       assert.deepEqual(blockEvent, {
@@ -1733,7 +1734,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         hedged: true,
         attempts: 2,
         winner_attempt: 2,
-        winner_region: "global",
+        winner_region: "us",
       });
     } finally {
       globalThis.fetch = originalFetch;
