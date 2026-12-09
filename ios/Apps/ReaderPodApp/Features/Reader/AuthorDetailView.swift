@@ -15,6 +15,8 @@ public struct AuthorDetailView: View {
     public let authorName: String
     public let sourceDomainHint: String?
     public let sourceArticleURLHint: String?
+    public let authorID: String?
+    public let authorAvatarURLHint: String?
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.dismiss) private var dismiss
@@ -37,6 +39,7 @@ public struct AuthorDetailView: View {
         var id: String { rawValue }
     }
     @State private var isLoadingFeed: Bool = false
+    @State private var isRefreshingInBackground: Bool = false
     @State private var feedErrorMessage: String? = nil
     @State private var resolvedProfile: AuthorEntityProfile? = nil
 
@@ -44,16 +47,38 @@ public struct AuthorDetailView: View {
         authorName: String,
         sourceDomain: String? = nil,
         sourceArticleURL: String? = nil,
+        authorID: String? = nil,
+        authorAvatarURL: String? = nil,
         store: ReaderPodAppStore
     ) {
         self.authorName = authorName
         self.sourceDomainHint = sourceDomain
         self.sourceArticleURLHint = sourceArticleURL
+        self.authorID = authorID
+        self.authorAvatarURLHint = authorAvatarURL
         self.store = store
     }
 
+    private var compatibleResolvedProfile: AuthorEntityProfile? {
+        guard let profile = resolvedProfile,
+              AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: profile.displayName) else {
+            return nil
+        }
+        return profile
+    }
+
+    private var effectiveAuthorID: String? {
+        if let raw = compatibleResolvedProfile?.authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        if let raw = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
     private var displayAuthorName: String {
-        if let name = resolvedProfile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let name = compatibleResolvedProfile?.displayName.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty {
             return name
         }
@@ -61,7 +86,15 @@ public struct AuthorDetailView: View {
     }
 
     private var targetAuthorNames: Set<String> {
-        Set([authorName, displayAuthorName].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+        var names: Set<String> = []
+        let trimmedRaw = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRaw.isEmpty { names.insert(trimmedRaw) }
+        let trimmedDisplay = displayAuthorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDisplay.isEmpty,
+           AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: trimmedDisplay) {
+            names.insert(trimmedDisplay)
+        }
+        return names
     }
 
     private var targetXHandle: String? {
@@ -126,7 +159,8 @@ public struct AuthorDetailView: View {
             }
 
             let rowArtworkURL = ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString
-                ?? AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay)?.absoluteString
+                ?? item.authorAvatarURL
+                ?? AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain)?.absoluteString
 
             return DiscoverCardItem(
                 id: "local-\(item.id)",
@@ -135,6 +169,8 @@ public struct AuthorDetailView: View {
                 sourceName: item.authorsDisplay.isEmpty ? displayAuthorName : item.authorsDisplay,
                 sourceDomain: item.sourceDomain,
                 authors: item.authors.isEmpty ? [displayAuthorName] : item.authors,
+                primaryAuthorID: item.authorID ?? effectiveAuthorID,
+                authorAvatarURL: item.authorAvatarURL ?? resolvedAvatarURL?.absoluteString,
                 title: item.title,
                 summary: item.summary,
                 detectedLanguage: "en",
@@ -195,7 +231,7 @@ public struct AuthorDetailView: View {
     }
 
     private var primaryDomain: String {
-        if let profileDomain = resolvedProfile?.domain, !profileDomain.isEmpty {
+        if let profileDomain = compatibleResolvedProfile?.domain, !profileDomain.isEmpty {
             return profileDomain
         }
         if let hint = sourceDomainHint?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -203,7 +239,7 @@ public struct AuthorDetailView: View {
            !AuthorDirectory.isSharedHostingDomain(hint) {
             return hint
         }
-        if let localProfile = AuthorDirectory.profile(forAuthorName: authorName),
+        if let localProfile = AuthorDirectory.profile(forAuthorID: authorID, authorName: authorName, domain: sourceDomainHint),
            !localProfile.domain.isEmpty {
             return localProfile.domain
         }
@@ -236,14 +272,34 @@ public struct AuthorDetailView: View {
     }
 
     private var resolvedAvatarURL: URL? {
-        if let raw = resolvedProfile?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty,
-           let url = URL(string: raw),
-           let scheme = url.scheme?.lowercased(),
-           scheme == "https" || scheme == "http" {
+        if let raw = compatibleResolvedProfile?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = Self.validHTTPURL(raw) {
             return url
         }
-        return AuthorAvatarCache.url(itemID: "", authorName: displayAuthorName)
+        if let hint = authorAvatarURLHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = Self.validHTTPURL(hint) {
+            return url
+        }
+        return AuthorAvatarCache.url(
+            authorID: effectiveAuthorID,
+            itemID: "",
+            authorName: displayAuthorName,
+            domain: normalizedDomain.isEmpty ? sourceDomainHint : normalizedDomain
+        )
+    }
+
+    private var displayedArticleCount: Int {
+        max(compatibleResolvedProfile?.articleCount ?? 0, combinedEssays.count)
+    }
+
+    private static func validHTTPURL(_ raw: String) -> URL? {
+        guard !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return nil
+        }
+        return url
     }
 
     private var notificationDefaultsKey: String {
@@ -271,7 +327,7 @@ public struct AuthorDetailView: View {
 
     private var resolvedFeedURL: String? {
         if let discoveredFeedURL, !discoveredFeedURL.isEmpty { return discoveredFeedURL }
-        if let profileFeed = resolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty {
+        if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !profileFeed.isEmpty {
             return profileFeed
         }
         // Fail-closed: NEVER fabricate a guessed `https://<domain>/feed` URL on the client.
@@ -283,7 +339,7 @@ public struct AuthorDetailView: View {
         if AuthorIdentityMatcher.isSharedHostingDomain(normalizedDomain) {
             return true
         }
-        if let profile = resolvedProfile {
+        if let profile = compatibleResolvedProfile {
             if !profile.isPersonalSite {
                 return true
             }
@@ -378,7 +434,7 @@ public struct AuthorDetailView: View {
         .onAppear {
             notificationsEnabled = UserDefaults.standard.bool(forKey: notificationDefaultsKey)
         }
-        .task(id: authorName) {
+        .task(id: "\(authorID ?? "")|\(authorName)|\(sourceDomainHint ?? "")") {
             await loadAuthorProfileAndFeed()
         }
         .alert(
@@ -469,8 +525,16 @@ public struct AuthorDetailView: View {
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.center)
 
-                if !normalizedDomain.isEmpty {
-                    Text(normalizedDomain)
+                let subtitleText: String = {
+                    var parts: [String] = []
+                    if !normalizedDomain.isEmpty { parts.append(normalizedDomain) }
+                    if displayedArticleCount > 0 {
+                        parts.append(displayedArticleCount == 1 ? "1 article" : "\(displayedArticleCount) articles")
+                    }
+                    return parts.joined(separator: " · ")
+                }()
+                if !subtitleText.isEmpty {
+                    Text(subtitleText)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -570,11 +634,11 @@ public struct AuthorDetailView: View {
             .padding(.vertical, 16)
         } else {
             LazyVStack(alignment: .leading, spacing: 20) {
-                if isLoadingFeed {
+                if isLoadingFeed || isRefreshingInBackground {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Checking for latest articles…")
+                        Text(isRefreshingInBackground ? "Updating articles…" : "Checking for latest articles…")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -621,8 +685,10 @@ public struct AuthorDetailView: View {
                             return nil
                         }
                         if let cachedRowAvatar = AuthorAvatarCache.url(
+                            authorID: essay.primaryAuthorID ?? effectiveAuthorID,
                             itemID: essay.articleID,
-                            authorName: essay.primaryAuthor
+                            authorName: essay.primaryAuthor,
+                            domain: essay.sourceDomain
                         ) {
                             return cachedRowAvatar
                         }
@@ -712,37 +778,66 @@ public struct AuthorDetailView: View {
 
     @MainActor
     private func loadAuthorProfileAndFeed(forceRefresh: Bool = false) async {
-        isLoadingFeed = true
         feedErrorMessage = nil
-        defer { isLoadingFeed = false }
+        defer {
+            isLoadingFeed = false
+            isRefreshingInBackground = false
+        }
 
         let hintDomain = sourceDomainHint.map(Self.cleanDomain) ?? ""
-        var profile = AuthorDirectory.profile(forAuthorName: authorName, domain: hintDomain.isEmpty ? nil : hintDomain)
-            ?? (primaryDomain.isEmpty ? nil : AuthorDirectory.profile(forDomain: primaryDomain))
-        resolvedProfile = profile
+        var profile = AuthorDirectory.profile(
+            forAuthorID: authorID,
+            authorName: authorName,
+            domain: hintDomain.isEmpty ? nil : hintDomain
+        )
+        if let local = profile,
+           AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: local.displayName) {
+            resolvedProfile = local
+            if !local.articles.isEmpty {
+                let cachedDomain = Self.cleanDomain(local.domain.isEmpty ? primaryDomain : local.domain)
+                liveEssays = local.articles.enumerated().map { idx, article in
+                    Self.makeDiscoverCard(from: article, index: idx, fallbackAuthor: local.displayName, fallbackDomain: cachedDomain, authorID: local.authorID ?? authorID, avatarURL: local.avatarURL ?? authorAvatarURLHint)
+                }
+            }
+        } else {
+            profile = nil
+            resolvedProfile = nil
+        }
+
+        let hasVisibleArticles = !combinedEssays.isEmpty
+        if hasVisibleArticles {
+            isLoadingFeed = false
+        } else {
+            isLoadingFeed = true
+        }
 
         let initialDomain: String = {
             let candidate = Self.cleanDomain(profile?.domain ?? primaryDomain)
-            if !candidate.isEmpty {
-                return candidate
-            }
-            return hintDomain
+            return candidate.isEmpty ? hintDomain : candidate
         }()
         let needsRemoteResolve = forceRefresh
             || profile == nil
             || profile?.avatarURL == nil
             || (profile?.articles.isEmpty ?? true)
+            || profile?.staleWhileRevalidate == true
+            || profile?.enrichmentStatus == "pending"
+            || profile?.enrichmentStatus == "stale_refreshing"
 
-        if needsRemoteResolve && !initialDomain.isEmpty {
+        let lookupID = effectiveAuthorID
+        if needsRemoteResolve && (lookupID != nil || !initialDomain.isEmpty) {
+            if hasVisibleArticles { isRefreshingInBackground = true }
             let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
             let authorHint = (trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ")) ? nil : trimmedAuthor
-            if let remote = await AuthorDirectory.resolveRemote(
+            let remote = await AuthorDirectory.resolveRemote(
                 domain: initialDomain,
                 sampleTitle: authorHint,
+                authorID: lookupID,
                 xHandle: targetXHandle,
                 articleURL: sourceArticleURLHint,
                 refresh: forceRefresh
-            ) {
+            )
+            if let remote,
+               AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: remote.displayName) {
                 profile = remote
                 resolvedProfile = remote
             }
@@ -750,24 +845,64 @@ public struct AuthorDetailView: View {
 
         notificationsEnabled = UserDefaults.standard.bool(forKey: notificationDefaultsKey)
 
-        let targetAuthor = profile?.displayName ?? authorName
-        let fallbackDomain = Self.cleanDomain(profile?.domain ?? primaryDomain)
+        let targetAuthor = compatibleResolvedProfile?.displayName ?? authorName
+        let fallbackDomain = Self.cleanDomain(compatibleResolvedProfile?.domain ?? primaryDomain)
 
-        // Immediately hydrate articles resolved by the Edge worker (HTML index / Google News RSS fallback)
-        if let resolvedArticles = profile?.articles, !resolvedArticles.isEmpty {
+        // Immediately hydrate articles resolved by Author Registry V2
+        if let resolvedArticles = compatibleResolvedProfile?.articles, !resolvedArticles.isEmpty {
             liveEssays = resolvedArticles.enumerated().map { idx, article in
                 Self.makeDiscoverCard(
                     from: article,
                     index: idx,
                     fallbackAuthor: targetAuthor,
-                    fallbackDomain: fallbackDomain
+                    fallbackDomain: fallbackDomain,
+                    authorID: effectiveAuthorID,
+                    avatarURL: resolvedAvatarURL?.absoluteString
                 )
             }
             feedErrorMessage = nil
         }
 
+        let isStaleRefreshing = compatibleResolvedProfile?.staleWhileRevalidate == true
+            || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
+
+        // Fast <100ms Registry Read: skip slow client-side RSS discovery whenever Registry already returned fresh articles.
+        if !(compatibleResolvedProfile?.articles.isEmpty ?? true) && !isStaleRefreshing {
+            feedErrorMessage = nil
+            return
+        }
+
+        // Stale-While-Revalidate: cached profile & articles are already visible; perform one gentle non-blocking
+        // Registry follow-up read instead of blocking on slow client-side RSS scraping.
+        if isStaleRefreshing && !liveEssays.isEmpty {
+            isLoadingFeed = false
+            isRefreshingInBackground = true
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled else { return }
+            let trimmedAuthor = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let authorHint = (trimmedAuthor.contains(".") && !trimmedAuthor.contains(" ")) ? nil : trimmedAuthor
+            if let refreshed = await AuthorDirectory.resolveRemote(
+                domain: initialDomain,
+                sampleTitle: authorHint,
+                authorID: effectiveAuthorID,
+                xHandle: targetXHandle,
+                articleURL: sourceArticleURLHint,
+                refresh: false
+            ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorName, candidate: refreshed.displayName) {
+                resolvedProfile = refreshed
+                if !refreshed.articles.isEmpty {
+                    let refreshedDomain = Self.cleanDomain(refreshed.domain.isEmpty ? fallbackDomain : refreshed.domain)
+                    liveEssays = refreshed.articles.enumerated().map { idx, article in
+                        Self.makeDiscoverCard(from: article, index: idx, fallbackAuthor: refreshed.displayName, fallbackDomain: refreshedDomain, authorID: refreshed.authorID ?? effectiveAuthorID, avatarURL: refreshed.avatarURL ?? resolvedAvatarURL?.absoluteString)
+                    }
+                }
+            }
+            return
+        }
+
+        // Cold fallback only when Registry had zero articles
         var candidateStrings: [String] = []
-        if let profileFeed = profile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let profileFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines),
            !profileFeed.isEmpty {
             candidateStrings.append(profileFeed)
         } else if liveEssays.isEmpty,
@@ -788,7 +923,7 @@ public struct AuthorDetailView: View {
             if Task.isCancelled { return }
             if feedURL.pathExtension.lowercased() == "html" {
                 do {
-                    let htmlCards = try await Self.fetchHTMLEssayIndex(
+                    let htmlCards = try await AuthorDirectory.fetchHTMLEssayIndex(
                         url: feedURL,
                         fallbackAuthor: targetAuthor,
                         fallbackDomain: fallbackDomain
@@ -809,7 +944,7 @@ public struct AuthorDetailView: View {
                 discoveredFeedURL = resolvedURL.absoluteString
                 if !parsed.entries.isEmpty {
                     liveEssays = parsed.entries.enumerated().map { idx, entry in
-                        Self.makeDiscoverCard(from: entry, index: idx, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain)
+                        AuthorDirectory.makeDiscoverCard(from: entry, index: idx, fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain, authorID: effectiveAuthorID, avatarURL: resolvedAvatarURL?.absoluteString)
                     }
                     feedErrorMessage = nil
                     return
@@ -846,192 +981,33 @@ public struct AuthorDetailView: View {
         from article: AuthorResolvedArticle,
         index: Int,
         fallbackAuthor: String,
-        fallbackDomain: String
+        fallbackDomain: String,
+        authorID: String? = nil,
+        avatarURL: String? = nil
     ) -> DiscoverCardItem {
         let entryDomain: String = {
-            if let url = URL(string: article.url), let host = url.host, !host.isEmpty {
-                return cleanDomain(host)
-            }
+            if let url = URL(string: article.url), let host = url.host, !host.isEmpty { return cleanDomain(host) }
             return fallbackDomain
         }()
-
         let entrySource: String = {
-            if let raw = article.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                return raw
-            }
+            if let raw = article.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty { return raw }
             return fallbackAuthor
         }()
-
         let parsedDate: Date = {
-            guard let raw = article.publishedAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-                return .distantPast
-            }
-            if let fractional = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
-                return fractional
-            }
-            if let standard = try? Date.ISO8601FormatStyle().parse(raw) {
-                return standard
-            }
-            return .distantPast
+            guard let raw = article.publishedAt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return .distantPast }
+            return (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw))
+                ?? (try? Date.ISO8601FormatStyle().parse(raw))
+                ?? .distantPast
         }()
-
         let stableID = article.url.isEmpty ? "resolved-\(fallbackDomain)-\(index)" : "resolved-\(article.url)"
-
         return DiscoverCardItem(
-            id: stableID,
-            articleID: stableID,
-            canonicalURL: article.url,
-            sourceName: entrySource,
-            sourceDomain: entryDomain,
-            authors: [fallbackAuthor],
-            title: article.title,
-            summary: article.summary ?? "",
-            detectedLanguage: "en",
-            translatedTitle: nil,
-            translatedSummary: nil,
-            readingTimeMinutes: 8,
-            coverImageURL: article.coverImageURL,
-            editorialTone: .slate,
-            topics: [],
-            reasonKind: .favoriteAuthor,
-            reasonLabel: "From \(fallbackAuthor)",
-            publishedAt: parsedDate,
-            blocks: []
-        )
-    }
-
-    private static func fetchHTMLEssayIndex(
-        url: URL,
-        fallbackAuthor: String,
-        fallbackDomain: String
-    ) async throws -> [DiscoverCardItem] {
-        var req = URLRequest(url: url, timeoutInterval: 15)
-        req.setValue("ReaderPod/1.0 (+https://getreaderpod.app)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await ResilientHTTPClient.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else {
-            throw RSSFeedFetcherError.parseFailed("Invalid HTTP response")
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw RSSFeedFetcherError.httpError(http.statusCode)
-        }
-        guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-            throw RSSFeedFetcherError.parseFailed("Unable to decode HTML")
-        }
-
-        let pattern = #"<a\s+href="([a-zA-Z0-9_-]+\.html)"[^>]*>([^<]{4,120})</a>"#
-        guard let regex = try? Regex(pattern).ignoresCase() else {
-            return []
-        }
-        let matches = html.matches(of: regex)
-        let skipFiles: Set<String> = ["index.html", "articles.html", "rss.html", "bio.html", "faq.html", "books.html", "lisp.html", "arc.html", "bel.html", "quotes.html", "info.html", "ind.html"]
-
-        var results: [DiscoverCardItem] = []
-        var seenHrefs = Set<String>()
-        for match in matches {
-            guard match.output.count >= 3,
-                  let hrefSubstring = match.output[1].substring,
-                  let titleSubstring = match.output[2].substring else {
-                continue
-            }
-            let href = String(hrefSubstring)
-            let lowerHref = href.lowercased()
-            if skipFiles.contains(lowerHref) || seenHrefs.contains(lowerHref) { continue }
-            let rawTitle = String(titleSubstring).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard rawTitle.count >= 4,
-                  let absoluteURL = URL(string: href, relativeTo: url)?.absoluteURL else {
-                continue
-            }
-            seenHrefs.insert(lowerHref)
-            let urlString = absoluteURL.absoluteString
-            results.append(
-                DiscoverCardItem(
-                    id: "html-\(urlString)",
-                    articleID: "html-\(urlString)",
-                    canonicalURL: urlString,
-                    sourceName: fallbackAuthor,
-                    sourceDomain: fallbackDomain,
-                    authors: [fallbackAuthor],
-                    title: rawTitle,
-                    summary: "",
-                    detectedLanguage: "en",
-                    translatedTitle: nil,
-                    translatedSummary: nil,
-                    readingTimeMinutes: 8,
-                    coverImageURL: nil,
-                    editorialTone: .slate,
-                    topics: [],
-                    reasonKind: .favoriteAuthor,
-                    reasonLabel: "From \(fallbackAuthor)",
-                    publishedAt: .distantPast,
-                    blocks: []
-                )
-            )
-            if results.count >= 20 { break }
-        }
-        return results
-    }
-
-    private static func makeDiscoverCard(
-        from entry: RSSFeedEntry,
-        index: Int,
-        fallbackAuthor: String,
-        fallbackDomain: String
-    ) -> DiscoverCardItem {
-        let entryDomain: String = {
-            if let url = URL(string: entry.link), let host = url.host, !host.isEmpty {
-                return cleanDomain(host)
-            }
-            return fallbackDomain
-        }()
-
-        let entryAuthor: String = {
-            if let raw = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                return raw
-            }
-            return fallbackAuthor
-        }()
-
-        let paragraphTexts = entry.paragraphs.isEmpty
-            ? (entry.summary.isEmpty ? [] : [entry.summary])
-            : entry.paragraphs
-
-        let blocks = paragraphTexts.enumerated().map { offset, text in
-            ContentBlock(
-                locatorID: "rss-\(index)-p-\(offset)",
-                position: offset,
-                blockType: "paragraph",
-                plainText: text
-            )
-        }
-
-        let wordCount = paragraphTexts
-            .joined(separator: " ")
-            .split(whereSeparator: { $0.isWhitespace || $0.isNewline })
-            .count
-        let readingMinutes = max(1, min(60, Int(ceil(Double(max(wordCount, 220)) / 220.0))))
-
-        let stableID = entry.link.isEmpty ? "rss-\(fallbackDomain)-\(index)" : "rss-\(entry.link)"
-
-        return DiscoverCardItem(
-            id: stableID,
-            articleID: stableID,
-            canonicalURL: entry.link,
-            sourceName: entryAuthor,
-            sourceDomain: entryDomain,
-            authors: [entryAuthor],
-            title: entry.title,
-            summary: entry.summary,
-            detectedLanguage: "en",
-            translatedTitle: nil,
-            translatedSummary: nil,
-            readingTimeMinutes: readingMinutes,
-            coverImageURL: entry.coverImageURL,
-            editorialTone: .slate,
-            topics: [],
-            reasonKind: .favoriteAuthor,
-            reasonLabel: "From \(entryAuthor)",
-            publishedAt: entry.publishedAt ?? .distantPast,
-            blocks: blocks
+            id: stableID, articleID: stableID, canonicalURL: article.url,
+            sourceName: entrySource, sourceDomain: entryDomain, authors: [fallbackAuthor],
+            primaryAuthorID: authorID, authorAvatarURL: avatarURL,
+            title: article.title, summary: article.summary ?? "", detectedLanguage: "en",
+            translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, article.readingTimeMinutes ?? 8),
+            coverImageURL: article.coverImageURL, editorialTone: .slate, topics: [],
+            reasonKind: .favoriteAuthor, reasonLabel: "From \(fallbackAuthor)", publishedAt: parsedDate, blocks: []
         )
     }
 

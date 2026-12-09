@@ -153,6 +153,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let translatedTitle: String?
     public let translatedSummary: String?
     public let authors: [String]
+    public let primaryAuthorID: String?
+    public let authorAvatarURL: String?
     public let sourceName: String
     public let sourceDomain: String
     public let coverImageURL: String?
@@ -170,6 +172,16 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
 
     private struct AuthorObject: Codable {
         let name: String
+        let slug: String?
+        let authorID: String?
+        let avatarURL: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name
+            case slug
+            case authorID = "author_id"
+            case avatarURL = "avatar_url"
+        }
     }
 
     private struct ReasonObject: Codable {
@@ -199,6 +211,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case authors
         case author
         case authorName = "author_name"
+        case primaryAuthorID = "primary_author_id"
+        case authorID = "author_id"
+        case authorAvatarURL = "author_avatar_url"
         case sourceName = "source_name"
         case publisher
         case source
@@ -234,6 +249,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         translatedTitle: String? = nil,
         translatedSummary: String? = nil,
         authors: [String] = [],
+        primaryAuthorID: String? = nil,
+        authorAvatarURL: String? = nil,
         sourceName: String,
         sourceDomain: String,
         coverImageURL: String? = nil,
@@ -258,6 +275,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.translatedTitle = translatedTitle
         self.translatedSummary = translatedSummary
         self.authors = authors
+        self.primaryAuthorID = primaryAuthorID
+        self.authorAvatarURL = authorAvatarURL
         self.sourceName = sourceName
         self.sourceDomain = sourceDomain
         self.coverImageURL = coverImageURL
@@ -287,11 +306,15 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.translatedTitle = Self.firstString(in: container, keys: [.translatedTitle])
         self.translatedSummary = Self.firstString(in: container, keys: [.translatedSummary])
 
+        var firstAuthorObjectID: String? = nil
+        var firstAuthorObjectAvatarURL: String? = nil
         if let authorObjects = try? container.decodeIfPresent([AuthorObject].self, forKey: .authors),
            !authorObjects.isEmpty {
             self.authors = authorObjects
                 .map(\.name)
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            firstAuthorObjectID = authorObjects.first(where: { $0.authorID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })?.authorID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            firstAuthorObjectAvatarURL = authorObjects.first(where: { $0.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false })?.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         } else if let authorStrings = try? container.decodeIfPresent([String].self, forKey: .authors),
                   !authorStrings.isEmpty {
             self.authors = authorStrings
@@ -301,6 +324,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         } else {
             self.authors = []
         }
+        self.primaryAuthorID = Self.firstString(in: container, keys: [.primaryAuthorID, .authorID]) ?? firstAuthorObjectID
+        self.authorAvatarURL = Self.firstString(in: container, keys: [.authorAvatarURL]) ?? firstAuthorObjectAvatarURL
 
         let extractedHost = URL(string: resolvedURL)?.host?.replacingOccurrences(of: "www.", with: "") ?? ""
         self.sourceDomain = Self.firstString(in: container, keys: [.sourceDomain, .domain]) ?? extractedHost
@@ -371,6 +396,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encodeIfPresent(translatedTitle, forKey: .translatedTitle)
         try container.encodeIfPresent(translatedSummary, forKey: .translatedSummary)
         try container.encode(authors, forKey: .authors)
+        try container.encodeIfPresent(primaryAuthorID, forKey: .primaryAuthorID)
+        try container.encodeIfPresent(authorAvatarURL, forKey: .authorAvatarURL)
         try container.encode(sourceName, forKey: .sourceName)
         try container.encode(sourceDomain, forKey: .sourceDomain)
         try container.encodeIfPresent(coverImageURL, forKey: .coverImageURL)
@@ -419,6 +446,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             sourceName: sourceName,
             sourceDomain: sourceDomain,
             authors: resolvedAuthors,
+            primaryAuthorID: primaryAuthorID,
+            authorAvatarURL: authorAvatarURL,
             title: title,
             summary: summary,
             detectedLanguage: detectedLanguage,

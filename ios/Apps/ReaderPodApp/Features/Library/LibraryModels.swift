@@ -208,6 +208,8 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var blocks: [ContentBlock]
     public var transcriptMetadata: TranscriptMetadata?
     public var transcriptSegments: [TranscriptSegment]
+    public var authorID: String? = nil
+    public var authorAvatarURL: String? = nil
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
@@ -261,7 +263,9 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             lhs.progressLocatorID == rhs.progressLocatorID &&
             lhs.progressRatio == rhs.progressRatio &&
             lhs.blocks.count == rhs.blocks.count &&
-            lhs.transcriptSegments.count == rhs.transcriptSegments.count
+            lhs.transcriptSegments.count == rhs.transcriptSegments.count &&
+            lhs.authorID == rhs.authorID &&
+            lhs.authorAvatarURL == rhs.authorAvatarURL
     }
 
     public func hash(into hasher: inout Hasher) {

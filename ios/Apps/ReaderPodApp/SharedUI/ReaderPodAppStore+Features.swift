@@ -127,6 +127,7 @@ public extension ReaderPodAppStore {
             guard seen.insert(dedupeKey).inserted else { return nil }
             return item
         }
+        AuthorDirectory.hydrateDiscoverCards(mappedRemote)
         return Array(mappedRemote.prefix(max(1, limit)))
     }
 
@@ -215,7 +216,18 @@ public extension ReaderPodAppStore {
     }
 
     func makePreviewItem(from card: DiscoverCardItem) -> LibraryItemViewModel {
-        if let existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
+        if card.primaryAuthorID != nil || card.authorAvatarURL != nil {
+            AuthorDirectory.hydrateFrameZeroAuthor(
+                authorID: card.primaryAuthorID,
+                authorName: card.primaryAuthor,
+                domain: card.sourceDomain,
+                avatarURL: card.authorAvatarURL,
+                itemID: card.articleID
+            )
+        }
+        if var existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
+            if existing.authorID == nil { existing.authorID = card.primaryAuthorID }
+            if existing.authorAvatarURL == nil { existing.authorAvatarURL = card.authorAvatarURL }
             return existing
         }
         return LibraryItemViewModel(
@@ -243,7 +255,9 @@ public extension ReaderPodAppStore {
             progressRatio: 0,
             blocks: card.blocks,
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            authorID: card.primaryAuthorID,
+            authorAvatarURL: card.authorAvatarURL
         )
     }
 
@@ -304,7 +318,9 @@ public extension ReaderPodAppStore {
             progressRatio: item.progressRatio,
             blocks: item.blocks,
             transcriptMetadata: item.transcriptMetadata,
-            transcriptSegments: item.transcriptSegments
+            transcriptSegments: item.transcriptSegments,
+            authorID: item.authorID,
+            authorAvatarURL: item.authorAvatarURL
         )
         items.insert(newItem, at: 0)
         rekeyAnnotations(
@@ -360,6 +376,12 @@ public extension ReaderPodAppStore {
             if !extracted.authors.isEmpty {
                 updated.authors = extracted.authors
             }
+            if let extractedAuthorID = extracted.authorID, !extractedAuthorID.isEmpty {
+                updated.authorID = extractedAuthorID
+            }
+            if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
+                updated.authorAvatarURL = extractedAvatar
+            }
             if !extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 updated.summary = extracted.summary
             }
@@ -379,11 +401,13 @@ public extension ReaderPodAppStore {
                     title: updated.title
                 )
             }
-            if let avatarURL = extracted.authorAvatarURL {
-                AuthorAvatarCache.store(
-                    url: avatarURL,
-                    itemID: updated.id,
-                    authorName: updated.authorsDisplay
+            if updated.authorID != nil || extracted.authorAvatarURL != nil {
+                AuthorDirectory.hydrateFrameZeroAuthor(
+                    authorID: updated.authorID,
+                    authorName: updated.authors.first ?? updated.authorsDisplay,
+                    domain: updated.sourceDomain,
+                    avatarURL: extracted.authorAvatarURL?.absoluteString ?? updated.authorAvatarURL,
+                    itemID: updated.id
                 )
             }
         case .success, .failure:
@@ -451,9 +475,20 @@ public extension ReaderPodAppStore {
             progressRatio: 0,
             blocks: card.blocks,
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            authorID: card.primaryAuthorID,
+            authorAvatarURL: card.authorAvatarURL
         )
         items.insert(newItem, at: 0)
+        if card.primaryAuthorID != nil || card.authorAvatarURL != nil {
+            AuthorDirectory.hydrateFrameZeroAuthor(
+                authorID: card.primaryAuthorID,
+                authorName: card.primaryAuthor,
+                domain: card.sourceDomain,
+                avatarURL: card.authorAvatarURL,
+                itemID: newItem.id
+            )
+        }
         rekeyAnnotations(
             fromItemID: "preview-\(card.id)",
             oldArticleID: card.articleID,
@@ -767,6 +802,8 @@ public extension ReaderPodAppStore {
     internal func clearLocalCachesAndNotifications() {
         LiveTranslationCache.shared.clearAll()
         ArticleAISummaryCache.shared.clearAll()
+        AuthorDirectory.clearCache()
+        AuthorAvatarCache.clearMemoryCache()
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
 
         // Clear local disk & memory caches (Discover feed, LiveTranslationCache disk store,

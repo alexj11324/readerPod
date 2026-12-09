@@ -15,7 +15,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let audioStreamURL: URL?
     public let isPodcast: Bool
     public let discoveredFeedURL: URL?
+    public let authorID: String?
     public let authorAvatarURL: URL?
+    public let authorProfileURL: URL?
     public let publishedAt: Date?
     public let accessState: AccessState
     public let paywallPolicy: String?
@@ -31,7 +33,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         audioStreamURL: URL?,
         isPodcast: Bool,
         discoveredFeedURL: URL? = nil,
+        authorID: String? = nil,
         authorAvatarURL: URL? = nil,
+        authorProfileURL: URL? = nil,
         publishedAt: Date? = nil,
         accessState: AccessState = .publicFull,
         paywallPolicy: String? = nil,
@@ -46,7 +50,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.audioStreamURL = audioStreamURL
         self.isPodcast = isPodcast
         self.discoveredFeedURL = discoveredFeedURL
+        self.authorID = authorID
         self.authorAvatarURL = authorAvatarURL
+        self.authorProfileURL = authorProfileURL
         self.publishedAt = publishedAt
         self.accessState = accessState
         self.paywallPolicy = paywallPolicy
@@ -349,7 +355,9 @@ public enum LiveWebArticleExtractor {
         struct EdgeExtractResponse: Decodable {
             let title: String?
             let authors: [String]?
+            let author_id: String?
             let author_avatar_url: String?
+            let author_profile_url: String?
             let summary: String?
             let hero_image_url: String?
             let hero_video_url: String?
@@ -509,7 +517,11 @@ public enum LiveWebArticleExtractor {
 
             let heroImageURL = (heroImageString ?? heroVideoPosterString)
                 .flatMap { URL(string: $0) }
+            let authorID = trimmedNonEmpty(decoded.author_id)
             let authorAvatarURL = decoded.author_avatar_url
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let authorProfileURL = decoded.author_profile_url
                 .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .flatMap { $0.isEmpty ? nil : URL(string: $0) }
             let publishedAt = parseEdgeISO8601Date(decoded.published_at)
@@ -530,7 +542,9 @@ public enum LiveWebArticleExtractor {
                 audioStreamURL: nil,
                 isPodcast: false,
                 discoveredFeedURL: nil,
+                authorID: authorID,
                 authorAvatarURL: authorAvatarURL,
+                authorProfileURL: authorProfileURL,
                 publishedAt: publishedAt,
                 accessState: isPaywallHandoff ? .paywallPreview : .publicFull,
                 paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (51 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (54 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -901,11 +901,74 @@ if os.path.exists(author_detail_view_path):
                 i,
                 "Never fabricate guessed `https://<domain>/feed` URLs on the client; resolved feeds must come from verified discovery or Edge /v1/authors/resolve."
             )
+
+# Rule 54: Strict Author Registry V2 Isolation Guard (Anti-Cross-Author Cache Poisoning)
+# 1. Forbids ANY bare AuthorDirectory.profile(forDomain:) call in Reader/Author Detail views (must use profile(forAuthorID:authorName:domain:)).
+# 2. Forbids fallback chaining `AuthorDirectory.profile(forAuthorName:/forAuthorID:) ?? ... AuthorDirectory.profile(forDomain:)` anywhere in ReaderPodApp.
+# 3. Verifies AuthorDirectory.recordDiscovered guards `isPersonalSite` and uses v3 schema (`author_directory_v3.json`).
+author_domain_banned_views = (
+    os.path.join(app_dir, "Features", "Reader", "AuthorDetailView.swift"),
+    os.path.join(app_dir, "Features", "Reader", "ArticleReaderView.swift"),
+    os.path.join(app_dir, "Features", "Reader", "ReaderSupportViews.swift"),
+)
+bare_domain_lookup_re = re.compile(r"AuthorDirectory\.profile\s*\(\s*forDomain:")
+author_lookup_re = re.compile(r"AuthorDirectory\.profile\s*\(\s*(?:forAuthorName|forAuthorID):")
+for view_path in author_domain_banned_views:
+    if not os.path.exists(view_path):
+        continue
+    for i, line in enumerate(open(view_path, encoding="utf-8").readlines(), 1):
+        s = line.strip()
+        if s.startswith("//"):
+            continue
+        if bare_domain_lookup_re.search(line):
+            emit(
+                "NO_UNGUARDED_AUTHOR_DOMAIN_FALLBACK",
+                view_path,
+                i,
+                "Reader and Author Detail views must use AuthorDirectory.profile(forAuthorID:authorName:domain:) — never bare AuthorDirectory.profile(forDomain:)."
+            )
+
+for path in swift_files:
+    lines = open(path, encoding="utf-8").readlines()
+    for i, line in enumerate(lines):
+        if line.strip().startswith("//"):
+            continue
+        if author_lookup_re.search(line):
+            window = "".join(lines[i:min(len(lines), i + 3)])
+            if "??" in window and bare_domain_lookup_re.search(window):
+                emit(
+                    "NO_UNGUARDED_AUTHOR_DOMAIN_FALLBACK",
+                    path,
+                    i + 1,
+                    "Never chain AuthorDirectory.profile(forAuthorName:/forAuthorID:) into a bare AuthorDirectory.profile(forDomain:) fallback."
+                )
+
+author_dir_path = os.path.join(app_dir, "Services", "AuthorDirectory.swift")
+author_store_path = os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources", "ReaderPodCore", "AuthorRegistryStore.swift")
+if os.path.exists(author_dir_path):
+    dir_src = open(author_dir_path, encoding="utf-8").read()
+    rec_match = re.search(r"func\s+recordDiscovered\s*\([^)]*\)[^{]*\{", dir_src, re.S)
+    if not rec_match or "guard isPersonalSite else { return }" not in dir_src[rec_match.end():rec_match.end() + 200]:
+        emit(
+            "REQUIRE_PERSONAL_SITE_GUARD_IN_RECORD_DISCOVERED",
+            author_dir_path,
+            1,
+            "AuthorDirectory.recordDiscovered must begin with `guard isPersonalSite else { return }` to prevent multi-author domain cache poisoning."
+        )
+if os.path.exists(author_store_path):
+    store_src = open(author_store_path, encoding="utf-8").read()
+    if "author_directory_v3.json" not in store_src or "guard isPersonalSite else { return }" not in store_src:
+        emit(
+            "REQUIRE_AUTHOR_REGISTRY_V3_ISOLATION",
+            author_store_path,
+            1,
+            "AuthorRegistryCacheStore must persist schema v3 (author_directory_v3.json) and enforce `guard isPersonalSite else { return }` in recordDiscovered."
+        )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (53 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (54 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

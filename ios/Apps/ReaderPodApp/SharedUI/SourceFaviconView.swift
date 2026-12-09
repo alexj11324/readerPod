@@ -59,51 +59,47 @@ public enum PodcastArtworkCache {
     }
 }
 
-/// Persists per-item / per-author avatar URLs (e.g. X author profile photos) without colliding
-/// across shared-hosting domains like `x.com`, `substack.com`, or `youtube.com`.
+/// Persists per-item / per-author avatar URLs (e.g. Author Registry portraits & X profile photos)
+/// scoped by `author_id` and composite `(domain, authorName)` keys without colliding across
+/// shared-hosting domains or multi-author publications.
 public enum AuthorAvatarCache {
-    private static let storageKey = "readerpod.author_avatar_cache.v1"
-    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
+    private static let sharedStore = AuthorAvatarCacheStore(
+        storageKey: AuthorAvatarCacheStore.defaultStorageKey,
+        maxEntries: 300
+    )
 
-    private static func normalizedKey(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    public static func store(
+        url: URL,
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil
+    ) {
+        sharedStore.store(
+            url: url,
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain
+        )
     }
 
-    private static func loadLocked(_ state: inout [String: String]?) -> [String: String] {
-        if let cached = state {
-            return cached
-        }
-        let loaded = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        state = loaded
-        return loaded
+    public static func url(
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil
+    ) -> URL? {
+        sharedStore.url(
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain
+        )
     }
 
-    public static func store(url: URL, itemID: String, authorName: String) {
-        let value = url.absoluteString
-        guard !value.isEmpty else { return }
-        let updated = cacheLock.withLock { state -> [String: String] in
-            var dict = loadLocked(&state)
-            if !itemID.isEmpty { dict["id:\(itemID)"] = value }
-            let normAuthor = normalizedKey(authorName)
-            if !normAuthor.isEmpty && !normAuthor.contains(".") {
-                dict["author:\(normAuthor)"] = value
-            }
-            state = dict
-            return dict
-        }
-        UserDefaults.standard.set(updated, forKey: storageKey)
-    }
-
-    public static func url(itemID: String, authorName: String) -> URL? {
-        let dict = cacheLock.withLock { state in
-            loadLocked(&state)
-        }
-        for key in ["id:\(itemID)", "author:\(normalizedKey(authorName))"] {
-            if let raw = dict[key], let url = URL(string: raw) {
-                return url
-            }
-        }
-        return nil
+    public static func clearMemoryCache() {
+        sharedStore.clear()
     }
 }
 
@@ -228,7 +224,7 @@ public struct SourceFaviconView: View {
         }
         let trimmedFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedFallback.isEmpty {
-            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback) {
+            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback, domain: cleanDomain) {
                 return cached
             }
             if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedFallback),

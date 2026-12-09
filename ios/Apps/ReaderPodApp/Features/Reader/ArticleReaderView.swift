@@ -710,10 +710,9 @@ public struct ArticleReaderView: View {
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
                 AuthorDetailView(
-                    authorName: resolvedAuthorDisplayName,
-                    sourceDomain: liveItem.sourceDomain,
-                    sourceArticleURL: liveItem.canonicalURL,
-                    store: store
+                    authorName: resolvedAuthorDisplayName, sourceDomain: liveItem.sourceDomain,
+                    sourceArticleURL: liveItem.canonicalURL, authorID: resolvedAuthorID,
+                    authorAvatarURL: resolvedAuthorAvatarURL?.absoluteString, store: store
                 )
             }
             .navigationDestination(item: $pushedSimilarArticle) { article in
@@ -960,7 +959,13 @@ public struct ArticleReaderView: View {
     // MARK: - Article Header & Hero Editorial Artwork (Figma `03A_reader_top`)
 
     private var resolvedAuthorProfile: AuthorEntityProfile? {
-        AuthorDirectory.profile(forAuthorName: liveItem.authorsDisplay, domain: liveItem.sourceDomain) ?? AuthorDirectory.profile(forDomain: liveItem.sourceDomain)
+        AuthorDirectory.profile(forAuthorID: liveItem.authorID, authorName: liveItem.authorsDisplay, domain: liveItem.sourceDomain)
+    }
+    private var resolvedAuthorID: String? { liveItem.authorID ?? resolvedAuthorProfile?.authorID }
+    private var resolvedAuthorAvatarURL: URL? {
+        liveItem.authorAvatarURL.flatMap(URL.init(string:))
+            ?? resolvedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
+            ?? AuthorAvatarCache.url(authorID: resolvedAuthorID, itemID: liveItem.id, authorName: resolvedAuthorDisplayName, domain: liveItem.sourceDomain)
     }
     private var resolvedAuthorDisplayName: String {
         let raw = liveItem.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -969,15 +974,11 @@ public struct ArticleReaderView: View {
     }
     private var articleHeader: some View {
         ArticleReaderHeaderView(
-            item: liveItem,
-            languageMode: languageMode,
-            targetLanguage: targetLanguage,
-            detectedArticleLanguage: detectedArticleLanguage,
-            appearance: store.appearance,
-            authorDisplayName: resolvedAuthorDisplayName,
-            authorProfile: resolvedAuthorProfile,
-            formattedPublishDate: formattedPublishDate,
-            isSummaryExpanded: isSummaryExpanded,
+            item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage,
+            detectedArticleLanguage: detectedArticleLanguage, appearance: store.appearance,
+            authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile,
+            authorID: resolvedAuthorID, preResolvedAvatarURL: resolvedAuthorAvatarURL,
+            formattedPublishDate: formattedPublishDate, isSummaryExpanded: isSummaryExpanded,
             isTranslating: isActivelyTranslatingThisArticle,
             onTapAuthor: { isShowingAuthorDetail = true },
             onTapSummary: { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },

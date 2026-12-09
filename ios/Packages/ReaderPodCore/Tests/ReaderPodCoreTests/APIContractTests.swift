@@ -25,7 +25,9 @@ private struct EdgeExtractionQualitySignalsDTO: Decodable, Equatable, Sendable {
 private struct EdgeExtractResponseDTO: Decodable, Equatable, Sendable {
     let title: String
     let authors: [String]
+    let authorID: String?
     let authorAvatarURL: String?
+    let authorProfileURL: String?
     let summary: String
     let heroImageURL: String?
     let publishedAt: String?
@@ -42,7 +44,9 @@ private struct EdgeExtractResponseDTO: Decodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case title
         case authors
+        case authorID = "author_id"
         case authorAvatarURL = "author_avatar_url"
+        case authorProfileURL = "author_profile_url"
         case summary
         case heroImageURL = "hero_image_url"
         case publishedAt = "published_at"
@@ -332,6 +336,53 @@ struct APIContractTests {
         #expect(decoded.articles.count == 1)
         #expect(decoded.articles.first?.url == "https://www.oliverburkeman.com/river")
         #expect(decoded.sameAs == ["https://x.com/oliverburkeman"])
+    }
+
+    @Test("Decodes Author Registry V2 /v1/authors/{author_id} contract via ReaderPodCore AuthorResolveResponseDTO")
+    func decodesAuthorRegistryV2GoldenPayload() throws {
+        let json = """
+        {
+          "author_id": "auth_oliver_burkeman",
+          "domain": "oliverburkeman.com",
+          "display_name": "Oliver Burkeman",
+          "is_personal_site": true,
+          "avatar_url": "https://api.readerpod.app/v1/authors/avatar/ob.webp",
+          "avatar_source": "r2_mirror",
+          "avatar_license": "first_party",
+          "avatar_attribution": null,
+          "feed_url": "https://www.oliverburkeman.com/feed.xml",
+          "bio": "Author of Four Thousand Weeks.",
+          "same_as": ["https://x.com/oliverburkeman"],
+          "articles": [
+            {
+              "title": "Treat your to-read pile like a river",
+              "url": "https://www.oliverburkeman.com/river",
+              "published_at": "2024-09-10T08:00:00Z",
+              "summary": "A calmer mental model for reading queues.",
+              "source_name": "Oliver Burkeman",
+              "cover_image_url": "https://www.oliverburkeman.com/river.jpg"
+            }
+          ],
+          "article_count": 12,
+          "source": "registry_cache",
+          "enrichment_layer": "registry_cache",
+          "enrichment_status": "completed",
+          "stale_while_revalidate": false,
+          "cached_at": "2026-12-09T08:00:00Z",
+          "identity_conflict": false
+        }
+        """
+
+        let decoded = try ReaderPodAPIClient.makeDecoder().decode(
+            AuthorResolveResponseDTO.self,
+            from: Data(json.utf8)
+        )
+        #expect(decoded.authorID == "auth_oliver_burkeman")
+        #expect(decoded.articleCount == 12)
+        #expect(decoded.enrichmentLayer == "registry_cache")
+        #expect(decoded.enrichmentStatus == "completed")
+        #expect(decoded.staleWhileRevalidate == false)
+        #expect(decoded.identityConflict == false)
     }
 
     // MARK: - POST /v1/translations/blocks
