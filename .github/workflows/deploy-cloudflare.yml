@@ -2,7 +2,7 @@ name: Deploy Cloudflare Worker & Django Container
 
 on:
   push:
-    branches: ["main", "feat/issue-11-recommendation-engine"]
+    branches: ["main"]
     paths:
       - "infra/**"
       - "backend/**"
@@ -27,6 +27,9 @@ on:
           - gradual
         default: immediate
 
+permissions:
+  contents: read
+
 concurrency:
   group: deploy-cloudflare-production
   cancel-in-progress: false
@@ -35,18 +38,21 @@ jobs:
   edge-pre-deploy-gate:
     name: Pre-Deploy Edge Worker, Extraction, AI Eval & ADR Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "infra/package-lock.json"
 
       - name: Install Edge Worker dependencies
         working-directory: infra
         run: |
-          npm ci
-          npm install --no-save typescript
+          npm ci --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund typescript
 
       - name: TypeScript strict typecheck
         working-directory: infra
@@ -85,6 +91,7 @@ jobs:
   django-pre-deploy-gate:
     name: Pre-Deploy Django Lint, Postgres 16 Tests, Migrations & Contract Gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -100,25 +107,27 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: "pip"
           cache-dependency-path: "backend/pyproject.toml"
 
       - name: Set up Node 22 (for OpenAPI & Edge contract check)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "infra/package-lock.json"
 
       - name: Install backend & infra dependencies
         run: |
           set -euo pipefail
           (cd backend && python -m pip install --upgrade pip && pip install -e . ruff pytest pytest-django)
-          (cd infra && npm ci)
+          (cd infra && npm ci --no-audit --no-fund)
 
       - name: Ruff lint
         working-directory: backend
@@ -140,6 +149,7 @@ jobs:
           DATABASES["default"].setdefault("OPTIONS", {})["sslmode"] = "disable"
           PY
           python manage.py check
+          python manage.py makemigrations --check --dry-run
           python manage.py migrate --noinput
           python manage.py migrate --check
           pytest -q
@@ -151,14 +161,17 @@ jobs:
     name: Build Container (Cloud Docker) & Deploy to Cloudflare
     needs: [edge-pre-deploy-gate, django-pre-deploy-gate]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "infra/package-lock.json"
 
       - name: Verify CLOUDFLARE_API_TOKEN secret is configured
         env:
@@ -172,8 +185,8 @@ jobs:
       - name: Install Wrangler & infra dependencies
         working-directory: infra
         run: |
-          npm ci
-          npm install --no-save wrangler
+          npm ci --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund wrangler
 
       - name: Deploy Worker & Django Container via Cloudflare Wrangler
         working-directory: infra

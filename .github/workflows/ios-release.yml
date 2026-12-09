@@ -23,12 +23,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release-preflight-guard:
     name: Release Config & Crash-Free Session Rate Gate (>= 99.8%)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Verify Release.xcconfig Environment Isolation
         run: |
@@ -67,14 +72,31 @@ jobs:
     name: Validate Release dSYM & Archive Build Settings
     runs-on: macos-26
     needs: [release-preflight-guard]
+    timeout-minutes: 25
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install XcodeGen & SwiftLint
-        run: brew install xcodegen swiftlint
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
 
       - name: Run SwiftLint Strict Gate
         run: swiftlint lint --strict
+
+      - name: Cache XcodeGen SPM SourcePackages
+        uses: actions/cache@v6
+        with:
+          path: |
+            ios/.spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-app-
 
       - name: Generate Xcode project
         working-directory: ios
@@ -93,6 +115,7 @@ jobs:
             -scheme ReaderPodApp \
             -configuration Release \
             -destination 'generic/platform=iOS' \
+            -clonedSourcePackagesDirPath .spm-cache \
             -showBuildSettings)
 
           echo "$SETTINGS" | grep -Eq 'DEBUG_INFORMATION_FORMAT = dwarf-with-dsym'
@@ -117,6 +140,7 @@ jobs:
             -scheme ReaderPodApp \
             -configuration Release \
             -destination 'generic/platform=iOS' \
+            -clonedSourcePackagesDirPath .spm-cache \
             CODE_SIGNING_ALLOWED=NO \
             build
 

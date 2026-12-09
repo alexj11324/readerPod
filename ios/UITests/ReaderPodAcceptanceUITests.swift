@@ -72,10 +72,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         // Native Save Link alert re-opens with previous input preserved; clear and enter real URL
         XCTAssertTrue(saveAlert.waitForExistence(timeout: 5), "Save Link alert should reopen after dismissing Invalid Link")
         let retryField = saveAlert.textFields.firstMatch
-        retryField.tap()
-        let selectAll = app.menuItems["Select All"]
-        if selectAll.waitForExistence(timeout: 1) { selectAll.tap() }
-        retryField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 15))
+        XCTAssertTrue(retryField.waitForExistence(timeout: 4), "Save Link URL field should reappear")
+        retryField.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        let existingLength = (retryField.value as? String)?.count ?? 15
+        retryField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: max(15, existingLength + 5)))
         retryField.typeText("https://paulgraham.com/read.html")
         snap("p01_valid_url_typed")
 

@@ -5,13 +5,20 @@ on:
     - cron: "*/30 * * * *"
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
+concurrency:
+  group: synthetic-canary-l3
+  cancel-in-progress: false
+
 jobs:
   synthetic-canary:
     name: L3 Live Edge Synthetic Canary
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run L3 Synthetic Canary Gate
         env:
           EDGE_BASE_URL: https://readerpod-edge-gateway.orvilo-preview.workers.dev
