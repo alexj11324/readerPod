@@ -1,0 +1,729 @@
+{
+  "schema_version": "1.0.0",
+  "issue_ref": "#29",
+  "parent_issue_ref": "#28",
+  "owner": "ios-platform",
+  "last_audited": "2026-12-09",
+  "environment_truth": {
+    "linux_devbox": {
+      "status": "static_and_schema_only",
+      "can_execute_xcodebuild": false,
+      "can_execute_ios_simulator": false,
+      "can_execute_physical_device": false,
+      "verified_checks": [
+        "scripts/verify-apple-gates.sh --validate-only",
+        "scripts/verify-apple-gates.sh --self-test",
+        "scripts/ios-architecture-guard.sh",
+        "scripts/ci-governance-guard.sh"
+      ],
+      "notes": "Linux environments validate schemas, Test Plan JSON invariants, XcodeGen project.yml settings, CI wiring, and negative self-tests only; they never claim macOS or physical iPhone execution."
+    },
+    "ci_macos_simulator": {
+      "runner": "macos-26",
+      "can_execute_xcodebuild": true,
+      "can_execute_ios_simulator": true,
+      "can_execute_physical_device": false,
+      "verified_checks": [
+        "swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread (PR required via iOS Core & Build Gate)",
+        "xcodegen generate + xcodebuild Simulator build (PR required via iOS Core & Build Gate)",
+        "xcodebuild test -testPlan RuntimeAPI -only-testing:ReaderPodUITests (PR ios-ui-tests, zero retry masking)",
+        "Nightly ios-diagnostics-nightly.yml: ReaderPodCore ASan/TSan/UBSan + iOS Simulator RuntimeAPI/ASan/TSan/UBSan with .xcresult artifacts"
+      ],
+      "notes": "GitHub-hosted macos-26 runners execute real macOS SwiftPM tests and iOS Simulator builds/tests, but cannot execute physical-device Release performance/energy/MetricKit or Metal Apple Silicon physical-GPU validation."
+    },
+    "physical_ios_device": {
+      "status": "blocked_no_device_in_cloud_ci",
+      "can_execute_xcodebuild": true,
+      "can_execute_ios_simulator": false,
+      "can_execute_physical_device": true,
+      "verified_checks": [
+        "scripts/ios-device-smoke.sh (tethered iPhone build, install, 6s launch soak, 0 new ReaderPod-*.ips crashes)",
+        "ReaderPodReleasePerformance scheme / ReleasePerformance.xctestplan on fixed iPhone/iPad hardware (Gate B #30)",
+        "Instruments (Time Profiler, Allocations, Leaks, Metal System Trace) and production MetricKit payloads"
+      ],
+      "notes": "Cloud CI has no tethered iOS hardware; physical-device checks are explicitly marked blocked_no_device in CI and executed locally prior to TestFlight/App Store promotion."
+    }
+  },
+  "targets": [
+    {
+      "name": "ReaderPodCore",
+      "path": "ios/Packages/ReaderPodCore",
+      "kind": "swift_package_library",
+      "platforms": ["iOS 18.0+", "iPadOS 18.0+", "macOS 15.0+"],
+      "languages": ["Swift 6.0"],
+      "c_family_dependencies": ["GRDB.swift (CSQLite / system libsqlite3 bridging)"],
+      "status": "active",
+      "owner": "ios-platform"
+    },
+    {
+      "name": "ReaderPodShaders",
+      "path": "ios/Packages/ReaderPodCore/Sources/ReaderPodShaders",
+      "kind": "swift_package_metal_library",
+      "platforms": ["iOS 18.0+", "iPadOS 18.0+", "macOS 15.0+"],
+      "languages": ["Swift 6.0", "Metal Shading Language (Dithering.metal)"],
+      "c_family_dependencies": [],
+      "status": "active",
+      "owner": "ios-platform"
+    },
+    {
+      "name": "ReaderPodApp",
+      "path": "ios/Apps/ReaderPodApp",
+      "kind": "application",
+      "platforms": ["iOS 18.0+", "iPadOS 18.0+"],
+      "languages": ["Swift 6.0"],
+      "c_family_dependencies": ["GRDB.swift", "swift-markdown-ui (cmark-gfm C target)", "PostHog", "ClerkIOS", "RevenueCat"],
+      "status": "active",
+      "owner": "ios-platform"
+    },
+    {
+      "name": "ShareExtension",
+      "path": "ios/Apps/ShareExtension",
+      "kind": "app_extension",
+      "platforms": ["iOS 18.0+", "iPadOS 18.0+"],
+      "languages": ["Swift 6.0", "JavaScript (SafariPagePreprocessor.js)"],
+      "c_family_dependencies": ["GRDB.swift (via ReaderPodCore)"],
+      "extension_safe_api_only": true,
+      "status": "active",
+      "owner": "ios-platform"
+    },
+    {
+      "name": "ReaderPodAppTests",
+      "path": "ios/Tests",
+      "kind": "unit_test_bundle",
+      "platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator"],
+      "languages": ["Swift 6.0"],
+      "c_family_dependencies": [],
+      "status": "active",
+      "owner": "ios-platform"
+    },
+    {
+      "name": "ReaderPodUITests",
+      "path": "ios/UITests",
+      "kind": "ui_test_bundle",
+      "platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator"],
+      "languages": ["Swift 6.0"],
+      "c_family_dependencies": [],
+      "status": "active",
+      "owner": "ios-platform"
+    },
+    {
+      "name": "ReaderPodMacApp",
+      "path": null,
+      "kind": "future_post_mvp_target",
+      "platforms": ["macOS 15.0+ (AppKit/SwiftUI)"],
+      "languages": ["Swift 6.0"],
+      "c_family_dependencies": [],
+      "status": "not_applicable",
+      "not_applicable_reason": "macOS desktop client is post-MVP per Issue #1 and AGENTS.md Section 1. Only shared ReaderPodCore is compiled and tested on macOS today.",
+      "owner": "ios-platform"
+    }
+  ],
+  "xcode_test_plans": [
+    {
+      "name": "FastCore",
+      "path": "ios/TestPlans/FastCore.xctestplan",
+      "default_in_scheme": "ReaderPodApp",
+      "purpose": "Fast deterministic unit tests with Main Thread Checker enforced as failure and zero sanitizers."
+    },
+    {
+      "name": "RuntimeAPI",
+      "path": "ios/TestPlans/RuntimeAPI.xctestplan",
+      "default_in_scheme": null,
+      "purpose": "Main Thread Checker, Thread Performance Checker, and Runtime API Checking set to fail tests (severity=failure) with testRepetitionMode=none so runtime faults are never masked by retries."
+    },
+    {
+      "name": "ASan",
+      "path": "ios/TestPlans/ASan.xctestplan",
+      "default_in_scheme": null,
+      "purpose": "Address Sanitizer + Stack Use-After-Return detection isolated from TSan."
+    },
+    {
+      "name": "TSan",
+      "path": "ios/TestPlans/TSan.xctestplan",
+      "default_in_scheme": null,
+      "purpose": "Thread Sanitizer isolated from ASan for 64-bit iOS Simulator runs (never physical iPhone/iPad)."
+    },
+    {
+      "name": "UBSan",
+      "path": "ios/TestPlans/UBSan.xctestplan",
+      "default_in_scheme": null,
+      "purpose": "Undefined Behavior Sanitizer covering C/ObjC/C++ SPM bridges (GRDB/cmark-gfm/PostHog)."
+    },
+    {
+      "name": "ReleasePerformance",
+      "path": "ios/TestPlans/ReleasePerformance.xctestplan",
+      "default_in_scheme": "ReaderPodReleasePerformance",
+      "purpose": "Clean Release performance baseline plan with all sanitizers, runtime checkers, and malloc diagnostics explicitly disabled."
+    },
+    {
+      "name": "DiagnosticDeep",
+      "path": "ios/TestPlans/DiagnosticDeep.xctestplan",
+      "default_in_scheme": null,
+      "purpose": "Deep memory diagnostics (Malloc Scribble, Malloc Guard Edges, Live Malloc Stack Logging, NSZombies) for runbook investigations; Guard Malloc kept separate."
+    }
+  ],
+  "ci_ruleset_audit": {
+    "ruleset_id": 29108623,
+    "required_status_checks": [
+      "Verify Spec Kit integrity, hygiene & SDD traceability",
+      "SwiftLint Strict Gate (macOS)",
+      "Backend CI Gate",
+      "iOS Core & Build Gate"
+    ],
+    "ios_core_and_build_gate_dependencies": [
+      "changes",
+      "architecture-guard",
+      "swift-package-tests",
+      "ios-app-build"
+    ],
+    "ios_ui_tests_audit": {
+      "workflow": ".github/workflows/ios-ci.yml",
+      "job_id": "ios-ui-tests",
+      "runs_on_ios_prs": true,
+      "test_plan": "RuntimeAPI",
+      "retry_masking_removed": true,
+      "included_in_required_aggregate_gate": false,
+      "rationale": "Preserves exact 4 Ruleset #29108623 Required Status Checks and fast PR merge throughput while enforcing RuntimeAPI (MTC/TPC/Runtime API fail-on-issue, zero retry masking) on every iOS PR in ios-ui-tests and archiving .xcresult bundles; nightly ios-diagnostics-nightly.yml adds full ASan/TSan/UBSan + RuntimeAPI matrix."
+    },
+    "docs_only_fast_skip_preserved": true,
+    "always_reporting_gate_preserved": true
+  },
+  "rules": [
+    {
+      "id": "APPLE-DIAG-001",
+      "name": "Swift 6 Strict Concurrency & Warnings-as-Errors Compiler Gate",
+      "category": "compiler_gate",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/swift/adoptingswift6",
+      "targets": ["ReaderPodCore", "ReaderPodShaders", "ReaderPodApp", "ShareExtension", "ReaderPodAppTests", "ReaderPodUITests"],
+      "supported_platforms": ["iOS 18.0+", "iPadOS 18.0+", "macOS 15.0+ (ReaderPodCore)"],
+      "unsupported_environments": [],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "validated_statically_via_project_yml_and_package_swift",
+        "ci_macos_simulator": "enforced_hard_gate_pr",
+        "physical_ios_device": "enforced_on_build"
+      },
+      "xcode_test_plan": null,
+      "command": "bash scripts/verify-apple-gates.sh --validate-only && xcodebuild -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AppleDiagnosticsGateFixtureTests.swift (actorIsolatedCounterIsRaceFreeUnderTSan)",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (mutates SWIFT_STRICT_CONCURRENCY and SWIFT_TREAT_WARNINGS_AS_ERRORS in sandbox ios/project.yml -> non-zero exit)",
+      "limitations": "Compile-time data-race checking cannot inspect @unchecked Sendable bodies or C/ObjC boundaries; paired with TSan (APPLE-DIAG-007/008) and Gate C static rules.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-002",
+      "name": "ShareExtension Extension-Safe API, Deployment Target & Config Isolation Gate",
+      "category": "compiler_gate",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/configuring-build-settings",
+      "targets": ["ShareExtension", "ReaderPodApp"],
+      "supported_platforms": ["iOS 18.0+", "iPadOS 18.0+"],
+      "unsupported_environments": [],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "validated_statically_via_project_yml_and_xcconfig",
+        "ci_macos_simulator": "enforced_hard_gate_pr",
+        "physical_ios_device": "enforced_on_build"
+      },
+      "xcode_test_plan": null,
+      "command": "bash scripts/verify-apple-gates.sh --validate-only && bash scripts/ios-architecture-guard.sh",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/project.yml (ShareExtension APPLICATION_EXTENSION_API_ONLY=YES, deploymentTarget=18.0) + ios/Config/Release.xcconfig",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (removes APPLICATION_EXTENSION_API_ONLY or injects pk_test_ into Release.xcconfig -> non-zero exit)",
+      "limitations": "Verifies build settings and static config isolation; runtime ShareExtension 120 MB memory ceiling requires Simulator/device profiling under Gate B (#30).",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-003",
+      "name": "FastCore Deterministic Unit Test Plan",
+      "category": "runtime_api_checker",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/organizing-tests-to-improve-feedback",
+      "targets": ["ReaderPodAppTests"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator"],
+      "unsupported_environments": ["Linux (no XCTest/UIKit runtime)"],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "ci_macos_simulator",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/FastCore.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan FastCore -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' CODE_SIGNING_ALLOWED=NO",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift (testMainActorUIViewLayoutPassesMainThreadChecker) + ios/Tests/ReaderPodSnapshotTests.swift",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (removes FastCore.xctestplan or sets testRepetitionMode != none -> non-zero exit)",
+      "limitations": "Default scheme Test Plan runs fast unit tests only; UI tests run via RuntimeAPI.xctestplan so PR feedback stays deterministic.",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-004",
+      "name": "Main Thread Checker (MTC) — Fail on Runtime Issue",
+      "category": "runtime_api_checker",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodApp", "ShareExtension", "ReaderPodAppTests", "ReaderPodUITests"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)"],
+      "unsupported_environments": ["Release performance baseline runs (must be disabled to avoid overhead)"],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_and_self_test_only",
+        "ci_macos_simulator": "enforced_hard_gate_pr_and_nightly",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/RuntimeAPI.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan RuntimeAPI -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-RuntimeAPI.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift (testMainActorUIViewLayoutPassesMainThreadChecker)",
+      "negative_fixture": "TEST_RUNNER_READERPOD_DIAGNOSTIC_NEGATIVE_PROBE=main_thread_ui xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan RuntimeAPI -only-testing:ReaderPodAppTests/AppleRuntimeAPIDiagnosticFixtureTests/testMainThreadCheckerNegativeProbe",
+      "limitations": "Covers UIKit/WebKit/AppKit APIs hooked by libMainThreadChecker.dylib along exercised code paths only; untested branches require UI/unit flow coverage (launch, import, scroll, translation, TTS, Share Extension, offline recovery). Zero retry masking enforced via testRepetitionMode=none.",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-005",
+      "name": "Thread Performance Checker (TPC) — Fail on Runtime Issue",
+      "category": "runtime_api_checker",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-performance-issues-early",
+      "targets": ["ReaderPodApp", "ShareExtension", "ReaderPodAppTests", "ReaderPodUITests"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)", "macOS 15.0+"],
+      "unsupported_environments": ["Release performance profiling / Instruments baselines (Apple explicitly advises disabling TPC when profiling)"],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_and_self_test_only",
+        "ci_macos_simulator": "enforced_hard_gate_pr_and_nightly",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/RuntimeAPI.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan RuntimeAPI -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-RuntimeAPI.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift (testOffMainThreadDiskIOAvoidsThreadPerformanceChecker)",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (downgrades threadPerformanceCheckerRuntimeIssueDetection.severity from failure to warning -> non-zero exit)",
+      "limitations": "TPC detects QoS priority inversions and Apple-instrumented synchronous main-thread I/O or waits, but CANNOT catch every main-thread hang or SwiftUI layout hitch. Must be paired with ios-architecture-guard.sh Rules 56-59, Signpost tests, and Gate B (#30) physical-device profiling.",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-006",
+      "name": "Runtime API Checking (General Runtime Issue Detection) — Fail on Runtime Issue",
+      "category": "runtime_api_checker",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-performance-issues-early",
+      "targets": ["ReaderPodApp", "ReaderPodAppTests", "ReaderPodUITests"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)"],
+      "unsupported_environments": ["Release performance baselines"],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_and_self_test_only",
+        "ci_macos_simulator": "enforced_hard_gate_pr_and_nightly",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/RuntimeAPI.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan RuntimeAPI -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-RuntimeAPI.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift + ios/UITests/ReaderPodLayoutStabilityUITests.swift",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (disables runtimeIssueDetection or enables test retries -> non-zero exit)",
+      "limitations": "Applies only to Apple frameworks emitting runtime issue diagnostics (e.g., SwiftUI state mutation during view update, Auto Layout/UIKit misuse) on executed paths.",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-007",
+      "name": "Thread Sanitizer (TSan) — ReaderPodCore Shared Package (macOS 64-bit)",
+      "category": "sanitizer",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodCore"],
+      "supported_platforms": ["macOS 15.0+ (arm64/x86_64 64-bit)"],
+      "unsupported_environments": ["Physical iPhone/iPad device (TSan is unsupported on iOS hardware)", "Combined execution with Address Sanitizer (ASan and TSan are mutually exclusive)"],
+      "status": "enabled_hard_gate",
+      "execution_environment_status": {
+        "linux_devbox": "not_run_on_linux_devbox_runs_on_macos_ci",
+        "ci_macos_simulator": "enforced_hard_gate_pr_required_check",
+        "physical_ios_device": "not_applicable"
+      },
+      "xcode_test_plan": null,
+      "command": "swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread",
+      "trigger": "pr",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AppleDiagnosticsGateFixtureTests.swift (actorIsolatedCounterIsRaceFreeUnderTSan)",
+      "negative_fixture": "READERPOD_DIAGNOSTIC_NEGATIVE_PROBE=tsan_race swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread --filter AppleDiagnosticsGateFixtureTests",
+      "limitations": "Runs strictly separately from ASan. Adds ~2-10x CPU and ~5-10x memory overhead; timing output must NEVER be used as Release performance baseline.",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-008",
+      "name": "Thread Sanitizer (TSan) — iOS App & Unit Test Plan (64-bit Simulator)",
+      "category": "sanitizer",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodApp", "ReaderPodAppTests"],
+      "supported_platforms": ["iOS 18.0+ Simulator (64-bit arm64/x86_64)", "iPadOS 18.0+ Simulator (64-bit)"],
+      "unsupported_environments": ["Physical iPhone/iPad device (Apple TSan is 64-bit macOS & Simulator only)", "Combined execution with Address Sanitizer"],
+      "status": "ci_nightly",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "scheduled_nightly_and_dispatch",
+        "physical_ios_device": "not_applicable"
+      },
+      "xcode_test_plan": "ios/TestPlans/TSan.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan TSan -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-TSan.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "nightly",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift + ios/Tests/ReaderPodSnapshotTests.swift",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (enables ASan alongside TSan or disables TSan in TSan.xctestplan -> non-zero exit)",
+      "limitations": "TSan is strictly Simulator/macOS 64-bit only (never physical iPhone/iPad). Must run separately from ASan; prebuilt system dylibs and opaque binary dependencies are not compiler-instrumented.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-009",
+      "name": "Address Sanitizer (ASan + Detect Stack Use-After-Return)",
+      "category": "sanitizer",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodCore", "ReaderPodApp", "ReaderPodAppTests"],
+      "supported_platforms": ["macOS 15.0+ (ReaderPodCore)", "iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)"],
+      "unsupported_environments": ["Combined execution with Thread Sanitizer (mutually exclusive)", "Release performance baselines"],
+      "status": "ci_nightly",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "scheduled_nightly_and_dispatch",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/ASan.xctestplan",
+      "command": "swift test --package-path ios/Packages/ReaderPodCore --sanitize=address && xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan ASan -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-ASan.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "nightly",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AppleDiagnosticsGateFixtureTests.swift (valueTypeContentBlocksAreMemorySafeUnderASan)",
+      "negative_fixture": "READERPOD_DIAGNOSTIC_NEGATIVE_PROBE=asan_oob swift test --package-path ios/Packages/ReaderPodCore --sanitize=address --filter AppleDiagnosticsGateFixtureTests",
+      "limitations": "Runs strictly separately from TSan. Adds ~2-5x memory/CPU overhead and invalidates Release memory/timing baselines; third-party prebuilt binary frameworks are opaque to ASan compiler instrumentation.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-010",
+      "name": "Undefined Behavior Sanitizer (UBSan) — C/ObjC/C++ Dependencies & Bridges",
+      "category": "sanitizer",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodCore", "ReaderPodApp", "ReaderPodAppTests"],
+      "supported_platforms": ["macOS 15.0+ (ReaderPodCore)", "iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)"],
+      "unsupported_environments": ["Pure Swift code (Swift checks integer overflow/bounds natively; UBSan instruments C/C++/ObjC translation units only)", "Prebuilt binary XCFrameworks"],
+      "status": "ci_nightly",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "scheduled_nightly_and_dispatch",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/UBSan.xctestplan",
+      "command": "swift test --package-path ios/Packages/ReaderPodCore --sanitize=undefined && xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan UBSan -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-UBSan.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "nightly",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/DatabaseMigrationAndStressTests.swift (GRDB SQLite C bridge)",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (disables undefinedBehaviorSanitizerEnabled in UBSan.xctestplan -> non-zero exit)",
+      "limitations": "ReaderPod currently has zero first-party .c/.m/.mm/.cpp source files (only Dithering.metal in ReaderPodShaders). UBSan instruments source-built C/ObjC SPM dependencies (GRDB CSQLite wrappers, swift-markdown-ui cmark-gfm, PostHog) and cannot see inside Apple system dylibs or prebuilt binary XCFrameworks.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-011",
+      "name": "Clang Static Analyzer (xcodebuild analyze)",
+      "category": "static_analyzer",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/analyzing-your-code-to-identify-potential-bugs",
+      "targets": ["ReaderPodApp", "ShareExtension"],
+      "supported_platforms": ["iOS 18.0+ Simulator (macOS Xcode toolchain)"],
+      "unsupported_environments": ["Pure Swift translation units (Clang Static Analyzer targets C/C++/Objective-C only)", "Prebuilt binary XCFrameworks"],
+      "status": "diagnostic_runbook",
+      "execution_environment_status": {
+        "linux_devbox": "not_applicable",
+        "ci_macos_simulator": "manual_runbook",
+        "physical_ios_device": "not_applicable"
+      },
+      "xcode_test_plan": null,
+      "command": "xcodebuild analyze -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO",
+      "trigger": "manual",
+      "owner": "ios-platform",
+      "positive_fixture": "N/A — zero first-party C/C++/ObjC source files in ReaderPodApp or ShareExtension",
+      "negative_fixture": "Runbook verification if any .c/.m/.mm/.cpp bridge file is introduced in a future PR",
+      "limitations": "First-party iOS code is 100% Swift 6 + 1 Metal shader (Dithering.metal); Clang Static Analyzer does not analyze Swift or prebuilt binary dependencies.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-012",
+      "name": "Malloc Scribble, Malloc Guard Edges & Malloc Stack Logging (Live Allocations)",
+      "category": "deep_memory_diagnostic",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodApp", "ReaderPodAppTests"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)"],
+      "unsupported_environments": ["Combined execution with ASan/TSan or Guard Malloc", "Release performance baselines"],
+      "status": "diagnostic_runbook",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "manual_runbook",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/DiagnosticDeep.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan DiagnosticDeep -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' -resultBundlePath build/Diagnostics-Deep.xcresult CODE_SIGNING_ALLOWED=NO",
+      "trigger": "manual",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (verifies DiagnosticDeep.xctestplan enables mallocScribbleEnabled, mallocGuardEdgesEnabled, liveAllocations, nsZombieEnabled)",
+      "limitations": "High memory and runtime overhead; run on-demand during memory-corruption investigations or pre-release deep soak, never on every PR.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-013",
+      "name": "NSZombie Objects (Objective-C Over-Release / Dangling Message Detection)",
+      "category": "deep_memory_diagnostic",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodApp", "ReaderPodAppTests"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iPadOS 18.0+ Simulator", "iOS 18.0+ Device (Debug)"],
+      "unsupported_environments": ["Production/Release builds", "Memory leak or memory footprint baselining (zombies intentionally never free object memory)"],
+      "status": "diagnostic_runbook",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "manual_runbook",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/DiagnosticDeep.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan DiagnosticDeep -configuration Debug -destination 'platform=iOS Simulator,name=iPhone 16 Pro' CODE_SIGNING_ALLOWED=NO",
+      "trigger": "manual",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Tests/AppleRuntimeAPIDiagnosticFixtureTests.swift",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (verifies nsZombieEnabled=true in DiagnosticDeep.xctestplan and nsZombieEnabled=false in ReleasePerformance.xctestplan)",
+      "limitations": "Zombies deliberately retain deallocated ObjC instances indefinitely, so RAM grows monotonically; incompatible with memory budget / Leaks measurements.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-014",
+      "name": "Guard Malloc (libgmalloc) Standalone Runbook",
+      "category": "deep_memory_diagnostic",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/enabling-the-malloc-debugging-features",
+      "targets": ["ReaderPodApp", "ReaderPodAppTests"],
+      "supported_platforms": ["iOS 18.0+ Simulator (macOS host)", "macOS 15.0+"],
+      "unsupported_environments": ["Physical iPhone/iPad device (libgmalloc is macOS/Simulator only)", "Combined execution with ASan, TSan, Malloc Scribble, or Malloc Guard Edges"],
+      "status": "diagnostic_runbook",
+      "execution_environment_status": {
+        "linux_devbox": "not_applicable",
+        "ci_macos_simulator": "manual_runbook",
+        "physical_ios_device": "not_applicable"
+      },
+      "xcode_test_plan": "ios/TestPlans/DiagnosticDeep.xctestplan",
+      "command": "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib xcrun simctl launch --console booted app.readerpod.ios",
+      "trigger": "manual",
+      "owner": "ios-platform",
+      "positive_fixture": "Documented standalone Simulator launch under libgmalloc without EXC_BAD_ACCESS",
+      "negative_fixture": "Deliberately omitted (false) in DiagnosticDeep.xctestplan because Guard Malloc cannot combine with Malloc Scribble / Guard Edges and multiplies virtual address space by page-aligning every allocation.",
+      "limitations": "Extreme virtual memory overhead (one VM guard page per allocation); strictly Simulator/macOS manual diagnostic runbook, never enabled in PR or combined sanitizer plans.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-015",
+      "name": "LLDB Memory Graph, Instruments Leaks & Weak-Reference Retain-Cycle Guards",
+      "category": "deep_memory_diagnostic",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/gathering-information-about-memory-use",
+      "targets": ["ReaderPodCore", "ReaderPodApp", "ShareExtension"],
+      "supported_platforms": ["iOS 18.0+ Simulator", "iOS 18.0+ Device (Debug/Profile)", "macOS 15.0+ (ReaderPodCore)"],
+      "unsupported_environments": ["Combined execution with NSZombie Objects"],
+      "status": "diagnostic_runbook",
+      "execution_environment_status": {
+        "linux_devbox": "not_applicable",
+        "ci_macos_simulator": "automated_weak_ref_tests_in_core_plus_manual_memgraph",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/DiagnosticDeep.xctestplan",
+      "command": "swift test --package-path ios/Packages/ReaderPodCore --filter MemoryLeakTests && xcrun xctrace record --template 'Leaks' --device <UDID> --launch app.readerpod.ios --output build/leaks.trace",
+      "trigger": "release",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/MemoryLeakTests.swift (weak deallocation assertions for ReaderPodDatabase, LibraryStore, ReaderPodAPIClient)",
+      "negative_fixture": "Capture .memgraph in Xcode Debug Memory Graph or run leaks CLI against Simulator PID when investigating retained controllers/audio observers",
+      "limitations": "MemoryLeakTests automates core ARC retain-cycle regression checks on every PR; full UIKit/SwiftUI/AVPlayer graph audits require macOS Xcode Memory Graph / Instruments Leaks (Gate B #30).",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-016",
+      "name": "Metal API Validation, Shader Validation & GPU Frame Capture (ReaderPodShaders Only)",
+      "category": "gpu_metal_validation",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/metal/diagnosing-metal-programming-issues-early",
+      "targets": ["ReaderPodShaders", "ReaderPodApp"],
+      "supported_platforms": ["iOS 18.0+ Physical Device (Apple GPU)", "macOS 15.0+ Apple Silicon (for ReaderPodShaders Metal compilation/validation)"],
+      "unsupported_environments": [
+        "ReaderPodCore (no Metal shaders — not_applicable)",
+        "ShareExtension (no Metal shaders — not_applicable)",
+        "GitHub Linux runners / non-GPU software CI environments (Shader Validation requires real Metal GPU)"
+      ],
+      "status": "diagnostic_runbook",
+      "execution_environment_status": {
+        "linux_devbox": "not_applicable",
+        "ci_macos_simulator": "compile_check_only_no_hardware_gpu_shader_validation",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": null,
+      "command": "SIMCTL_CHILD_MTL_DEBUG_LAYER=1 SIMCTL_CHILD_MTL_SHADER_VALIDATION=1 xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodApp -testPlan FastCore -destination 'platform=iOS,id=<PHYSICAL_DEVICE_UDID>'",
+      "trigger": "manual",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Packages/ReaderPodCore/Sources/ReaderPodShaders/Dithering.metal + ProceduralDitheringView.swift (SwiftUI .colorEffect shader)",
+      "negative_fixture": "Enable Metal API Validation + Shader Validation in Xcode Run scheme and capture a GPU frame on physical iPhone/iPad when modifying Dithering.metal; verify 0 out-of-bounds buffer/texture reads",
+      "limitations": "Scoped strictly to ReaderPodShaders (Dithering.metal) linked into ReaderPodApp. Explicitly NOT applicable to ReaderPodCore, ShareExtension, or pure-CPU targets. Metal Shader Validation requires real Apple Silicon / iOS physical GPU hardware.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-017",
+      "name": "Release Performance Baseline Plan (Zero Sanitizers / Zero Runtime Checkers)",
+      "category": "performance_baseline",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/performance-and-metrics",
+      "targets": ["ReaderPodApp", "ReaderPodUITests"],
+      "supported_platforms": ["iOS 18.0+ Physical Device (Release -O)", "iPadOS 18.0+ Physical Device (Release -O)"],
+      "unsupported_environments": ["Debug builds", "Any sanitizer or MTC/TPC enabled run (never treat sanitizer or Simulator timings as Release baselines)"],
+      "status": "blocked_no_device",
+      "execution_environment_status": {
+        "linux_devbox": "validated_json_schema_only",
+        "ci_macos_simulator": "structural_smoke_only_not_valid_perf_baseline",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": "ios/TestPlans/ReleasePerformance.xctestplan",
+      "command": "xcodebuild test -project ios/ReaderPod.xcodeproj -scheme ReaderPodReleasePerformance -configuration Release -testPlan ReleasePerformance -destination 'platform=iOS,id=<PHYSICAL_DEVICE_UDID>' -resultBundlePath build/ReleasePerformance.xcresult",
+      "trigger": "release",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/UITests/ReaderPodPerformanceUITests.swift (XCTApplicationLaunchMetric, XCTOSSignpostMetric.scrollingAndDecelerationMetric, navigationTransitionMetric)",
+      "negative_fixture": "scripts/verify-apple-gates.sh --self-test (enables ASan/TSan/MTC/TPC/Zombies inside ReleasePerformance.xctestplan -> non-zero exit)",
+      "limitations": "Cloud CI lacks fixed physical iPhone/iPad hardware; therefore status is honestly blocked_no_device until Gate B (#30) runs on tethered Release devices. Sanitizer/Debug/Simulator metrics are explicitly prohibited as Release performance baselines.",
+      "exception_policy": {
+        "max_duration_days": 30,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-018",
+      "name": "Physical iPhone Launch Soak, .ips Crash-Delta & Production MetricKit Telemetry",
+      "category": "telemetry_production",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/metrickit",
+      "targets": ["ReaderPodApp"],
+      "supported_platforms": ["iOS 18.0+ Physical Device", "iPadOS 18.0+ Physical Device"],
+      "unsupported_environments": ["iOS Simulator (MetricKit payloads and real Jetsam/.ips crash logs require physical devices)", "Linux devbox / cloud macOS runners"],
+      "status": "blocked_no_device",
+      "execution_environment_status": {
+        "linux_devbox": "blocked_no_device",
+        "ci_macos_simulator": "blocked_no_device",
+        "physical_ios_device": "blocked_no_device"
+      },
+      "xcode_test_plan": null,
+      "command": "bash scripts/ios-device-smoke.sh && bash scripts/release-crash-gate.sh --min-rate 99.8",
+      "trigger": "release",
+      "owner": "ios-platform",
+      "positive_fixture": "ios/Apps/ReaderPodApp/Services/MetricKitDiagnosticsMonitor.swift + scripts/ios-device-smoke.sh (0 new ReaderPod-*.ips crash logs)",
+      "negative_fixture": "scripts/release-crash-gate.sh --crash-free-rate 99.1 (exits non-zero below 99.8% SLO)",
+      "limitations": "Cannot run in GitHub-hosted cloud CI because no physical iPhone/iPad is attached; executed locally on hardware prior to TestFlight/App Store promotion and audited continuously via PostHog MetricKit dashboards.",
+      "exception_policy": {
+        "max_duration_days": 14,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    },
+    {
+      "id": "APPLE-DIAG-019",
+      "name": "Future macOS AppKit / Desktop Target Diagnostics",
+      "category": "compiler_gate",
+      "official_apple_doc_url": "https://developer.apple.com/documentation/xcode/diagnosing-memory-thread-and-crash-issues-early",
+      "targets": ["ReaderPodMacApp"],
+      "supported_platforms": ["macOS 15.0+ (Post-MVP)"],
+      "unsupported_environments": ["Current MVP scope (Issue #1 & AGENTS.md Section 1 explicitly defer macOS UI client to post-MVP)"],
+      "status": "not_applicable",
+      "execution_environment_status": {
+        "linux_devbox": "not_applicable",
+        "ci_macos_simulator": "not_applicable",
+        "physical_ios_device": "not_applicable"
+      },
+      "xcode_test_plan": null,
+      "command": "swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread",
+      "trigger": "manual",
+      "owner": "ios-platform",
+      "positive_fixture": "Shared ReaderPodCore package compiles and tests natively on macOS 15+ (APPLE-DIAG-007)",
+      "negative_fixture": "N/A — no macOS AppKit/SwiftUI application target exists yet",
+      "limitations": "Per Issue #1 and AGENTS.md Section 1, macOS UI development is strictly post-MVP. Only the shared ReaderPodCore library is verified on macOS until a macOS app target is approved.",
+      "exception_policy": {
+        "max_duration_days": 90,
+        "approval_required": "ios-platform",
+        "wildcard_suppressions_allowed": false,
+        "active_exceptions": []
+      }
+    }
+  ]
+}

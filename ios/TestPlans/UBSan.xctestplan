@@ -1,0 +1,46 @@
+{
+  "configurations" : [
+    {
+      "id" : "A1000005-0001-4000-8000-000000000005",
+      "name" : "UndefinedBehaviorSanitizer",
+      "options" : {
+
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "addressSanitizer" : {
+      "enabled" : false
+    },
+    "codeCoverage" : false,
+    "defaultTestExecutionTimeAllowance" : 180,
+    "mainThreadCheckerDetectionPolicy" : {
+      "severity" : "failure"
+    },
+    "maximumTestExecutionTimeAllowance" : 600,
+    "runtimeIssueDetection" : {
+      "severity" : "failure"
+    },
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:ReaderPod.xcodeproj",
+      "identifier" : "93188134D0466F5E5D7AAFF5",
+      "name" : "ReaderPodApp"
+    },
+    "testExecutionOrdering" : "alphabetical",
+    "testRepetitionMode" : "none",
+    "testTimeoutsEnabled" : true,
+    "threadSanitizerEnabled" : false,
+    "undefinedBehaviorSanitizerEnabled" : true
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : false,
+      "target" : {
+        "containerPath" : "container:ReaderPod.xcodeproj",
+        "identifier" : "DC4286A686026066C130C369",
+        "name" : "ReaderPodAppTests"
+      }
+    }
+  ],
+  "version" : 1
+}

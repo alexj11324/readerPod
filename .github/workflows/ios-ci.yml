@@ -7,7 +7,10 @@ on:
     paths:
       - "ios/**"
       - "scripts/ios-architecture-guard.sh"
+      - "scripts/verify-apple-gates.sh"
+      - "docs/governance/apple-diagnostics-gate-registry.json"
       - ".github/workflows/ios-ci.yml"
+      - ".github/workflows/ios-diagnostics-nightly.yml"
 
 permissions:
   contents: read
@@ -36,7 +39,7 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|\.github/workflows/ios-ci\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -52,6 +55,10 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run iOS Architecture Guard
         run: bash scripts/ios-architecture-guard.sh
+      - name: Validate Apple Diagnostics Gate Registry & Test Plans
+        run: bash scripts/verify-apple-gates.sh --validate-only
+      - name: Verify Apple Diagnostics Gate Fail-Closed Self-Test
+        run: bash scripts/verify-apple-gates.sh --self-test
       - name: Verify Release.xcconfig Has Zero Dev Keys
         run: |
           set -euo pipefail
@@ -173,27 +180,35 @@ jobs:
           ')
           echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
-      - name: Run ReaderPodUITests (Non-Interactive with Flake Retry)
+      - name: Run ReaderPodUITests under RuntimeAPI Test Plan (Zero Retry Masking)
         working-directory: ios
         run: |
           set -euo pipefail
+          rm -rf ../build/ReaderPodUITests-RuntimeAPI.xcresult
+          mkdir -p ../build
           xcodebuild test \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -clonedSourcePackagesDirPath .spm-cache \
             -only-testing:ReaderPodUITests \
-            -retry-tests-on-failure \
-            -test-iterations 2 \
-            -resultBundlePath ../build/ReaderPodUITests.xcresult \
+            -resultBundlePath ../build/ReaderPodUITests-RuntimeAPI.xcresult \
             CODE_SIGNING_ALLOWED=NO
-      - name: Upload UITest xcresult on Failure
-        if: failure()
+      - name: Verify Fail-Closed .xcresult Artifact
+        run: |
+          set -euo pipefail
+          bash scripts/verify-apple-gates.sh \
+            --ci-mode \
+            --require-tool xcodebuild \
+            --require-xcresult build/ReaderPodUITests-RuntimeAPI.xcresult
+      - name: Upload UITest RuntimeAPI xcresult
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ReaderPodUITests-xcresult
-          path: build/ReaderPodUITests.xcresult
+          name: ReaderPodUITests-RuntimeAPI-xcresult
+          path: build/ReaderPodUITests-RuntimeAPI.xcresult
           retention-days: 7
           if-no-files-found: ignore
 
