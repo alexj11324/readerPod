@@ -26,8 +26,13 @@ def _load_migration_safety_guard():
 
 @pytest.mark.django_db
 def test_deep_health_returns_200_when_db_ok_and_no_pending_migrations():
-    client = TestClient(api)
-    resp = client.get("/health/deep")
+    with override_settings(
+        CLOUDFLARE_R2_ENDPOINT="https://example.r2.cloudflarestorage.com",
+        CLOUDFLARE_R2_ACCESS_KEY_ID="test-key-id",
+        CLOUDFLARE_R2_SECRET_ACCESS_KEY="test-secret-key",
+    ):
+        client = TestClient(api)
+        resp = client.get("/health/deep")
     assert resp.status_code == 200
     body = resp.json()
     assert body["status"] == "ok"
@@ -35,7 +40,8 @@ def test_deep_health_returns_200_when_db_ok_and_no_pending_migrations():
     assert body["pending_migrations_count"] == 0
     assert body["pending_migrations"] == []
     assert body["degraded_reasons"] == []
-    assert body["storage_backend"] in {"r2", "local_dir", "memory"}
+    assert body["r2_enabled"] is True
+    assert body["storage_backend"] == "r2"
 
 
 @pytest.mark.django_db
