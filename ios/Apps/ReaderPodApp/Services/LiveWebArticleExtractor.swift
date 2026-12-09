@@ -23,6 +23,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let paywallPolicy: String?
     public let fallbackReason: String?
     public let canonicalURL: URL?
+    public let originalURL: URL?
     public let suggestedTags: [String]
 
     public init(
@@ -43,6 +44,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         paywallPolicy: String? = nil,
         fallbackReason: String? = nil,
         canonicalURL: URL? = nil,
+        originalURL: URL? = nil,
         suggestedTags: [String] = []
     ) {
         self.title = title
@@ -62,6 +64,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.paywallPolicy = paywallPolicy
         self.fallbackReason = fallbackReason
         self.canonicalURL = canonicalURL
+        self.originalURL = originalURL
         self.suggestedTags = suggestedTags
     }
 }
@@ -383,6 +386,7 @@ public enum LiveWebArticleExtractor {
             let fallback_reason: String?
             let paywall_policy: String?
             let canonical_url: String?
+            let original_url: String?
             let suggested_tags: [String]?
         }
 
@@ -405,6 +409,8 @@ public enum LiveWebArticleExtractor {
 
             let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
             let resolvedCanonicalURL = trimmedNonEmpty(decoded.canonical_url).flatMap { URL(string: $0) }
+            let resolvedOriginalURL = trimmedNonEmpty(decoded.original_url).flatMap { URL(string: $0) }
+                ?? (resolvedCanonicalURL != nil && resolvedCanonicalURL != url ? url : nil)
             let effectiveTargetURL = resolvedCanonicalURL ?? url
             let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -590,6 +596,7 @@ public enum LiveWebArticleExtractor {
                 paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
                 fallbackReason: fallbackReason,
                 canonicalURL: resolvedCanonicalURL,
+                originalURL: resolvedOriginalURL,
                 suggestedTags: suggestedTags
             )
         } catch {

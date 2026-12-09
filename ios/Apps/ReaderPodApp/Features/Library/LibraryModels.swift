@@ -210,9 +210,20 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var transcriptSegments: [TranscriptSegment]
     public var authorID: String? = nil
     public var authorAvatarURL: String? = nil
+    public var originalURL: String? = nil
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty
+    }
+
+    public var appleNewsURL: URL? {
+        for raw in [originalURL, canonicalURL].compactMap({ $0 }) {
+            guard let url = URL(string: raw),
+                  let host = url.host?.lowercased(),
+                  host == "apple.news" || host.hasSuffix(".apple.news") else { continue }
+            return url
+        }
+        return nil
     }
 
     public var authorsDisplay: String {
