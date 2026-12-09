@@ -218,6 +218,13 @@ public enum AuthorDirectory {
                 feedURL: "https://www.theatlantic.com/feed/all/"
             ),
             AuthorEntityProfile(
+                domain: "theguardian.com",
+                displayName: "The Guardian",
+                isPersonalSite: false,
+                avatarURL: nil,
+                feedURL: "https://www.theguardian.com/news/series/the-long-read/rss"
+            ),
+            AuthorEntityProfile(
                 domain: "newyorker.com",
                 displayName: "The New Yorker",
                 isPersonalSite: false,

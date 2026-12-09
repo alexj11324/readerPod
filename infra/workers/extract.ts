@@ -1993,12 +1993,23 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     if (firstIsMatchingHero) {
       const lead = parsedBlocks.shift()!;
       promotedLeadCoverUrl = lead.media_ref;
+      // Prefer real <figcaption> from the untouched DOM over screen-reader <img alt> prose
+      const coverCaption = domHero?.caption || lead.plain_text || "";
       finalRawBlocks.push({
         block_type: "cover",
         level: null,
-        plain_text: lead.plain_text || domHero?.caption || "",
+        plain_text: coverCaption,
         media_ref: lead.media_ref,
       });
+      if (
+        domHero?.caption &&
+        parsedBlocks.length > 0 &&
+        parsedBlocks[0].block_type === "paragraph" &&
+        cleanTextWhitespace(parsedBlocks[0].plain_text).toLowerCase() ===
+          cleanTextWhitespace(domHero.caption).toLowerCase()
+      ) {
+        parsedBlocks.shift();
+      }
     } else if (domHero) {
       promotedLeadCoverUrl = domHero.mediaUrl;
       finalRawBlocks.push({
@@ -2016,6 +2027,15 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
               imagesMatchEditorialAsset(b.media_ref, effectiveHeroImageUrl))
           )
       );
+      if (
+        domHero.caption &&
+        parsedBlocks.length > 0 &&
+        parsedBlocks[0].block_type === "paragraph" &&
+        cleanTextWhitespace(parsedBlocks[0].plain_text).toLowerCase() ===
+          cleanTextWhitespace(domHero.caption).toLowerCase()
+      ) {
+        parsedBlocks.shift();
+      }
     } else if (
       parsedBlocks.length > 0 &&
       parsedBlocks[0].block_type === "image" &&

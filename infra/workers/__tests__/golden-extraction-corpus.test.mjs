@@ -665,6 +665,13 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       "Cover must prefer clean DOM photo over watermarked social og:image"
     );
     assert.equal(coverBlocks[0].plain_text, "Photograph by Jane Doe for Modern Magazine");
+    assert.equal(
+      extracted.blocks.some(
+        (b) => b.block_type === "paragraph" && b.plain_text === "Photograph by Jane Doe for Modern Magazine"
+      ),
+      false,
+      "Promoted cover <figcaption> must not also duplicate as a body paragraph"
+    );
     assert.equal(inlineImages.length, 1, "Inline body photo must remain without duplicating the lead cover");
     assert.ok(
       inlineImages[0].media_ref?.includes("width=1000"),

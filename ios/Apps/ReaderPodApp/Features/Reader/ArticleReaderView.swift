@@ -52,6 +52,7 @@ public struct ArticleReaderView: View {
     @State private var isArmedForNextArticle: Bool = false
     @State private var isDraggingScroll: Bool = false
     @State private var heroLoadFailed: Bool = false
+    @State private var isScrolledPastMasthead: Bool = false
 
     private struct EndScrollSnapshot: Equatable {
         let isNearEnd: Bool
@@ -230,23 +231,16 @@ public struct ArticleReaderView: View {
                     && (isExtractingContent || liveItem.importStatus == "queued" || !hasCompletedExtractionCheck)
                 let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isDirectPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: liveItem)
                 let heroBannerURL: URL? = (isAwaitingExtraction || isDirectPaywallHandoff || heroVideo != nil) ? nil : ArticleEditorialMetadata.heroBannerURL(for: liveItem)
-                let hasVisibleHero = heroVideo != nil || (heroBannerURL != nil && !heroLoadFailed)
+                let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: liveItem)
+                let showBrandMasthead = !isAwaitingExtraction && !isDirectPaywallHandoff && !mastheadTitle.isEmpty
                 ScrollView {
                     VStack(spacing: 0) {
-                        if let heroVideo {
-                            ArticleHeroVideoBannerView(
-                                video: heroVideo,
-                                theme: theme,
-                                onPlay: { activeFullScreenMedia = .video(heroVideo) }
-                            )
-                        } else if let heroBannerURL, !heroLoadFailed {
-                            ArticleHeroBannerView(
-                                url: heroBannerURL,
-                                caption: ArticleEditorialMetadata.heroCaption(for: liveItem),
-                                theme: theme,
-                                horizontalPadding: store.appearance.marginWidth.horizontalPadding,
-                                onImageLoadFailed: { heroLoadFailed = true },
-                                onOpenFullScreen: { activeFullScreenMedia = .image($0) }
+                        if showBrandMasthead {
+                            ArticlePublicationMastheadView(
+                                domain: liveItem.sourceDomain,
+                                sourceType: liveItem.sourceType,
+                                publicationTitle: mastheadTitle,
+                                theme: theme
                             )
                         }
                         LazyVStack(alignment: .leading, spacing: 18) {
@@ -285,6 +279,17 @@ public struct ArticleReaderView: View {
                                     )
                                     .transition(.opacity.combined(with: .move(edge: .top)))
                                 }
+
+                                ArticleReaderHeroMediaSection(
+                                    heroVideo: heroVideo,
+                                    heroBannerURL: heroBannerURL,
+                                    heroLoadFailed: heroLoadFailed,
+                                    caption: ArticleEditorialMetadata.heroCaption(for: liveItem),
+                                    theme: theme,
+                                    onPlayVideo: { activeFullScreenMedia = .video($0) },
+                                    onImageLoadFailed: { heroLoadFailed = true },
+                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0) }
+                                )
 
                                 if languageMode != .original && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
                                     ReaderTranslationUnavailableBanner(
@@ -399,7 +404,7 @@ public struct ArticleReaderView: View {
                         }
                         }
                         .padding(.horizontal, store.appearance.marginWidth.horizontalPadding)
-                        .padding(.top, hasVisibleHero ? 16 : 12)
+                        .padding(.top, DesignTokens.Spacing.lg)
                         .padding(.bottom, 120)
                         .frame(maxWidth: 740, alignment: .leading)
                         .frame(maxWidth: .infinity)
@@ -418,9 +423,12 @@ public struct ArticleReaderView: View {
                         })
                     }
                 }
-                .ignoresSafeArea(edges: (heroBannerURL != nil && !heroLoadFailed) ? .top : [])
                 .coordinateSpace(name: "readerScroll")
-                .readerPodSoftScrollEdges()
+                .readerPodSoftScrollEdges(hideTopEdge: showBrandMasthead && !isScrolledPastMasthead)
+                .toolbarColorScheme(
+                    (showBrandMasthead && !isScrolledPastMasthead) ? .dark : theme.preferredColorScheme,
+                    for: .navigationBar
+                )
                 .onGeometryChange(for: CGFloat.self) { geo in
                     geo.size.height
                 } action: { newHeight in
@@ -443,6 +451,11 @@ public struct ArticleReaderView: View {
                     let newScrollOffsetY: CGFloat = snapshot.isScrolledPastTop ? 64 : 0
                     let scrollTopChanged = newScrollOffsetY != scrollMetrics.scrollOffsetY
                     scrollMetrics.scrollOffsetY = newScrollOffsetY
+                    if snapshot.isScrolledPastTop != isScrolledPastMasthead {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isScrolledPastMasthead = snapshot.isScrolledPastTop
+                        }
+                    }
                     if scrollTopChanged {
                         recomputeViewportAnchors()
                     }
@@ -910,39 +923,26 @@ public struct ArticleReaderView: View {
     }
 
     private var readerMoreMenuButton: some View {
-        Menu {
-            Section {
-                Button { activeSheet = .appearance } label: { Label("Appearance", systemImage: "textformat.size") }
-                Button { isShowingSearchBar = true; isSearchFieldFocused = true } label: { Label("Find in Article", systemImage: "magnifyingglass") }
-                Button { activeSheet = .notebook } label: { Label("Notebook", systemImage: "book.pages") }
-            }
-            Section {
-                if let shareURL = URL(string: liveItem.canonicalURL) {
-                    ShareLink(item: shareURL, subject: Text(liveItem.title)) { Label("Share", systemImage: "square.and.arrow.up") }
-                }
-                Button { presentWebView() } label: { Label("View Original", systemImage: "safari") }
-                Button {
-                    let targetItem = ensurePersistedLibraryItem()
-                    let willFavorite = !targetItem.isFavorite
-                    store.toggleFavorite(targetItem.id)
-                    showToast(icon: willFavorite ? "star.fill" : "star.slash", message: willFavorite ? "Favorited" : "Removed from Favorites")
-                } label: {
-                    Label(liveItem.isFavorite ? "Remove Favorite" : "Favorite", systemImage: liveItem.isFavorite ? "star.fill" : "star")
-                }
-            }
-            if store.items.contains(where: { $0.id == liveItem.id }) {
-                Section {
-                    Button { activeSheet = .editTags } label: { Label("Edit Tags", systemImage: "tag") }
-                    Button { archiveCurrentArticle() } label: {
-                        Label(liveItem.state == .archive ? "Move to Queue" : "Archive", systemImage: liveItem.state == .archive ? "tray.and.arrow.down" : "archivebox")
-                    }
-                    Button(role: .destructive) { isConfirmingDelete = true } label: { Label("Delete", systemImage: "trash") }
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis").font(.subheadline.weight(.medium))
-        }
-        .accessibilityLabel("More reading options")
+        ReaderMoreOptionsMenu(
+            canonicalURL: liveItem.canonicalURL,
+            title: liveItem.title,
+            isFavorite: liveItem.isFavorite,
+            isPersistedInLibrary: store.items.contains(where: { $0.id == liveItem.id }),
+            isArchived: liveItem.state == .archive,
+            onAppearance: { activeSheet = .appearance },
+            onFindInArticle: { isShowingSearchBar = true; isSearchFieldFocused = true },
+            onNotebook: { activeSheet = .notebook },
+            onViewOriginal: { presentWebView() },
+            onToggleFavorite: {
+                let targetItem = ensurePersistedLibraryItem()
+                let willFavorite = !targetItem.isFavorite
+                store.toggleFavorite(targetItem.id)
+                showToast(icon: willFavorite ? "star.fill" : "star.slash", message: willFavorite ? "Favorited" : "Removed from Favorites")
+            },
+            onEditTags: { activeSheet = .editTags },
+            onToggleArchive: { archiveCurrentArticle() },
+            onDelete: { isConfirmingDelete = true }
+        )
     }
 
     // MARK: - Bottom Floating Control (End-of-Article Continuous Spring More like this -> Next)

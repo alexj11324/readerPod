@@ -1,0 +1,375 @@
+import ReaderPodCore
+import SwiftUI
+
+/// Apple News–inspired brand-colored publication masthead band.
+///
+/// Sits cleanly BELOW the iOS 26 floating Liquid Glass navigation bar while seamlessly extending its
+/// auto-extracted brand color upward behind the translucent toolbar, status bar, and rubber-band
+/// overscroll — eliminating white fog over hero artwork and adapting automatically to every site.
+struct ArticlePublicationMastheadView: View {
+    let domain: String
+    let sourceType: SourceType
+    let publicationTitle: String
+    let theme: ReaderTheme
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @State private var resolvedBrandColor: Color?
+
+    static func resolvedTitle(for item: LibraryItemViewModel) -> String {
+        switch item.sourceType {
+        case .xArticle: return "X Article"
+        case .xPost: return "X"
+        case .wechat: return "WeChat"
+        case .youtube: return "YouTube"
+        case .podcast: return "Podcast"
+        case .web:
+            let domain = AuthorIdentityMatcher.normalizedDomain(from: item.sourceDomain)
+            if let domainProfile = AuthorDirectory.profile(forDomain: domain),
+               !domainProfile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return domainProfile.displayName
+            }
+            return domain
+        }
+    }
+
+    init(
+        domain: String,
+        sourceType: SourceType,
+        publicationTitle: String,
+        theme: ReaderTheme
+    ) {
+        self.domain = domain
+        self.sourceType = sourceType
+        self.publicationTitle = publicationTitle
+        self.theme = theme
+        self._resolvedBrandColor = State(
+            initialValue: EditorialBrandColorExtractor.cachedBannerColor(for: domain)
+        )
+    }
+
+    private var activeBannerColor: Color {
+        resolvedBrandColor
+            ?? DesignTokens.Colors.editorialMastheadFallback(for: theme, colorScheme: systemColorScheme)
+    }
+
+    var body: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            Text(publicationTitle)
+                .font(.system(.title3, design: .serif, weight: .bold))
+                .tracking(0.3)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 52)
+        .padding(.horizontal, DesignTokens.Spacing.xl)
+        .padding(.top, DesignTokens.Spacing.xs)
+        .padding(.bottom, DesignTokens.Spacing.md)
+        .background(alignment: .bottom) {
+            activeBannerColor
+                .frame(height: 460)
+                .animation(.easeOut(duration: 0.25), value: resolvedBrandColor != nil)
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.white.opacity(0.14))
+                .frame(height: DesignTokens.Border.hairline)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Published by \(publicationTitle)")
+        .accessibilityIdentifier("reader.publicationMasthead")
+        .task(id: domain) {
+            if let cached = EditorialBrandColorExtractor.cachedBannerColor(for: domain) {
+                resolvedBrandColor = cached
+                return
+            }
+            if let extracted = await EditorialBrandColorExtractor.resolveBannerColor(for: domain) {
+                resolvedBrandColor = extracted
+            }
+        }
+    }
+}
+
+struct ArticleReaderHeroMediaSection: View {
+    let heroVideo: ArticleHeroVideoDescriptor?
+    let heroBannerURL: URL?
+    let heroLoadFailed: Bool
+    let caption: String?
+    let theme: ReaderTheme
+    let onPlayVideo: (ArticleHeroVideoDescriptor) -> Void
+    let onImageLoadFailed: () -> Void
+    let onOpenFullScreenImage: (URL) -> Void
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        if let heroVideo {
+            ArticleHeroVideoBannerView(
+                video: heroVideo,
+                theme: theme,
+                onPlay: { onPlayVideo(heroVideo) }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                    .strokeBorder(
+                        DesignTokens.Colors.hairlineBorder(for: systemColorScheme, contrast: contrast),
+                        lineWidth: DesignTokens.Border.hairline
+                    )
+            }
+        } else if let heroBannerURL, !heroLoadFailed {
+            ArticleHeroBannerView(
+                url: heroBannerURL,
+                caption: caption,
+                theme: theme,
+                horizontalPadding: 0,
+                onImageLoadFailed: onImageLoadFailed,
+                onOpenFullScreen: onOpenFullScreenImage
+            )
+        }
+    }
+}
+
+struct ArticleHeroBannerView: View {
+    let url: URL
+    let caption: String?
+    let theme: ReaderTheme
+    let horizontalPadding: CGFloat
+    var onImageLoadFailed: (() -> Void)? = nil
+    var onOpenFullScreen: ((URL) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            FixedAspectImage(
+                url: url,
+                aspectRatio: 1.5,
+                cornerRadius: DesignTokens.Radius.md,
+                contentMode: .fill,
+                enableFullScreenTap: true,
+                onOpenFullScreen: onOpenFullScreen,
+                placeholder: {
+                    ZStack {
+                        theme.secondarySurfaceColor(for: systemColorScheme)
+                        ProgressView()
+                    }
+                },
+                failure: {
+                    Color.clear
+                        .onAppear {
+                            onImageLoadFailed?()
+                        }
+                }
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                    .strokeBorder(
+                        DesignTokens.Colors.hairlineBorder(for: systemColorScheme, contrast: contrast),
+                        lineWidth: DesignTokens.Border.hairline
+                    )
+            }
+            .frame(maxWidth: .infinity)
+
+            if let caption, !caption.isEmpty {
+                Text(caption)
+                    .font(.system(.footnote, design: .serif))
+                    .italic()
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, horizontalPadding)
+            }
+        }
+    }
+}
+
+struct ArticleReaderHeaderView: View {
+    let item: LibraryItemViewModel
+    let languageMode: ReaderLanguageMode
+    let targetLanguage: SupportedLanguage
+    var detectedArticleLanguage: ArticleLanguageCode = "en"
+    let appearance: ReaderAppearanceSettings
+    let authorDisplayName: String
+    let authorProfile: AuthorEntityProfile?
+    let formattedPublishDate: String
+    var isSummaryExpanded: Bool = false
+    var isTranslating: Bool = false
+    let onTapAuthor: () -> Void
+    var onTapSummary: (() -> Void)? = nil
+    var onToggleTranslate: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var systemColorScheme
+    @State private var remotePortraitURL: URL? = nil
+
+    private var theme: ReaderTheme { appearance.theme }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: onTapAuthor) {
+                HStack(spacing: 12) {
+                    let resolvedAvatarURL = remotePortraitURL
+                        ?? AuthorAvatarCache.url(itemID: item.id, authorName: authorDisplayName)
+                        ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
+                    AuthorPortraitAvatarView(
+                        authorName: authorDisplayName,
+                        domain: item.sourceDomain,
+                        avatarURL: resolvedAvatarURL,
+                        size: 48,
+                        cornerRadius: 12
+                    )
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(authorDisplayName)
+                            .font(.headline)
+                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                        Text("\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
+                            .font(.subheadline)
+                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 48, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
+            .task(id: "\(item.sourceDomain)|\(authorDisplayName)") {
+                guard AuthorAvatarCache.url(itemID: item.id, authorName: authorDisplayName) == nil,
+                      authorProfile?.avatarURL == nil,
+                      !item.sourceDomain.isEmpty else { return }
+                let trimmed = authorDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let authorHint = (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
+                if let remote = await AuthorDirectory.resolveRemote(
+                    domain: item.sourceDomain,
+                    sampleTitle: authorHint,
+                    xHandle: AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL),
+                    articleURL: item.canonicalURL,
+                    refresh: false
+                ), let raw = remote.avatarURL, let url = URL(string: raw) {
+                    remotePortraitURL = url
+                }
+            }
+
+            VStack(spacing: 12) {
+                let translatedTitle = LiveTranslationCache.shared.translatedTitle(
+                    for: item.articleID,
+                    originalTitle: item.title,
+                    targetLanguage: targetLanguage
+                ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+
+                let primaryTitle = languageMode == .fullTranslation ? translatedTitle : item.title
+                Text(appearance.pairedTitleAttributed(primaryTitle, size: 32))
+                    .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityAddTraits(.isHeader)
+
+                if languageMode == .bilingual
+                    && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
+                    && translatedTitle != item.title {
+                    Text(appearance.pairedTitleAttributed(translatedTitle, size: 21))
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                }
+
+                let offersInlineTranslate = onToggleTranslate != nil
+                    && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
+                if onTapSummary != nil || offersInlineTranslate {
+                    HStack(spacing: 10) {
+                        if let onTapSummary {
+                            Button(action: onTapSummary) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.footnote.weight(.semibold))
+                                    Text("Summary")
+                                        .font(.subheadline.weight(.medium))
+                                    Image(systemName: isSummaryExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                                }
+                                .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(theme.secondarySurfaceColor(for: systemColorScheme), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
+                        }
+
+                        if offersInlineTranslate, let onToggleTranslate {
+                            ReaderHeaderTranslatePill(
+                                languageMode: languageMode,
+                                isTranslating: isTranslating,
+                                primaryTextColor: theme.primaryTextColor(for: systemColorScheme),
+                                secondaryTextColor: theme.secondaryTextColor(for: systemColorScheme),
+                                surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
+                                onToggleTranslate: onToggleTranslate
+                            )
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .padding(.top, 20)
+        }
+        .padding(.bottom, 8)
+    }
+}
+
+struct ReaderMoreOptionsMenu: View {
+    let canonicalURL: String
+    let title: String
+    let isFavorite: Bool
+    let isPersistedInLibrary: Bool
+    let isArchived: Bool
+    let onAppearance: () -> Void
+    let onFindInArticle: () -> Void
+    let onNotebook: () -> Void
+    let onViewOriginal: () -> Void
+    let onToggleFavorite: () -> Void
+    let onEditTags: () -> Void
+    let onToggleArchive: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        Menu {
+            Section {
+                Button(action: onAppearance) { Label("Appearance", systemImage: "textformat.size") }
+                Button(action: onFindInArticle) { Label("Find in Article", systemImage: "magnifyingglass") }
+                Button(action: onNotebook) { Label("Notebook", systemImage: "book.pages") }
+            }
+            Section {
+                if let shareURL = URL(string: canonicalURL) {
+                    ShareLink(item: shareURL, subject: Text(title)) { Label("Share", systemImage: "square.and.arrow.up") }
+                }
+                Button(action: onViewOriginal) { Label("View Original", systemImage: "safari") }
+                Button(action: onToggleFavorite) {
+                    Label(isFavorite ? "Remove Favorite" : "Favorite", systemImage: isFavorite ? "star.fill" : "star")
+                }
+            }
+            if isPersistedInLibrary {
+                Section {
+                    Button(action: onEditTags) { Label("Edit Tags", systemImage: "tag") }
+                    Button(action: onToggleArchive) {
+                        Label(isArchived ? "Move to Queue" : "Archive", systemImage: isArchived ? "tray.and.arrow.down" : "archivebox")
+                    }
+                    Button(role: .destructive, action: onDelete) { Label("Delete", systemImage: "trash") }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis").font(.subheadline.weight(.medium))
+        }
+        .accessibilityLabel("More reading options")
+    }
+}

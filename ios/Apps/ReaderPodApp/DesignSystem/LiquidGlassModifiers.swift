@@ -36,10 +36,14 @@ public extension View {
 
     /// Applies iOS 26's native soft progressive scroll-edge dissolution under floating toolbars
     /// and navigation headers, eliminating harsh horizontal clip seams.
+    /// Pass `hideTopEdge: true` while a solid brand masthead sits behind the navigation bar at rest
+    /// so milky top fog never washes out the masthead, then smoothly re-enable once scrolled past it.
     @ViewBuilder
-    func readerPodSoftScrollEdges() -> some View {
+    func readerPodSoftScrollEdges(hideTopEdge: Bool = false) -> some View {
         if #available(iOS 26.0, *) {
-            self.scrollEdgeEffectStyle(.soft, for: .all)
+            self
+                .scrollEdgeEffectStyle(.soft, for: .all)
+                .scrollEdgeEffectHidden(hideTopEdge, for: .top)
         } else {
             self
         }
