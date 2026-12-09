@@ -113,9 +113,30 @@ ruby -ryaml -e '
 
   if File.exist?(".mergify.yml")
     mergify_raw = File.read(".mergify.yml")
+    mergify_doc = YAML.safe_load(mergify_raw, aliases: true)
     required_contexts.each do |ctx|
       unless mergify_raw.include?("check-success = #{ctx}")
         errors << ".mergify.yml missing required check-success condition: `#{ctx}`"
+      end
+    end
+
+    # 9. Modern Mergify Exclusive Mode guard (zero sunset pull_request_rules / delete_head_branch)
+    if mergify_doc.is_a?(Hash)
+      if mergify_doc.key?("pull_request_rules")
+        errors << ".mergify.yml uses sunset `pull_request_rules`; use `merge_protections_settings.auto_merge_conditions` + `merge_protections` + `queue_rules` instead"
+      end
+      if mergify_raw.lines.reject { |l| l.lstrip.start_with?("#") }.join.include?("delete_head_branch")
+        errors << ".mergify.yml uses retired `delete_head_branch` action; rely on GitHub repo `delete_branch_on_merge: true`"
+      end
+      mps = mergify_doc["merge_protections_settings"]
+      unless mps.is_a?(Hash) && mps.key?("auto_merge_conditions")
+        errors << ".mergify.yml must define `merge_protections_settings.auto_merge_conditions`"
+      end
+      unless mergify_doc["merge_protections"].is_a?(Array) && !mergify_doc["merge_protections"].empty?
+        errors << ".mergify.yml must define at least one rule in `merge_protections`"
+      end
+      unless mergify_doc["queue_rules"].is_a?(Array) && !mergify_doc["queue_rules"].empty?
+        errors << ".mergify.yml must define at least one queue in `queue_rules`"
       end
     end
   end
