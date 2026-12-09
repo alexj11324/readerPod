@@ -16,6 +16,7 @@ import {
   firecrawlMonitorPayload,
   firecrawlScrapeAuthor,
   firecrawlSearch,
+  resolveFirecrawlTransport,
 } from "../author-firecrawl.ts";
 import {
   AUTHOR_AVATAR_CACHE_CONTROL,
@@ -367,6 +368,106 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       assert.equal(bs.ok, false);
       assert.equal(cr.ok, false);
       assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("routes via Cloudflare AI Gateway Custom Provider BYOK FIRST (omitting Authorization header) and falls back cleanly to direct FIRECRAWL_API_KEY", async () => {
+    // 1. Transport priority verification
+    const byokTransport = resolveFirecrawlTransport({
+      CF_AIG_TOKEN: "aig-secret-token",
+      CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+      CF_ACCOUNT_ID: "d8f6630c7869111a5139bc5ed4d24ace",
+      CF_AIG_GATEWAY_ID: "readerpod-ai-gateway",
+      CF_AIG_BYOK_ALIAS: "default",
+      FIRECRAWL_API_KEY: "fc-should-not-be-sent-in-byok-mode",
+    });
+    assert.equal(byokTransport.mode, "cf_ai_gateway_byok");
+    assert.equal(
+      byokTransport.baseUrl,
+      "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1"
+    );
+    assert.equal(byokTransport.headers["cf-aig-authorization"], "Bearer aig-secret-token");
+    assert.equal(byokTransport.headers["cf-aig-byok-alias"], "default");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(byokTransport.headers, "Authorization"),
+      false,
+      "BYOK mode MUST OMIT Authorization header so Cloudflare AI Gateway injects the stored BYOK key"
+    );
+
+    const directTransport = resolveFirecrawlTransport({
+      CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+      FIRECRAWL_API_KEY: "fc-direct-key",
+    });
+    assert.equal(directTransport.mode, "direct");
+    assert.equal(directTransport.baseUrl, "https://api.firecrawl.dev/v1");
+    assert.equal(directTransport.headers.Authorization, "Bearer fc-direct-key");
+    assert.equal(directTransport.headers["cf-aig-authorization"], undefined);
+
+    // 2. End-to-end fetch verification for BOTH BYOK and direct modes
+    const originalFetch = globalThis.fetch;
+    const seenRequests = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const headers = new Headers(init?.headers);
+        seenRequests.push({
+          url,
+          authorization: headers.get("Authorization"),
+          cfAigAuth: headers.get("cf-aig-authorization"),
+          byokAlias: headers.get("cf-aig-byok-alias"),
+        });
+        if (url.endsWith("/v1/search")) {
+          return Response.json({
+            success: true,
+            data: [{ title: "BYOK Essay", url: "https://byok.example/essay-1" }],
+          });
+        }
+        if (url.endsWith("/v1/scrape")) {
+          return Response.json({
+            success: true,
+            data: { json: { display_name: "BYOK Writer", articles: [] } },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const byokEnv = {
+        CF_AIG_TOKEN: "aig-live-tok",
+        CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        CF_AIG_BYOK_ALIAS: "default",
+        FIRECRAWL_API_KEY: "fc-unused-in-byok",
+      };
+      const byokSearch = await firecrawlSearch(byokEnv, { query: '"BYOK Writer"' });
+      const byokScrape = await firecrawlScrapeAuthor(byokEnv, "https://byok.example/author");
+      assert.equal(byokSearch.ok, true);
+      assert.equal(byokSearch.results[0].title, "BYOK Essay");
+      assert.equal(byokScrape?.ok, true);
+
+      assert.equal(
+        seenRequests[0].url,
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/search"
+      );
+      assert.equal(seenRequests[0].cfAigAuth, "Bearer aig-live-tok");
+      assert.equal(seenRequests[0].byokAlias, "default");
+      assert.equal(seenRequests[0].authorization, null, "BYOK search MUST NOT send Authorization header");
+
+      assert.equal(
+        seenRequests[1].url,
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/scrape"
+      );
+      assert.equal(seenRequests[1].authorization, null, "BYOK scrape MUST NOT send Authorization header");
+
+      // Direct fallback when CF_AIG_TOKEN is absent
+      const directSearch = await firecrawlSearch(
+        { CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl", FIRECRAWL_API_KEY: "fc-fallback-key" },
+        { query: '"Direct Writer"' }
+      );
+      assert.equal(directSearch.ok, true);
+      assert.equal(seenRequests[2].url, "https://api.firecrawl.dev/v1/search");
+      assert.equal(seenRequests[2].authorization, "Bearer fc-fallback-key");
+      assert.equal(seenRequests[2].cfAigAuth, null);
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -91,6 +91,7 @@ export interface Env
   CF_AI_GATEWAY_ID?: string;
   CF_AIG_TOKEN?: string;
   CF_AIG_BYOK_ALIAS?: string;
+  CF_AIG_FIRECRAWL_PROVIDER?: string;
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
   CF_VERTEX_HEDGE_REGION?: string;
@@ -2858,6 +2859,9 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.CF_AIG_GATEWAY_ID ? { CF_AIG_GATEWAY_ID: env.CF_AIG_GATEWAY_ID } : {}),
       ...(env.CF_AIG_TOKEN ? { CF_AIG_TOKEN: env.CF_AIG_TOKEN } : {}),
       ...(env.CF_AIG_BYOK_ALIAS ? { CF_AIG_BYOK_ALIAS: env.CF_AIG_BYOK_ALIAS } : {}),
+      ...(env.CF_AIG_FIRECRAWL_PROVIDER
+        ? { CF_AIG_FIRECRAWL_PROVIDER: env.CF_AIG_FIRECRAWL_PROVIDER }
+        : {}),
       ...(env.CF_VERTEX_PROJECT_ID ? { CF_VERTEX_PROJECT_ID: env.CF_VERTEX_PROJECT_ID } : {}),
       ...(env.CF_VERTEX_REGION ? { CF_VERTEX_REGION: env.CF_VERTEX_REGION } : {}),
       ...(env.AI_GATEWAY_MODEL ? { CLOUDFLARE_AI_GATEWAY_MODEL: env.AI_GATEWAY_MODEL } : {}),

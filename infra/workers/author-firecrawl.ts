@@ -5,15 +5,21 @@
  * returns insufficient data (missing avatar OR fewer than 3 real articles).
  *
  * Strict compliance invariants (ADR-0020 & AGENTS.md D9):
- *   - Exclusively Firecrawl Cloud (`https://api.firecrawl.dev/v1/`) authenticated via
- *     `Authorization: Bearer <env.FIRECRAWL_API_KEY>`.
+ *   - Exclusively Firecrawl Cloud via:
+ *     (a) Primary: Cloudflare AI Gateway Custom Provider BYOK (`CF_AIG_TOKEN` + `CF_AIG_FIRECRAWL_PROVIDER`,
+ *         e.g. `https://gateway.ai.cloudflare.com/v1/{accountId}/{gatewayId}/custom-firecrawl/v1/{endpoint}`
+ *         with `cf-aig-authorization` and NO `Authorization` header so AI Gateway injects the BYOK key).
+ *     (b) Fallback: Direct Firecrawl Cloud (`https://api.firecrawl.dev/v1/{endpoint}`) authenticated
+ *         via `Authorization: Bearer <env.FIRECRAWL_API_KEY>`.
  *   - ZERO Exa API calls, ZERO Firecrawl Local calls, ZERO per-publisher API clients,
  *     ZERO hand-rolled site scrapers, ZERO hardcoded editorial publication lists.
- *   - Fails closed gracefully when `FIRECRAWL_API_KEY` is missing/unset (zero fetch calls,
- *     zero thrown exceptions).
+ *   - Fails closed gracefully when neither AI Gateway BYOK nor `FIRECRAWL_API_KEY` is configured
+ *     (zero fetch calls, zero thrown exceptions).
  */
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v1" as const;
+export const DEFAULT_CF_AIG_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace" as const;
+export const DEFAULT_CF_AIG_GATEWAY_ID = "readerpod-ai-gateway" as const;
 
 export type FirecrawlEndpointName =
   | "search"
@@ -23,7 +29,23 @@ export type FirecrawlEndpointName =
   | "crawl"
   | "monitor";
 
+export type FirecrawlTransportMode = "cf_ai_gateway_byok" | "direct" | "unconfigured";
+
+export interface FirecrawlResolvedTransport {
+  mode: FirecrawlTransportMode;
+  baseUrl: string;
+  headers: Record<string, string>;
+  providerSlug?: string;
+}
+
 export interface FirecrawlEnv {
+  CF_AIG_FIRECRAWL_PROVIDER?: string;
+  CF_AIG_TOKEN?: string;
+  CF_ACCOUNT_ID?: string;
+  CF_AI_GATEWAY_ACCOUNT_ID?: string;
+  CF_AIG_GATEWAY_ID?: string;
+  CF_AI_GATEWAY_ID?: string;
+  CF_AIG_BYOK_ALIAS?: string;
   FIRECRAWL_API_KEY?: string;
 }
 
@@ -223,13 +245,70 @@ const PROFILE_URL_SEGMENT_RE =
 const ARCHIVE_PAGINATION_RE =
   /(?:[?&]page=\d+|\/page\/\d+|\/archive\/?|\/writing\/?|\/essays\/?|\/articles\/?|\/posts\/?)/i;
 
-function getFirecrawlApiKey(env?: FirecrawlEnv): string | null {
-  const key = (env?.FIRECRAWL_API_KEY || "").trim();
-  return key || null;
+/**
+ * Resolves Firecrawl Cloud transport with strict BYOK-first priority:
+ *   1. Cloudflare AI Gateway Custom Provider BYOK when BOTH `CF_AIG_TOKEN` and
+ *      `CF_AIG_FIRECRAWL_PROVIDER` are set — omits `Authorization` header so AI Gateway
+ *      injects the stored BYOK Firecrawl key automatically.
+ *   2. Direct Firecrawl Cloud (`https://api.firecrawl.dev/v1`) when `FIRECRAWL_API_KEY` is set.
+ *   3. Unconfigured (fail-closed, zero outbound calls).
+ */
+export function resolveFirecrawlTransport(env?: FirecrawlEnv): FirecrawlResolvedTransport {
+  const aigToken = (env?.CF_AIG_TOKEN || "").trim();
+  const providerSlug = (env?.CF_AIG_FIRECRAWL_PROVIDER || "")
+    .trim()
+    .replace(/^\/+|\/+$/g, "");
+
+  if (aigToken && providerSlug) {
+    const accountId = (
+      env?.CF_ACCOUNT_ID ||
+      env?.CF_AI_GATEWAY_ACCOUNT_ID ||
+      DEFAULT_CF_AIG_ACCOUNT_ID
+    ).trim();
+    const gatewayId = (
+      env?.CF_AIG_GATEWAY_ID ||
+      env?.CF_AI_GATEWAY_ID ||
+      DEFAULT_CF_AIG_GATEWAY_ID
+    ).trim();
+    const byokAlias = (env?.CF_AIG_BYOK_ALIAS || "").trim();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "cf-aig-authorization": `Bearer ${aigToken}`,
+    };
+    if (byokAlias) {
+      headers["cf-aig-byok-alias"] = byokAlias;
+    }
+    return {
+      mode: "cf_ai_gateway_byok",
+      baseUrl: `https://gateway.ai.cloudflare.com/v1/${accountId}/${gatewayId}/${providerSlug}/v1`,
+      headers,
+      providerSlug,
+    };
+  }
+
+  const directKey = (env?.FIRECRAWL_API_KEY || "").trim();
+  if (directKey) {
+    return {
+      mode: "direct",
+      baseUrl: FIRECRAWL_CLOUD_BASE_URL,
+      headers: {
+        Authorization: `Bearer ${directKey}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+    };
+  }
+
+  return {
+    mode: "unconfigured",
+    baseUrl: "",
+    headers: {},
+  };
 }
 
 export function isFirecrawlConfigured(env?: FirecrawlEnv): boolean {
-  return getFirecrawlApiKey(env) !== null;
+  return resolveFirecrawlTransport(env).mode !== "unconfigured";
 }
 
 function sanitizeHttpUrl(raw: unknown, baseUrl?: string): string | null {
@@ -347,24 +426,23 @@ function parseScrapeDataObject(
 }
 
 async function firecrawlFetchJson(
-  apiKey: string,
+  transport: FirecrawlResolvedTransport,
   path: string,
   options: { method?: "GET" | "POST"; body?: Record<string, unknown>; timeoutMs?: number } = {}
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> | null; error?: string }> {
+  if (transport.mode === "unconfigured" || !transport.baseUrl) {
+    return { ok: false, status: 0, data: null, error: "unconfigured" };
+  }
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const url = `${FIRECRAWL_CLOUD_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
+  const url = `${transport.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
   try {
     const resp = await fetch(url, {
       method: options.method ?? "POST",
       signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
+      headers: transport.headers,
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
     });
     if (!resp.ok) {
@@ -401,8 +479,8 @@ export async function firecrawlSearch(
   env: FirecrawlEnv | undefined,
   options: FirecrawlSearchOptions
 ): Promise<FirecrawlSearchResponse> {
-  const apiKey = getFirecrawlApiKey(env);
-  if (!apiKey) {
+  const transport = resolveFirecrawlTransport(env);
+  if (transport.mode === "unconfigured") {
     return { ok: false, results: [], images: [], error: "unconfigured" };
   }
 
@@ -433,7 +511,7 @@ export async function firecrawlSearch(
     payload.scrapeOptions = options.scrapeOptions;
   }
 
-  const res = await firecrawlFetchJson(apiKey, "/search", {
+  const res = await firecrawlFetchJson(transport, "/search", {
     method: "POST",
     body: payload,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -509,9 +587,9 @@ export async function firecrawlScrapeAuthor(
   targetUrl: string,
   options: { authorName?: string | null; timeoutMs?: number } = {}
 ): Promise<FirecrawlScrapeAuthorResult | null> {
-  const apiKey = getFirecrawlApiKey(env);
+  const transport = resolveFirecrawlTransport(env);
   const cleanUrl = sanitizeHttpUrl(targetUrl);
-  if (!apiKey || !cleanUrl) return null;
+  if (transport.mode === "unconfigured" || !cleanUrl) return null;
 
   const authorFocus = options.authorName?.trim()
     ? ` specifically for author "${options.authorName.trim()}"`
@@ -521,7 +599,7 @@ export async function firecrawlScrapeAuthor(
     `author-scoped RSS/Atom feed_url if linked, verified external same_as profile URLs) and the list of published articles/essays ` +
     `written${authorFocus} on this page (with title, absolute url, published_at, summary, and cover_image_url).`;
 
-  const res = await firecrawlFetchJson(apiKey, "/scrape", {
+  const res = await firecrawlFetchJson(transport, "/scrape", {
     method: "POST",
     body: {
       url: cleanUrl,
@@ -564,10 +642,14 @@ export async function firecrawlMap(
   targetUrl: string,
   options: FirecrawlMapOptions = {}
 ): Promise<FirecrawlMapResponse> {
-  const apiKey = getFirecrawlApiKey(env);
+  const transport = resolveFirecrawlTransport(env);
   const cleanUrl = sanitizeHttpUrl(targetUrl);
-  if (!apiKey || !cleanUrl) {
-    return { ok: false, links: [], error: !apiKey ? "unconfigured" : "invalid_url" };
+  if (transport.mode === "unconfigured" || !cleanUrl) {
+    return {
+      ok: false,
+      links: [],
+      error: transport.mode === "unconfigured" ? "unconfigured" : "invalid_url",
+    };
   }
 
   const body: Record<string, unknown> = {
@@ -579,7 +661,7 @@ export async function firecrawlMap(
     body.includeSubdomains = options.includeSubdomains;
   }
 
-  const res = await firecrawlFetchJson(apiKey, "/map", {
+  const res = await firecrawlFetchJson(transport, "/map", {
     method: "POST",
     body,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -622,17 +704,17 @@ export async function firecrawlBatchScrape(
   urls: string[],
   options: FirecrawlBatchScrapeOptions = {}
 ): Promise<FirecrawlBatchScrapeResponse> {
-  const apiKey = getFirecrawlApiKey(env);
+  const transport = resolveFirecrawlTransport(env);
   const cleanUrls = Array.from(
     new Set(urls.map((u) => sanitizeHttpUrl(u)).filter((u): u is string => Boolean(u)))
   ).slice(0, MAX_BATCH_ARCHIVE_URLS);
 
-  if (!apiKey || cleanUrls.length === 0) {
+  if (transport.mode === "unconfigured" || cleanUrls.length === 0) {
     return {
       ok: false,
       pages: [],
       articles: [],
-      error: !apiKey ? "unconfigured" : "no_valid_urls",
+      error: transport.mode === "unconfigured" ? "unconfigured" : "no_valid_urls",
     };
   }
 
@@ -640,7 +722,7 @@ export async function firecrawlBatchScrape(
     ? ` written by "${options.authorName.trim()}"`
     : "";
 
-  const res = await firecrawlFetchJson(apiKey, "/batch/scrape", {
+  const res = await firecrawlFetchJson(transport, "/batch/scrape", {
     method: "POST",
     body: {
       urls: cleanUrls,
@@ -667,10 +749,14 @@ export async function firecrawlBatchScrape(
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      const statusRes = await firecrawlFetchJson(apiKey, `/batch/scrape/${encodeURIComponent(jobId)}`, {
-        method: "GET",
-        timeoutMs: 4_000,
-      });
+      const statusRes = await firecrawlFetchJson(
+        transport,
+        `/batch/scrape/${encodeURIComponent(jobId)}`,
+        {
+          method: "GET",
+          timeoutMs: 4_000,
+        }
+      );
       if (!statusRes.ok || !statusRes.data) break;
       if (Array.isArray(statusRes.data.data) && statusRes.data.data.length > 0) {
         rawPages = statusRes.data.data;
@@ -715,14 +801,14 @@ export async function firecrawlCrawl(
   targetUrl: string,
   options: FirecrawlCrawlOptions = {}
 ): Promise<FirecrawlCrawlResponse> {
-  const apiKey = getFirecrawlApiKey(env);
+  const transport = resolveFirecrawlTransport(env);
   const cleanUrl = sanitizeHttpUrl(targetUrl);
-  if (!apiKey || !cleanUrl) {
+  if (transport.mode === "unconfigured" || !cleanUrl) {
     return {
       ok: false,
       pages: [],
       articles: [],
-      error: !apiKey ? "unconfigured" : "invalid_url",
+      error: transport.mode === "unconfigured" ? "unconfigured" : "invalid_url",
     };
   }
 
@@ -750,7 +836,7 @@ export async function firecrawlCrawl(
     body.excludePaths = options.excludePaths;
   }
 
-  const res = await firecrawlFetchJson(apiKey, "/crawl", {
+  const res = await firecrawlFetchJson(transport, "/crawl", {
     method: "POST",
     body,
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -767,7 +853,7 @@ export async function firecrawlCrawl(
   if (rawPages.length === 0 && jobId && maxPolls > 0) {
     for (let attempt = 0; attempt < maxPolls; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-      const statusRes = await firecrawlFetchJson(apiKey, `/crawl/${encodeURIComponent(jobId)}`, {
+      const statusRes = await firecrawlFetchJson(transport, `/crawl/${encodeURIComponent(jobId)}`, {
         method: "GET",
         timeoutMs: 4_000,
       });
