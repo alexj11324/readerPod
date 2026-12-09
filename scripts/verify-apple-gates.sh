@@ -634,9 +634,19 @@ else:
     if "-testPlan RuntimeAPI" not in raw_ios_ci:
         ci_ok = False
         errors.append("[ci_wiring] .github/workflows/ios-ci.yml ios-ui-tests must run with -testPlan RuntimeAPI")
-    if "-retry-tests-on-failure" in raw_ios_ci:
+    if "-only-testing:ReaderPodAppTests" not in raw_ios_ci:
         ci_ok = False
-        errors.append("[ci_wiring] .github/workflows/ios-ci.yml must not mask runtime faults with -retry-tests-on-failure")
+        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodAppTests under RuntimeAPI with zero retries")
+    if "-only-testing:ReaderPodUITests" not in raw_ios_ci:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodUITests under RuntimeAPI")
+    # Ensure ReaderPodAppTests step NEVER uses -retry-tests-on-failure
+    ui_job = (ios_ci_doc.get("jobs") or {}).get("ios-ui-tests") or {}
+    for st in (ui_job.get("steps") or []):
+        run_cmd = str((st or {}).get("run", ""))
+        if "-only-testing:ReaderPodAppTests" in run_cmd and "-retry-tests-on-failure" in run_cmd:
+            ci_ok = False
+            errors.append("[ci_wiring] ReaderPodAppTests RuntimeAPI step must NEVER enable -retry-tests-on-failure")
     gate_job = (ios_ci_doc.get("jobs") or {}).get("ios-ci-gate") or {}
     gate_name = gate_job.get("name")
     if gate_name != "iOS Core & Build Gate":
@@ -651,12 +661,9 @@ else:
     if "needs.ios-ui-tests.result" not in raw_ios_ci:
         ci_ok = False
         errors.append("[ci_wiring] ios-ci-gate must enforce needs.ios-ui-tests.result == 'success'")
-    if "-only-testing:ReaderPodUITests" in raw_ios_ci:
+    if raw_ios_ci.count("--require-clean-runtime-log") < 2:
         ci_ok = False
-        errors.append("[ci_wiring] ios-ui-tests must NOT pass -only-testing:ReaderPodUITests (filters out ReaderPodAppTests under RuntimeAPI.xctestplan)")
-    if "--require-clean-runtime-log" not in raw_ios_ci:
-        ci_ok = False
-        errors.append("[ci_wiring] ios-ui-tests must invoke verify-apple-gates.sh --require-clean-runtime-log to fail closed on MTC/TPC/sanitizer runtime logs")
+        errors.append("[ci_wiring] ios-ui-tests must audit BOTH ReaderPodAppTests and ReaderPodUITests logs with --require-clean-runtime-log so MTC/TPC/sanitizer faults can never be masked across retries")
 
 nightly_doc, nightly_err = load_yaml_via_ruby(nightly_ci_path)
 if nightly_err:

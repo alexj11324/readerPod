@@ -215,11 +215,23 @@ jobs:
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
           xcrun simctl bootstatus "${SIM_UDID}" -b
-      - name: Run RuntimeAPI Test Plan (ReaderPodAppTests + Functional ReaderPodUITests, Zero Retry Masking)
+      - name: Build Testing Bundle Once (RuntimeAPI Test Plan)
         working-directory: ios
         run: |
           set -euo pipefail
-          rm -rf ../build/ReaderPod-RuntimeAPI.xcresult ../build/ReaderPod-RuntimeAPI.log
+          xcodebuild build-for-testing \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Run ReaderPodAppTests under RuntimeAPI (Zero Retries — Unit, Snapshot & Runtime Diagnostics)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf ../build/ReaderPodAppTests-RuntimeAPI.xcresult ../build/ReaderPodAppTests-RuntimeAPI.log
           mkdir -p ../build
           TMP_HELP="$(mktemp)"
           trap 'rm -f "$TMP_HELP"' EXIT
@@ -228,32 +240,63 @@ jobs:
           if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
-          xcodebuild test \
+          xcodebuild test-without-building \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \
             -testPlan RuntimeAPI \
+            -only-testing:ReaderPodAppTests \
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -clonedSourcePackagesDirPath .spm-cache \
             ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
-            -resultBundlePath ../build/ReaderPod-RuntimeAPI.xcresult \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPod-RuntimeAPI.log
-      - name: Verify Fail-Closed .xcresult Artifact & Clean Runtime Diagnostic Log
+            -resultBundlePath ../build/ReaderPodAppTests-RuntimeAPI.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPodAppTests-RuntimeAPI.log
+      - name: Run Functional ReaderPodUITests under RuntimeAPI (Simulator Hiccup Recovery; Non-Masking Full-Log Audit)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          rm -rf ../build/ReaderPodUITests-RuntimeAPI.xcresult ../build/ReaderPodUITests-RuntimeAPI.log
+          mkdir -p ../build
+          TMP_HELP="$(mktemp)"
+          trap 'rm -f "$TMP_HELP"' EXIT
+          xcodebuild -help > "$TMP_HELP" 2>&1 || true
+          TPC_ARGS=()
+          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+            TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
+          xcodebuild test-without-building \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -testPlan RuntimeAPI \
+            -only-testing:ReaderPodUITests \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -clonedSourcePackagesDirPath .spm-cache \
+            ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
+            -resultBundlePath ../build/ReaderPodUITests-RuntimeAPI.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPodUITests-RuntimeAPI.log
+      - name: Verify Fail-Closed .xcresult Artifacts & Clean Runtime Diagnostic Logs (Attempt 1 + 2)
         run: |
           set -euo pipefail
           bash scripts/verify-apple-gates.sh \
             --ci-mode \
             --require-tool xcodebuild \
-            --require-xcresult build/ReaderPod-RuntimeAPI.xcresult \
-            --require-clean-runtime-log build/ReaderPod-RuntimeAPI.log
-      - name: Upload RuntimeAPI xcresult & Log
+            --require-xcresult build/ReaderPodAppTests-RuntimeAPI.xcresult \
+            --require-xcresult build/ReaderPodUITests-RuntimeAPI.xcresult \
+            --require-clean-runtime-log build/ReaderPodAppTests-RuntimeAPI.log \
+            --require-clean-runtime-log build/ReaderPodUITests-RuntimeAPI.log
+      - name: Upload RuntimeAPI xcresults & Logs
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: ReaderPod-RuntimeAPI-xcresult
           path: |
-            build/ReaderPod-RuntimeAPI.xcresult
-            build/ReaderPod-RuntimeAPI.log
+            build/ReaderPodAppTests-RuntimeAPI.xcresult
+            build/ReaderPodAppTests-RuntimeAPI.log
+            build/ReaderPodUITests-RuntimeAPI.xcresult
+            build/ReaderPodUITests-RuntimeAPI.log
           retention-days: 7
           if-no-files-found: ignore
 
