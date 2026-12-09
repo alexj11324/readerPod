@@ -10,6 +10,7 @@ import {
   parseFeedDocument,
 } from "../author-rsshub.ts";
 import {
+  enrichAuthorViaFirecrawl,
   firecrawlBatchScrape,
   firecrawlCrawl,
   firecrawlMap,
@@ -596,6 +597,96 @@ describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", ()
       assert.ok(monitor);
       assert.deepEqual(monitor.formats, ["markdown", "changeTracking"]);
       assert.equal(monitor.changeTrackingOptions.tag, "author:uuid-1");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prioritizes scraped profile articles over raw search hits and rejects contributor indexes and book reviews about the author", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.endsWith("/custom-firecrawl/v1/search")) {
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "Moneyland by Oliver Bullough review – the shadow world of the super-rich",
+                url: "https://example-daily.org/books/2018/sep/moneyland-by-oliver-bullough-review",
+              },
+              {
+                title: "B | Contributors",
+                url: "https://example-daily.org/index/contributors",
+              },
+              {
+                title: "Oliver Bullough | Example Daily",
+                url: "https://example-daily.org/profile/oliverbullough",
+              },
+              {
+                title: "Generic daily briefing mentioning Oliver Bullough",
+                url: "https://example-daily.org/news/2026/briefing-1",
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/custom-firecrawl/v1/scrape")) {
+          return Response.json({
+            success: true,
+            data: {
+              json: {
+                display_name: "Oliver Bullough",
+                bio: "Investigative journalist and author.",
+                avatar_url: "https://example-daily.org/portraits/oliver.jpg",
+                articles: [
+                  {
+                    title: "This primary school is the heart of a Welsh village",
+                    url: "https://example-daily.org/education/2026/nov/primary-school-wales",
+                  },
+                  {
+                    title: "How offshore trusts reshaped London property",
+                    url: "https://example-daily.org/world/2026/oct/offshore-trusts-london",
+                  },
+                  {
+                    title: "Inside the hidden economy of golden visas",
+                    url: "https://example-daily.org/world/2026/sep/golden-visas",
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Oliver Bullough",
+          domain: "example-daily.org",
+          isPersonalSite: false,
+          existingArticlesCount: 0,
+        },
+        {
+          CF_AIG_TOKEN: "test-aig-token",
+          CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        }
+      );
+
+      assert.equal(res.usedFirecrawl, true);
+      assert.equal(res.profileUrl, "https://example-daily.org/profile/oliverbullough");
+      assert.deepEqual(
+        res.articles.map((a) => a.title),
+        [
+          "This primary school is the heart of a Welsh village",
+          "How offshore trusts reshaped London property",
+          "Inside the hidden economy of golden visas",
+        ]
+      );
+      assert.equal(
+        res.articles.some((a) => /review|contributors|briefing/i.test(a.title)),
+        false,
+        "Book reviews about the author, contributor indexes, and noisy search hits must never leak ahead of verified profile articles"
+      );
     } finally {
       globalThis.fetch = originalFetch;
     }

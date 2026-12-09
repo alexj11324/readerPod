@@ -1397,7 +1397,8 @@ def run_layer2_firecrawl(
     effective_name = merged.display_name or author_name
     effective_domain = merged.domain
 
-    # 2A. Search (/v1/search) to discover author profile URL & recent articles
+    # 2A. Search (/v1/search) to discover author profile URL & fallback candidates
+    buffered_search_articles: list[dict[str, Any]] = []
     if effective_name:
         search_resp = client.search(
             query=f'"{effective_name}"',
@@ -1413,7 +1414,13 @@ def run_layer2_firecrawl(
             if isinstance(rows, dict):
                 rows = rows.get("web") or rows.get("news") or []
             if isinstance(rows, list):
-                search_articles: list[dict[str, Any]] = []
+                escaped_name = re.escape(effective_name.strip())
+                by_review_re = re.compile(rf"\bby\s+{escaped_name}\b[^\n]{{0,28}}\breview\b", re.I)
+                review_by_re = re.compile(rf"\breview\b[^\n]{{0,40}}\bby\s+{escaped_name}\b", re.I)
+                non_article_path_re = re.compile(
+                    r"(?:^|/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe)(?:/|$)",
+                    re.I,
+                )
                 for row in rows:
                     if not isinstance(row, dict):
                         continue
@@ -1421,27 +1428,30 @@ def run_layer2_firecrawl(
                     r_title = str(row.get("title") or "").strip()
                     if not r_url.startswith(("http://", "https://")):
                         continue
-                    if not merged.profile_url and _AUTHOR_PATH_SEGMENT_RE.search(urlsplit(r_url).path):
+                    r_path = urlsplit(r_url).path
+                    if not merged.profile_url and _AUTHOR_PATH_SEGMENT_RE.search(r_path):
                         merged.profile_url = r_url
-                        slug_match = _AUTHOR_PATH_SEGMENT_RE.search(urlsplit(r_url).path)
+                        slug_match = _AUTHOR_PATH_SEGMENT_RE.search(r_path)
                         if slug_match and not merged.profile_slug:
                             merged.profile_slug = normalize_profile_slug(slug_match.group(1))
                         continue
-                    if r_title:
-                        search_articles.append(
-                            {
-                                "title": r_title,
-                                "url": r_url,
-                                "summary": str(row.get("description") or "").strip(),
-                                "published_at": row.get("published_at") or row.get("date"),
-                                "cover_image_url": str(row.get("imageUrl") or "").strip(),
-                                "acquisition_layer": "firecrawl",
-                            }
-                        )
-                if search_articles:
-                    merged.articles = _dedupe_article_dicts([*merged.articles, *search_articles])
+                    if not r_title or non_article_path_re.search(r_path):
+                        continue
+                    if "| contributor" in r_title.lower() or by_review_re.search(r_title) or review_by_re.search(r_title):
+                        continue
+                    buffered_search_articles.append(
+                        {
+                            "title": r_title,
+                            "url": r_url,
+                            "summary": str(row.get("description") or "").strip(),
+                            "published_at": row.get("published_at") or row.get("date"),
+                            "cover_image_url": str(row.get("imageUrl") or "").strip(),
+                            "acquisition_layer": "firecrawl",
+                        }
+                    )
 
-    # 2B. Scrape (/v1/scrape with JSON Mode) on profile_url (or personal-site homepage)
+    # 2B. Scrape (/v1/scrape with JSON Mode) on profile_url FIRST so verified author-written
+    #     works take priority over generic search hits.
     scrape_target = merged.profile_url or (
         f"https://{effective_domain}/"
         if effective_domain and not merged.is_multi_author_signal
@@ -1452,6 +1462,9 @@ def run_layer2_firecrawl(
         endpoints_used.append("scrape")
         if scrape_resp:
             _merge_firecrawl_structured(merged, _extract_structured_from_firecrawl_item(scrape_resp))
+
+    if buffered_search_articles and len(merged.articles) < MIN_SUFFICIENT_ARTICLES:
+        merged.articles = _dedupe_article_dicts([*merged.articles, *buffered_search_articles])
 
     # 2C. Map (/v1/map) + Batch Scrape (/v1/batch/scrape) / Crawl (/v1/crawl) when still < 3 articles
     map_base = merged.profile_url or (

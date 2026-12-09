@@ -238,12 +238,30 @@ export const AUTHOR_PROFILE_JSON_SCHEMA: Record<string, unknown> = {
 };
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const PROFILE_SCRAPE_TIMEOUT_MS = 16_000;
 const MAX_BATCH_ARCHIVE_URLS = 5;
 const MAX_ENRICHED_ARTICLES = 30;
 const PROFILE_URL_SEGMENT_RE =
   /\/(?:profile|profiles|author|authors|writer|writers|contributor|contributors|columnist|columnists|staff|people|journalist|journalists|by|user|users)\/[^/?#]+/i;
+const NON_ARTICLE_DIRECTORY_PATH_RE =
+  /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe)(?:\/|$)/i;
+const CONTRIBUTOR_DIRECTORY_TITLE_RE = /\|\s*contributors?\b|\bcontributors?\s+index\b/i;
 const ARCHIVE_PAGINATION_RE =
   /(?:[?&]page=\d+|\/page\/\d+|\/archive\/?|\/writing\/?|\/essays\/?|\/articles\/?|\/posts\/?)/i;
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isBookReviewAboutAuthor(title: string, authorName: string): boolean {
+  const cleanTitle = title.trim();
+  const cleanAuthor = authorName.trim();
+  if (!cleanTitle || !cleanAuthor || cleanAuthor.length < 3) return false;
+  const escaped = escapeRegExp(cleanAuthor);
+  const byReviewRe = new RegExp(`\\bby\\s+${escaped}\\b[^\\n]{0,28}\\breview\\b`, "i");
+  const reviewByRe = new RegExp(`\\breview\\b[^\\n]{0,40}\\bby\\s+${escaped}\\b`, "i");
+  return byReviewRe.test(cleanTitle) || reviewByRe.test(cleanTitle);
+}
 
 /**
  * Resolves Firecrawl Cloud transport with strict BYOK-first priority:
@@ -960,11 +978,17 @@ function isArticleOwnedByAuthor(
   if (!artHost) return false;
   const cleanDomain = input.domain.toLowerCase().replace(/^www\./, "");
 
-  // Reject bare homepage links as articles
+  // Reject bare homepage links and directory/profile/contributor index pages as articles
   try {
     const p = new URL(article.url);
     if (!p.pathname || p.pathname === "/") return false;
+    if (NON_ARTICLE_DIRECTORY_PATH_RE.test(p.pathname)) return false;
   } catch {
+    return false;
+  }
+
+  if (CONTRIBUTOR_DIRECTORY_TITLE_RE.test(article.title)) return false;
+  if (input.authorName && isBookReviewAboutAuthor(article.title, input.authorName)) {
     return false;
   }
 
@@ -1071,7 +1095,10 @@ export async function enrichAuthorViaFirecrawl(
     profileUrl || (input.isPersonalSite && !isX ? `https://${cleanDomain}/` : null);
   if (directTarget) {
     endpointsUsed.add("scrape");
-    const scraped = await firecrawlScrapeAuthor(env, directTarget, { authorName: cleanAuthor });
+    const scraped = await firecrawlScrapeAuthor(env, directTarget, {
+      authorName: cleanAuthor,
+      timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
+    });
     mergeScrapePage(scraped);
   }
 
@@ -1095,12 +1122,13 @@ export async function enrichAuthorViaFirecrawl(
     }
 
     let discoveredProfileUrl: string | null = null;
+    const searchCandidates: FirecrawlAuthorArticle[] = [];
     for (const r of searchRes.results) {
       if (!profileUrl && !discoveredProfileUrl && !isX && isProfilePageCandidate(r.url, cleanAuthor)) {
         discoveredProfileUrl = r.url;
         continue;
       }
-      appendArticle({
+      searchCandidates.push({
         title: r.title,
         url: r.url,
         published_at: r.publishedAt,
@@ -1111,14 +1139,24 @@ export async function enrichAuthorViaFirecrawl(
       });
     }
 
+    // ALWAYS scrape the discovered author profile page FIRST so verified author-written works
+    // take top priority over generic keyword search hits (which can include reviews/mentions).
     if (discoveredProfileUrl) {
       profileUrl = discoveredProfileUrl;
       sameAs.add(discoveredProfileUrl);
       endpointsUsed.add("scrape");
       const profileScraped = await firecrawlScrapeAuthor(env, discoveredProfileUrl, {
         authorName: cleanAuthor,
+        timeoutMs: PROFILE_SCRAPE_TIMEOUT_MS,
       });
       mergeScrapePage(profileScraped);
+    }
+
+    // Only supplement from generic search results if the profile scrape did not already supply >= 3 articles
+    if (existingCount + articles.length < 3) {
+      for (const candidate of searchCandidates) {
+        appendArticle(candidate);
+      }
     }
   }
 
