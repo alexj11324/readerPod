@@ -37,6 +37,7 @@ function createInMemoryR2Bucket() {
       return {
         body: entry.bytes,
         httpMetadata: entry.httpMetadata,
+        customMetadata: entry.customMetadata,
         async text() {
           return new TextDecoder().decode(entry.bytes);
         },
@@ -59,7 +60,11 @@ function createInMemoryR2Bucket() {
       } else {
         bytes = new TextEncoder().encode(String(value));
       }
-      store.set(key, { bytes, httpMetadata: options?.httpMetadata || {} });
+      store.set(key, {
+        bytes,
+        httpMetadata: options?.httpMetadata || {},
+        customMetadata: options?.customMetadata || {},
+      });
     },
     async delete(keys) {
       for (const k of Array.isArray(keys) ? keys : [keys]) {
@@ -1000,8 +1005,161 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       );
       assert.equal(resp.status, 200);
       assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "edge_tts_fallback");
+      assert.equal(resp.headers.get("Cache-Control"), "no-store");
       assert.deepEqual(upstreamProviders, ["fish_audio", "edge_tts"]);
       assert.deepEqual(new Uint8Array(await resp.arrayBuffer()), edgeAudio);
+      assert.equal(
+        bucket.store.size,
+        0,
+        "edge_tts_fallback audio must NEVER be persisted into R2 under a fish_audio cache key"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize auto-heals previously poisoned edge_tts_fallback R2 cache entries under fish_audio keys", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const text = "玩复古科技曾经是一种小众追求，但在过去一年里随处可见。";
+    const voiceId = "cf71d823861b4e0eadff1672d646da36";
+    const hash = await sha256Hex(`fish_audio|${voiceId}||1|${normalizeCacheText(text)}`);
+    const poisonedKey = `cache/tts/v1/${hash}.bin`;
+    await bucket.put(poisonedKey, new Uint8Array([0xff, 0xf3, 0x64, 0xc4, 0x01, 0x02]), {
+      httpMetadata: { contentType: "audio/mpeg" },
+      customMetadata: { ttsProvider: "edge_tts_fallback" },
+    });
+
+    const realFishAudio = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x11, 0x22, 0x33, 0x44]);
+    let vercelCalls = 0;
+    globalThis.fetch = async () => {
+      vercelCalls += 1;
+      return Response.json({ audio: Buffer.from(realFishAudio).toString("base64"), format: "mp3" });
+    };
+
+    try {
+      const makeReq = () =>
+        new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, provider: "fish_audio", voice_id: voiceId }),
+        });
+
+      const resp1 = await handleCachedTtsSynthesize(
+        makeReq(),
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp1.status, 200);
+      assert.equal(resp1.headers.get("X-ReaderPod-Cache"), "MISS");
+      assert.equal(resp1.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
+      assert.equal(vercelCalls, 1);
+      assert.deepEqual(new Uint8Array(await resp1.arrayBuffer()), realFishAudio);
+
+      // 2nd call hits healed R2 cache with vercel_fish_s3_pro
+      const resp2 = await handleCachedTtsSynthesize(
+        makeReq(),
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp2.status, 200);
+      assert.equal(resp2.headers.get("X-ReaderPod-Cache"), "HIT");
+      assert.equal(resp2.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
+      assert.equal(vercelCalls, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize chunks long CJK paragraphs across parallel Vercel Fish S3 Pro calls and strips ID3 tags", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const longChineseParagraph =
+      "玩复古科技曾经是一种小众追求，甚至可能让你被贴上卢德分子的标签，但在过去一年里，它却随处可见。" +
+      "DVD和蓝光光盘的销量正在激增。人们突然觉得好像所有人都在用有线耳机，而即时成像相机和功能机也已成为闪亮的新身份象征，受众涵盖了从社会精英到厌倦屏幕的青少年的各类群体。" +
+      "拓麻歌子自推出以来在全球累计销量已达一亿台，近期的销量激增则是受到了大顽童的推动，他们希望与自己的子女分享童年的热情。" +
+      "挤满了复古街机框体游戏的街机厅纷纷开业，让电子游戏重新具备了社交属性。荷兰和纽约还举办了远离智能手机的反大型科技公司节庆活动。";
+
+    const requestedChunks = [];
+    // Prefix each chunk with a synthetic 10-byte ID3v2 header + 4-byte raw MP3 frame to verify metadata stripping
+    globalThis.fetch = async (_url, init) => {
+      const payload = JSON.parse(String(init?.body || "{}"));
+      requestedChunks.push({ text: payload.text, voice: payload.voice });
+      const idx = requestedChunks.length;
+      const id3Header = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+      const mp3Frame = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, idx, idx + 1]);
+      const combined = new Uint8Array(id3Header.length + mp3Frame.length);
+      combined.set(id3Header, 0);
+      combined.set(mp3Frame, id3Header.length);
+      return Response.json({ audio: Buffer.from(combined).toString("base64"), format: "mp3" });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: longChineseParagraph,
+          provider: "fish_audio",
+          voice_id: "cf71d823861b4e0eadff1672d646da36",
+        }),
+      });
+
+      const resp = await handleCachedTtsSynthesize(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "vercel_fish_s3_pro");
+      assert.ok(requestedChunks.length >= 2, `Expected long paragraph to be chunked, got ${requestedChunks.length} chunk(s)`);
+      for (const ch of requestedChunks) {
+        assert.equal(ch.voice, "cf71d823861b4e0eadff1672d646da36");
+        assert.ok(ch.text.length <= 200, `Chunk too long: ${ch.text.length} chars`);
+      }
+      assert.equal(requestedChunks.map((c) => c.text).join(""), longChineseParagraph);
+      const outBytes = new Uint8Array(await resp.arrayBuffer());
+      // Every concatenated chunk should have its ID3v2 prefix stripped, leaving 6 bytes per chunk
+      assert.equal(outBytes.byteLength, requestedChunks.length * 6);
+      assert.equal(outBytes[0], 0xff);
+      assert.equal(outBytes[1], 0xfb);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleCachedTtsSynthesize preserves male voice gender if Fish Audio truly falls back to Edge TTS", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const edgeAudio = new Uint8Array([0xff, 0xf3, 0x64, 0xc4, 0x05, 0x06]);
+    let fallbackVoiceId = "";
+
+    globalThis.fetch = async () => new Response("upstream error", { status: 503 });
+    const fakeUpstream = async (req) => {
+      const body = JSON.parse(await req.text());
+      if (body.provider === "fish_audio") {
+        return new Response("busy", { status: 503 });
+      }
+      fallbackVoiceId = body.voice_id;
+      return new Response(edgeAudio, { status: 200, headers: { "Content-Type": "audio/mpeg" } });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/reader-audio/audio/synthesize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: "这是一段男声测试。",
+          provider: "fish_audio",
+          voice_id: "7d4cc998f68c413ba5605d892d7acc87", // 建国 (男性)
+        }),
+      });
+      const resp = await handleCachedTtsSynthesize(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        undefined,
+        fakeUpstream
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-TTS-Provider"), "edge_tts_fallback");
+      assert.equal(fallbackVoiceId, "zh-CN-YunxiNeural");
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -1575,6 +1733,7 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         hedged: true,
         attempts: 2,
         winner_attempt: 2,
+        winner_region: "global",
       });
     } finally {
       globalThis.fetch = originalFetch;

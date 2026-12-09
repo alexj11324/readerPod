@@ -29,7 +29,7 @@ import {
   type IntegrationsEnv,
 } from "./integrations";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
-import { handleListDynamicVoices } from "./voices";
+import { handleListDynamicVoices, OFFICIAL_PARTNER_VOICES } from "./voices";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
@@ -80,6 +80,7 @@ export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET
   CF_AIG_BYOK_ALIAS?: string;
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
+  CF_VERTEX_HEDGE_REGION?: string;
   TRANSLATION_HEDGE_DELAY_MS?: string;
   AI_GATEWAY_MODEL?: string;
   APIFY_API_TOKEN?: string;
@@ -526,11 +527,19 @@ export async function callVertexGeminiDetailed(
   };
 }
 
+const ALLOWED_VERTEX_REGIONS = new Set(["global", "us-central1", "us"]);
+
+function sanitizeVertexRegion(raw: string | undefined): string | undefined {
+  const cleaned = (raw || "").trim().toLowerCase();
+  return ALLOWED_VERTEX_REGIONS.has(cleaned) ? cleaned : undefined;
+}
+
 async function callVertexGeminiStreamResponse(
   env: Env,
   systemInstruction: string,
   userPrompt: string,
   options: {
+    region?: string;
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
@@ -539,7 +548,7 @@ async function callVertexGeminiStreamResponse(
   const accountId = env.CF_ACCOUNT_ID || "d8f6630c7869111a5139bc5ed4d24ace";
   const gatewayId = env.CF_AIG_GATEWAY_ID || "readerpod-ai-gateway";
   const projectId = env.CF_VERTEX_PROJECT_ID || "crucial-robot-487704-q4";
-  const region = env.CF_VERTEX_REGION || "global";
+  const region = options.region || env.CF_VERTEX_REGION || "global";
   const token = env.CF_AIG_TOKEN || "";
   if (!token) {
     throw new Error("CF_AIG_TOKEN is not configured");
@@ -569,12 +578,12 @@ async function callVertexGeminiStreamResponse(
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");
-    throw new Error(`Vertex AI stream HTTP ${resp.status}: ${errText.slice(0, 300)}`);
+    throw new Error(`Vertex AI stream (${region}) HTTP ${resp.status}: ${errText.slice(0, 300)}`);
   }
   return resp;
 }
 
-const DEFAULT_STREAM_HEDGE_DELAY_MS = 4_500;
+const DEFAULT_STREAM_HEDGE_DELAY_MS = 2_500;
 const STREAM_HEDGE_MAX_ATTEMPTS = 3;
 
 interface HedgedVertexStreamWinner {
@@ -582,28 +591,37 @@ interface HedgedVertexStreamWinner {
   firstChunk: Uint8Array;
   attemptsLaunched: number;
   winnerAttempt: number;
+  winnerRegion: string;
   abortWinner: () => void;
 }
 
 /**
- * Same-model hedged SSE opener for Vertex AI (`gemini-3.8-flash` on `locations/global`).
+ * Same-model hedged SSE opener for Vertex AI (`gemini-3.8-flash`).
  *
- * When a healthy replica answers in <4.5s, only 1 upstream request is ever sent (0% overhead).
+ * When a healthy replica answers in <2.5s, only 1 upstream request is ever sent (0% overhead).
  * When a request lands on a congested `locations/global` replica that stalls before emitting
- * its first chunk, a parallel hedged request on the exact same `gemini-3.8-flash` model launches
- * at T=4.5s (and T=10.0s if needed). The first attempt to deliver a real non-empty SSE chunk
- * wins immediately and all slower duplicate attempts are aborted & cancelled cleanly.
+ * its first chunk, parallel hedged requests on the exact same `gemini-3.8-flash` model launch
+ * at T=2.5s (and T=5.5s if needed). If an attempt fails fast (e.g., 404 on a regional endpoint
+ * or 503), the next attempt launches immediately without waiting for the timer.
  */
 async function openHedgedVertexGeminiStream(
   env: Env,
   systemInstruction: string,
   userPrompt: string,
   options: {
+    forcedRegion?: string;
     temperature?: number;
     thinkingLevel?: "LOW" | "MEDIUM" | "HIGH";
     signal?: AbortSignal;
   } = {}
 ): Promise<HedgedVertexStreamWinner> {
+  const primaryRegion = sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
+  const hedgeRegion = sanitizeVertexRegion(env.CF_VERTEX_HEDGE_REGION) || primaryRegion;
+  const attemptRegions = options.forcedRegion
+    ? [options.forcedRegion]
+    : [primaryRegion, hedgeRegion, primaryRegion];
+  const maxAttempts = Math.min(STREAM_HEDGE_MAX_ATTEMPTS, attemptRegions.length);
+
   const configuredDelay = Number(env.TRANSLATION_HEDGE_DELAY_MS);
   const firstHedgeMs =
     Number.isFinite(configuredDelay) && configuredDelay >= 10 && configuredDelay <= 15_000
@@ -662,10 +680,11 @@ async function openHedgedVertexGeminiStream(
     options.signal?.addEventListener("abort", onClientAbort, { once: true });
 
     const launchNext = () => {
-      if (settled || options.signal?.aborted || nextLaunchIdx >= STREAM_HEDGE_MAX_ATTEMPTS) {
+      if (settled || options.signal?.aborted || nextLaunchIdx >= maxAttempts) {
         return;
       }
       const attemptIdx = nextLaunchIdx;
+      const attemptRegion = attemptRegions[attemptIdx] || primaryRegion;
       nextLaunchIdx += 1;
       attemptsLaunched += 1;
 
@@ -681,6 +700,7 @@ async function openHedgedVertexGeminiStream(
         let localReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
         try {
           const resp = await callVertexGeminiStreamResponse(env, systemInstruction, userPrompt, {
+            region: attemptRegion,
             temperature: options.temperature,
             thinkingLevel: options.thinkingLevel,
             signal: ctrl.signal,
@@ -720,6 +740,7 @@ async function openHedgedVertexGeminiStream(
             firstChunk,
             attemptsLaunched,
             winnerAttempt: attemptIdx + 1,
+            winnerRegion: attemptRegion,
             abortWinner: () => {
               try {
                 ctrl.abort();
@@ -736,8 +757,8 @@ async function openHedgedVertexGeminiStream(
           if (settled) return;
           failedAttempts += 1;
           lastError = err;
-          if (nextLaunchIdx < STREAM_HEDGE_MAX_ATTEMPTS) {
-            // Do not wait for the hedge timer when an attempt fails fast (e.g. HTTP 429/503)
+          if (nextLaunchIdx < maxAttempts) {
+            // Do not wait for the hedge timer when an attempt fails fast (e.g. HTTP 404/429/503)
             launchNext();
           } else if (failedAttempts >= attemptsLaunched) {
             settled = true;
@@ -751,7 +772,7 @@ async function openHedgedVertexGeminiStream(
 
     // Attempt 1 starts immediately; hedges fire only if no first chunk arrives within the schedule.
     launchNext();
-    for (let h = 0; h < hedgeScheduleMs.length && h + 1 < STREAM_HEDGE_MAX_ATTEMPTS; h += 1) {
+    for (let h = 0; h < hedgeScheduleMs.length && h + 1 < maxAttempts; h += 1) {
       timers[h] = setTimeout(() => {
         timers[h] = undefined;
         launchNext();
@@ -861,6 +882,7 @@ export async function handleLiveBlockTranslationStream(
     target_lang?: string;
     article_title?: string;
     article_context?: string;
+    vertex_region?: string;
     blocks?: Array<{ locator_id: string; text: string }>;
   };
   try {
@@ -875,6 +897,7 @@ export async function handleLiveBlockTranslationStream(
   const targetLang = body.target_lang || "zh-Hans";
   const articleTitle = (body.article_title || "").trim();
   const articleContext = (body.article_context || "").trim();
+  const forcedVertexRegion = sanitizeVertexRegion(body.vertex_region);
   const blocks = (body.blocks || []).slice(0, 12).filter((b) => b.locator_id && b.text?.trim());
 
   const encoder = new TextEncoder();
@@ -972,6 +995,8 @@ export async function handleLiveBlockTranslationStream(
         const newlyVerified: Array<{ locator_id: string; translated_text: string }> = [];
         let streamAttemptsLaunched = 0;
         let streamWinnerAttempt = 0;
+        let streamWinnerRegion = forcedVertexRegion || sanitizeVertexRegion(env.CF_VERTEX_REGION) || "global";
+        let forcedRegionError: string | null = null;
 
         if (missBlocks.length > 0 && !closed) {
           const systemInstruction = buildStreamTranslationSystemInstruction({
@@ -1010,10 +1035,15 @@ export async function handleLiveBlockTranslationStream(
               env,
               systemInstruction,
               userPrompt,
-              { thinkingLevel: "LOW", signal: upstreamAbort.signal }
+              {
+                forcedRegion: forcedVertexRegion,
+                thinkingLevel: "LOW",
+                signal: upstreamAbort.signal,
+              }
             );
             streamAttemptsLaunched = winningStream.attemptsLaunched;
             streamWinnerAttempt = winningStream.winnerAttempt;
+            streamWinnerRegion = winningStream.winnerRegion;
             const onMidStreamAbort = () => winningStream.abortWinner();
             upstreamAbort.signal.addEventListener("abort", onMidStreamAbort, { once: true });
 
@@ -1168,12 +1198,19 @@ export async function handleLiveBlockTranslationStream(
                 }
               }
             }
-          } catch {
+          } catch (streamErr) {
+            if (forcedVertexRegion) {
+              forcedRegionError =
+                streamErr instanceof Error ? streamErr.message : String(streamErr);
+            }
             // Fall through to individual retry for any unverified missBlocks when client is still connected
           }
 
           // Bounded individual fallback for any blocks missed or failing quality validation
-          const failedBlocks = missBlocks.filter((b) => !verified.has(b.locator_id));
+          // (skipped when caller explicitly probed a single `vertex_region` and it errored)
+          const failedBlocks = forcedRegionError
+            ? []
+            : missBlocks.filter((b) => !verified.has(b.locator_id));
           if (!closed && failedBlocks.length > 0) {
             const retryTargets = failedBlocks.slice(0, 4);
             await Promise.all(
@@ -1235,7 +1272,18 @@ export async function handleLiveBlockTranslationStream(
             cache_hits: cacheHits,
             cache_misses: cacheMisses,
             ...(streamAttemptsLaunched > 1
-              ? { hedged: true, attempts: streamAttemptsLaunched, winner_attempt: streamWinnerAttempt }
+              ? {
+                  hedged: true,
+                  attempts: streamAttemptsLaunched,
+                  winner_attempt: streamWinnerAttempt,
+                  winner_region: streamWinnerRegion,
+                }
+              : {}),
+            ...(forcedVertexRegion
+              ? {
+                  requested_region: forcedVertexRegion,
+                  ...(forcedRegionError ? { region_error: forcedRegionError } : {}),
+                }
               : {}),
           })
         );
@@ -2017,10 +2065,129 @@ function decodeBase64ToUint8Array(base64Input: string): Uint8Array {
   return bytes;
 }
 
-async function synthesizeViaVercelFishS3Pro(
+const VERCEL_FISH_CHUNK_TIMEOUT_MS = 20_000;
+const VERCEL_FISH_CJK_MAX_CHUNK_CHARS = 180;
+const VERCEL_FISH_LATIN_MAX_CHUNK_CHARS = 480;
+const VERCEL_FISH_MAX_CONCURRENT_CHUNKS = 3;
+
+function splitTextForTtsChunks(text: string): string[] {
+  const cjkMatches = text.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g);
+  const isCjkHeavy = (cjkMatches?.length ?? 0) >= Math.max(8, text.length * 0.2);
+  const maxChars = isCjkHeavy ? VERCEL_FISH_CJK_MAX_CHUNK_CHARS : VERCEL_FISH_LATIN_MAX_CHUNK_CHARS;
+  if (text.length <= maxChars) {
+    return [text];
+  }
+
+  const chunks: string[] = [];
+  const sentenceDelims = new Set(["。", "！", "？", "；", "\n", ".", "!", "?", ";"]);
+  const closingTrail = new Set(["”", "’", "」", "』", "）", "】", "》", ")", "]", "\"", "'"]);
+  const clauseDelims = new Set(["，", "、", "：", ",", ":", "—", " "]);
+
+  let cursor = 0;
+  while (cursor < text.length) {
+    const remaining = text.length - cursor;
+    if (remaining <= maxChars) {
+      const tail = text.slice(cursor);
+      // Avoid tiny orphan trailing fragments by merging slightly over maxChars when safe.
+      if (chunks.length > 0 && tail.trim().length < 20 && chunks[chunks.length - 1].length + tail.length <= maxChars + 24) {
+        chunks[chunks.length - 1] += tail;
+      } else {
+        chunks.push(tail);
+      }
+      break;
+    }
+
+    const windowEnd = cursor + maxChars;
+    const minBreak = cursor + Math.floor(maxChars * 0.4);
+    let splitAt = -1;
+
+    // 1. Prefer sentence-ending punctuation (including any immediately following closing quote/paren).
+    for (let i = windowEnd - 1; i >= minBreak; i -= 1) {
+      if (sentenceDelims.has(text[i])) {
+        let endIdx = i + 1;
+        while (endIdx < windowEnd && closingTrail.has(text[endIdx])) {
+          endIdx += 1;
+        }
+        splitAt = endIdx;
+        break;
+      }
+    }
+
+    // 2. Fall back to clause punctuation or whitespace.
+    if (splitAt === -1) {
+      for (let i = windowEnd - 1; i >= minBreak; i -= 1) {
+        if (clauseDelims.has(text[i])) {
+          splitAt = i + 1;
+          break;
+        }
+      }
+    }
+
+    // 3. Hard boundary fallback if the text has no punctuation or spaces.
+    if (splitAt === -1 || splitAt <= cursor) {
+      splitAt = windowEnd;
+    }
+
+    chunks.push(text.slice(cursor, splitAt));
+    cursor = splitAt;
+  }
+
+  return chunks.filter((c) => c.length > 0);
+}
+
+function stripMp3ContainerMetadata(bytes: Uint8Array): Uint8Array {
+  let start = 0;
+  let end = bytes.length;
+
+  // Strip ID3v2 header(s) at the start of the buffer.
+  while (
+    end - start >= 10 &&
+    bytes[start] === 0x49 &&
+    bytes[start + 1] === 0x44 &&
+    bytes[start + 2] === 0x33
+  ) {
+    const flags = bytes[start + 5];
+    const tagSize =
+      ((bytes[start + 6] & 0x7f) << 21) |
+      ((bytes[start + 7] & 0x7f) << 14) |
+      ((bytes[start + 8] & 0x7f) << 7) |
+      (bytes[start + 9] & 0x7f);
+    const footerBytes = (flags & 0x10) !== 0 ? 10 : 0;
+    const nextStart = start + 10 + tagSize + footerBytes;
+    if (nextStart > end) break;
+    start = nextStart;
+  }
+
+  // Strip trailing ID3v1 tag (`TAG` 128 bytes at EOF).
+  if (
+    end - start >= 128 &&
+    bytes[end - 128] === 0x54 &&
+    bytes[end - 127] === 0x41 &&
+    bytes[end - 126] === 0x47
+  ) {
+    end -= 128;
+  }
+
+  return bytes.subarray(start, end);
+}
+
+function concatAudioChunks(chunks: ArrayBuffer[]): ArrayBuffer {
+  const cleaned = chunks.map((buf) => stripMp3ContainerMetadata(new Uint8Array(buf)));
+  const totalBytes = cleaned.reduce((sum, arr) => sum + arr.byteLength, 0);
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const part of cleaned) {
+    merged.set(part, offset);
+    offset += part.byteLength;
+  }
+  return merged.buffer as ArrayBuffer;
+}
+
+async function synthesizeViaVercelFishS3ProSingle(
   env: Env,
   text: string,
-  voice: string
+  voice: string,
+  maxAttempts = 2
 ): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
   const token = (env.CF_AIG_TOKEN || "").trim();
   if (!token) return null;
@@ -2047,52 +2214,27 @@ async function synthesizeViaVercelFishS3Pro(
   if (voice && !voice.startsWith("fish_official_")) {
     payload.voice = voice;
   }
+  const serializedPayload = JSON.stringify(payload);
 
-  try {
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!resp.ok) {
-      return null;
-    }
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: serializedPayload,
+        signal: AbortSignal.timeout(VERCEL_FISH_CHUNK_TIMEOUT_MS),
+      });
+      if (!resp.ok) {
+        if ((resp.status === 429 || resp.status >= 500) && attempt + 1 < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          continue;
+        }
+        return null;
+      }
 
-    const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
-    if (rawContentType.includes("application/json")) {
-      const data = (await resp.json()) as {
-        audio?: string | { base64?: string; data?: string };
-        base64?: string;
-        data?: string;
-      };
-      const base64Audio =
-        typeof data.audio === "string"
-          ? data.audio
-          : typeof data.audio?.base64 === "string"
-            ? data.audio.base64
-            : typeof data.audio?.data === "string"
-              ? data.audio.data
-              : typeof data.base64 === "string"
-                ? data.base64
-                : typeof data.data === "string"
-                  ? data.data
-                  : null;
-      if (!base64Audio) return null;
-      const decoded = decodeBase64ToUint8Array(base64Audio);
-      if (decoded.byteLength === 0) return null;
-      return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
-    }
-
-    const rawBytes = await resp.arrayBuffer();
-    if (rawBytes.byteLength === 0) return null;
-
-    // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
-    const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
-    if (firstByte === 0x7b) {
-      try {
-        const textBody = new TextDecoder().decode(rawBytes);
-        const data = JSON.parse(textBody) as {
+      const rawContentType = (resp.headers.get("Content-Type") || "").toLowerCase();
+      if (rawContentType.includes("application/json")) {
+        const data = (await resp.json()) as {
           audio?: string | { base64?: string; data?: string };
           base64?: string;
           data?: string;
@@ -2109,25 +2251,103 @@ async function synthesizeViaVercelFishS3Pro(
                   : typeof data.data === "string"
                     ? data.data
                     : null;
-        if (base64Audio) {
-          const decoded = decodeBase64ToUint8Array(base64Audio);
-          if (decoded.byteLength > 0) {
-            return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
-          }
-        }
-        return null;
-      } catch {
-        return null;
+        if (!base64Audio) return null;
+        const decoded = decodeBase64ToUint8Array(base64Audio);
+        if (decoded.byteLength === 0) return null;
+        return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
       }
-    }
 
-    const contentType = rawContentType.startsWith("audio/")
-      ? rawContentType.split(";")[0].trim()
-      : "audio/mpeg";
-    return { bytes: rawBytes, contentType };
-  } catch {
+      const rawBytes = await resp.arrayBuffer();
+      if (rawBytes.byteLength === 0) return null;
+
+      // Fallback: handle JSON-encoded base64 even if upstream omitted application/json Content-Type
+      const firstByte = new Uint8Array(rawBytes, 0, 1)[0];
+      if (firstByte === 0x7b) {
+        try {
+          const textBody = new TextDecoder().decode(rawBytes);
+          const data = JSON.parse(textBody) as {
+            audio?: string | { base64?: string; data?: string };
+            base64?: string;
+            data?: string;
+          };
+          const base64Audio =
+            typeof data.audio === "string"
+              ? data.audio
+              : typeof data.audio?.base64 === "string"
+                ? data.audio.base64
+                : typeof data.audio?.data === "string"
+                  ? data.audio.data
+                  : typeof data.base64 === "string"
+                    ? data.base64
+                    : typeof data.data === "string"
+                      ? data.data
+                      : null;
+          if (base64Audio) {
+            const decoded = decodeBase64ToUint8Array(base64Audio);
+            if (decoded.byteLength > 0) {
+              return { bytes: decoded.buffer as ArrayBuffer, contentType: "audio/mpeg" };
+            }
+          }
+          return null;
+        } catch {
+          return null;
+        }
+      }
+
+      const contentType = rawContentType.startsWith("audio/")
+        ? rawContentType.split(";")[0].trim()
+        : "audio/mpeg";
+      return { bytes: rawBytes, contentType };
+    } catch {
+      if (attempt + 1 < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+async function synthesizeViaVercelFishS3Pro(
+  env: Env,
+  text: string,
+  voice: string
+): Promise<{ bytes: ArrayBuffer; contentType: string } | null> {
+  const token = (env.CF_AIG_TOKEN || "").trim();
+  if (!token) return null;
+
+  const chunks = splitTextForTtsChunks(text);
+  if (chunks.length <= 1) {
+    return synthesizeViaVercelFishS3ProSingle(env, chunks[0] ?? text, voice);
+  }
+
+  // Synthesize long paragraphs in parallel sentence chunks (max 3 concurrent) with the exact same
+  // Fish Audio reference_id so long paragraphs finish in ~4–5s instead of timing out and falling back
+  // to a completely different voice mid-article.
+  const results: Array<{ bytes: ArrayBuffer; contentType: string } | null> = new Array(chunks.length).fill(null);
+  let nextIdx = 0;
+  const workerCount = Math.min(VERCEL_FISH_MAX_CONCURRENT_CHUNKS, chunks.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < chunks.length) {
+        const idx = nextIdx;
+        nextIdx += 1;
+        results[idx] = await synthesizeViaVercelFishS3ProSingle(env, chunks[idx], voice);
+      }
+    })
+  );
+
+  if (results.some((r) => !r || r.bytes.byteLength === 0)) {
     return null;
   }
+
+  const mergedBytes = concatAudioChunks(results.map((r) => r!.bytes));
+  if (mergedBytes.byteLength === 0) return null;
+  return {
+    bytes: mergedBytes,
+    contentType: results[0]?.contentType || "audio/mpeg",
+  };
 }
 
 async function fetchWithStrictTimeout(
@@ -2185,57 +2405,69 @@ export async function handleCachedTtsSynthesize(
   }
 
   const normalizedText = normalizeCacheText(parsedBody?.text || "");
+  const requestedProvider = (parsedBody?.provider || "edge_tts").trim();
+  const requestedVoice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
   const bucket = env.CONTENT_BUCKET;
   let r2Key: string | null = null;
 
   if (bucket && normalizedText) {
-    const provider = (parsedBody?.provider || "edge_tts").trim();
-    const voice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
     const lang = (parsedBody?.language || parsedBody?.lang || "").trim();
     const speed =
       parsedBody?.speed !== undefined && parsedBody?.speed !== null ? String(parsedBody.speed) : "1";
-    const hash = await sha256Hex(`${provider}|${voice}|${lang}|${speed}|${normalizedText}`);
+    const hash = await sha256Hex(`${requestedProvider}|${requestedVoice}|${lang}|${speed}|${normalizedText}`);
     r2Key = `cache/tts/v1/${hash}.bin`;
 
     try {
       const cached = await bucket.get(r2Key);
       if (cached) {
-        const hitHeaders: Record<string, string> = {
-          "Content-Type": cached.httpMetadata?.contentType || "audio/mpeg",
-          "X-ReaderPod-Cache": "HIT",
-          "Cache-Control": "public, max-age=86400",
-        };
         const cachedProvider = cached.customMetadata?.ttsProvider;
-        if (cachedProvider) {
-          hitHeaders["X-ReaderPod-TTS-Provider"] = cachedProvider;
+        // Auto-heal poisoned R2 entries where a previous timeout cached `edge_tts_fallback` under
+        // a `fish_audio` or `xiaomi_mimo` voice key (which caused random voice switching mid-article).
+        const isPoisonedFallbackCache =
+          requestedProvider !== "edge_tts" && cachedProvider === "edge_tts_fallback";
+        if (!isPoisonedFallbackCache) {
+          const hitHeaders: Record<string, string> = {
+            "Content-Type": cached.httpMetadata?.contentType || "audio/mpeg",
+            "X-ReaderPod-Cache": "HIT",
+            "Cache-Control": "public, max-age=86400",
+          };
+          if (cachedProvider) {
+            hitHeaders["X-ReaderPod-TTS-Provider"] = cachedProvider;
+          }
+          return new Response(cached.body, {
+            status: 200,
+            headers: hitHeaders,
+          });
         }
-        return new Response(cached.body, {
-          status: 200,
-          headers: hitHeaders,
-        });
       }
     } catch {
       // Fall through to TTS synthesis on R2 read error
     }
   }
 
-  const requestedProvider = (parsedBody?.provider || "edge_tts").trim();
-  const requestedVoice = (parsedBody?.voice_id || parsedBody?.voice || "en-US-AriaNeural").trim();
-
   const resolveEdgeTtsFallbackVoice = (voiceId: string, text: string): string => {
-    const knownMap: Record<string, string> = {
-      "933563129e564b19a115bedd57b7406a": "en-US-AriaNeural",
-      "b545c585f631496c914815291da4e893": "en-US-JennyNeural",
-      "8ef4a238714b45718ce04243307c57a7": "en-US-EmmaNeural",
-      "802e3bc2b27e49c2995d23ef70e6ac89": "en-GB-SoniaNeural",
-      "54a5170264694bfc8e9ad98df7bd89c3": "zh-CN-XiaoxiaoNeural",
-      "59cb5986671546eaa6ca8ae6f29f6d22": "zh-CN-YunxiNeural",
-    };
-    if (knownMap[voiceId]) return knownMap[voiceId];
-    if (/[\u4e00-\u9fff]/.test(text)) return "zh-CN-XiaoxiaoNeural";
-    if (/[\u3040-\u30ff]/.test(text)) return "ja-JP-NanamiNeural";
-    if (/[\uac00-\ud7af]/.test(text)) return "ko-KR-SunHiNeural";
-    return "en-US-AriaNeural";
+    // Derive gender & language from the SSOT partner catalog (`OFFICIAL_PARTNER_VOICES` in voices.ts)
+    // so an emergency fallback never flips a male narrator to a female voice.
+    const matchedPartner = OFFICIAL_PARTNER_VOICES.find(
+      (v) => v.provider_voice_id === voiceId || v.id === voiceId
+    );
+    const metaText = matchedPartner ? `${matchedPartner.language_tag} ${matchedPartner.subtitle}` : "";
+    const isMale = /\bMale\b|男性|男声|Masculin/i.test(metaText);
+    const partnerLang = matchedPartner?.language_codes[0]?.toLowerCase() || "";
+
+    if (partnerLang.startsWith("zh") || /[\u4e00-\u9fff]/.test(text)) {
+      return isMale ? "zh-CN-YunxiNeural" : "zh-CN-XiaoxiaoNeural";
+    }
+    if (partnerLang.startsWith("ja") || /[\u3040-\u30ff]/.test(text)) {
+      return isMale ? "ja-JP-KeitaNeural" : "ja-JP-NanamiNeural";
+    }
+    if (partnerLang.startsWith("ko") || /[\uac00-\ud7af]/.test(text)) {
+      return isMale ? "ko-KR-InJoonNeural" : "ko-KR-SunHiNeural";
+    }
+    if (partnerLang.startsWith("fr")) {
+      return isMale ? "fr-FR-HenriNeural" : "fr-FR-DeniseNeural";
+    }
+    return isMale ? "en-US-GuyNeural" : "en-US-AriaNeural";
   };
 
   const fetchUpstream = (req: Request): Promise<Response> =>
@@ -2245,9 +2477,10 @@ export async function handleCachedTtsSynthesize(
     audioBytes: ArrayBuffer,
     contentType: string,
     ttsProvider: string,
-    status = 200
+    status = 200,
+    allowCacheWrite = true
   ): Promise<Response> => {
-    if (bucket && r2Key && audioBytes.byteLength > 0) {
+    if (allowCacheWrite && bucket && r2Key && audioBytes.byteLength > 0) {
       await scheduleR2Write(
         ctx,
         bucket.put(r2Key, audioBytes, {
@@ -2256,13 +2489,17 @@ export async function handleCachedTtsSynthesize(
         })
       );
     }
+    const headers: Record<string, string> = {
+      "Content-Type": contentType,
+      "X-ReaderPod-Cache": "MISS",
+      "X-ReaderPod-TTS-Provider": ttsProvider,
+    };
+    if (!allowCacheWrite) {
+      headers["Cache-Control"] = "no-store";
+    }
     return new Response(audioBytes, {
       status,
-      headers: {
-        "Content-Type": contentType,
-        "X-ReaderPod-Cache": "MISS",
-        "X-ReaderPod-TTS-Provider": ttsProvider,
-      },
+      headers,
     });
   };
 
@@ -2283,11 +2520,12 @@ export async function handleCachedTtsSynthesize(
   };
 
   // 3-Tier TTS Priority Chain for `fish_audio`:
-  //   Tier 1 (Primary): Vercel AI Gateway `fish-audio/s3-pro` via CF AI Gateway BYOK (8s timeout)
-  //   Tier 2 (Secondary): Fish Audio official free model (`s3-pro-free`) via Django container (strict 6s timeout)
-  //   Tier 3 (Final Fallback): Neural `edge_tts` via Django container
+  //   Tier 1 (Primary): Vercel AI Gateway `fish-audio/s3-pro` via CF AI Gateway BYOK
+  //                     (parallel sentence chunking for long paragraphs, 20s per-chunk timeout, 1 retry)
+  //   Tier 2 (Secondary): Fish Audio official free model (`s3-pro-free`) via Django container (strict 8s timeout)
+  //   Tier 3 (Final Fallback): Gender-matched neural `edge_tts` via Django container (NEVER cached under fish_audio R2 key)
   if (requestedProvider === "fish_audio" && parsedBody?.text) {
-    // Tier 1: Vercel AI Gateway `fish-audio/s3-pro` (8s timeout)
+    // Tier 1: Vercel AI Gateway `fish-audio/s3-pro`
     if (env.CF_AIG_TOKEN) {
       const vercelResult = await synthesizeViaVercelFishS3Pro(env, parsedBody.text, requestedVoice);
       if (vercelResult && vercelResult.bytes.byteLength > 0) {
@@ -2295,14 +2533,14 @@ export async function handleCachedTtsSynthesize(
       }
     }
 
-    // Tier 2: Fish Audio official free model (`s3-pro-free`) via Django container (strict 6s timeout)
+    // Tier 2: Fish Audio official free model (`s3-pro-free`) via Django container (strict 8s timeout)
     const tier2Req = new Request(request.url, {
       method: request.method,
       headers: request.headers,
       body: rawBody,
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(8000),
     });
-    const fishFreeResult = await fetchWithStrictTimeout(fetchUpstream, tier2Req, 6000);
+    const fishFreeResult = await fetchWithStrictTimeout(fetchUpstream, tier2Req, 8000);
     if (fishFreeResult && fishFreeResult.bytes.byteLength > 0) {
       return persistAndReturn(
         fishFreeResult.bytes,
@@ -2312,17 +2550,21 @@ export async function handleCachedTtsSynthesize(
       );
     }
 
-    // Tier 3: Neural `edge_tts` fallback
-    const fallbackResp = await fetchUpstream(buildEdgeFallbackRequest(parsedBody.text));
-    if (!fallbackResp.ok) {
-      return fallbackResp;
+    // Tier 3: Neural `edge_tts` emergency fallback (bounded timeout + never persisted to R2 under fish_audio key)
+    const tier3Req = buildEdgeFallbackRequest(parsedBody.text);
+    const fallbackResult = await fetchWithStrictTimeout(fetchUpstream, tier3Req, 15_000);
+    if (!fallbackResult) {
+      return Response.json(
+        { code: "TTS_UPSTREAM_TIMEOUT", message: "TTS synthesis timed out across all providers." },
+        { status: 504, headers: { "Cache-Control": "no-store" } }
+      );
     }
-    const fallbackBytes = await fallbackResp.arrayBuffer();
     return persistAndReturn(
-      fallbackBytes,
-      fallbackResp.headers.get("Content-Type") || "audio/mpeg",
+      fallbackResult.bytes,
+      fallbackResult.contentType,
       "edge_tts_fallback",
-      fallbackResp.status
+      fallbackResult.status,
+      false
     );
   }
 
@@ -2354,7 +2596,7 @@ export async function handleCachedTtsSynthesize(
   const contentType = upstream.headers.get("Content-Type") || "audio/mpeg";
   const audioBytes = await upstream.arrayBuffer();
   const ttsProvider = usedFallback ? "edge_tts_fallback" : requestedProvider;
-  return persistAndReturn(audioBytes, contentType, ttsProvider, upstream.status);
+  return persistAndReturn(audioBytes, contentType, ttsProvider, upstream.status, !usedFallback);
 }
 
 export class DjangoBackendContainer extends Container<Env> {
