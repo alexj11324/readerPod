@@ -21,6 +21,8 @@ import {
   handleAuthorResolve,
   type AuthorEnrichQueueMessage,
 } from "./authors";
+import { normalizeRssHubBaseUrl } from "./author-rsshub";
+import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
 import { handleClassifyArticle } from "./classify";
 import {
@@ -75,6 +77,8 @@ export interface Env
     Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
   IMPORT_QUEUE: Queue<ImportJobQueueMessage | AuthorEnrichQueueMessage>;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  RSSHUB_CONTAINER?: DurableObjectNamespace<RssHubContainer>;
+  RSSHUB_KEEP_WARM?: boolean;
   AI?: AiBindingLike;
   EMAIL?: SendEmail;
   INTERNAL_WORKER_SECRET?: string;
@@ -3123,7 +3127,7 @@ export class DjangoBackendContainer extends Container<Env> {
   }
 }
 
-export { RssIngestionWorkflow };
+export { RssHubContainer, RssIngestionWorkflow };
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -3474,7 +3478,18 @@ export default {
 
     // Author Registry V2 async metadata/avatar/bibliography enrichment (`kind: "author_enrich"`).
     if (authorEnrichMessages.length > 0) {
-      await handleAuthorEnrichQueue(authorEnrichMessages, env, ctx);
+      const useRssHubContainerBatch =
+        Boolean(env.RSSHUB_CONTAINER) && !normalizeRssHubBaseUrl(env.RSSHUB_BASE_URL);
+      const authorBatchEnv: Env = useRssHubContainerBatch
+        ? { ...env, RSSHUB_KEEP_WARM: true }
+        : env;
+      try {
+        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx);
+      } finally {
+        if (useRssHubContainerBatch) {
+          await stopRssHubContainer(env).catch(() => {});
+        }
+      }
     }
 
     if (ingestionMessages.length > 0) {
