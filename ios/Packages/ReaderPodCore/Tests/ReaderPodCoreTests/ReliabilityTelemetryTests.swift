@@ -204,6 +204,7 @@ struct ReliabilityTelemetryTests {
             configuration: ReliabilityTelemetryConfiguration(
                 imageSampleRate: 0.5,
                 maxEventsPerMinute: 500,
+                maxImageEventsPerMinute: 500,
                 deliverSynchronously: true
             )
         )
@@ -359,5 +360,66 @@ struct ReliabilityTelemetryTests {
         #expect(!redacted.contains("alice@example.com"))
         #expect(!redacted.contains("0x0000000104a8c000"))
         #expect(!redacted.contains("/var/mobile/Containers"))
+    }
+
+    @Test func imageBurstNeverStarvesCoreLifecycleEvents() {
+        let sink = MockReliabilityTelemetrySink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            context: sampleContext,
+            configuration: ReliabilityTelemetryConfiguration(
+                imageSampleRate: 1.0,
+                maxEventsPerMinute: 10,
+                maxImageEventsPerMinute: 3,
+                deliverSynchronously: true
+            )
+        )
+
+        // Saturate the dedicated image bucket far past its 3/min limit
+        for idx in 0..<12 {
+            emitter.recordArticleImageLoad(
+                operationID: "burst-img-\(idx)",
+                surface: .discoverCard,
+                result: .success,
+                cacheHit: .disk,
+                durationMS: 4,
+                networkState: .online
+            )
+        }
+
+        // Core lifecycle events MUST still pass untouched in their independent bucket
+        let readerOpenEmitted = emitter.recordReaderOpen(
+            operationID: "core-reader-1",
+            sourceType: .rss,
+            cacheHit: .disk,
+            networkState: .online
+        )
+        let readerFailEmitted = emitter.recordReaderLoadFailed(
+            operationID: "core-reader-2",
+            sourceType: .web,
+            bodyCompleteness: .empty,
+            errorCategory: .timeout,
+            durationMS: 1200,
+            networkState: .online
+        )
+        let sourceFailEmitted = emitter.recordSourceAddFailed(
+            operationID: "core-source-1",
+            sourceType: .rss,
+            errorCategory: .http4xx,
+            durationMS: 180,
+            networkState: .online
+        )
+
+        #expect(readerOpenEmitted == true)
+        #expect(readerFailEmitted == true)
+        #expect(sourceFailEmitted == true)
+
+        let imageEvents = sink.events.filter { $0.event == "article_image_load_completed" }
+        let coreEvents = sink.events.filter {
+            $0.event == "reader_open" || $0.event == "reader_load_failed" || $0.event == "source_add_failed"
+        }
+        #expect(imageEvents.count == 3)
+        #expect(coreEvents.count == 3)
+        #expect(emitter.diagnosticsSnapshot().droppedForRateLimitCount == 9)
     }
 }

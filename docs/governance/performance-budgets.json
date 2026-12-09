@@ -168,6 +168,14 @@
         "instruments_trace_path",
         "sample_count"
       ],
+      "required_release_metrics": [
+        "cold_launch_ms",
+        "scroll_hitch_time_ratio_ms_per_s",
+        "navigation_hitch_time_ratio_ms_per_s",
+        "peak_memory_mb",
+        "disk_write_bytes_per_flow",
+        "network_requests_per_flow"
+      ],
       "baseline_capture": null,
       "required_flows": [
         {

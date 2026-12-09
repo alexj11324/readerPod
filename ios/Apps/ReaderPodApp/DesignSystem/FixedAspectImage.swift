@@ -103,20 +103,41 @@ public final class RemoteImageCache: @unchecked Sendable {
     }
 
     /// Seeds the Tier-1 memory cache directly for instant Frame-0 rendering and deterministic tests.
-    public func seedMemoryCache(_ image: UIImage, for url: URL) {
-        storeInMemory(image, forKey: cacheKey(for: url))
+    public func seedMemoryCache(
+        _ image: UIImage,
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) {
+        storeInMemory(image, forKey: memoryCacheKey(for: url, maxPixelSize: maxPixelSize))
     }
 
     /// Synchronous Tier-1 memory-only (`NSCache`) lookup for instant Frame-0 rendering.
     /// Never performs disk I/O or image decoding on the caller's thread.
-    public func memoryImage(for url: URL) -> UIImage? {
-        memoryCache.object(forKey: CacheKeyBox(cacheKey(for: url)))
+    /// Sized keys prevent low-resolution card thumbnails from colliding with full-screen lightbox renders.
+    public func memoryImage(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) -> UIImage? {
+        let exactKey = memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+        if let exact = memoryCache.object(forKey: CacheKeyBox(exactKey)) {
+            return exact
+        }
+        // Smaller thumbnails may safely reuse an already-decoded default-resolution image,
+        // whereas higher-resolution requests (e.g. 2400px lightbox) never fall back to smaller thumbnails.
+        if maxPixelSize < Self.defaultMaxPixelSize {
+            let defaultKey = memoryCacheKey(for: url, maxPixelSize: Self.defaultMaxPixelSize)
+            return memoryCache.object(forKey: CacheKeyBox(defaultKey))
+        }
+        return nil
     }
 
     /// Strictly memory-only synchronous cache lookup (`NSCache`) safe for SwiftUI `init`/`body`.
     /// Disk reads and ImageIO downsampling are performed asynchronously off MainActor via `image(for:)`.
-    public func cachedImage(for url: URL) -> UIImage? {
-        memoryImage(for: url)
+    public func cachedImage(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) -> UIImage? {
+        memoryImage(for: url, maxPixelSize: maxPixelSize)
     }
 
     /// Loads an image through Memory -> Disk -> Network with in-flight request deduplication
@@ -130,23 +151,25 @@ public final class RemoteImageCache: @unchecked Sendable {
         for url: URL,
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
     ) async -> ImageLoadOutcome {
-        if let mem = memoryImage(for: url) {
+        if let mem = memoryImage(for: url, maxPixelSize: maxPixelSize) {
             return ImageLoadOutcome(image: mem, cacheSource: .memory, errorCategory: nil)
         }
 
-        let key = cacheKey(for: url)
-        let task = deduplicatedTask(for: url, key: key, maxPixelSize: maxPixelSize)
+        let diskKey = cacheKey(for: url)
+        let memKey = memoryCacheKey(for: url, maxPixelSize: maxPixelSize)
+        let task = deduplicatedTask(for: url, diskKey: diskKey, memoryKey: memKey, maxPixelSize: maxPixelSize)
         return await task.value
     }
 
     private func deduplicatedTask(
         for url: URL,
-        key: String,
+        diskKey: String,
+        memoryKey: String,
         maxPixelSize: Int
     ) -> Task<ImageLoadOutcome, Never> {
         lock.lock()
         defer { lock.unlock() }
-        if let existing = inFlightTasks[key] {
+        if let existing = inFlightTasks[memoryKey] {
             return existing
         }
         // detached-justification: offload disk cache read, network fetch, and ImageIO downsampling strictly off MainActor.
@@ -154,10 +177,15 @@ public final class RemoteImageCache: @unchecked Sendable {
             guard let self else {
                 return ImageLoadOutcome(image: nil, cacheSource: .none, errorCategory: .cancelled)
             }
-            defer { self.clearInFlightTask(forKey: key) }
-            return await self.loadFromDiskOrNetwork(url: url, key: key, maxPixelSize: maxPixelSize)
+            defer { self.clearInFlightTask(forKey: memoryKey) }
+            return await self.loadFromDiskOrNetwork(
+                url: url,
+                diskKey: diskKey,
+                memoryKey: memoryKey,
+                maxPixelSize: maxPixelSize
+            )
         }
-        inFlightTasks[key] = newTask
+        inFlightTasks[memoryKey] = newTask
         return newTask
     }
 
@@ -169,15 +197,16 @@ public final class RemoteImageCache: @unchecked Sendable {
 
     private func loadFromDiskOrNetwork(
         url: URL,
-        key: String,
+        diskKey: String,
+        memoryKey: String,
         maxPixelSize: Int
     ) async -> ImageLoadOutcome {
         let lowerHost = url.host?.lowercased() ?? ""
 
-        let fileURL = diskDirectory.appendingPathComponent(key)
+        let fileURL = diskDirectory.appendingPathComponent(diskKey)
         if let data = try? Data(contentsOf: fileURL),
            let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) {
-            storeInMemory(image, forKey: key)
+            storeInMemory(image, forKey: memoryKey)
             touchDiskFile(at: fileURL)
             return ImageLoadOutcome(image: image, cacheSource: .disk, errorCategory: nil)
         }
@@ -241,7 +270,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             return ImageLoadOutcome(image: nil, cacheSource: .network, errorCategory: .decodeFailed)
         }
 
-        store(data, image: image, forKey: key)
+        store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
         return ImageLoadOutcome(image: image, cacheSource: .network, errorCategory: nil)
     }
 
@@ -276,6 +305,10 @@ public final class RemoteImageCache: @unchecked Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    private func memoryCacheKey(for url: URL, maxPixelSize: Int) -> String {
+        "\(cacheKey(for: url))@\(max(64, maxPixelSize))"
+    }
+
     private func estimatedCost(for image: UIImage) -> Int {
         if let cgImage = image.cgImage {
             return max(1, cgImage.bytesPerRow * cgImage.height)
@@ -301,10 +334,10 @@ public final class RemoteImageCache: @unchecked Sendable {
         }
     }
 
-    private func store(_ data: Data, image: UIImage, forKey key: String) {
-        storeInMemory(image, forKey: key)
+    private func store(_ data: Data, image: UIImage, diskKey: String, memoryKey: String) {
+        storeInMemory(image, forKey: memoryKey)
         ensureDiskDirectoryIfNeeded()
-        let fileURL = diskDirectory.appendingPathComponent(key)
+        let fileURL = diskDirectory.appendingPathComponent(diskKey)
         try? data.write(to: fileURL, options: .atomic)
 
         lock.lock()
@@ -403,7 +436,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         self.placeholder = placeholder
         self.failure = failure
         // Strictly memory-only (NSCache) lookup — zero disk I/O or decode on MainActor.
-        let initial = RemoteImageCache.shared.memoryImage(for: url)
+        let initial = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
         self._loadedImage = State(initialValue: initial)
         self._loadedURL = State(initialValue: initial != nil ? url : nil)
         self._showDelayedPlaceholder = State(initialValue: placeholderDelay == nil)
@@ -413,7 +446,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         if loadedURL == url, let loadedImage {
             return loadedImage
         }
-        return RemoteImageCache.shared.memoryImage(for: url)
+        return RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
     }
 
     public var body: some View {
@@ -429,20 +462,15 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
             }
         }
         .task(id: url) {
-            if let cached = RemoteImageCache.shared.memoryImage(for: url) {
+            // Do not re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
+            if loadedURL == url && loadedImage != nil {
+                didFail = false
+                return
+            }
+            if let cached = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize) {
                 loadedImage = cached
                 loadedURL = url
                 didFail = false
-                if let surface = telemetrySurface {
-                    LiveServicesManager.reliabilityTelemetry.recordArticleImageLoad(
-                        operationID: UUID().uuidString.lowercased(),
-                        surface: surface,
-                        result: .success,
-                        cacheHit: .memory,
-                        durationMS: 0,
-                        networkState: .online
-                    )
-                }
                 return
             }
 

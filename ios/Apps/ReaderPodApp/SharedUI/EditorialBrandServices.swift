@@ -158,9 +158,11 @@ public enum EditorialBrandMetadataCache {
                 decoded = loaded
             }
 
+            let decodedSnapshot = decoded
+            let shouldRepersist = needsRepersist
             let snapshotToPersist: [String: Entry]? = lock.withLock { state in
                 let hadEarlyMutations = !state.entries.isEmpty
-                var merged = decoded
+                var merged = decodedSnapshot
                 for (domain, inMemoryEntry) in state.entries {
                     if let diskEntry = merged[domain], diskEntry.updatedAt > inMemoryEntry.updatedAt {
                         continue
@@ -170,7 +172,7 @@ public enum EditorialBrandMetadataCache {
                 state.entries = merged
                 state.isDiskLoaded = true
                 state.isDiskLoading = false
-                return (needsRepersist || hadEarlyMutations) ? merged : nil
+                return (shouldRepersist || hadEarlyMutations) ? merged : nil
             }
 
             if let snapshotToPersist {

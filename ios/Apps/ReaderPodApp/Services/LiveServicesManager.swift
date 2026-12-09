@@ -30,15 +30,18 @@ public enum LiveServicesManager {
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
     /// Privacy-safe, bounded, monotonic-clock reliability telemetry emitter reusing the existing PostHog SDK.
+    /// High-frequency image events use a lower 25% deterministic sample rate and isolated 40/min bucket
+    /// so scrolling can never starve core reader/feed/source lifecycle events.
     public nonisolated static let reliabilityTelemetry = ReliabilityTelemetryEmitter(
         sink: PostHogReliabilityTelemetrySink(),
         context: .fallback,
         configuration: ReliabilityTelemetryConfiguration(
             isEnabled: true,
             defaultSampleRate: 1.0,
-            imageSampleRate: 1.0,
+            imageSampleRate: 0.25,
             maxQueuedEvents: 128,
             maxEventsPerMinute: 120,
+            maxImageEventsPerMinute: 40,
             deliverSynchronously: false
         )
     )

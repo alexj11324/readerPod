@@ -447,6 +447,7 @@ public struct ReliabilityTelemetryConfiguration: Equatable, Sendable {
     public var imageSampleRate: Double
     public var maxQueuedEvents: Int
     public var maxEventsPerMinute: Int
+    public var maxImageEventsPerMinute: Int
     public var deliverSynchronously: Bool
 
     public init(
@@ -455,6 +456,7 @@ public struct ReliabilityTelemetryConfiguration: Equatable, Sendable {
         imageSampleRate: Double = 1.0,
         maxQueuedEvents: Int = 128,
         maxEventsPerMinute: Int = 120,
+        maxImageEventsPerMinute: Int = 40,
         deliverSynchronously: Bool = false
     ) {
         self.isEnabled = isEnabled
@@ -462,6 +464,7 @@ public struct ReliabilityTelemetryConfiguration: Equatable, Sendable {
         self.imageSampleRate = min(1.0, max(0.0, imageSampleRate))
         self.maxQueuedEvents = max(1, maxQueuedEvents)
         self.maxEventsPerMinute = max(1, maxEventsPerMinute)
+        self.maxImageEventsPerMinute = max(1, maxImageEventsPerMinute)
         self.deliverSynchronously = deliverSynchronously
     }
 }
@@ -479,9 +482,12 @@ public struct ReliabilityTelemetryDiagnostics: Equatable, Sendable {
 
 /// Thread-safe, bounded, consent-aware, privacy-sanitizing telemetry emitter.
 /// Never blocks the main thread and guarantees zero PII/URL/body leakage.
+/// Isolates high-frequency image telemetry into its own rate-limit bucket and queue priority
+/// so fast scrolling can never starve or drop core reader/feed/source lifecycle events.
 public final class ReliabilityTelemetryEmitter: Sendable {
     private struct QueuedEvent: Sendable {
         let name: String
+        let isImageEvent: Bool
         let properties: [String: ReliabilityPropertyValue]
     }
 
@@ -492,7 +498,8 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         var isDrainScheduled = false
         var recentDedupeKeys: Set<String> = []
         var recentDedupeOrder: [String] = []
-        var recentEmissionInstants: [ContinuousClock.Instant] = []
+        var recentCoreEmissionInstants: [ContinuousClock.Instant] = []
+        var recentImageEmissionInstants: [ContinuousClock.Instant] = []
         var emittedCount = 0
         var droppedForOptOutCount = 0
         var droppedForSamplingCount = 0
@@ -539,7 +546,8 @@ public final class ReliabilityTelemetryEmitter: Sendable {
             state.queue.removeAll(keepingCapacity: false)
             state.recentDedupeKeys.removeAll(keepingCapacity: false)
             state.recentDedupeOrder.removeAll(keepingCapacity: false)
-            state.recentEmissionInstants.removeAll(keepingCapacity: false)
+            state.recentCoreEmissionInstants.removeAll(keepingCapacity: false)
+            state.recentImageEmissionInstants.removeAll(keepingCapacity: false)
         }
     }
 
@@ -563,6 +571,10 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         drainQueue()
     }
 
+    private static func isImageLifecycleEvent(_ event: ReliabilityTelemetryEventName) -> Bool {
+        event == .articleImageLoadCompleted || event == .articleImageLoadFailed
+    }
+
     /// Generic privacy-sanitized capture entry point.
     /// Any forbidden key or unsafe string value (URL/email/token/stack trace) is stripped before dispatch.
     @discardableResult
@@ -581,6 +593,7 @@ public final class ReliabilityTelemetryEmitter: Sendable {
             case enqueuedOnly
         }
 
+        let isImageEvent = Self.isImageLifecycleEvent(event)
         let decision: DispatchDecision = stateLock.withLock { state in
             guard state.config.isEnabled else {
                 state.droppedForOptOutCount += 1
@@ -620,13 +633,24 @@ public final class ReliabilityTelemetryEmitter: Sendable {
                 }
             }
 
-            // Sliding 60-second monotonic rate cap
-            state.recentEmissionInstants.removeAll { instant in
-                instant.duration(to: now) >= .seconds(60)
-            }
-            guard state.recentEmissionInstants.count < state.config.maxEventsPerMinute else {
-                state.droppedForRateLimitCount += 1
-                return .dropped
+            // Sliding 60-second monotonic rate cap — isolated buckets for image vs core events
+            // so fast-scroll image bursts can never starve reader_open / failure / source_add events.
+            if isImageEvent {
+                state.recentImageEmissionInstants.removeAll { instant in
+                    instant.duration(to: now) >= .seconds(60)
+                }
+                guard state.recentImageEmissionInstants.count < state.config.maxImageEventsPerMinute else {
+                    state.droppedForRateLimitCount += 1
+                    return .dropped
+                }
+            } else {
+                state.recentCoreEmissionInstants.removeAll { instant in
+                    instant.duration(to: now) >= .seconds(60)
+                }
+                guard state.recentCoreEmissionInstants.count < state.config.maxEventsPerMinute else {
+                    state.droppedForRateLimitCount += 1
+                    return .dropped
+                }
             }
 
             var merged = rawProperties
@@ -646,14 +670,31 @@ public final class ReliabilityTelemetryEmitter: Sendable {
             state.sanitizedForbiddenValueCount += sanitization.rejectedValueKeys.count
 
             if state.queue.count >= state.config.maxQueuedEvents {
-                state.queue.removeFirst()
+                if isImageEvent {
+                    // Never allow image bursts to evict queued core lifecycle events.
+                    state.droppedForQueueCapCount += 1
+                    return .dropped
+                }
+                if let oldestImageIdx = state.queue.firstIndex(where: \.isImageEvent) {
+                    state.queue.remove(at: oldestImageIdx)
+                } else {
+                    state.queue.removeFirst()
+                }
                 state.droppedForQueueCapCount += 1
             }
 
             state.queue.append(
-                QueuedEvent(name: event.rawValue, properties: sanitization.sanitizedProperties)
+                QueuedEvent(
+                    name: event.rawValue,
+                    isImageEvent: isImageEvent,
+                    properties: sanitization.sanitizedProperties
+                )
             )
-            state.recentEmissionInstants.append(now)
+            if isImageEvent {
+                state.recentImageEmissionInstants.append(now)
+            } else {
+                state.recentCoreEmissionInstants.append(now)
+            }
             state.emittedCount += 1
 
             if state.config.deliverSynchronously {

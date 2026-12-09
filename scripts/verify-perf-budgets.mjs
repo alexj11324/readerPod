@@ -88,6 +88,15 @@ function validateBudgetSchema(budgets) {
     if (!Array.isArray(phys.required_flows) || phys.required_flows.length < 5) {
       errors.push("physical_device_release_gate.required_flows must enumerate key Feed/Following/Reader flows.");
     }
+    if (!Array.isArray(phys.required_release_metrics) || phys.required_release_metrics.length < 4) {
+      errors.push("physical_device_release_gate.required_release_metrics must enumerate mandatory release metrics.");
+    } else {
+      for (const reqMetric of phys.required_release_metrics) {
+        if (!phys.metrics?.[reqMetric]) {
+          errors.push(`physical_device_release_gate.required_release_metrics references unknown metric '${reqMetric}'.`);
+        }
+      }
+    }
   }
 
   // Validate metric threshold monotonicity and unit hygiene across both environments
@@ -151,6 +160,12 @@ function evaluateReport(budgets, report, options = {}) {
     };
   }
 
+  const measurements = report.metrics;
+  if (!measurements || typeof measurements !== "object" || Object.keys(measurements).length === 0) {
+    failures.push("Report contains no measured metrics.");
+    return { ok: false, warnings, failures };
+  }
+
   if (strictRelease) {
     if (envName !== "physical_device_release_gate") {
       failures.push(`--strict-release requires environment 'physical_device_release_gate', got '${envName}'.`);
@@ -178,12 +193,20 @@ function evaluateReport(budgets, report, options = {}) {
         failures.push(`Physical device release gate rejected simulator device_model '${evidence.device_model}'.`);
       }
     }
-  }
 
-  const measurements = report.metrics;
-  if (!measurements || typeof measurements !== "object" || Object.keys(measurements).length === 0) {
-    failures.push("Report contains no measured metrics.");
-    return { ok: false, warnings, failures };
+    // Fail closed if any mandatory release metric or display-matched frame commit metric is omitted.
+    for (const reqMetric of envSpec.required_release_metrics ?? []) {
+      if (!Object.prototype.hasOwnProperty.call(measurements, reqMetric)) {
+        failures.push(`Missing required release metric '${reqMetric}' in --strict-release report.`);
+      }
+    }
+    const refreshHz = Number(evidence?.display_refresh_hz ?? 0);
+    const requiredFrameMetric = refreshHz >= 120 ? "frame_commit_120hz_ms" : "frame_commit_60hz_ms";
+    if (!Object.prototype.hasOwnProperty.call(measurements, requiredFrameMetric)) {
+      failures.push(
+        `Missing required release metric '${requiredFrameMetric}' for display_refresh_hz=${refreshHz || "unknown"}.`
+      );
+    }
   }
 
   const forbiddenHitchUnits = new Set(budgets.apple_metric_definitions?.hitch_time_ratio?.forbidden_units ?? ["%"]);
@@ -242,7 +265,7 @@ function evaluateReport(budgets, report, options = {}) {
 /**
  * Deterministic positive and negative fixture self-test suite.
  * Proves that out-of-budget metrics, unit mismatches, relative regressions,
- * and missing physical-device evidence fail non-zero while valid reports pass.
+ * incomplete release reports, and missing physical-device evidence fail non-zero while valid reports pass.
  */
 function runSelfTests(budgets) {
   const cases = [
@@ -376,6 +399,36 @@ function runSelfTests(budgets) {
           captured_at_utc: "2026-12-09T18:00:00Z",
           xcresult_path: "build/perf.xcresult",
           instruments_trace_path: "build/hitches.trace",
+          sample_count: 5
+        },
+        metrics: {
+          frame_commit_120hz_ms: { value: 4.8, unit: "ms", samples: 60 },
+          scroll_hitch_time_ratio_ms_per_s: { value: 2.1, unit: "ms/s", samples: 5 },
+          navigation_hitch_time_ratio_ms_per_s: { value: 2.8, unit: "ms/s", samples: 5 },
+          cold_launch_ms: { value: 380, unit: "ms", samples: 5 },
+          peak_memory_mb: { value: 168, unit: "MB", samples: 5 },
+          disk_write_bytes_per_flow: { value: 420000, unit: "bytes", samples: 5 },
+          network_requests_per_flow: { value: 3, unit: "count", samples: 3 }
+        }
+      }
+    },
+    {
+      name: "negative_strict_release_missing_required_metrics_fails",
+      expectOk: false,
+      expectedSubstring: "Missing required release metric 'cold_launch_ms'",
+      options: { env: "physical_device_release_gate", strictRelease: true },
+      report: {
+        environment: "physical_device_release_gate",
+        device_evidence: {
+          commit_sha: "9e55159",
+          app_version: "1.0.0",
+          app_build: "42",
+          device_model: "iPhone17,1",
+          os_version: "iOS 26.0",
+          display_refresh_hz: 120,
+          captured_at_utc: "2026-12-09T18:00:00Z",
+          xcresult_path: "build/perf-device.xcresult",
+          instruments_trace_path: "build/hitches-device.trace",
           sample_count: 5
         },
         metrics: {

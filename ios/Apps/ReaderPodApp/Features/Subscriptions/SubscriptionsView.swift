@@ -55,10 +55,20 @@ public struct SubscriptionsView: View {
 
     private struct SubscriptionMetricsCacheKey: Equatable {
         let subscriptionSignature: [String]
-        let itemsCount: Int
-        let firstItemID: String?
-        let lastItemID: String?
+        let itemsDigest: Int
         let refreshToken: Int
+    }
+
+    private static func itemsMutationDigest(for items: [LibraryItemViewModel]) -> Int {
+        var hasher = Hasher()
+        hasher.combine(items.count)
+        for item in items {
+            hasher.combine(item.id)
+            hasher.combine(item.state.rawValue)
+            hasher.combine(item.progressRatio >= 0.95)
+            hasher.combine(item.publishedAt?.timeIntervalSinceReferenceDate)
+        }
+        return hasher.finalize()
     }
 
     private enum FeedKindFilter: String, CaseIterable, Identifiable {
@@ -134,9 +144,7 @@ public struct SubscriptionsView: View {
     private var currentMetricsCacheKey: SubscriptionMetricsCacheKey {
         SubscriptionMetricsCacheKey(
             subscriptionSignature: cleanSubscriptions.map { "\($0.id)|\($0.status.rawValue)|\($0.consecutiveFailures)" },
-            itemsCount: store.items.count,
-            firstItemID: store.items.first?.id,
-            lastItemID: store.items.last?.id,
+            itemsDigest: Self.itemsMutationDigest(for: store.items),
             refreshToken: metricsRefreshToken
         )
     }

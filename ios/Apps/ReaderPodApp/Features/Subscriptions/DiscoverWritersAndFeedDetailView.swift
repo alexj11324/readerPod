@@ -671,11 +671,8 @@ struct FeedDetailView: View {
 
     private struct DerivedFeedKey: Equatable {
         let feedURL: String
-        let itemsCount: Int
-        let firstItemID: String?
-        let lastItemID: String?
-        let previewCount: Int
-        let firstPreviewLink: String?
+        let itemsDigest: Int
+        let previewDigest: Int
     }
 
     private struct DerivedFeedSnapshot {
@@ -735,14 +732,15 @@ struct FeedDetailView: View {
     private var isFollowing: Bool { activeSubscription != nil }
 
     private var currentDerivedKey: DerivedFeedKey {
-        DerivedFeedKey(
-            feedURL: effectiveFeedURL,
-            itemsCount: store.items.count,
-            firstItemID: store.items.first?.id,
-            lastItemID: store.items.last?.id,
-            previewCount: previewEntries.count,
-            firstPreviewLink: previewEntries.first?.link
-        )
+        var ih = Hasher()
+        ih.combine(store.items.count)
+        for item in store.items {
+            ih.combine(item.id); ih.combine(item.state.rawValue); ih.combine(item.progressRatio >= 0.95); ih.combine(item.publishedAt?.timeIntervalSinceReferenceDate)
+        }
+        var ph = Hasher()
+        ph.combine(previewEntries.count)
+        for entry in previewEntries { ph.combine(entry.link); ph.combine(entry.title) }
+        return DerivedFeedKey(feedURL: effectiveFeedURL, itemsDigest: ih.finalize(), previewDigest: ph.finalize())
     }
 
     private var resolvedDerivedSnapshot: DerivedFeedSnapshot {
