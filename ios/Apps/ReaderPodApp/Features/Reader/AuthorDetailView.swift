@@ -567,7 +567,7 @@ public struct AuthorDetailView: View {
                 if !headerSubtitleText.isEmpty {
                     Text(headerSubtitleText)
                         .font(DesignTokens.Typography.subheadline)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
                         .accessibilityIdentifier("author.header.subtitle")

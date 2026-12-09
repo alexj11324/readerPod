@@ -556,7 +556,7 @@ public struct InboxListView: View {
                 if !store.inboxFilter.isActive {
                     Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
                         .font(DesignTokens.Typography.subheadline)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, DesignTokens.Spacing.xxl)
                 }

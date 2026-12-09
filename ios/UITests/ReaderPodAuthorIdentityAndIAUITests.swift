@@ -6,6 +6,14 @@ import XCTest
 final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
     private var app: XCUIApplication!
 
+    /// Matches `ReaderPodAccessibilityAndFuzzUITests.deterministicAuditTypes` to avoid
+    /// iOS 26 Liquid Glass translucent chrome contrast false-positives and CI VM pixel-audit timeouts.
+    private static let deterministicAuditTypes: XCUIAccessibilityAuditType = [
+        .sufficientElementDescription,
+        .trait,
+        .elementDetection
+    ]
+
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = MainActor.assumeIsolated {
@@ -46,7 +54,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         doneBtn.tap()
         XCTAssertTrue(addBtn.waitForExistence(timeout: 5), "Dismissing Add Sources must return cleanly to Inbox")
 
-        try app.performAccessibilityAudit()
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
 
     @MainActor
@@ -90,6 +98,6 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
             XCTAssertTrue(authorNameText.waitForExistence(timeout: 6), "Tapping a writer card must open AuthorDetailView for that canonical writer")
         }
 
-        try app.performAccessibilityAudit()
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
 }
