@@ -113,6 +113,7 @@ public struct SourceFaviconView: View {
     public let size: CGFloat
     public let cornerRadius: CGFloat
     public let isCircular: Bool
+    public let preferSiteIconOnly: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -155,7 +156,8 @@ public struct SourceFaviconView: View {
         artworkURL: URL? = nil,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10,
-        isCircular: Bool = false
+        isCircular: Bool = false,
+        preferSiteIconOnly: Bool = false
     ) {
         self.domain = domain
         self.fallbackTitle = fallbackTitle
@@ -163,6 +165,7 @@ public struct SourceFaviconView: View {
         self.size = size
         self.cornerRadius = cornerRadius
         self.isCircular = isCircular
+        self.preferSiteIconOnly = preferSiteIconOnly
     }
 
     private var cleanDomain: String {
@@ -213,6 +216,7 @@ public struct SourceFaviconView: View {
     }
 
     private var resolvedPersonalPortraitURL: URL? {
+        guard !preferSiteIconOnly else { return nil }
         guard artworkURL == nil else { return nil }
         guard bundledBrandAssetName == nil else { return nil }
         if !cleanDomain.isEmpty,
@@ -307,7 +311,26 @@ public struct SourceFaviconView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFill()
-        } else if let faviconURL {
+        } else if let brandfetchIconURL = BrandfetchLogoService.iconURL(for: cleanDomain) {
+            CachedRemoteImage(
+                url: brandfetchIconURL,
+                content: { image in
+                    image
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                },
+                placeholder: { loadingSkeleton },
+                failure: { googleFaviconContent }
+            )
+        } else {
+            googleFaviconContent
+        }
+    }
+
+    @ViewBuilder
+    private var googleFaviconContent: some View {
+        if let faviconURL {
             CachedRemoteImage(
                 url: faviconURL,
                 content: { image in
@@ -534,6 +557,12 @@ public enum EditorialBrandColorExtractor {
 
     private static let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
 
+    public nonisolated static func invalidateColorCache(for rawDomain: String) {
+        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return }
+        _ = cacheLock.withLock { $0.removeValue(forKey: domain) }
+    }
+
     private static func faviconURL(for cleanDomain: String) -> URL? {
         guard !cleanDomain.isEmpty,
               let encoded = cleanDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
@@ -542,10 +571,54 @@ public enum EditorialBrandColorExtractor {
         return URL(string: "https://www.google.com/s2/favicons?domain=\(encoded)&sz=128")
     }
 
-    /// Synchronous Frame-0 lookup from in-memory brand cache, bundled `.xcassets`, or fast disk image cache.
+    /// Converts a verified first-party chromatic hex color (`#RRGGBB`) into a WCAG-AAA-contrasting
+    /// editorial print tone while preserving the publication's true brand hue.
+    private static func editorialHSB(fromHex hex: String) -> MastheadHSB? {
+        guard let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(hex),
+              let rgb = UInt32(normalized.dropFirst(), radix: 16) else {
+            return nil
+        }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        let maxC = max(r, g, b)
+        let minC = min(r, g, b)
+        let delta = maxC - minC
+        let brightness = maxC
+        let saturation = maxC > 0 ? (delta / maxC) : 0
+        guard brightness >= 0.12, saturation >= 0.18 else { return nil }
+
+        var hue: Double
+        if delta == 0 {
+            hue = 0
+        } else if maxC == r {
+            hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) / 6.0
+        } else if maxC == g {
+            hue = (((b - r) / delta) + 2.0) / 6.0
+        } else {
+            hue = (((r - g) / delta) + 4.0) / 6.0
+        }
+        if hue < 0 { hue += 1.0 }
+
+        let isHighLuminanceHue = hue >= 0.11 && hue <= 0.48
+        let maxEditorialBrightness = isHighLuminanceHue ? 0.36 : 0.44
+        let normalizedSat = min(max(saturation, 0.54), 0.88)
+        let normalizedBri = min(max(brightness, 0.24), maxEditorialBrightness)
+        return MastheadHSB(hue: hue, saturation: normalizedSat, brightness: normalizedBri)
+    }
+
+    /// Synchronous Frame-0 lookup:
+    /// 1) First-party HTML `theme-color` / `mask-icon` hex (`EditorialBrandMetadataCache`)
+    /// 2) In-memory brand cache
+    /// 3) Bundled `.xcassets`, Brandfetch cached icon, or cached Google favicon 36-hue clustering
     public static func cachedBannerColor(for rawDomain: String) -> Color? {
         let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !domain.isEmpty else { return nil }
+
+        if let firstPartyHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
+           let hsb = editorialHSB(fromHex: firstPartyHex) {
+            return cacheAndReturn(hsb, for: domain)
+        }
 
         if let hit = cacheLock.withLock({ $0[domain] }) {
             switch hit {
@@ -558,6 +631,10 @@ public enum EditorialBrandColorExtractor {
         if let assetName = SourceFaviconView.bundledBrandAssetName(for: domain),
            let bundledImage = UIImage(named: assetName) {
             return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
+        }
+        if let bfURL = BrandfetchLogoService.iconURL(for: domain),
+           let cachedBF = RemoteImageCache.shared.cachedImage(for: bfURL) {
+            return cacheAndReturn(extractEditorialHSB(from: cachedBF), for: domain)
         }
         if let url = faviconURL(for: domain),
            let cachedImage = RemoteImageCache.shared.cachedImage(for: url) {
@@ -567,10 +644,15 @@ public enum EditorialBrandColorExtractor {
         return nil
     }
 
-    /// Asynchronous brand color extraction backed by `RemoteImageCache` (100% deduplicated, zero site lists).
+    /// Asynchronous brand color extraction (first-party `theme-color` -> Brandfetch icon -> favicon clustering).
     public static func resolveBannerColor(for rawDomain: String) async -> Color? {
         let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
         guard !domain.isEmpty else { return nil }
+
+        if let firstPartyHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
+           let hsb = editorialHSB(fromHex: firstPartyHex) {
+            return cacheAndReturn(hsb, for: domain)
+        }
 
         if let hit = cacheLock.withLock({ $0[domain] }) {
             switch hit {
@@ -583,6 +665,10 @@ public enum EditorialBrandColorExtractor {
         if let assetName = SourceFaviconView.bundledBrandAssetName(for: domain),
            let bundledImage = UIImage(named: assetName) {
             return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
+        }
+        if let bfURL = BrandfetchLogoService.iconURL(for: domain),
+           let bfImage = await RemoteImageCache.shared.image(for: bfURL) {
+            return cacheAndReturn(extractEditorialHSB(from: bfImage), for: domain)
         }
         guard let url = faviconURL(for: domain),
               let image = await RemoteImageCache.shared.image(for: url) else {

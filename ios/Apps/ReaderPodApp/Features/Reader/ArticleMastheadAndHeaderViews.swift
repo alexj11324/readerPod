@@ -1,11 +1,19 @@
 import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Apple News–inspired brand-colored publication masthead band.
 ///
 /// Sits cleanly BELOW the iOS 26 floating Liquid Glass navigation bar while seamlessly extending its
 /// auto-extracted brand color upward behind the translucent toolbar, status bar, and rubber-band
 /// overscroll — eliminating white fog over hero artwork and adapting automatically to every site.
+///
+/// Rendering hierarchy (zero hardcoded publisher whitelists):
+/// 1. X Posts / X Articles: real official `BrandX` asset (`BrandXMarkView`) on obsidian black — never fake text `X`/`𝕏`.
+/// 2. Official Brandfetch Logo API horizontal wordmark (`cdn.brandfetch.io/.../theme/light/fallback/404/logo.png`) when configured.
+/// 3. Universal publication icon (`SourceFaviconView`) + first-party `og:site_name` (or clean domain) in editorial serif.
 struct ArticlePublicationMastheadView: View {
     let domain: String
     let sourceType: SourceType
@@ -14,6 +22,10 @@ struct ArticlePublicationMastheadView: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var resolvedBrandColor: Color?
+    @State private var resolvedSiteName: String?
+    #if canImport(UIKit)
+    @State private var resolvedWordmark: BrandfetchLogoService.ResolvedWordmark?
+    #endif
 
     static func resolvedTitle(for item: LibraryItemViewModel) -> String {
         switch item.sourceType {
@@ -24,9 +36,9 @@ struct ArticlePublicationMastheadView: View {
         case .podcast: return "Podcast"
         case .web:
             let domain = AuthorIdentityMatcher.normalizedDomain(from: item.sourceDomain)
-            if let seedProfile = AuthorDirectory.curatedSeedProfile(forDomain: domain),
-               !seedProfile.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return seedProfile.displayName
+            if let discoveredSiteName = EditorialBrandMetadataCache.siteName(for: domain),
+               !discoveredSiteName.isEmpty {
+                return discoveredSiteName
             }
             return domain
         }
@@ -42,24 +54,43 @@ struct ArticlePublicationMastheadView: View {
         self.sourceType = sourceType
         self.publicationTitle = publicationTitle
         self.theme = theme
+        let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
         self._resolvedBrandColor = State(
-            initialValue: EditorialBrandColorExtractor.cachedBannerColor(for: domain)
+            initialValue: EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain)
         )
+        self._resolvedSiteName = State(
+            initialValue: EditorialBrandMetadataCache.siteName(for: normalizedDomain)
+        )
+        #if canImport(UIKit)
+        let isXSource = sourceType == .xPost || sourceType == .xArticle
+        self._resolvedWordmark = State(
+            initialValue: isXSource ? nil : BrandfetchLogoService.cachedWordmark(for: normalizedDomain)
+        )
+        #endif
+    }
+
+    private var isXSource: Bool {
+        sourceType == .xPost || sourceType == .xArticle
+    }
+
+    private var displayTitle: String {
+        if sourceType == .web, let resolvedSiteName, !resolvedSiteName.isEmpty {
+            return resolvedSiteName
+        }
+        return publicationTitle
     }
 
     private var activeBannerColor: Color {
-        resolvedBrandColor
+        if isXSource {
+            return Color.black
+        }
+        return resolvedBrandColor
             ?? DesignTokens.Colors.editorialMastheadFallback(for: theme, colorScheme: systemColorScheme)
     }
 
     var body: some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
-            Text(publicationTitle)
-                .font(.system(.title3, design: .serif, weight: .bold))
-                .tracking(0.3)
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+            mastheadMarkContent
         }
         .frame(maxWidth: .infinity)
         .frame(minHeight: 52)
@@ -77,16 +108,91 @@ struct ArticlePublicationMastheadView: View {
                 .frame(height: DesignTokens.Border.hairline)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Published by \(publicationTitle)")
+        .accessibilityLabel("Published by \(displayTitle)")
         .accessibilityIdentifier("reader.publicationMasthead")
-        .task(id: domain) {
-            if let cached = EditorialBrandColorExtractor.cachedBannerColor(for: domain) {
-                resolvedBrandColor = cached
-                return
+        .task(id: "\(domain)|\(sourceType.rawValue)|\(publicationTitle)") {
+            let normalizedDomain = AuthorIdentityMatcher.normalizedDomain(from: domain)
+            if let siteName = EditorialBrandMetadataCache.siteName(for: normalizedDomain) {
+                resolvedSiteName = siteName
             }
-            if let extracted = await EditorialBrandColorExtractor.resolveBannerColor(for: domain) {
-                resolvedBrandColor = extracted
+            if !isXSource {
+                if let cachedColor = EditorialBrandColorExtractor.cachedBannerColor(for: normalizedDomain) {
+                    resolvedBrandColor = cachedColor
+                } else if let extractedColor = await EditorialBrandColorExtractor.resolveBannerColor(for: normalizedDomain) {
+                    resolvedBrandColor = extractedColor
+                }
+                #if canImport(UIKit)
+                if resolvedWordmark == nil,
+                   let mark = await BrandfetchLogoService.resolveWordmark(for: normalizedDomain) {
+                    resolvedWordmark = mark
+                }
+                #endif
             }
+        }
+    }
+
+    @ViewBuilder
+    private var mastheadMarkContent: some View {
+        if isXSource {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                BrandXMarkView(size: sourceType == .xArticle ? 22 : 26, style: .masthead)
+                if sourceType == .xArticle {
+                    Text("ARTICLE")
+                        .font(.caption.weight(.semibold))
+                        .tracking(1.6)
+                        .foregroundStyle(Color.white.opacity(0.88))
+                }
+            }
+        } else {
+            #if canImport(UIKit)
+            if let wordmark = resolvedWordmark {
+                wordmarkImageView(wordmark)
+            } else {
+                universalEditorialMark
+            }
+            #else
+            universalEditorialMark
+            #endif
+        }
+    }
+
+    #if canImport(UIKit)
+    @ViewBuilder
+    private func wordmarkImageView(_ wordmark: BrandfetchLogoService.ResolvedWordmark) -> some View {
+        let baseImage = Image(uiImage: wordmark.image)
+            .resizable()
+            .interpolation(.high)
+        if wordmark.needsWhiteTint {
+            baseImage
+                .renderingMode(.template)
+                .scaledToFit()
+                .foregroundStyle(.white)
+                .frame(maxWidth: 220, maxHeight: 28)
+        } else {
+            baseImage
+                .scaledToFit()
+                .frame(maxWidth: 220, maxHeight: 28)
+        }
+    }
+    #endif
+
+    private var universalEditorialMark: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            if !domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                SourceFaviconView(
+                    domain: domain,
+                    fallbackTitle: displayTitle,
+                    size: 22,
+                    cornerRadius: 5,
+                    preferSiteIconOnly: true
+                )
+            }
+            Text(displayTitle)
+                .font(.system(.title3, design: .serif, weight: .bold))
+                .tracking(0.3)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
     }
 }

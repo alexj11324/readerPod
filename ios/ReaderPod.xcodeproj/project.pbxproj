@@ -25,6 +25,7 @@
 		27CD4076C6E41A7E04E2D881 /* fish_fr_claire.png in Resources */ = {isa = PBXBuildFile; fileRef = 8F4966B5D626865FFE1DBC96 /* fish_fr_claire.png */; };
 		281290896CC5A4D5D7BCD4E8 /* ClerkKit in Frameworks */ = {isa = PBXBuildFile; productRef = 326CC361229EAFE97151EA49 /* ClerkKit */; };
 		28B55F75AD26D413AD8A635B /* edge_en_aria.png in Resources */ = {isa = PBXBuildFile; fileRef = E5D927100B95815D4156DF84 /* edge_en_aria.png */; };
+		2A754D8485E184B8DF617A27 /* ArticleMastheadAndHeaderViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F87F346F9C55FEEDD530491 /* ArticleMastheadAndHeaderViews.swift */; };
 		2D0A7F27AFEFE59154CDF55B /* ReaderPodCore in Frameworks */ = {isa = PBXBuildFile; productRef = 5078D71C76C13DE52B6E0C6E /* ReaderPodCore */; };
 		2E7BB6802092C78232762BE3 /* AuthorDirectory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78ABDE6A213C7BFA4E92B2AD /* AuthorDirectory.swift */; };
 		2E9ACB214A542AD62F344428 /* fish_en_max.png in Resources */ = {isa = PBXBuildFile; fileRef = 2606A9FC928A2CEA1E7831BB /* fish_en_max.png */; };
@@ -36,6 +37,7 @@
 		33D4495D6B950FCCC2E647E1 /* fish_en_atlas.png in Resources */ = {isa = PBXBuildFile; fileRef = 26598D28961B762047DAC21D /* fish_en_atlas.png */; };
 		348900E0A2AAEEE4981CCD63 /* TranscriptReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56CE0CCDD0EA08250F6E600C /* TranscriptReaderView.swift */; };
 		34BADC38FC0052124F38F05A /* edge_ko_sunhi.png in Resources */ = {isa = PBXBuildFile; fileRef = 402400C715A7A3A5C0758C06 /* edge_ko_sunhi.png */; };
+		36B55C175F496CE0EF7322F9 /* EditorialBrandServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F651BDA509C0BF54FC4083 /* EditorialBrandServices.swift */; };
 		37E7F9F24BCA91A00BC9C016 /* ReaderPodAcceptanceUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2528C4A8BB20EA5FD9A52AD /* ReaderPodAcceptanceUITests.swift */; };
 		3B3D1588A365C2B823EC85C7 /* FolioModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45E5CA2BD69BE9E2DBE49AB7 /* FolioModels.swift */; };
 		3E08F1AF0A64B5EB0A8BDB03 /* fish_es_mateo.png in Resources */ = {isa = PBXBuildFile; fileRef = 532A8EDB9C7A9840C1CE80F2 /* fish_es_mateo.png */; };
@@ -142,7 +144,6 @@
 		EF349B25A7D5C50A36B5EB94 /* mimo_zh_bingtang.png in Resources */ = {isa = PBXBuildFile; fileRef = 059736D65B42B1B858191EE3 /* mimo_zh_bingtang.png */; };
 		F26FF4EA33506F75798022B3 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FC85F0E69A0C5B0F688BBF80 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		F5B51D7468C1E3757FB7904D /* ReaderSupportViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D8296AD3914E1EFA782F6F5 /* ReaderSupportViews.swift */; };
-		F5B51D7468C1E3757FB7904E /* ArticleMastheadAndHeaderViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D8296AD3914E1EFA782F6F6 /* ArticleMastheadAndHeaderViews.swift */; };
 		F70D680C71E132EFBCDD46A8 /* fish_bohan.png in Resources */ = {isa = PBXBuildFile; fileRef = 3B288259F3B82FD3D7F70BE2 /* fish_bohan.png */; };
 		F7ACF953642C4CB6923F4086 /* QueueListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1480E3EF8E5A43C7C0D958C6 /* QueueListView.swift */; };
 		F8A5CDDABE6C7ABC20AC766D /* mimo_en_dean.png in Resources */ = {isa = PBXBuildFile; fileRef = 2EB600BEF08D279AFDBC1B84 /* mimo_en_dean.png */; };
@@ -213,6 +214,7 @@
 		1CC21BE9C3DF43E9B39E9618 /* edge_en_sonia.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_en_sonia.png; sourceTree = "<group>"; };
 		1CE82134F4627D4F324A370C /* ClipboardLinkPromptBanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipboardLinkPromptBanner.swift; sourceTree = "<group>"; };
 		1EB36051DCFF232BD76A86FB /* fish_en_aria.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_aria.png; sourceTree = "<group>"; };
+		1F87F346F9C55FEEDD530491 /* ArticleMastheadAndHeaderViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleMastheadAndHeaderViews.swift; sourceTree = "<group>"; };
 		21A3F85310C0A5203BF629A8 /* StableSpokenText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StableSpokenText.swift; sourceTree = "<group>"; };
 		23CB53A3921ED5C1201C2617 /* ReaderPodAppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodAppStore.swift; sourceTree = "<group>"; };
 		2606A9FC928A2CEA1E7831BB /* fish_en_max.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_max.png; sourceTree = "<group>"; };
@@ -222,6 +224,7 @@
 		2CA91581E8EC9205EB1CE076 /* ReaderPodAppStore+Features.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ReaderPodAppStore+Features.swift"; sourceTree = "<group>"; };
 		2D457505897C8900A8ADB5C3 /* LXGWWenKaiTC-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "LXGWWenKaiTC-Regular.ttf"; sourceTree = "<group>"; };
 		2EB600BEF08D279AFDBC1B84 /* mimo_en_dean.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_en_dean.png; sourceTree = "<group>"; };
+		30F651BDA509C0BF54FC4083 /* EditorialBrandServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorialBrandServices.swift; sourceTree = "<group>"; };
 		32CA9825EF34671B7D4C9AAB /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		356803DC4D6D4BD882FDE992 /* mimo_zh_moli.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_zh_moli.png; sourceTree = "<group>"; };
 		39D22123FF73BA159049CD0C /* FolioSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolioSheetView.swift; sourceTree = "<group>"; };
@@ -241,7 +244,6 @@
 		4AA27D4A368D244A79960130 /* fish_haoran.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_haoran.png; sourceTree = "<group>"; };
 		4AAAA52AE1A575DF58549CAD /* mimo_zh_baihua.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_zh_baihua.png; sourceTree = "<group>"; };
 		4D8296AD3914E1EFA782F6F5 /* ReaderSupportViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderSupportViews.swift; sourceTree = "<group>"; };
-		4D8296AD3914E1EFA782F6F6 /* ArticleMastheadAndHeaderViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleMastheadAndHeaderViews.swift; sourceTree = "<group>"; };
 		4DC610230C07539598BD6119 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		5182E9C0B2B6EB28A98F0A97 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
 		532A8EDB9C7A9840C1CE80F2 /* fish_es_mateo.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_es_mateo.png; sourceTree = "<group>"; };
@@ -661,6 +663,7 @@
 			isa = PBXGroup;
 			children = (
 				9A03D642982FC7C7A175DA9A /* ArticleHeroVideoBannerView.swift */,
+				1F87F346F9C55FEEDD530491 /* ArticleMastheadAndHeaderViews.swift */,
 				5C506D0ECB6D96D6B1C4EB91 /* ArticleReaderView.swift */,
 				0869EA5D9C2B996C32D8A9AF /* AuthorDetailView.swift */,
 				45E5CA2BD69BE9E2DBE49AB7 /* FolioModels.swift */,
@@ -670,7 +673,6 @@
 				F9BBABA0F38DEC75B7CCADC9 /* ReaderModels.swift */,
 				CF78FFB51E2FE95B63EAAE85 /* ReaderSheets.swift */,
 				4D8296AD3914E1EFA782F6F5 /* ReaderSupportViews.swift */,
-				4D8296AD3914E1EFA782F6F6 /* ArticleMastheadAndHeaderViews.swift */,
 				7C6617D2AE41B81CD7874626 /* ReaderTranslateToolbarButton.swift */,
 				B4EA9B98B9EF661086550AFB /* TextKit2ParagraphView.swift */,
 			);
@@ -704,6 +706,7 @@
 				3FB5C19786C7B8F286F9EA48 /* AudioPlayerViews.swift */,
 				2A74D69E64AF6AB929B6809C /* DiscoverCardViews.swift */,
 				A7D688DF94E9E8EAF7B1C9B9 /* DiscoverView.swift */,
+				30F651BDA509C0BF54FC4083 /* EditorialBrandServices.swift */,
 				39D22123FF73BA159049CD0C /* FolioSheetView.swift */,
 				0175953B593BC2167E55A1DE /* LibrarySearchView.swift */,
 				BB6A8BCD6F6C2A237D8AF714 /* NotebookView.swift */,
@@ -971,6 +974,7 @@
 			files = (
 				E40FDBDBBDF0EA037573736C /* AppearanceSheetView.swift in Sources */,
 				D792150071002F998CF555EE /* ArticleHeroVideoBannerView.swift in Sources */,
+				2A754D8485E184B8DF617A27 /* ArticleMastheadAndHeaderViews.swift in Sources */,
 				D1AD28AB8520492AC97944FC /* ArticleReaderView.swift in Sources */,
 				B38543CC6B47982F5D75F9ED /* AudioPlayerController.swift in Sources */,
 				A57D46E3BCDC9AF347272659 /* AudioPlayerViews.swift in Sources */,
@@ -983,6 +987,7 @@
 				BFC23E45CFBEA6925A7AA877 /* DiscoverCuratedCatalog.swift in Sources */,
 				33BDBA6CB6716DD9559ED061 /* DiscoverView.swift in Sources */,
 				823D4EF190679A2AF2C02EBF /* DiscoverWritersAndFeedDetailView.swift in Sources */,
+				36B55C175F496CE0EF7322F9 /* EditorialBrandServices.swift in Sources */,
 				705BAD419CFF99B82C6B472C /* FileImportParsers.swift in Sources */,
 				6C7849CB06D23BFBC77E184F /* FixedAspectImage.swift in Sources */,
 				3B3D1588A365C2B823EC85C7 /* FolioModels.swift in Sources */,
@@ -1024,7 +1029,6 @@
 				3EC3BB865960AAA00610A9FC /* ReaderPodAppStore.swift in Sources */,
 				BDACE90646001B474741D8AD /* ReaderSheets.swift in Sources */,
 				F5B51D7468C1E3757FB7904D /* ReaderSupportViews.swift in Sources */,
-				F5B51D7468C1E3757FB7904E /* ArticleMastheadAndHeaderViews.swift in Sources */,
 				FC8719E87940951EDCF1ACCD /* ReaderTranslateToolbarButton.swift in Sources */,
 				A5AF07C452449C8B64672C18 /* SourceFaviconView.swift in Sources */,
 				2F20B5B270918B1E8B6A5EFC /* StableSpokenText.swift in Sources */,
@@ -1079,6 +1083,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Apps/ReaderPodApp/Info.plist;
 				INFOPLIST_KEY_API_BASE_URL = "$(API_BASE_URL)";
+				INFOPLIST_KEY_BRANDFETCH_CLIENT_ID = "$(BRANDFETCH_CLIENT_ID)";
 				INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY = "$(CLERK_PUBLISHABLE_KEY)";
 				INFOPLIST_KEY_POSTHOG_HOST = "$(POSTHOG_HOST)";
 				INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN = "$(POSTHOG_PROJECT_TOKEN)";
@@ -1242,6 +1247,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Apps/ReaderPodApp/Info.plist;
 				INFOPLIST_KEY_API_BASE_URL = "$(API_BASE_URL)";
+				INFOPLIST_KEY_BRANDFETCH_CLIENT_ID = "$(BRANDFETCH_CLIENT_ID)";
 				INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY = "$(CLERK_PUBLISHABLE_KEY)";
 				INFOPLIST_KEY_POSTHOG_HOST = "$(POSTHOG_HOST)";
 				INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN = "$(POSTHOG_PROJECT_TOKEN)";
@@ -1538,6 +1544,7 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Apps/ReaderPodApp/Info.plist;
 				INFOPLIST_KEY_API_BASE_URL = "$(API_BASE_URL)";
+				INFOPLIST_KEY_BRANDFETCH_CLIENT_ID = "$(BRANDFETCH_CLIENT_ID)";
 				INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY = "$(CLERK_PUBLISHABLE_KEY)";
 				INFOPLIST_KEY_POSTHOG_HOST = "$(POSTHOG_HOST)";
 				INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN = "$(POSTHOG_PROJECT_TOKEN)";

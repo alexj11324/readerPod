@@ -155,6 +155,9 @@ public enum LiveWebArticleExtractor {
 
     public static func publisherDisplayName(for rawHost: String) -> String {
         let host = cleanPublisherHost(for: rawHost)
+        if let discovered = EditorialBrandMetadataCache.siteName(for: host), !discovered.isEmpty {
+            return discovered
+        }
         let knownNames: [String: String] = [
             "wsj.com": "The Wall Street Journal",
             "washingtonpost.com": "The Washington Post",
@@ -355,6 +358,8 @@ public enum LiveWebArticleExtractor {
         struct EdgeExtractResponse: Decodable {
             let title: String?
             let authors: [String]?
+            let site_name: String?
+            let theme_color: String?
             let author_id: String?
             let author_avatar_url: String?
             let author_profile_url: String?
@@ -517,6 +522,13 @@ public enum LiveWebArticleExtractor {
 
             let heroImageURL = (heroImageString ?? heroVideoPosterString)
                 .flatMap { URL(string: $0) }
+            if let host = url.host {
+                EditorialBrandMetadataCache.record(
+                    domain: host,
+                    siteName: trimmedNonEmpty(decoded.site_name),
+                    themeColorHex: trimmedNonEmpty(decoded.theme_color)
+                )
+            }
             let authorID = trimmedNonEmpty(decoded.author_id)
             let authorAvatarURL = decoded.author_avatar_url
                 .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2522,6 +2534,12 @@ public enum LiveWebArticleExtractor {
 
         let rawAuthor = extractMetaContent(in: html, keys: ["author", "article:author", "parsely-author", "dc.creator"])
         let siteName = extractMetaContent(in: html, keys: ["og:site_name", "application-name"])
+        let themeColorHex = extractFirstPartyThemeColorHex(in: html)
+        EditorialBrandMetadataCache.record(
+            domain: cleanHost,
+            siteName: siteName ?? jsonLD.publisherName,
+            themeColorHex: themeColorHex
+        )
         var authors: [String] = []
         if !jsonLD.authorNames.isEmpty {
             authors = jsonLD.authorNames
@@ -3289,6 +3307,30 @@ public enum LiveWebArticleExtractor {
         for key in keys {
             if let value = found[key] {
                 return value
+            }
+        }
+        return nil
+    }
+
+    private static func extractFirstPartyThemeColorHex(in html: String) -> String? {
+        let headScope = String(html.prefix(65_536))
+        let metaRegex = /<meta\b[^>]*>/.ignoresCase()
+        for match in headScope.matches(of: metaRegex) {
+            let tag = String(match.output)
+            let name = extractHTMLAttribute("name", from: tag)?.lowercased()
+            guard name == "theme-color" || name == "msapplication-tilecolor" else { continue }
+            if let content = extractHTMLAttribute("content", from: tag),
+               let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(content) {
+                return normalized
+            }
+        }
+        let linkRegex = /<link\b[^>]*>/.ignoresCase()
+        for match in headScope.matches(of: linkRegex) {
+            let tag = String(match.output)
+            guard extractHTMLAttribute("rel", from: tag)?.lowercased() == "mask-icon" else { continue }
+            if let color = extractHTMLAttribute("color", from: tag),
+               let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(color) {
+                return normalized
             }
         }
         return nil

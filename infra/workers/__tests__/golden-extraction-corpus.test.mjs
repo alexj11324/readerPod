@@ -765,4 +765,49 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.equal(ytFallback.extractor_provider, "dom_readability");
     assert.ok(ytFallback.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
   });
+
+  it("extracts first-party site_name and chromatic theme_color while skipping neutral white/dark chrome tags", async () => {
+    const chromaticHtml = `<!doctype html>
+      <html>
+      <head>
+        <title>Why Philosophy Still Matters</title>
+        <meta property="og:site_name" content="Aeon">
+        <meta name="theme-color" content="#ffffff">
+        <meta name="theme-color" content="#9d120d">
+        <link rel="mask-icon" href="/safari-pinned-tab.svg" color="#9D1D20">
+      </head>
+      <body>
+        <article>
+          <h1>Why Philosophy Still Matters</h1>
+          <p>Long-form essays ask readers to slow down and interrogate their deepest background assumptions about meaning, evidence, and human flourishing across generations.</p>
+          <p>Even in an era of rapid technological upheaval, clear conceptual analysis remains indispensable for framing the questions empirical science cannot settle alone.</p>
+        </article>
+      </body>
+      </html>`;
+
+    const chromatic = await extractArticleFromHtml(chromaticHtml, "https://aeon.co/essays/why-philosophy-still-matters");
+    assert.equal(chromatic.site_name, "Aeon");
+    assert.equal(chromatic.theme_color, "#9d120d");
+
+    const neutralOnlyHtml = `<!doctype html>
+      <html>
+      <head>
+        <title>Notes on Writing Systems</title>
+        <meta property="og:site_name" content="Substack">
+        <meta name="theme-color" content="#ffffff">
+        <meta name="theme-color" content="#16171d">
+      </head>
+      <body>
+        <article>
+          <h1>Notes on Writing Systems</h1>
+          <p>Independent publishing platforms commonly emit white or charcoal theme-color declarations for browser chrome that do not represent a chromatic brand accent.</p>
+          <p>Filtering achromatic hex values lets clients fall back cleanly to pixel-extracted brand hues without painting washed-out gray mastheads.</p>
+        </article>
+      </body>
+      </html>`;
+
+    const neutral = await extractArticleFromHtml(neutralOnlyHtml, "https://example.substack.com/p/notes-on-writing-systems");
+    assert.equal(neutral.site_name, "Substack");
+    assert.equal(neutral.theme_color, null);
+  });
 });

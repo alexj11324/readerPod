@@ -265,9 +265,7 @@ struct EmbeddedTweetCardView: View {
                         #endif
                     }
                 } label: {
-                    Text("𝕏")
-                        .font(.system(size: 24, weight: .bold))
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme).opacity(0.85))
+                    BrandXMarkView(size: 22, style: .badge)
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
@@ -434,9 +432,12 @@ struct EmbeddedTweetCardView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("𝕏 Article")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            HStack(spacing: DesignTokens.Spacing.xs) {
+                                BrandXMarkView(size: 14, style: .badge)
+                                Text("Article")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                            }
 
                             Text(articleTitle)
                                 .font(.title3.weight(.bold))

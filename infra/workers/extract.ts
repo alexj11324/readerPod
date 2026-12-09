@@ -291,6 +291,8 @@ export interface ExtractionQualitySignals {
 export interface WebExtractResponse {
   title: string;
   authors: string[];
+  site_name?: string | null;
+  theme_color?: string | null;
   author_id?: string | null;
   author_avatar_url: string | null;
   author_profile_url?: string | null;
@@ -552,6 +554,48 @@ function getMetaContent(doc: Document, keys: string[]): string | null {
         if (content) return cleanTextWhitespace(decodeHtmlEntitiesMinimal(content));
       }
     }
+  }
+  return null;
+}
+
+function normalizeChromaticHexColor(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const match = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(trimmed);
+  if (!match) return null;
+  const hex = match[1].length === 3
+    ? match[1].split("").map((ch) => `${ch}${ch}`).join("").toLowerCase()
+    : match[1].toLowerCase();
+  const r = parseInt(hex.slice(0, 2), 16) / 255;
+  const g = parseInt(hex.slice(2, 4), 16) / 255;
+  const b = parseInt(hex.slice(4, 6), 16) / 255;
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  const delta = maxC - minC;
+  const saturation = maxC > 0 ? delta / maxC : 0;
+  // Skip neutral black/white/gray chrome declarations (e.g. #ffffff, #000000, #16171d)
+  if (maxC < 0.12 || saturation < 0.18 || (maxC > 0.92 && saturation < 0.16)) {
+    return null;
+  }
+  return `#${hex}`;
+}
+
+function extractChromaticThemeColor(doc: Document): string | null {
+  const candidates: string[] = [];
+  for (const meta of Array.from(doc.querySelectorAll("meta"))) {
+    const name = (meta.getAttribute("name") || "").toLowerCase();
+    if (name === "theme-color" || name === "msapplication-tilecolor") {
+      const content = (meta.getAttribute("content") || "").trim();
+      if (content) candidates.push(content);
+    }
+  }
+  for (const link of Array.from(doc.querySelectorAll('link[rel="mask-icon"]'))) {
+    const color = (link.getAttribute("color") || "").trim();
+    if (color) candidates.push(color);
+  }
+  for (const candidate of candidates) {
+    const normalized = normalizeChromaticHexColor(candidate);
+    if (normalized) return normalized;
   }
   return null;
 }
@@ -1917,9 +1961,11 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     docTitle ||
     cleanFallbackTitle(effectiveUrl);
 
-  // 4. Resolve Authors & Avatar
+  // 4. Resolve Authors, Publication Name, First-Party Brand Theme Color & Avatar
   const rawMetaAuthor = getMetaContent(origDoc, ["author", "article:author", "parsely-author", "dc.creator"]);
   const siteName = getMetaContent(origDoc, ["og:site_name", "application-name"]);
+  const resolvedSiteName = siteName || jsonLd.publisherName || null;
+  const resolvedThemeColor = extractChromaticThemeColor(origDoc);
   let authors: string[] = [];
 
   if (jsonLd.authorNames.length > 0) {
@@ -2153,6 +2199,8 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   return {
     title: resolvedTitle,
     authors,
+    site_name: resolvedSiteName,
+    theme_color: resolvedThemeColor,
     author_avatar_url: authorAvatarUrl,
     author_profile_url: jsonLd.authorProfileUrl,
     summary,

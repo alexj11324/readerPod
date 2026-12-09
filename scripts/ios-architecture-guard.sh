@@ -964,11 +964,42 @@ if os.path.exists(author_store_path):
             1,
             "AuthorRegistryCacheStore must persist schema v3 (author_directory_v3.json) and enforce `guard isPersonalSite else { return }` in recordDiscovered."
         )
+
+# Rule 55: Canonical Brand Mark & Zero Masthead Seed-Whitelist Guard
+# 1. Forbids fake Unicode mathematical `𝕏` Text(...) glyphs across ReaderPodApp — use canonical `BrandXMarkView` backed by `BrandX`.
+# 2. Forbids `AuthorDirectory.curatedSeedProfile` inside `ArticleMastheadAndHeaderViews.swift` — publication mastheads must resolve from first-party `og:site_name` / Brandfetch Logo API.
+fake_x_re = re.compile(r'Text\s*\(\s*"[^"]*𝕏')
+for path in swift_files:
+    if not path.startswith(app_dir):
+        continue
+    for i, line in enumerate(open(path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if fake_x_re.search(line):
+            emit(
+                "NO_FAKE_UNICODE_X_GLYPH",
+                path,
+                i,
+                "Never render fake Unicode `𝕏` glyphs in Text(...); use canonical `BrandXMarkView` backed by the bundled `BrandX` asset."
+            )
+
+masthead_view_path = os.path.join(app_dir, "Features", "Reader", "ArticleMastheadAndHeaderViews.swift")
+if os.path.exists(masthead_view_path):
+    for i, line in enumerate(open(masthead_view_path, encoding="utf-8").readlines(), 1):
+        if line.strip().startswith("//"):
+            continue
+        if "curatedSeedProfile" in line:
+            emit(
+                "NO_SEED_WHITELIST_IN_MASTHEAD",
+                masthead_view_path,
+                i,
+                "ArticlePublicationMastheadView must not look up AuthorDirectory.curatedSeedProfile; use first-party EditorialBrandMetadataCache / BrandfetchLogoService."
+            )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (54 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (55 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1
