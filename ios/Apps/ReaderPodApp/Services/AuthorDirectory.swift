@@ -421,11 +421,13 @@ public enum AuthorDirectory {
         guard !claim.batches.isEmpty else { return 0 }
         defer { batchHydrationCoordinator.finish(keys: claim.claimedKeys) }
 
+        let timer = ReliabilityOperationTimer()
         let endpoint = LiveServicesManager.apiBaseURL
             .appendingPathComponent("authors")
             .appendingPathComponent("batch")
 
         var totalHydrated = 0
+        var hadNetworkFailure = false
         for batch in claim.batches {
             guard !Task.isCancelled else { break }
             var request = URLRequest(url: endpoint)
@@ -441,6 +443,7 @@ public enum AuthorDirectory {
             do {
                 let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    hadNetworkFailure = true
                     continue
                 }
                 let decoded = try JSONDecoder().decode(AuthorBatchLookupResponseDTO.self, from: data)
@@ -452,6 +455,7 @@ public enum AuthorDirectory {
                 )
                 totalHydrated += hydrated
             } catch {
+                hadNetworkFailure = true
                 logger.debug("Read-only author batch hydration skipped: \(error.localizedDescription, privacy: .public)")
             }
         }
@@ -459,6 +463,15 @@ public enum AuthorDirectory {
         if totalHydrated > 0 {
             AuthorAvatarRegistryObserver.shared.notifyUpdated()
         }
+
+        LiveServicesManager.reliabilityTelemetry.recordAuthorAvatarResolved(
+            operationID: timer.operationID,
+            resolutionSource: totalHydrated > 0 ? .verifiedPortrait : (hadNetworkFailure ? .none : .monogramFallback),
+            result: totalHydrated > 0 ? .success : (hadNetworkFailure ? .failure : .fallback),
+            cacheHit: totalHydrated > 0 ? .network : .none,
+            durationMS: timer.elapsedMilliseconds(),
+            networkState: hadNetworkFailure ? .unknown : .online
+        )
         return totalHydrated
     }
 

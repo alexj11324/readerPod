@@ -899,6 +899,8 @@ public struct AddSourcesView: View {
         let key = writer.canonicalAuthorID
         guard !resolvingFeedKeys.contains(key) else { return }
         resolvingFeedKeys.insert(key)
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
 
         Task { @MainActor in
             defer { resolvingFeedKeys.remove(key) }
@@ -923,6 +925,13 @@ public struct AddSourcesView: View {
                     showStatusBanner("Following \(writer.name)")
                 }
             } catch {
+                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                    operationID: timer.operationID,
+                    sourceType: .rss,
+                    errorCategory: ReliabilityErrorCategory.classify(error),
+                    durationMS: timer.elapsedMilliseconds(),
+                    networkState: networkState
+                )
                 alertTitle = "Couldn't Follow \(writer.name)"
                 alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
                 alertAction = .none
@@ -934,6 +943,8 @@ public struct AddSourcesView: View {
         let key = AuthorIdentityMatcher.normalizedFeedURL(urlString)
         guard !key.isEmpty, !resolvingFeedKeys.contains(key) else { return }
         resolvingFeedKeys.insert(key)
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
 
         Task { @MainActor in
             defer { resolvingFeedKeys.remove(key) }
@@ -958,6 +969,13 @@ public struct AddSourcesView: View {
                     showStatusBanner("Subscribed to \(resolvedTitle)")
                 }
             } catch {
+                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                    operationID: timer.operationID,
+                    sourceType: .rss,
+                    errorCategory: ReliabilityErrorCategory.classify(error),
+                    durationMS: timer.elapsedMilliseconds(),
+                    networkState: networkState
+                )
                 alertTitle = "Couldn't Add Feed"
                 alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
                 alertAction = .none
@@ -974,10 +992,24 @@ public struct AddSourcesView: View {
     private func connectGmail() {
         guard !isConnectingGmail else { return }
         isConnectingGmail = true
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .newsletter,
+            networkState: networkState
+        )
         Task { @MainActor in
             defer { isConnectingGmail = false }
             do {
                 guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
+                    LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                        operationID: timer.operationID,
+                        sourceType: .newsletter,
+                        errorCategory: .http5xx,
+                        durationMS: timer.elapsedMilliseconds(),
+                        networkState: networkState
+                    )
                     alertTitle = "Gmail Sync Unavailable"
                     alertMessage = "Gmail OAuth isn't available right now. Use Email Forwarding below to receive your newsletters in Inbox."
                     alertAction = .none
@@ -995,18 +1027,46 @@ public struct AddSourcesView: View {
                             IntegrationsService.setGmailSessionExpired(false)
                         }
                         gmailHealth = .connected
+                        LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(
+                            operationID: timer.operationID,
+                            sourceType: .newsletter,
+                            durationMS: timer.elapsedMilliseconds(),
+                            itemsAdded: 1,
+                            networkState: networkState
+                        )
                         isPushingGmailManagement = true
                     case .error, .missingToken:
+                        LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                            operationID: timer.operationID,
+                            sourceType: .newsletter,
+                            errorCategory: .http4xx,
+                            durationMS: timer.elapsedMilliseconds(),
+                            networkState: networkState
+                        )
                         alertTitle = "Couldn't Connect Gmail"
                         alertMessage = "Google authorization didn't finish. Please try again."
                         alertAction = .retryConnectGmail
                     }
                 } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
+                    LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                        operationID: timer.operationID,
+                        sourceType: .newsletter,
+                        errorCategory: .cancelled,
+                        durationMS: timer.elapsedMilliseconds(),
+                        networkState: networkState
+                    )
                     return
                 } catch {
                     openURL(connectURL)
                 }
             } catch {
+                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                    operationID: timer.operationID,
+                    sourceType: .newsletter,
+                    errorCategory: ReliabilityErrorCategory.classify(error),
+                    durationMS: timer.elapsedMilliseconds(),
+                    networkState: networkState
+                )
                 alertTitle = "Couldn't Connect Gmail"
                 alertMessage = "We couldn't reach Gmail right now. Please check your connection and try again."
                 alertAction = .retryConnectGmail
@@ -1034,23 +1094,44 @@ public struct AddSourcesView: View {
         guard !isCheckingForwarded else { return }
         isCheckingForwarded = true
         forwardingStatusMessage = nil
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
+        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
+            operationID: timer.operationID,
+            sourceType: .newsletter,
+            networkState: networkState
+        )
         Task { @MainActor in
             defer { isCheckingForwarded = false }
             do {
                 let forwarded = try await IntegrationsService.shared.fetchForwardedNewsletters(
                     forwardingAddress: store.newsletterForwardingAddress
                 )
+                let added = forwarded.isEmpty ? 0 : store.ingestGmailNewsletters(forwarded)
+                LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(
+                    operationID: timer.operationID,
+                    sourceType: .newsletter,
+                    durationMS: timer.elapsedMilliseconds(),
+                    itemsAdded: added,
+                    networkState: networkState
+                )
                 if forwarded.isEmpty {
                     forwardingStatusIsNeutral = true
                     forwardingStatusMessage = "No new forwarded issues yet."
                 } else {
-                    let added = store.ingestGmailNewsletters(forwarded)
                     forwardingStatusIsNeutral = (added == 0)
                     forwardingStatusMessage = added > 0
                         ? "Added \(added) new forwarded \(added == 1 ? "issue" : "issues") to Inbox."
                         : "All forwarded issues are already in your Inbox."
                 }
             } catch {
+                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                    operationID: timer.operationID,
+                    sourceType: .newsletter,
+                    errorCategory: ReliabilityErrorCategory.classify(error),
+                    durationMS: timer.elapsedMilliseconds(),
+                    networkState: networkState
+                )
                 alertTitle = "Couldn't Check Forwarded Issues"
                 alertMessage = "We couldn't reach your forwarding inbox right now. Please try again."
                 alertAction = .retryForwardingCheck

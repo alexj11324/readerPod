@@ -116,6 +116,8 @@ struct AddSourcesWriterCategoryView: View {
         let targetID = writer.canonicalAuthorID
         guard !resolvingIDs.contains(targetID) else { return }
         resolvingIDs.insert(targetID)
+        let timer = ReliabilityOperationTimer()
+        let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
         Task { @MainActor in
             defer { resolvingIDs.remove(targetID) }
             do {
@@ -136,6 +138,13 @@ struct AddSourcesWriterCategoryView: View {
                     authorAvatarURL: cachedAvatar
                 )
             } catch {
+                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
+                    operationID: timer.operationID,
+                    sourceType: .rss,
+                    errorCategory: ReliabilityErrorCategory.classify(error),
+                    durationMS: timer.elapsedMilliseconds(),
+                    networkState: networkState
+                )
                 alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
             }
         }
