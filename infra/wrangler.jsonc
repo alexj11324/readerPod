@@ -7,6 +7,7 @@
     "CLERK_ISSUER": "https://relaxed-oriole-2742.clerk.accounts.dev",
     "CLERK_JWKS_URL": "https://relaxed-oriole-2742.clerk.accounts.dev/.well-known/jwks.json",
     "CLOUDFLARE_R2_BUCKET": "readerpod-content",
+    "CLOUDFLARE_R2_ENDPOINT": "https://d8f6630c7869111a5139bc5ed4d24ace.r2.cloudflarestorage.com",
     "CF_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
     "CF_AIG_GATEWAY_ID": "readerpod-ai-gateway",
     "CF_AI_GATEWAY_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
