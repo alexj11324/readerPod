@@ -880,7 +880,7 @@ struct FeedDetailView: View {
                                     HStack(alignment: .top, spacing: 8) {
                                         Button { openPreviewEntry(entry, index: row.index) } label: {
                                             HStack(alignment: .top, spacing: 12) {
-                                                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 40, cornerRadius: 10, isCircular: isPersonalSite)
+                                                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 40, cornerRadius: 10, isCircular: false, preferSiteIconOnly: true)
                                                 VStack(alignment: .leading, spacing: 4) {
                                                     Text(entry.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
                                                     if !entry.summary.isEmpty {
