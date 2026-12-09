@@ -2,6 +2,7 @@
 import CoreSpotlight
 #endif
 import Foundation
+import os
 import ReaderPodCore
 @testable import ReaderPod
 import Synchronization
@@ -535,7 +536,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
             debounceDuration: .milliseconds(10)
         )
 
-        let activeAccount = Mutex<String?>("acct-alpha")
+        let activeAccount = OSAllocatedUnfairLock<String?>(initialState: "acct-alpha")
         let db = try ReaderPodDatabase.inMemory()
         let publicRecord = LocalLibraryRecord(
             id: "lib-fts-1",
@@ -827,7 +828,7 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
     func testBoundedSpotlightXPCTimeoutPreventsIndefiniteStallAndDoubleResume() async throws {
         // 1. Hung XPC callback times out cleanly and late callback firing afterwards is safely ignored.
-        let lateCallback = Mutex<(@Sendable ((any Error)?) -> Void)?>(nil)
+        let lateCallback = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
         do {
             try await SystemSpotlightIndexClient.runWithBoundedTimeout(.milliseconds(25)) { finish in
                 lateCallback.withLock { $0 = finish }

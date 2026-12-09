@@ -91,13 +91,13 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
         #endif
     }
 
-    /// Executes an Objective-C completion-handler XPC call with a single-resume `Mutex<Bool>` guard
+    /// Executes an Objective-C completion-handler XPC call with a single-resume `OSAllocatedUnfairLock<Bool>` guard
     /// and a bounded timeout so hung daemon callbacks never stall indefinitely or double-resume.
     internal static func runWithBoundedTimeout(
         _ timeout: Duration,
         operation: (@escaping @Sendable ((any Error)?) -> Void) -> Void
     ) async throws {
-        let resumed = Mutex(false)
+        let resumed = OSAllocatedUnfairLock(initialState: false)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
             let timeoutTask = Task {
                 if timeout > .zero {
