@@ -771,6 +771,7 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     call_command(
         "migrate_content_markdown",
         "--apply",
+        "--allow-local-r2",
         "--run-id",
         "canary-001",
         "--article-id",
@@ -790,6 +791,7 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     call_command(
         "migrate_content_markdown",
         "--apply",
+        "--allow-local-r2",
         "--run-id",
         "full-001",
         "--batch-size",
@@ -833,7 +835,9 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
 
     # Step 6: Idempotent re-run performs zero rewrites
     out = io.StringIO()
-    call_command("migrate_content_markdown", "--apply", "--run-id", "full-002", stdout=out)
+    call_command(
+        "migrate_content_markdown", "--apply", "--allow-local-r2", "--run-id", "full-002", stdout=out
+    )
     rerun = json.loads(out.getvalue())
     assert rerun["articles_migrated"] == 0
     assert rerun["articles_already_verified"] == 3
@@ -881,6 +885,7 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     call_command(
         "migrate_content_markdown",
         "--apply",
+        "--allow-local-r2",
         "--run-id",
         "fail-closed-001",
         "--article-id",
