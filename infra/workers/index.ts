@@ -30,6 +30,8 @@ import {
 } from "./integrations";
 import { runApifyGoogleSearch, type SearchResultItem } from "./apify";
 import { handleListDynamicVoices } from "./voices";
+import { handleFolioSseStream } from "./folio-stream";
+import { handleCachedSttTranscribe } from "./stt-proxy";
 import { handleOpsCanary, runScheduledSyntheticCanary } from "./canary";
 import { normalizeCacheText, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
@@ -1776,7 +1778,9 @@ export async function handleLiveCoReaderAsk(
       `<article_blocks>\n${JSON.stringify(serializedBlocks)}\n</article_blocks>\n` +
       `Reader Question: ${question}`;
 
-    // Summary mode: dedicated systemInstruction, JSON output, NO Google Search (low latency & cost)
+    const wantsSseStream = (request.headers.get("Accept") || "").toLowerCase().includes("text/event-stream");
+
+    // Summary mode: dedicated systemInstruction, NO Google Search (low latency & cost)
     if (isSummaryMode) {
       const bucket = env.CONTENT_BUCKET;
       const canUseSummaryCache = Boolean(bucket) && history.length === 0;
@@ -1803,6 +1807,27 @@ export async function handleLiveCoReaderAsk(
                 citations?: Array<{ locator_id: string; quoted_text?: string }>;
               };
               if (cached.answer_markdown?.trim()) {
+                if (wantsSseStream) {
+                  return handleFolioSseStream({
+                    env,
+                    ctx,
+                    isSummaryMode: true,
+                    systemInstruction: buildSummarySystemInstruction(languageDirective, true),
+                    userPrompt,
+                    enableGoogleSearch: false,
+                    vertexModel: VERTEX_MODEL,
+                    blockTextById,
+                    validIds,
+                    summaryCacheHit: {
+                      provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
+                      answer_markdown: cached.answer_markdown,
+                      citations: cached.citations,
+                    },
+                    summaryCacheKey,
+                    extractInlineLocatorCitations,
+                    extractSuggestedFollowUps,
+                  });
+                }
                 return Response.json(
                   {
                     provider_model: cached.provider_model || `google-vertex-ai/${VERTEX_MODEL}`,
@@ -1821,6 +1846,24 @@ export async function handleLiveCoReaderAsk(
             // Ignore R2 read errors and fall through to live summary generation
           }
         }
+      }
+
+      if (wantsSseStream) {
+        return handleFolioSseStream({
+          env,
+          ctx,
+          isSummaryMode: true,
+          systemInstruction: buildSummarySystemInstruction(languageDirective, true),
+          userPrompt,
+          enableGoogleSearch: false,
+          vertexModel: VERTEX_MODEL,
+          blockTextById,
+          validIds,
+          summaryCacheHit: null,
+          summaryCacheKey,
+          extractInlineLocatorCitations,
+          extractSuggestedFollowUps,
+        });
       }
 
       const summaryInstruction = buildSummarySystemInstruction(languageDirective);
@@ -1864,6 +1907,26 @@ export async function handleLiveCoReaderAsk(
 
     // Folio Q&A mode: enable Vertex AI Grounding with Google Search (unless explicitly disabled)
     const allowSearch = body.allow_external_context !== false;
+    if (wantsSseStream) {
+      const qaMarkdownInstruction = buildFolioQaSystemInstruction(languageDirective, historyDirective, false);
+      return handleFolioSseStream({
+        env,
+        ctx,
+        isSummaryMode: false,
+        systemInstruction: qaMarkdownInstruction,
+        fallbackSystemInstruction: qaMarkdownInstruction,
+        userPrompt,
+        enableGoogleSearch: allowSearch,
+        vertexModel: VERTEX_MODEL,
+        blockTextById,
+        validIds,
+        summaryCacheHit: null,
+        summaryCacheKey: null,
+        extractInlineLocatorCitations,
+        extractSuggestedFollowUps,
+      });
+    }
+
     if (allowSearch) {
       try {
         const qaMarkdownInstruction = buildFolioQaSystemInstruction(languageDirective, historyDirective, false);
@@ -3096,13 +3159,20 @@ export default {
     ) {
       return handleLibraryImportWithEdgeSSOT(request, env, ctx, verifiedApiUserId);
     }
-    if (request.method === "POST" && url.pathname === "/v1/stt/transcribe") {
-      const forwardedRequest = buildContainerForwardRequest(request, {
-        pathname: "/v1/reader-audio/audio/transcribe",
-        verifiedApiUserId,
-        workerSecret: getConfiguredWorkerSecret(env),
-      });
-      return fetchDjangoContainer(env, forwardedRequest);
+    if (
+      request.method === "POST" &&
+      (url.pathname === "/v1/stt/transcribe" || url.pathname === "/v1/reader-audio/audio/transcribe")
+    ) {
+      return handleCachedSttTranscribe(request, env, ctx, (forwarded) =>
+        fetchDjangoContainer(
+          env,
+          buildContainerForwardRequest(forwarded, {
+            pathname: "/v1/reader-audio/audio/transcribe",
+            verifiedApiUserId,
+            workerSecret: getConfiguredWorkerSecret(env),
+          })
+        )
+      );
     }
     // Route /v1/* and all backend paths to the Django Cloudflare Container
     return fetchDjangoContainer(

@@ -312,6 +312,16 @@ def test_fish_stt_transcribe_bytes_parses_vercel_v4_transcription_segments(
     assert captured["json"] == {
         "audio": base64.b64encode(raw_audio).decode("ascii"),
         "mediaType": "audio/mpeg",
+        "providerOptions": {
+            "fishAudio": {
+                "ignore_timestamps": False,
+                "diarize": "auto",
+                "text_format": "written",
+                "verbatim": False,
+                "tag_audio_events": False,
+                "language": "en",
+            }
+        },
     }
     assert result["provider"] == "vercel_ai_gateway"
     assert result["model"] == "fish-audio/transcribe-2-pro"

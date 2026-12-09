@@ -292,7 +292,17 @@ struct InlineArticleSummaryCard: View {
                 allowExternalContext: false,
                 responseLanguage: lang,
                 existingThreadID: nil,
-                history: []
+                history: [],
+                mode: "summary",
+                onDelta: { partial in
+                    guard activeRequestID == reqID else { return }
+                    let pure = Self.extractPureSummary(from: partial)
+                    guard !pure.isEmpty else { return }
+                    if isLoading {
+                        isLoading = false
+                    }
+                    summaryText = pure
+                }
             )
             guard activeRequestID == reqID else { return }
             isLoading = false
@@ -303,7 +313,11 @@ struct InlineArticleSummaryCard: View {
             case .success(let live):
                 let pure = Self.extractPureSummary(from: live.message.text)
                 if !pure.isEmpty {
-                    withAnimation(.easeOut(duration: 0.22)) {
+                    if summaryText == nil {
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            summaryText = pure
+                        }
+                    } else {
                         summaryText = pure
                     }
                     ArticleAISummaryCache.shared.set(
@@ -317,8 +331,8 @@ struct InlineArticleSummaryCard: View {
                         : "Could not generate summary right now."
                 }
             case .failure(let error):
-                if error != .cancelled {
-                    errorMessage = error.userFacingMessage
+                if error != .cancelled, (summaryText == nil || summaryText?.isEmpty == true) {
+                    errorMessage = error.userFacingMessage(isChineseUI: chinese)
                 }
             }
         }

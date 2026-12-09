@@ -17,6 +17,8 @@ public struct TranscriptReaderView: View {
     @State private var transcribedSegments: [TranscriptSegment] = []
     @State private var transcribedMetadata: TranscriptMetadata? = nil
     @State private var isTranscribing: Bool = false
+    @State private var transcribingStatusMessage: String? = nil
+    @State private var hasReceivedStreamedSegment: Bool = false
     @State private var isSourceUntranscribable: Bool = false
     @State private var untranscribableReason: String? = nil
     @State private var transcriptionTask: Task<Void, Never>? = nil
@@ -85,29 +87,6 @@ public struct TranscriptReaderView: View {
                 return message
             }
         }
-    }
-
-    private struct STTTranscribeRequestPayload: Encodable {
-        let audio_url: String
-        let language: String?
-        let verbatim: Bool
-    }
-
-    private struct STTTranscribeSegmentDTO: Decodable {
-        let start_ms: Int
-        let end_ms: Int
-        let text: String
-        let speaker: String?
-    }
-
-    private struct STTTranscribeResponsePayload: Decodable {
-        let provider: String?
-        let model: String?
-        let routed_via: String?
-        let text: String?
-        let language: String?
-        let duration_seconds: Double?
-        let segments: [STTTranscribeSegmentDTO]?
     }
 
     private var liveItem: LibraryItemViewModel {
@@ -632,8 +611,10 @@ public struct TranscriptReaderView: View {
                         } else {
                             Image(systemName: "waveform.and.magnifyingglass")
                         }
-                        Text(isTranscribing ? "Transcribing..." : title)
+                        Text(isTranscribing ? (transcribingStatusMessage ?? "Transcribing…") : title)
                             .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     .padding(.horizontal, 16)
                     .frame(minHeight: 44)
@@ -690,6 +671,8 @@ public struct TranscriptReaderView: View {
         transcriptionTask?.cancel()
         transcriptionTask = nil
         isTranscribing = false
+        transcribingStatusMessage = nil
+        hasReceivedStreamedSegment = false
     }
 
     private func toggleAudioPlayback() {
@@ -768,10 +751,17 @@ public struct TranscriptReaderView: View {
         }
 
         isTranscribing = true
-        defer { isTranscribing = false }
+        transcribingStatusMessage = "Fetching episode audio…"
+        hasReceivedStreamedSegment = false
+        defer {
+            isTranscribing = false
+            transcribingStatusMessage = nil
+            hasReceivedStreamedSegment = false
+        }
 
         // Never send a YouTube HTML watch page to Fish Audio ASR; fetch captions instead.
         if Self.isYouTubeURL(parsedURL) || (liveItem.sourceType == .youtube && !LiveWebArticleExtractor.isDirectAudioURL(parsedURL)) {
+            transcribingStatusMessage = "Loading YouTube captions…"
             var captionSegments: [TranscriptSegment] = []
             if case .success(let extracted) = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsedURL) {
                 if Task.isCancelled { return }
@@ -819,7 +809,6 @@ public struct TranscriptReaderView: View {
             activeAlert = .untranscribable(reason)
             return
         }
-        let audioURLString = directAudioURL.absoluteString
 
         let bearerToken: String
         do {
@@ -833,107 +822,130 @@ public struct TranscriptReaderView: View {
             return
         }
 
-        var request = URLRequest(url: Self.transcribeEndpointURL)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 90
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        let previousSegments = transcribedSegments
 
-        let payload = STTTranscribeRequestPayload(
-            audio_url: audioURLString,
+        let sttResult = await CloudSTTClient.transcribeStream(
+            endpointURL: Self.transcribeEndpointURL,
+            audioURL: directAudioURL,
             language: displayedMetadata?.audioLanguage,
-            verbatim: false
-        )
-        do {
-            request.httpBody = try JSONEncoder().encode(payload)
-        } catch {
-            activeAlert = .sttFailed("Couldn't prepare this audio for transcription. Please try again.")
-            return
-        }
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await ResilientHTTPClient.shared.data(for: request)
-        } catch {
-            if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                return
+            verbatim: false,
+            bearerToken: bearerToken,
+            onStatus: { update in
+                if let elapsed = update.elapsedSeconds, elapsed >= 5 {
+                    transcribingStatusMessage = "\(update.message) (\(Int(elapsed))s)"
+                } else {
+                    transcribingStatusMessage = update.message
+                }
+            },
+            onSegment: { segment in
+                let trimmed = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                let nextIndex = hasReceivedStreamedSegment ? transcribedSegments.count + 1 : 1
+                let converted = TranscriptSegment(
+                    locatorID: "trn_v1_stt_\(nextIndex)",
+                    startMS: segment.startMS,
+                    endMS: segment.endMS,
+                    speaker: segment.speaker,
+                    text: trimmed
+                )
+                if !hasReceivedStreamedSegment {
+                    hasReceivedStreamedSegment = true
+                    transcribedSegments = [converted]
+                } else {
+                    transcribedSegments.append(converted)
+                }
             }
-            activeAlert = .sttFailed("Couldn't transcribe this audio. Check your connection and try again.")
-            return
-        }
-        if Task.isCancelled { return }
+        )
 
-        guard let http = response as? HTTPURLResponse else {
-            activeAlert = .sttFailed("Couldn't transcribe this audio. Please try again.")
-            return
-        }
-        if http.statusCode == 401 || http.statusCode == 403 {
-            activeAlert = .authRequired("Your session expired. Please sign in to transcribe audio.")
-            return
-        }
-        guard (200...299).contains(http.statusCode) else {
-            activeAlert = .sttFailed("Couldn't transcribe this audio. Please try again.")
+        if Task.isCancelled {
+            transcribedSegments = previousSegments
             return
         }
 
-        let decoded: STTTranscribeResponsePayload
-        do {
-            decoded = try JSONDecoder().decode(STTTranscribeResponsePayload.self, from: data)
-        } catch {
-            activeAlert = .sttFailed("Couldn't read the transcription response. Please try again.")
+        switch sttResult {
+        case .failure(let error):
+            transcribedSegments = previousSegments
+            switch error {
+            case .cancelled:
+                return
+            case .authRequired:
+                activeAlert = .authRequired("Your session expired. Please sign in to transcribe audio.")
+            case .audioTooLong:
+                activeAlert = .untranscribable(
+                    "This recording exceeds Fish Audio's 60-minute single-file limit."
+                )
+            case .requestTooLarge:
+                activeAlert = .untranscribable(
+                    "This audio file exceeds Fish Audio's 60 MB single-file limit."
+                )
+            case .invalidAudio:
+                activeAlert = .sttFailed(
+                    "This audio stream couldn't be decoded for transcription. Please open the original source."
+                )
+            case .emptyTranscript:
+                activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
+            case .networkFailed:
+                activeAlert = .sttFailed("Couldn't transcribe this audio. Check your connection and try again.")
+            case .serverError(_, let message):
+                let detail = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedMessage = detail.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "Couldn't transcribe this audio. Please try again."
+                activeAlert = .sttFailed(resolvedMessage)
+            }
             return
-        }
 
-        var parsedSegments: [TranscriptSegment] = []
-        if let rawSegments = decoded.segments {
-            for (index, seg) in rawSegments.enumerated() {
+        case .success(let decoded):
+            var parsedSegments: [TranscriptSegment] = []
+            for (index, seg) in decoded.segments.enumerated() {
                 let trimmed = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
-                let safeStart = max(0, seg.start_ms)
-                let safeEnd = max(safeStart, seg.end_ms)
                 parsedSegments.append(
                     TranscriptSegment(
                         locatorID: "trn_v1_stt_\(index + 1)",
-                        startMS: safeStart,
-                        endMS: safeEnd,
+                        startMS: seg.startMS,
+                        endMS: seg.endMS,
                         speaker: seg.speaker,
                         text: trimmed
                     )
                 )
             }
+
+            if parsedSegments.isEmpty {
+                let fullText = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fullText.isEmpty {
+                    let durationMS = max(0, Int((decoded.durationSeconds ?? 0) * 1000))
+                    parsedSegments = [
+                        TranscriptSegment(
+                            locatorID: "trn_v1_stt_1",
+                            startMS: 0,
+                            endMS: durationMS,
+                            speaker: nil,
+                            text: fullText
+                        )
+                    ]
+                }
+            }
+
+            guard !parsedSegments.isEmpty else {
+                transcribedSegments = previousSegments
+                activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
+                return
+            }
+
+            let resolvedLang = decoded.language?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
+                ? (decoded.language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "en")
+                : "en"
+            let metadata = TranscriptMetadata(
+                audioLanguage: resolvedLang,
+                transcriptLanguage: resolvedLang,
+                sourceKind: .stt,
+                isTranslatedTrack: false
+            )
+
+            applyTranscribedSegments(parsedSegments, metadata: metadata)
         }
-
-        if parsedSegments.isEmpty,
-           let fullText = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !fullText.isEmpty {
-            let durationMS = max(0, Int((decoded.duration_seconds ?? 0) * 1000))
-            parsedSegments = [
-                TranscriptSegment(
-                    locatorID: "trn_v1_stt_1",
-                    startMS: 0,
-                    endMS: durationMS,
-                    speaker: nil,
-                    text: fullText
-                )
-            ]
-        }
-
-        guard !parsedSegments.isEmpty else {
-            activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
-            return
-        }
-
-        let resolvedLang = (decoded.language?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "en"
-        let metadata = TranscriptMetadata(
-            audioLanguage: resolvedLang,
-            transcriptLanguage: resolvedLang,
-            sourceKind: .stt,
-            isTranslatedTrack: false
-        )
-
-        applyTranscribedSegments(parsedSegments, metadata: metadata)
     }
 
     private func translatedTrackNotice(metadata: TranscriptMetadata) -> some View {

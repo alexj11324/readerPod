@@ -1834,46 +1834,45 @@ public enum LiveWebArticleExtractor {
     }
 
     /// Automatic Cloud AI STT fallback when a podcast RSS feed has no `<podcast:transcript>`:
-    /// sends the direct audio URL to ReaderPod Edge `/v1/reader-audio/audio/transcribe` and returns clean `[MM:SS]` blocks.
+    /// streams the direct audio URL through `CloudSTTClient` (`/v1/reader-audio/audio/transcribe` -> Fish Audio `transcribe-2-pro`)
+    /// and returns clean timestamped `[MM:SS]` / `[H:MM:SS]` blocks.
     public static func transcribeAudioViaCloudSTT(audioURL: URL, bearerToken: String?) async -> [ContentBlock] {
         let endpoint = LiveServicesManager.apiBaseURL
             .appendingPathComponent("reader-audio/audio/transcribe")
-        struct STTReq: Encodable {
-            let audio_url: String
-            let verbatim: Bool
-        }
-        struct STTSeg: Decodable {
-            let start_ms: Int
-            let text: String
-        }
-        struct STTResp: Decodable {
-            let text: String?
-            let segments: [STTSeg]?
-        }
-        do {
-            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            if let bearerToken, !bearerToken.isEmpty {
-                request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-            }
-            request.httpBody = try JSONEncoder().encode(STTReq(audio_url: audioURL.absoluteString, verbatim: false))
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
-            let decoded = try JSONDecoder().decode(STTResp.self, from: data)
-            if let segs = decoded.segments, !segs.isEmpty {
+        let result = await CloudSTTClient.transcribeStream(
+            endpointURL: endpoint,
+            audioURL: audioURL,
+            verbatim: false,
+            bearerToken: bearerToken
+        )
+
+        switch result {
+        case .failure(let error):
+            logger.error("Auto Cloud STT fallback failed: \(String(describing: error), privacy: .public)")
+            return []
+
+        case .success(let decoded):
+            if !decoded.segments.isEmpty {
                 var blocks: [ContentBlock] = []
-                var groupStartMS = segs[0].start_ms
+                var groupStartMS = decoded.segments[0].startMS
+                var groupSpeaker = decoded.segments[0].speaker
                 var groupTexts: [String] = []
                 var groupChars = 0
+
+                func formatTimestampMS(_ ms: Int) -> String {
+                    let totalSec = max(0, ms / 1000)
+                    if totalSec >= 3600 {
+                        return String(format: "%d:%02d:%02d", totalSec / 3600, (totalSec % 3600) / 60, totalSec % 60)
+                    }
+                    return String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
+                }
 
                 func emit() {
                     let body = groupTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !body.isEmpty else { return }
-                    let totalSec = max(0, groupStartMS / 1000)
-                    let ts = String(format: "%02d:%02d", totalSec / 60, totalSec % 60)
-                    let formatted = "[\(ts)]  \(body)"
+                    let ts = formatTimestampMS(groupStartMS)
+                    let speakerPrefix = groupSpeaker.flatMap { $0.isEmpty ? nil : "\($0): " } ?? ""
+                    let formatted = "[\(ts)]  \(speakerPrefix)\(body)"
                     let idx = blocks.count
                     blocks.append(
                         ContentBlock(
@@ -1887,10 +1886,16 @@ public enum LiveWebArticleExtractor {
                     groupChars = 0
                 }
 
-                for seg in segs {
+                for seg in decoded.segments {
                     let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !t.isEmpty else { continue }
-                    if groupTexts.isEmpty { groupStartMS = seg.start_ms }
+                    if !groupTexts.isEmpty && seg.speaker != groupSpeaker {
+                        emit()
+                    }
+                    if groupTexts.isEmpty {
+                        groupStartMS = seg.startMS
+                        groupSpeaker = seg.speaker
+                    }
                     groupTexts.append(t)
                     groupChars += t.count
                     if groupTexts.count >= 4 || groupChars >= 420 { emit() }
@@ -1898,8 +1903,10 @@ public enum LiveWebArticleExtractor {
                 emit()
                 if !blocks.isEmpty { return blocks }
             }
-            if let text = decoded.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                return text
+
+            let trimmedText = decoded.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedText.isEmpty {
+                return trimmedText
                     .components(separatedBy: CharacterSet.newlines)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
@@ -1913,10 +1920,8 @@ public enum LiveWebArticleExtractor {
                         )
                     }
             }
-        } catch {
-            logger.error("Auto Cloud STT fallback failed: \(error.localizedDescription, privacy: .public)")
+            return []
         }
-        return []
     }
 
     public static func isDirectAudioURL(_ url: URL) -> Bool {
@@ -2197,17 +2202,52 @@ public enum LiveWebArticleExtractor {
         return tracks.first.flatMap(trackURL)
     }
 
+    private static func parseYouTubeJSON3Cues(from raw: String) -> [(startSec: Int, text: String)] {
+        guard let braceIdx = raw.firstIndex(of: "{"),
+              let jsonData = String(raw[braceIdx...]).data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: jsonData)) as? [String: Any],
+              let events = root["events"] as? [[String: Any]] else {
+            return []
+        }
+        var cues: [(startSec: Int, text: String)] = []
+        for event in events {
+            guard let segs = event["segs"] as? [[String: Any]], !segs.isEmpty else { continue }
+            let startMS: Int = {
+                if let ms = event["tStartMs"] as? Int { return ms }
+                if let ms = event["tStartMs"] as? Double { return Int(ms) }
+                if let msStr = event["tStartMs"] as? String, let ms = Int(msStr) { return ms }
+                return 0
+            }()
+            let rawJoined = segs.compactMap { $0["utf8"] as? String }.joined()
+            let cleaned = normalizeWhitespace(
+                decodeHTMLEntities(rawJoined.replacingOccurrences(of: "\n", with: " "))
+            )
+            if !cleaned.isEmpty {
+                cues.append((max(0, startMS / 1000), cleaned))
+            }
+        }
+        return cues
+    }
+
     private static func parseYouTubeCaptionXMLToBlocks(_ xml: String) -> [ContentBlock] {
         var cues: [(startSec: Int, text: String)] = []
+        let trimmedInput = xml.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // YouTube `json3` caption payload: {"events":[{"tStartMs":12340,"segs":[{"utf8":"..."}]}]}
+        if trimmedInput.hasPrefix("{") {
+            cues = parseYouTubeJSON3Cues(from: trimmedInput)
+        }
 
         // Standard YouTube timedtext XML: <text start="12.34" dur="3.5">...</text>
-        let textRegex = #/<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>/#.ignoresCase()
-        for match in xml.matches(of: textRegex) {
-            let startSec = max(0, Int((Double(match.output.1) ?? 0).rounded(.down)))
-            let rawBody = String(match.output.2)
-            let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
-            if !cleaned.isEmpty {
-                cues.append((startSec, cleaned))
+        if cues.isEmpty {
+            let textRegex = #/<text\b[^>]*start\s*=\s*["']([0-9.]+)["'][^>]*>([\s\S]*?)</text>/#.ignoresCase()
+            for match in xml.matches(of: textRegex) {
+                let startSec = max(0, Int((Double(match.output.1) ?? 0).rounded(.down)))
+                let rawBody = String(match.output.2)
+                let cleaned = normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(decodeHTMLEntities(rawBody))))
+                if !cleaned.isEmpty {
+                    cues.append((startSec, cleaned))
+                }
             }
         }
 
@@ -2222,6 +2262,11 @@ public enum LiveWebArticleExtractor {
                     cues.append((startSec, cleaned))
                 }
             }
+        }
+
+        // Fallback json3 when response had leading BOM/prefix before `{`
+        if cues.isEmpty && trimmedInput.contains("\"events\"") {
+            cues = parseYouTubeJSON3Cues(from: trimmedInput)
         }
 
         guard !cues.isEmpty else { return [] }

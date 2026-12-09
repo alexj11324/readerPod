@@ -305,7 +305,9 @@ public enum FolioLiveClient {
         allowExternalContext: Bool,
         responseLanguage: SupportedLanguage,
         existingThreadID: String?,
-        history: [FolioMessage] = []
+        history: [FolioMessage] = [],
+        mode: String? = nil,
+        onDelta: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> Result<LiveResponse, FolioError> {
         // Direct Cloudflare Edge -> Vertex AI grounded Folio (works for ANY local or synced article)
         let edgeResult = await sendEdgeAsk(
@@ -314,7 +316,9 @@ public enum FolioLiveClient {
             selectedBlock: selectedBlock,
             allowExternalContext: allowExternalContext,
             responseLanguage: responseLanguage,
-            history: history
+            history: history,
+            mode: mode,
+            onDelta: onDelta
         )
         let edgeError: FolioError
         switch edgeResult {
@@ -450,6 +454,11 @@ public enum FolioLiveClient {
         }
     }
 
+    private struct EdgeGroundingSourceDTO: Decodable {
+        let title: String?
+        let url: String?
+    }
+
     private struct EdgeAskResponse: Decodable {
         struct EdgeCitation: Decodable {
             let locator_id: String
@@ -458,7 +467,98 @@ public enum FolioLiveClient {
         let provider_model: String?
         let answer_markdown: String
         let citations: [EdgeCitation]?
+        let grounding_sources: [EdgeGroundingSourceDTO]?
         let suggested_follow_ups: [String]?
+    }
+
+    private struct EdgeStreamEventDTO: Decodable {
+        let type: String
+        let delta: String?
+        let markdown: String?
+        let provider_model: String?
+        let mode: String?
+        let answer_markdown: String?
+        let citations: [EdgeAskResponse.EdgeCitation]?
+        let grounding_used: Bool?
+        let grounding_queries: [String]?
+        let grounding_sources: [EdgeGroundingSourceDTO]?
+        let suggested_follow_ups: [String]?
+        let cached: Bool?
+        let message: String?
+    }
+
+    private static func sanitizeExternalSources(
+        _ raw: [EdgeGroundingSourceDTO]?,
+        articleCanonicalURL: String
+    ) -> [FolioExternalSource] {
+        guard let raw, !raw.isEmpty else { return [] }
+        let normalizedArticleURL = articleCanonicalURL
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        var seen: Set<String> = []
+        return raw.compactMap { src in
+            guard let rawURL = src.url?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURL.isEmpty,
+                  rawURL.lowercased() != normalizedArticleURL,
+                  let parsed = URL(string: rawURL),
+                  let scheme = parsed.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                return nil
+            }
+            let dedupeKey = rawURL.lowercased()
+            guard seen.insert(dedupeKey).inserted else { return nil }
+            let host = parsed.host ?? ""
+            let trimmedTitle = src.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = (trimmedTitle?.isEmpty == false)
+                ? trimmedTitle!
+                : (host.isEmpty ? rawURL : host)
+            return FolioExternalSource(
+                title: resolvedTitle,
+                domain: host,
+                url: rawURL
+            )
+        }
+    }
+
+    private static func buildEdgeMessage(
+        answerMarkdown: String,
+        rawCitations: [EdgeAskResponse.EdgeCitation]?,
+        rawGroundingSources: [EdgeGroundingSourceDTO]?,
+        rawFollowUps: [String]?,
+        validBlocks: [ContentBlock],
+        articleCanonicalURL: String
+    ) -> FolioMessage {
+        let mappedCitations: [FolioCitation] = (rawCitations ?? []).enumerated().map { idx, cit in
+            let fallbackText = validBlocks.first(where: { $0.locatorID == cit.locator_id })?.plainText ?? ""
+            let snippet = (cit.quoted_text?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? String(fallbackText.prefix(140))
+            return FolioCitation(
+                index: idx + 1,
+                locatorID: cit.locator_id,
+                quotedSnippet: snippet,
+                verified: true
+            )
+        }
+        let (verifiedCitations, localStripped) = FolioGroundingGate.verifyCitations(
+            mappedCitations,
+            validBlocks: validBlocks
+        )
+        let externalSources = sanitizeExternalSources(
+            rawGroundingSources,
+            articleCanonicalURL: articleCanonicalURL
+        )
+        let sanitizedFollowUps = sanitizeSuggestedFollowUps(rawFollowUps)
+        return FolioMessage(
+            id: UUID().uuidString.lowercased(),
+            isUser: false,
+            text: answerMarkdown,
+            evidenceKind: externalSources.isEmpty ? .inArticle : .externalRetrieval,
+            citations: verifiedCitations,
+            externalSources: externalSources,
+            suggestedFollowUps: sanitizedFollowUps,
+            strippedCitationCount: localStripped,
+            isOnDeviceFallback: false
+        )
     }
 
     private static func sanitizeSuggestedFollowUps(_ raw: [String]?) -> [String] {
@@ -484,7 +584,9 @@ public enum FolioLiveClient {
         selectedBlock: ContentBlock?,
         allowExternalContext: Bool,
         responseLanguage: SupportedLanguage,
-        history: [FolioMessage]
+        history: [FolioMessage],
+        mode: String? = nil,
+        onDelta: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> Result<LiveResponse, FolioError> {
         let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "divider"
@@ -492,16 +594,17 @@ public enum FolioLiveClient {
         }
         guard !blocks.isEmpty else { return .failure(.emptyArticle) }
 
+        let endpointName = (mode == "summary") ? "summary" : "ask"
         let url = LiveServicesManager.apiBaseURL
             .appendingPathComponent("co-reader")
             .appendingPathComponent("co-reader")
-            .appendingPathComponent("ask")
+            .appendingPathComponent(endpointName)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 60
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -561,7 +664,7 @@ public enum FolioLiveClient {
             ]
         }
 
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "article_title": item.title,
             "question": String(questionText.prefix(4000)),
             "response_language": responseLanguage.rawValue,
@@ -574,13 +677,16 @@ public enum FolioLiveClient {
                 ]
             }
         ]
+        if let mode, !mode.isEmpty {
+            payload["mode"] = mode
+        }
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
             return .failure(.serverError(0))
         }
         request.httpBody = bodyData
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .failure(.serverError(0))
             }
@@ -590,37 +696,122 @@ public enum FolioLiveClient {
             guard (200...299).contains(http.statusCode) else {
                 return .failure(.serverError(http.statusCode))
             }
-            let decoded = try JSONDecoder().decode(EdgeAskResponse.self, from: data)
-            let trimmedAnswer = decoded.answer_markdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedAnswer.isEmpty else { return .failure(.serverError(204)) }
 
-            let rawCitations: [FolioCitation] = (decoded.citations ?? []).enumerated().map { idx, cit in
-                let fallbackText = blocks.first(where: { $0.locatorID == cit.locator_id })?.plainText ?? ""
-                let snippet = (cit.quoted_text?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                    ?? String(fallbackText.prefix(140))
-                return FolioCitation(
-                    index: idx + 1,
-                    locatorID: cit.locator_id,
-                    quotedSnippet: snippet,
-                    verified: true
+            let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+            if contentType.contains("text/event-stream") {
+                var parser = SSEEventParser()
+                var accumulatedText = ""
+                var doneEvent: EdgeStreamEventDTO?
+                var streamErrorMessage: String?
+                var finished = false
+                let decoder = JSONDecoder()
+
+                func handleSSEEvent(_ sseEvent: SSEEvent) {
+                    guard let eventData = sseEvent.data.data(using: .utf8),
+                          let event = try? decoder.decode(EdgeStreamEventDTO.self, from: eventData) else {
+                        return
+                    }
+                    switch event.type {
+                    case "delta":
+                        if let cumulative = event.markdown, !cumulative.isEmpty {
+                            accumulatedText = cumulative
+                        } else if let chunk = event.delta, !chunk.isEmpty {
+                            accumulatedText += chunk
+                        }
+                        if !accumulatedText.isEmpty {
+                            onDelta?(accumulatedText)
+                        }
+                    case "done":
+                        doneEvent = event
+                        finished = true
+                    case "error":
+                        streamErrorMessage = event.message ?? "Upstream stream error"
+                        finished = true
+                    default:
+                        break
+                    }
+                }
+
+                for try await byte in bytes {
+                    if Task.isCancelled {
+                        return .failure(.cancelled)
+                    }
+                    if let sseEvent = parser.feed(byte) {
+                        handleSSEEvent(sseEvent)
+                        if finished { break }
+                    }
+                }
+                if !finished {
+                    if Task.isCancelled {
+                        return .failure(.cancelled)
+                    }
+                    for sseEvent in parser.finish() {
+                        handleSSEEvent(sseEvent)
+                        if finished { break }
+                    }
+                }
+
+                if Task.isCancelled {
+                    return .failure(.cancelled)
+                }
+
+                if let done = doneEvent {
+                    let doneAnswer = done.answer_markdown?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmedAnswer = (doneAnswer?.isEmpty == false)
+                        ? doneAnswer!
+                        : accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedAnswer.isEmpty else {
+                        return .failure(.serverError(204))
+                    }
+                    let message = buildEdgeMessage(
+                        answerMarkdown: trimmedAnswer,
+                        rawCitations: done.citations,
+                        rawGroundingSources: done.grounding_sources,
+                        rawFollowUps: done.suggested_follow_ups,
+                        validBlocks: blocks,
+                        articleCanonicalURL: item.canonicalURL
+                    )
+                    return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
+                }
+
+                let fallbackAnswer = accumulatedText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fallbackAnswer.isEmpty {
+                    let message = buildEdgeMessage(
+                        answerMarkdown: fallbackAnswer,
+                        rawCitations: nil,
+                        rawGroundingSources: nil,
+                        rawFollowUps: nil,
+                        validBlocks: blocks,
+                        articleCanonicalURL: item.canonicalURL
+                    )
+                    return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
+                }
+
+                return .failure(.serverError(streamErrorMessage != nil ? 502 : 204))
+            } else {
+                var rawBytes: [UInt8] = []
+                rawBytes.reserveCapacity(4096)
+                for try await byte in bytes {
+                    if Task.isCancelled {
+                        return .failure(.cancelled)
+                    }
+                    rawBytes.append(byte)
+                }
+                let data = Data(rawBytes)
+                let decoded = try JSONDecoder().decode(EdgeAskResponse.self, from: data)
+                let trimmedAnswer = decoded.answer_markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedAnswer.isEmpty else { return .failure(.serverError(204)) }
+
+                let message = buildEdgeMessage(
+                    answerMarkdown: trimmedAnswer,
+                    rawCitations: decoded.citations,
+                    rawGroundingSources: decoded.grounding_sources,
+                    rawFollowUps: decoded.suggested_follow_ups,
+                    validBlocks: blocks,
+                    articleCanonicalURL: item.canonicalURL
                 )
+                return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
             }
-            let (verifiedCitations, localStripped) = FolioGroundingGate.verifyCitations(rawCitations, validBlocks: blocks)
-
-            let sanitizedFollowUps = sanitizeSuggestedFollowUps(decoded.suggested_follow_ups)
-
-            let message = FolioMessage(
-                id: UUID().uuidString.lowercased(),
-                isUser: false,
-                text: trimmedAnswer,
-                evidenceKind: .inArticle,
-                citations: verifiedCitations,
-                externalSources: [],
-                suggestedFollowUps: sanitizedFollowUps,
-                strippedCitationCount: localStripped,
-                isOnDeviceFallback: false
-            )
-            return .success(LiveResponse(message: message, threadID: "edge-\(item.id)"))
         } catch {
             return .failure(mapError(error))
         }
