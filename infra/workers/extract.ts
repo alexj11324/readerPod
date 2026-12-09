@@ -3154,6 +3154,70 @@ function buildBlocklistedResponse(
   );
 }
 
+/**
+ * Unwraps legacy saved Techmeme permalink URLs (`https://www.techmeme.com/YYMMDD/pN`)
+ * to the real underlying publisher article URL so Readability never extracts Techmeme's
+ * homepage list or "Featured Podcasts" sidebar as article content.
+ */
+async function unwrapTechmemePermalinkIfNeeded(parsedUrl: URL): Promise<URL | null> {
+  const host = parsedUrl.hostname.toLowerCase();
+  if (host !== "techmeme.com" && host !== "www.techmeme.com") return null;
+  const pathMatch = /^\/(\d{6})\/p(\d+)\b/i.exec(parsedUrl.pathname);
+  if (!pathMatch) return null;
+  const anchorToken = `${pathMatch[1]}/p${pathMatch[2]}`;
+  const anchorId = `a${pathMatch[1]}p${pathMatch[2]}`;
+
+  try {
+    const feedResp = await fetch("https://www.techmeme.com/feed.xml", {
+      headers: { "User-Agent": DESKTOP_USER_AGENT, Accept: "application/rss+xml, text/xml" },
+    });
+    if (feedResp.ok) {
+      const xml = await feedResp.text();
+      const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = itemRegex.exec(xml)) !== null) {
+        const block = m[1] || "";
+        if (!block.toLowerCase().includes(anchorToken.toLowerCase())) continue;
+        const descMatch = /<description\b[^>]*>([\s\S]*?)<\/description>/i.exec(block);
+        const desc = (descMatch?.[1] || "")
+          .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+          .replace(/&amp;/gi, "&")
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+          .replace(/&quot;/gi, '"');
+        const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(desc);
+        const candidate = headlineMatch?.[1]?.trim();
+        if (candidate && /^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
+          return new URL(candidate);
+        }
+      }
+    }
+  } catch {
+    // Fall through to HTML anchor inspection
+  }
+
+  try {
+    const htmlResp = await fetch(parsedUrl.toString(), {
+      headers: { "User-Agent": DESKTOP_USER_AGENT, Accept: "text/html" },
+    });
+    if (htmlResp.ok) {
+      const html = await htmlResp.text();
+      const idIdx = html.toLowerCase().indexOf(anchorId.toLowerCase());
+      if (idIdx >= 0) {
+        const slice = html.slice(idIdx, idIdx + 4000);
+        const linkMatch = /<a\b[^>]*class\s*=\s*["'][^"']*ourh[^"']*["'][^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(slice)
+          || /<a\b[^>]*\bhref\s*=\s*["'](https?:\/\/(?!www\.techmeme\.com|techmeme\.com)[^"']+)["'][^>]*class\s*=\s*["'][^"']*ourh/i.exec(slice);
+        if (linkMatch?.[1]) {
+          return new URL(linkMatch[1].replace(/&amp;/gi, "&").trim());
+        }
+      }
+    }
+  } catch {
+    // Ignore unwrap failure
+  }
+  return null;
+}
+
 export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
@@ -3184,6 +3248,12 @@ export async function handleWebExtract(
     }
 
     const suppliedHtml = typeof body.html === "string" ? body.html : "";
+    if (!suppliedHtml.trim()) {
+      const unwrappedTechmeme = await unwrapTechmemePermalinkIfNeeded(parsedUrl);
+      if (unwrappedTechmeme) {
+        parsedUrl = unwrappedTechmeme;
+      }
+    }
     let effectiveUrl = parsedUrl.toString();
 
     if (!suppliedHtml.trim() && isPrivateOrBlockedHost(parsedUrl.hostname)) {

@@ -736,4 +736,47 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       );
     }
   });
+
+  it("unwraps Techmeme RSS aggregator permalinks to real target article URLs, real publisher domains, and HTTPS covers", () => {
+    const techmemeSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "techmeme");
+    assert.ok(techmemeSource);
+    const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel>
+        <item>
+          <title>The UK government launches its National Cyber Action Plan (Alexander Martin/The Record)</title>
+          <link>https://www.techmeme.com/261209/p18#a261209p18</link>
+          <description><![CDATA[<A HREF="https://therecord.media/uk-national-cyber-action-plan"><IMG SRC="http://www.techmeme.com/261209/i18.jpg"></A>
+          <P><A HREF="https://www.techmeme.com/261209/p18#a261209p18"><IMG SRC="http://www.techmeme.com/img/pml.png"></A> Alexander Martin / <A HREF="https://therecord.media/">The Record</A>:<BR>
+          <SPAN STYLE="font-size:1.3em;"><B><A HREF="https://therecord.media/uk-national-cyber-action-plan">The UK government launches its National Cyber Action Plan</A></B></SPAN>&nbsp; &mdash;&nbsp; The British government is launching its long-delayed National Cyber Action Plan on Wednesday.</P>]]></description>
+          <pubDate>Wed, 09 Dec 2026 06:05:00 -0500</pubDate>
+        </item>
+        <item>
+          <title>Techmeme self-only stub without destination link</title>
+          <link>https://www.techmeme.com/261209/p99#a261209p99</link>
+          <description><![CDATA[<A HREF="https://www.techmeme.com/261209/p99"><IMG SRC="http://www.techmeme.com/img/pml.png"></A>]]></description>
+        </item>
+      </channel></rss>`;
+
+    const items = parseRssOrAtomFeed(sampleXml, techmemeSource);
+    assert.equal(items.length, 1, "Techmeme items without external target URL must be skipped");
+    assert.equal(items[0].canonical_url, "https://therecord.media/uk-national-cyber-action-plan");
+    assert.equal(items[0].source_domain, "therecord.media");
+    assert.equal(items[0].source_name, "The Record");
+    assert.equal(items[0].author_name, "Alexander Martin");
+    assert.equal(items[0].title, "The UK government launches its National Cyber Action Plan");
+    assert.equal(items[0].cover_image_url, "https://www.techmeme.com/261209/i18.jpg");
+    assert.ok(items[0].summary.startsWith("The British government is launching"));
+
+    // Verify ALDaily assigns the underlying essay's domain, not aldaily.com
+    const aldailySource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "arts-and-letters-daily");
+    assert.ok(aldailySource);
+    const alXml = `<?xml version="1.0"?><rss version="2.0"><channel><item>
+      <title>How Harold Bloom Got John Ashbery</title>
+      <link>https://evankindley.substack.com/p/how-harold-bloom-got-john-ashbery</link>
+      <description>A close reading of literary influence.</description>
+    </item></channel></rss>`;
+    const alItems = parseRssOrAtomFeed(alXml, aldailySource);
+    assert.equal(alItems.length, 1);
+    assert.equal(alItems[0].source_domain, "evankindley.substack.com");
+  });
 });

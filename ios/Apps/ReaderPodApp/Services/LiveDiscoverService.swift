@@ -413,16 +413,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             reasonKind: resolvedReasonKind,
             reasonLabel: reasonLabel ?? fallbackTopic,
             publishedAt: parsedDate,
-            blocks: summary.isEmpty
-                ? []
-                : [
-                    ContentBlock(
-                        locatorID: "blk_0001_summary",
-                        position: 0,
-                        blockType: "paragraph",
-                        plainText: summary
-                    )
-                ]
+            // Leave blocks empty before on-demand extraction so ArticleReaderView shows its native loading skeleton
+            // instead of flashing a truncated RSS snippet or colliding on a shared placeholder locator ID.
+            blocks: []
         )
     }
 }

@@ -910,13 +910,118 @@ function extractImageUrl(block: string, htmlBodies: string[]): string | null {
       lower.includes("1x1") ||
       lower.includes("favicon") ||
       lower.includes("doubleclick") ||
+      lower.includes("/img/pml") ||
+      lower.endsWith("pml.png") ||
       lower.endsWith(".ico")
     ) {
       continue;
     }
+    // Upgrade plain http:// image URLs to https:// so iOS App Transport Security (ATS) does not block cover art.
+    if (candidate.startsWith("http://")) {
+      return `https://${candidate.slice("http://".length)}`;
+    }
     return candidate;
   }
   return null;
+}
+
+const LINK_AGGREGATOR_SLUGS = new Set([
+  "techmeme",
+  "arts-and-letters-daily",
+  "kagi-small-web",
+  "lobsters",
+  "hacker-news",
+]);
+
+function extractTechmemeTargetFromHtml(rawDesc: string): {
+  targetUrl: string | null;
+  publisherName: string | null;
+  cleanSummary: string | null;
+} {
+  if (!rawDesc) return { targetUrl: null, publisherName: null, cleanSummary: null };
+  const decoded = decodeHtmlEntities(rawDesc);
+
+  // 1. Techmeme's canonical headline anchor: <SPAN ...><B><A HREF="https://...">Headline</A></B></SPAN>
+  const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/i.exec(decoded);
+  let targetUrl: string | null = null;
+  if (headlineMatch?.[1]) {
+    const candidate = decodeHtmlEntities(headlineMatch[1]).trim();
+    if (/^https?:\/\//i.test(candidate) && !/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) {
+      targetUrl = candidate;
+    }
+  }
+
+  // 2. Fallback: first external non-techmeme link with a real article path (skip publisher homepage root links)
+  if (!targetUrl) {
+    const anchorRegex = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    let m: RegExpExecArray | null;
+    let rootFallback: string | null = null;
+    while ((m = anchorRegex.exec(decoded)) !== null) {
+      const candidate = decodeHtmlEntities(m[1]).trim();
+      if (!/^https?:\/\//i.test(candidate)) continue;
+      if (/\/\/(?:www\.)?techmeme\.com\b/i.test(candidate)) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.pathname && parsed.pathname !== "/" && parsed.pathname.length > 2) {
+          targetUrl = candidate;
+          break;
+        }
+        if (!rootFallback) rootFallback = candidate;
+      } catch {
+        continue;
+      }
+    }
+    if (!targetUrl) targetUrl = rootFallback;
+  }
+
+  // 3. Extract clean excerpt after the em-dash separator (omitting the duplicated "Author / Publisher: Headline —" prefix)
+  let cleanSummary: string | null = null;
+  const plainDesc = stripHtmlTags(rawDesc);
+  const dashIdx = plainDesc.indexOf("—");
+  if (dashIdx >= 0 && dashIdx < plainDesc.length - 20) {
+    const afterDash = plainDesc.slice(dashIdx + 1).trim();
+    if (afterDash.length >= 20) {
+      cleanSummary = afterDash;
+    }
+  }
+
+  // 4. Optional publisher name before the first colon in Techmeme's lead line (e.g. "Alexander Martin / The Record:")
+  let publisherName: string | null = null;
+  const leadMatch = /^([^:]{2,90}):/.exec(plainDesc);
+  if (leadMatch?.[1]) {
+    const parts = leadMatch[1].split("/").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      publisherName = parts[parts.length - 1];
+    } else if (parts.length === 1) {
+      publisherName = parts[0];
+    }
+  }
+
+  return { targetUrl, publisherName, cleanSummary };
+}
+
+function parseTechmemeTitleAttribution(rawTitle: string): {
+  cleanTitle: string;
+  authorName: string | null;
+  publisherName: string | null;
+} {
+  // Techmeme titles end with "(Author/Publisher)" or "(Publisher)"
+  const m = /^(.*?)\s*\(([^()]{2,80})\)\s*$/.exec(rawTitle.trim());
+  if (!m) return { cleanTitle: rawTitle.trim(), authorName: null, publisherName: null };
+  const cleanTitle = m[1].trim();
+  const paren = m[2].trim();
+  if (cleanTitle.length < 12) {
+    return { cleanTitle: rawTitle.trim(), authorName: null, publisherName: null };
+  }
+  const slashParts = paren.split("/").map((p) => p.trim()).filter(Boolean);
+  if (slashParts.length >= 2) {
+    return {
+      cleanTitle,
+      authorName: slashParts[0],
+      publisherName: slashParts[slashParts.length - 1],
+    };
+  }
+  return { cleanTitle, authorName: null, publisherName: paren };
 }
 
 function normalizeTopics(sourceTopics: string[], rawCategories: string[]): string[] {
@@ -1036,8 +1141,11 @@ export function parseRssOrAtomFeed(
     const block = match[1] || "";
 
     const rawTitle = extractTagContent(block, ["title"]);
-    const title = stripHtmlTags(rawTitle);
+    let title = stripHtmlTags(rawTitle);
     if (!title || title.length < 4) continue;
+
+    const rawContent = extractTagContent(block, ["content:encoded", "content"]);
+    const rawDesc = extractTagContent(block, ["description", "summary"]);
 
     let rawLink = isAtom ? extractAtomLink(block) : decodeHtmlEntities(extractTagContent(block, ["link"]));
     if (!rawLink) {
@@ -1046,17 +1154,35 @@ export function parseRssOrAtomFeed(
         rawLink = guid;
       }
     }
+
+    // Aggregator unwrapping: Techmeme RSS `<link>` points to Techmeme's homepage permalink
+    // (`techmeme.com/YYMMDD/pN`), NOT the actual article. Unwrap the real destination URL from `<description>`.
+    let resolvedSourceName = source.name;
+    let techmemeAuthor: string | null = null;
+    let techmemeCleanSummary: string | null = null;
+    if (source.slug === "techmeme" || /\/\/(?:www\.)?techmeme\.com\/\d{6}\/p\d+/i.test(rawLink)) {
+      const unwrapped = extractTechmemeTargetFromHtml(rawDesc);
+      if (!unwrapped.targetUrl) {
+        // Never emit a Techmeme homepage anchor into Discover if target URL cannot be unwrapped
+        continue;
+      }
+      rawLink = unwrapped.targetUrl;
+      techmemeCleanSummary = unwrapped.cleanSummary;
+      const attr = parseTechmemeTitleAttribution(title);
+      title = attr.cleanTitle;
+      techmemeAuthor = attr.authorName;
+      resolvedSourceName = attr.publisherName || unwrapped.publisherName || source.name;
+    }
+
     const canonicalUrl = canonicalizeUrl(rawLink);
     if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
     seenUrls.add(canonicalUrl);
 
-    const rawContent = extractTagContent(block, ["content:encoded", "content"]);
-    const rawDesc = extractTagContent(block, ["description", "summary"]);
     const contentText = stripHtmlTags(rawContent);
     const descText = stripHtmlTags(rawDesc);
     const primaryText = contentText.length >= descText.length ? contentText : descText;
 
-    let summary = descText || contentText;
+    let summary = techmemeCleanSummary || descText || contentText;
     if (summary.length > 260) {
       summary = `${summary.slice(0, 257).replace(/\s+\S*$/, "").trimEnd()}...`;
     }
@@ -1075,7 +1201,11 @@ export function parseRssOrAtomFeed(
       rawAuthor = extractTagContent(authorBlock, ["name"]) || authorBlock;
     }
     const authorName =
-      stripHtmlTags(rawAuthor).replace(/^by\s+/i, "").trim() || source.defaultAuthor || source.name;
+      techmemeAuthor ||
+      stripHtmlTags(rawAuthor).replace(/^by\s+/i, "").trim() ||
+      (resolvedSourceName !== source.name ? resolvedSourceName : "") ||
+      source.defaultAuthor ||
+      source.name;
 
     const rawDate = extractTagContent(block, ["pubDate", "published", "updated", "dc:date"]);
     const publishedAt = parseIsoDate(rawDate);
@@ -1089,6 +1219,18 @@ export function parseRssOrAtomFeed(
     const topics = normalizeTopics(source.topics, categories);
     const coverImageUrl = extractImageUrl(block, [rawContent, rawDesc]);
 
+    // For link aggregators (Techmeme, ALDaily, Kagi Small Web, Lobsters), store the REAL article's
+    // host as `source_domain` so favicons, diversity caps, and publisher provenance match the actual article.
+    let resolvedDomain = source.domain;
+    if (LINK_AGGREGATOR_SLUGS.has(source.slug)) {
+      try {
+        const host = new URL(canonicalUrl).hostname.replace(/^www\./, "").toLowerCase();
+        if (host) resolvedDomain = host;
+      } catch {
+        // Keep fallback source.domain
+      }
+    }
+
     results.push({
       id: stableArticleId(canonicalUrl),
       canonical_url: canonicalUrl,
@@ -1097,8 +1239,8 @@ export function parseRssOrAtomFeed(
       author_name: authorName,
       author_slug: slugify(authorName),
       source_slug: source.slug,
-      source_name: source.name,
-      source_domain: source.domain,
+      source_name: resolvedSourceName,
+      source_domain: resolvedDomain,
       cover_image_url: coverImageUrl,
       detected_language: "en",
       topics,

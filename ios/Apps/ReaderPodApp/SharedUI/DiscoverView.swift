@@ -406,6 +406,9 @@ public struct DiscoverEditorialCardView: View {
     public let onShowSimilar: () -> Void
     public let onNotInterested: (NotInterestedTarget) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var coverLoadFailed: Bool = false
+
     public init(
         card: DiscoverCardItem,
         eyebrow: String? = nil,
@@ -461,6 +464,16 @@ public struct DiscoverEditorialCardView: View {
         return DiscoverView.nonDuplicatedSummary(raw, title: displayedTitle)
     }
 
+    private var hasDisplayablePhoto: Bool {
+        guard !coverLoadFailed,
+              let raw = card.coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              URL(string: raw) != nil else {
+            return false
+        }
+        return true
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let eyebrow, !eyebrow.isEmpty {
@@ -472,76 +485,21 @@ public struct DiscoverEditorialCardView: View {
 
             ZStack(alignment: .topTrailing) {
                 Button(action: onOpen) {
-                    ZStack(alignment: .bottomLeading) {
-                        Color.clear
-                            .frame(height: cardHeight)
-                            .overlay {
-                                EditorialCardArtworkView(
-                                    coverImageURL: card.coverImageURL,
-                                    tone: card.editorialTone,
-                                    seed: card.id
-                                )
-                            }
-                            .clipped()
-
-                        // Crisp bottom legibility scrim
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: Color.black.opacity(0.18), location: 0.38),
-                                .init(color: Color.black.opacity(0.68), location: 0.72),
-                                .init(color: Color.black.opacity(0.88), location: 1.0)
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 4) {
-                                Text(card.primaryAuthor)
-                                    .lineLimit(1)
-                                Text("·")
-                                    .accessibilityHidden(true)
-                                Text(EditorialDateFormatter.shortLabel(for: card.publishedAt))
-                                    .lineLimit(1)
-                                    .layoutPriority(1)
-                                    .fixedSize()
-                                Text("·")
-                                    .accessibilityHidden(true)
-                                Text("\(max(1, card.readingTimeMinutes)) min")
-                                    .lineLimit(1)
-                                    .layoutPriority(1)
-                                    .fixedSize()
-                            }
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(Color.white.opacity(0.86))
-
-                            Text(displayedTitle)
-                                .font(.system(size: 19, weight: .bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(3)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-
-                            if !displayedSummary.isEmpty {
-                                Text(displayedSummary)
-                                    .font(.footnote)
-                                    .foregroundStyle(Color.white.opacity(0.84))
-                                    .lineLimit(3)
-                                    .multilineTextAlignment(.leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .padding(.top, 1)
-                            }
+                    Group {
+                        if hasDisplayablePhoto {
+                            photoCardBody
+                        } else {
+                            typographicCardBody
                         }
-                        .padding(16)
                     }
+                    .frame(maxWidth: .infinity)
                     .frame(height: cardHeight)
                     .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+                            .strokeBorder(Color.primary.opacity(hasDisplayablePhoto ? 0.06 : 0.09), lineWidth: 0.5)
                     )
-                    .shadow(color: Color.black.opacity(0.10), radius: 12, x: 0, y: 6)
+                    .shadow(color: Color.black.opacity(hasDisplayablePhoto ? 0.10 : 0.06), radius: 12, x: 0, y: 6)
                     .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -554,11 +512,19 @@ public struct DiscoverEditorialCardView: View {
 
                     Button(action: onSave) {
                         Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(hasDisplayablePhoto ? .white : .primary)
                             .frame(width: 28, height: 28)
-                            .background(Color.black.opacity(0.62), in: Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
+                            .background(
+                                hasDisplayablePhoto ? Color.black.opacity(0.62) : Color(.tertiarySystemFill),
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    hasDisplayablePhoto ? Color.white.opacity(0.28) : Color.primary.opacity(0.08),
+                                    lineWidth: 0.5
+                                )
+                            )
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -569,11 +535,19 @@ public struct DiscoverEditorialCardView: View {
                         cardMenuItems
                     } label: {
                         Image(systemName: "ellipsis")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(hasDisplayablePhoto ? .white : .primary)
                             .frame(width: 28, height: 28)
-                            .background(Color.black.opacity(0.62), in: Circle())
-                            .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.5))
+                            .background(
+                                hasDisplayablePhoto ? Color.black.opacity(0.62) : Color(.tertiarySystemFill),
+                                in: Circle()
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    hasDisplayablePhoto ? Color.white.opacity(0.28) : Color.primary.opacity(0.08),
+                                    lineWidth: 0.5
+                                )
+                            )
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -583,6 +557,140 @@ public struct DiscoverEditorialCardView: View {
                 .padding(.trailing, 4)
             }
         }
+        .onChange(of: card.coverImageURL) { _, _ in
+            coverLoadFailed = false
+        }
+    }
+
+    private var photoCardBody: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.clear
+                .frame(height: cardHeight)
+                .overlay {
+                    EditorialCardArtworkView(
+                        coverImageURL: card.coverImageURL,
+                        onFailure: { coverLoadFailed = true }
+                    )
+                }
+                .clipped()
+
+            // Crisp bottom legibility scrim
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: Color.black.opacity(0.18), location: 0.38),
+                    .init(color: Color.black.opacity(0.68), location: 0.72),
+                    .init(color: Color.black.opacity(0.88), location: 1.0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 4) {
+                    Text(card.primaryAuthor)
+                        .lineLimit(1)
+                    Text("·")
+                        .accessibilityHidden(true)
+                    Text(EditorialDateFormatter.shortLabel(for: card.publishedAt))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .fixedSize()
+                    Text("·")
+                        .accessibilityHidden(true)
+                    Text("\(max(1, card.readingTimeMinutes)) min")
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                        .fixedSize()
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Color.white.opacity(0.86))
+
+                Text(displayedTitle)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !displayedSummary.isEmpty {
+                    Text(displayedSummary)
+                        .font(.footnote)
+                        .foregroundStyle(Color.white.opacity(0.84))
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 1)
+                }
+            }
+            .padding(16)
+        }
+    }
+
+    /// Apple HIG / Matter-style typographic editorial card for articles with no cover photo
+    /// (zero artificial geometric clip-art; relies on clean semantic surface, publication mark, and serif typography).
+    private var typographicCardBody: some View {
+        let cardSurface = colorScheme == .dark
+            ? Color(.secondarySystemGroupedBackground)
+            : Color(.systemBackground)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                SourceFaviconView(
+                    domain: card.sourceDomain,
+                    fallbackTitle: card.primaryAuthor,
+                    size: 22,
+                    cornerRadius: 5
+                )
+
+                Text(card.primaryAuthor)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 88)
+            }
+            .padding(.top, 4)
+
+            Text(displayedTitle)
+                .font(.system(.title3, design: .serif).weight(.bold))
+                .foregroundStyle(.primary)
+                .lineLimit(4)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !displayedSummary.isEmpty {
+                Text(displayedSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(4)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 6) {
+                Text(EditorialDateFormatter.shortLabel(for: card.publishedAt))
+                    .lineLimit(1)
+                Text("·")
+                    .accessibilityHidden(true)
+                Text("\(max(1, card.readingTimeMinutes)) min")
+                    .lineLimit(1)
+                if let primaryTopic = card.topics.first, !primaryTopic.isEmpty {
+                    Spacer(minLength: 4)
+                    Text(primaryTopic.uppercased())
+                        .font(.caption2.weight(.semibold))
+                        .tracking(0.4)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(cardSurface)
     }
 
     @ViewBuilder
@@ -641,17 +749,15 @@ public struct DiscoverEditorialCardView: View {
     }
 }
 
-// MARK: - Editorial Photography + Geometric Art Fallback (Zero Blank Gradients)
+// MARK: - Editorial Photography + Native Apple HIG Shimmer Skeleton
 
 public struct EditorialCardArtworkView: View {
     public let coverImageURL: String?
-    public let tone: EditorialCoverTone
-    public let seed: String
+    public let onFailure: (() -> Void)?
 
-    public init(coverImageURL: String?, tone: EditorialCoverTone, seed: String) {
+    public init(coverImageURL: String?, onFailure: (() -> Void)? = nil) {
         self.coverImageURL = coverImageURL
-        self.tone = tone
-        self.seed = seed
+        self.onFailure = onFailure
     }
 
     public var body: some View {
@@ -660,86 +766,49 @@ public struct EditorialCardArtworkView: View {
             fillsParentFrame: true,
             cornerRadius: 0,
             contentMode: .fill,
+            onFailure: onFailure,
             placeholder: {
-                EditorialGeometricFallbackArt(tone: tone, seed: seed)
+                EditorialImageSkeletonView()
             },
             failure: {
-                EditorialGeometricFallbackArt(tone: tone, seed: seed)
+                Color(.secondarySystemGroupedBackground)
             }
         )
     }
 }
 
-/// Rich mid-century editorial geometric illustration fallback matching Figma `03A`
-/// so cards display crafted editorial artwork immediately before remote photography arrives.
-private struct EditorialGeometricFallbackArt: View {
-    let tone: EditorialCoverTone
-    let seed: String
-
-    private var palette: (bg: Color, primary: Color, secondary: Color, accent: Color) {
-        switch tone {
-        case .terracotta:
-            return (Color(red: 0.54, green: 0.37, blue: 0.24), Color(red: 0.72, green: 0.57, blue: 0.42),
-                    Color(red: 0.62, green: 0.22, blue: 0.16), Color(red: 0.85, green: 0.75, blue: 0.64))
-        case .sage:
-            return (Color(red: 0.68, green: 0.70, blue: 0.63), Color(red: 0.29, green: 0.42, blue: 0.38),
-                    Color(red: 0.82, green: 0.80, blue: 0.72), Color(red: 0.96, green: 0.95, blue: 0.88))
-        case .navy:
-            return (Color(red: 0.16, green: 0.26, blue: 0.38), Color(red: 0.34, green: 0.50, blue: 0.64),
-                    Color(red: 0.76, green: 0.83, blue: 0.88), Color(red: 0.90, green: 0.64, blue: 0.42))
-        case .warmPaper:
-            return (Color(red: 0.88, green: 0.85, blue: 0.79), Color(red: 0.64, green: 0.59, blue: 0.49),
-                    Color(red: 0.36, green: 0.42, blue: 0.39), Color(red: 0.95, green: 0.93, blue: 0.88))
-        case .slate:
-            return (Color(red: 0.22, green: 0.31, blue: 0.38), Color(red: 0.48, green: 0.62, blue: 0.70),
-                    Color(red: 0.78, green: 0.84, blue: 0.88), Color(red: 0.86, green: 0.52, blue: 0.38))
-        case .deepInk:
-            return (Color(red: 0.19, green: 0.34, blue: 0.28), Color(red: 0.46, green: 0.60, blue: 0.76),
-                    Color(red: 0.74, green: 0.82, blue: 0.78), Color(red: 0.94, green: 0.86, blue: 0.68))
-        }
-    }
+/// Subtle Apple HIG image loading skeleton (system secondary fill + gentle linear sweep,
+/// automatically reduced to a calm static fill when Reduce Motion is enabled).
+private struct EditorialImageSkeletonView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shimmerPhase: CGFloat = -1.0
 
     var body: some View {
-        let colors = palette
-        let hash = abs(seed.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) })
-        let isEven = hash.isMultiple(of: 2)
+        GeometryReader { geo in
+            ZStack {
+                Color(.secondarySystemFill)
 
-        Canvas { context, size in
-            let w = size.width
-            let h = size.height
-
-            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(colors.bg))
-
-            // Large soft editorial circle top-right
-            let d1 = w * 0.78
-            let c1 = CGPoint(
-                x: w * 0.5 + (isEven ? w * 0.26 : -w * 0.24),
-                y: h * 0.5 - h * 0.22
-            )
-            let rect1 = CGRect(x: c1.x - d1 / 2, y: c1.y - d1 / 2, width: d1, height: d1)
-            context.fill(Path(ellipseIn: rect1), with: .color(colors.primary.opacity(0.75)))
-
-            // Mid editorial stem / arch
-            let rw = w * 0.42
-            let rh = h * 0.34
-            let c2 = CGPoint(
-                x: w * 0.5 + (isEven ? -w * 0.16 : w * 0.18),
-                y: h * 0.5 - h * 0.04
-            )
-            let rect2 = CGRect(x: c2.x - rw / 2, y: c2.y - rh / 2, width: rw, height: rh)
-            context.fill(
-                Path(roundedRect: rect2, cornerRadius: 16, style: .continuous),
-                with: .color(colors.secondary.opacity(0.68))
-            )
-
-            // Crisp foreground geometric accent
-            let d3 = w * 0.34
-            let c3 = CGPoint(
-                x: w * 0.5 + (isEven ? -w * 0.22 : w * 0.20),
-                y: h * 0.5 + h * 0.12
-            )
-            let rect3 = CGRect(x: c3.x - d3 / 2, y: c3.y - d3 / 2, width: d3, height: d3)
-            context.fill(Path(ellipseIn: rect3), with: .color(colors.accent.opacity(0.85)))
+                if !reduceMotion {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: Color.white.opacity(0.14), location: 0.5),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .frame(width: max(120, geo.size.width * 0.75))
+                    .offset(x: shimmerPhase * geo.size.width * 1.4)
+                    .onAppear {
+                        shimmerPhase = -1.0
+                        withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
+                            shimmerPhase = 1.0
+                        }
+                    }
+                }
+            }
+            .clipped()
         }
     }
 }
@@ -814,59 +883,12 @@ public struct SimilarArticlesSheet: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: 14) {
                             ForEach(activeCandidates) { card in
-                                Button {
-                                    onOpen(card)
-                                } label: {
-                                    ZStack(alignment: .bottomLeading) {
-                                        EditorialCardArtworkView(
-                                            coverImageURL: card.coverImageURL,
-                                            tone: card.editorialTone,
-                                            seed: card.id
-                                        )
-
-                                        LinearGradient(
-                                            stops: [
-                                                .init(color: .clear, location: 0.0),
-                                                .init(color: Color.black.opacity(0.22), location: 0.38),
-                                                .init(color: Color.black.opacity(0.76), location: 0.74),
-                                                .init(color: Color.black.opacity(0.92), location: 1.0)
-                                            ],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-
-                                        VStack(alignment: .leading, spacing: 6) {
-                                            Text(card.primaryAuthor)
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(Color.white.opacity(0.84))
-                                                .lineLimit(1)
-
-                                            Text(displayedTitle(for: card))
-                                                .font(.headline.weight(.bold))
-                                                .foregroundStyle(.white)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-
-                                            let summary = displayedSummary(for: card)
-                                            Text(summary.isEmpty ? "\(max(1, card.readingTimeMinutes)) min" : "\(max(1, card.readingTimeMinutes)) min · \(summary)")
-                                                .font(.caption)
-                                                .foregroundStyle(Color.white.opacity(0.82))
-                                                .lineLimit(3)
-                                                .multilineTextAlignment(.leading)
-
-                                            Text(card.reasonLabel)
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.green)
-                                                .padding(.top, 2)
-                                        }
-                                        .padding(16)
-                                    }
-                                    .frame(width: 248, height: 300)
-                                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                                    .shadow(color: Color.black.opacity(0.12), radius: 10, y: 5)
-                                    .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
+                                SimilarArticleTileButton(
+                                    card: card,
+                                    title: displayedTitle(for: card),
+                                    summary: displayedSummary(for: card),
+                                    onOpen: { onOpen(card) }
+                                )
                             }
                         }
                         .scrollTargetLayout()
@@ -893,6 +915,125 @@ public struct SimilarArticlesSheet: View {
                 if !related.isEmpty { liveCandidates = related }
             }
         }
+    }
+}
+
+private struct SimilarArticleTileButton: View {
+    let card: DiscoverCardItem
+    let title: String
+    let summary: String
+    let onOpen: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var coverLoadFailed: Bool = false
+
+    private var hasPhoto: Bool {
+        guard !coverLoadFailed,
+              let raw = card.coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              URL(string: raw) != nil else {
+            return false
+        }
+        return true
+    }
+
+    var body: some View {
+        Button(action: onOpen) {
+            Group {
+                if hasPhoto {
+                    ZStack(alignment: .bottomLeading) {
+                        EditorialCardArtworkView(
+                            coverImageURL: card.coverImageURL,
+                            onFailure: { coverLoadFailed = true }
+                        )
+
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Color.black.opacity(0.22), location: 0.38),
+                                .init(color: Color.black.opacity(0.76), location: 0.74),
+                                .init(color: Color.black.opacity(0.92), location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(card.primaryAuthor)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.white.opacity(0.84))
+                                .lineLimit(1)
+
+                            Text(title)
+                                .font(.headline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+
+                            Text(summary.isEmpty ? "\(max(1, card.readingTimeMinutes)) min" : "\(max(1, card.readingTimeMinutes)) min · \(summary)")
+                                .font(.caption)
+                                .foregroundStyle(Color.white.opacity(0.82))
+                                .lineLimit(3)
+                                .multilineTextAlignment(.leading)
+
+                            Text(card.reasonLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .padding(.top, 2)
+                        }
+                        .padding(16)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            SourceFaviconView(
+                                domain: card.sourceDomain,
+                                fallbackTitle: card.primaryAuthor,
+                                size: 20,
+                                cornerRadius: 5
+                            )
+                            Text(card.primaryAuthor)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Text(title)
+                            .font(.system(.headline, design: .serif).weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+
+                        if !summary.isEmpty {
+                            Text(summary)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(4)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        Spacer(minLength: 0)
+
+                        Text("\(max(1, card.readingTimeMinutes)) min · \(card.reasonLabel)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground))
+                }
+            }
+            .frame(width: 248, height: 300)
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(hasPhoto ? 0.06 : 0.09), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(hasPhoto ? 0.12 : 0.06), radius: 10, y: 5)
+            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        }
+        .buttonStyle(.plain)
     }
 }
 

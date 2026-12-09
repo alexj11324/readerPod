@@ -387,6 +387,19 @@ public extension ReaderPodAppStore {
                 )
             }
         case .success, .failure:
+            if updated.blocks.isEmpty {
+                let fallbackSummary = updated.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !fallbackSummary.isEmpty {
+                    updated.blocks = [
+                        ContentBlock(
+                            locatorID: LocatorBuilder.blockLocator(position: 0, plainText: fallbackSummary),
+                            position: 0,
+                            blockType: "paragraph",
+                            plainText: fallbackSummary
+                        )
+                    ]
+                }
+            }
             updated.importStatus = "ready"
         }
         return updated

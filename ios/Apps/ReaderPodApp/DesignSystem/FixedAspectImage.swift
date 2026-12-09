@@ -146,7 +146,19 @@ public final class RemoteImageCache: @unchecked Sendable {
             return image
         }
 
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15)
+        // Upgrade plain http:// image URLs to https:// defensively so iOS ATS never blocks legacy covers.
+        let fetchURL: URL = {
+            if url.scheme?.lowercased() == "http",
+               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                comps.scheme = "https"
+                if let upgraded = comps.url {
+                    return upgraded
+                }
+            }
+            return url
+        }()
+
+        var request = URLRequest(url: fetchURL, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15)
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         let lowerHost = url.host?.lowercased() ?? ""
         if lowerHost.contains("wikimedia.org") || lowerHost.contains("wikipedia.org") {
@@ -287,6 +299,7 @@ public final class RemoteImageCache: @unchecked Sendable {
 public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
     private let url: URL
     private let placeholderDelay: Duration?
+    private let onFailure: (() -> Void)?
     private let content: (Image) -> Content
     private let placeholder: () -> Placeholder
     private let failure: () -> Failure
@@ -299,12 +312,14 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
     public init(
         url: URL,
         placeholderDelay: Duration? = nil,
+        onFailure: (() -> Void)? = nil,
         @ViewBuilder content: @escaping (Image) -> Content,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.url = url
         self.placeholderDelay = placeholderDelay
+        self.onFailure = onFailure
         self.content = content
         self.placeholder = placeholder
         self.failure = failure
@@ -366,6 +381,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 didFail = false
             } else {
                 didFail = true
+                onFailure?()
             }
         }
     }
@@ -385,6 +401,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let contentMode: ContentMode
     private let enableFullScreenTap: Bool
     private let onOpenFullScreen: ((URL) -> Void)?
+    private let onFailure: (() -> Void)?
     private let placeholder: () -> Placeholder
     private let failure: () -> Failure
 
@@ -398,6 +415,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         contentMode: ContentMode = .fill,
         enableFullScreenTap: Bool = false,
         onOpenFullScreen: ((URL) -> Void)? = nil,
+        onFailure: (() -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -408,6 +426,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.contentMode = contentMode
         self.enableFullScreenTap = enableFullScreenTap
         self.onOpenFullScreen = onOpenFullScreen
+        self.onFailure = onFailure
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -419,6 +438,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         contentMode: ContentMode = .fill,
         enableFullScreenTap: Bool = false,
         onOpenFullScreen: ((URL) -> Void)? = nil,
+        onFailure: (() -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -429,6 +449,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.contentMode = contentMode
         self.enableFullScreenTap = enableFullScreenTap
         self.onOpenFullScreen = onOpenFullScreen
+        self.onFailure = onFailure
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -442,6 +463,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         contentMode: ContentMode = .fill,
         enableFullScreenTap: Bool = false,
         onOpenFullScreen: ((URL) -> Void)? = nil,
+        onFailure: (() -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -452,6 +474,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
         self.contentMode = contentMode
         self.enableFullScreenTap = enableFullScreenTap
         self.onOpenFullScreen = onOpenFullScreen
+        self.onFailure = onFailure
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -462,6 +485,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                 if let url {
                     CachedRemoteImage(
                         url: url,
+                        onFailure: onFailure,
                         content: { image in
                             image
                                 .resizable()

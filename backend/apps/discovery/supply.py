@@ -315,6 +315,28 @@ def seed_discover_v2_multi_category_sources() -> list[DiscoverySource]:
     return seeded
 
 
+def _unwrap_techmeme_link(link: str, raw_desc: str) -> str | None:
+    """Unwrap Techmeme homepage permalink URLs (`techmeme.com/YYMMDD/pN`) to the actual article URL."""
+    if not re.search(r"//(?:www\.)?techmeme\.com/\d{6}/p\d+", link, re.I):
+        return link
+    headline_match = re.search(
+        r"<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"']",
+        raw_desc,
+        re.I,
+    )
+    if headline_match:
+        candidate = html.unescape(headline_match.group(1)).strip()
+        if candidate.startswith(("http://", "https://")) and "techmeme.com" not in candidate.lower():
+            return candidate
+    for match in re.finditer(r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"']", raw_desc, re.I):
+        candidate = html.unescape(match.group(1)).strip()
+        if candidate.startswith(("http://", "https://")) and "techmeme.com" not in candidate.lower():
+            parsed_cand = urlsplit(candidate)
+            if parsed_cand.path and parsed_cand.path not in ("/", ""):
+                return candidate
+    return None
+
+
 def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) -> list[RawCandidateItem]:
     """Parse RSS/Atom XML into honest RawCandidateItems (missing pubDate -> None, never now())."""
     parsed = feedparser.parse(raw_xml)
@@ -322,6 +344,12 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
     for idx, entry in enumerate((parsed.entries or [])[:max_items], start=1):
         link = str(entry.get("link") or "").strip()
         title = _strip_html(str(entry.get("title") or ""))
+        raw_desc = str(entry.get("summary") or entry.get("description") or "")
+        if source.site_domain == "techmeme.com" or "techmeme.com/" in link.lower():
+            unwrapped = _unwrap_techmeme_link(link, raw_desc)
+            if not unwrapped:
+                continue
+            link = unwrapped
         if not link or not title:
             continue
         pub_dt: datetime | None = None
@@ -344,7 +372,6 @@ def parse_rss_candidates(raw_xml: str, source: DiscoverySource, max_items: int) 
                 except (TypeError, ValueError):
                     continue
 
-        raw_desc = str(entry.get("summary") or entry.get("description") or "")
         summary = _strip_html(raw_desc)[:320]
         authors: list[str] = []
         if entry.get("author"):
