@@ -106,11 +106,13 @@ CF_AI_GATEWAY_ACCOUNT_ID = os.environ.get("CF_AI_GATEWAY_ACCOUNT_ID", "")
 CF_AI_GATEWAY_ID = os.environ.get("CF_AI_GATEWAY_ID", "")
 CF_AIG_TOKEN = os.environ.get("CF_AIG_TOKEN", CLOUDFLARE_AI_GATEWAY_TOKEN)
 CF_AIG_BYOK_ALIAS = os.environ.get("CF_AIG_BYOK_ALIAS", "")
+CF_AIG_FIRECRAWL_PROVIDER = os.environ.get("CF_AIG_FIRECRAWL_PROVIDER", "")
 AI_GATEWAY_MODEL = os.environ.get(
     "AI_GATEWAY_MODEL",
     os.environ.get("CLOUDFLARE_AI_GATEWAY_MODEL", "google-ai-studio/gemini-2.5-flash"),
 )
 AI_PROVIDER_API_KEY = os.environ.get("AI_PROVIDER_API_KEY", "")
 
-# Content Acquisition (ADR 0005)
+# Content Acquisition (ADR 0005 & ADR 0020)
 FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
+RSSHUB_BASE_URL = os.environ.get("RSSHUB_BASE_URL", "")

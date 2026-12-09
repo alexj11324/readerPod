@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx2
 import pytest
@@ -592,7 +593,8 @@ def test_daily_supply_24h_idempotency_xworkmind_podcasts_etag_and_zero_ai() -> N
         timeout: float,
     ) -> HttpConditionalResponse:
         fetch_log.append((url, etag))
-        if "xworkmind.com" in url:
+        host = (urlsplit(url).hostname or "").lower()
+        if host == "xworkmind.com" or host.endswith(".xworkmind.com"):
             return HttpConditionalResponse(status_code=200, text=SAMPLE_XWORKMIND_HTML)
         if url == kagi.feed_url:
             if etag == '"kagi-etag-1"':

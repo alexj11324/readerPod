@@ -380,6 +380,7 @@ public struct DiscoverView: View {
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 2)
+                .accessibilityHidden(true)
 
             Text("Everything in moderation!")
                 .font(.subheadline.weight(.semibold))
@@ -612,11 +613,20 @@ private struct SimilarArticleTileButton: View {
                 }
 
                 HStack(spacing: 6) {
+                    let resolvedTileAvatarURL = card.authorAvatarURL.flatMap(URL.init(string:))
+                        ?? AuthorAvatarCache.url(
+                            authorID: card.primaryAuthorID,
+                            itemID: card.articleID,
+                            authorName: card.primaryAuthor,
+                            domain: card.sourceDomain
+                        )
                     SourceFaviconView(
                         domain: card.sourceDomain,
                         fallbackTitle: card.primaryAuthor,
+                        artworkURL: resolvedTileAvatarURL,
                         size: 16,
-                        cornerRadius: 4
+                        cornerRadius: 4,
+                        isCircular: resolvedTileAvatarURL != nil
                     )
                     Text("\(card.primaryAuthor) · \(max(1, card.readingTimeMinutes)) min")
                         .font(.caption)

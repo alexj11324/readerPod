@@ -1,0 +1,1639 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  discoverAuthorViaLayer1,
+  matchRssHubRadarRoute,
+  parseFeedDocument,
+} from "../author-rsshub.ts";
+import {
+  enrichAuthorViaFirecrawl,
+  firecrawlBatchScrape,
+  firecrawlCrawl,
+  firecrawlMap,
+  firecrawlMonitorPayload,
+  firecrawlScrapeAuthor,
+  firecrawlSearch,
+  resolveFirecrawlTransport,
+} from "../author-firecrawl.ts";
+import {
+  AUTHOR_AVATAR_CACHE_CONTROL,
+  AUTHOR_AVATAR_MAX_BYTES,
+  authorRegistryByCompositeKey,
+  authorRegistryByIdKey,
+  authorRegistryPersonalSiteKey,
+  computeDeterministicAuthorId,
+  detectImageMagicBytes,
+  disambiguateAuthorIdentityWithJev,
+  handleAuthorAvatarServe,
+  lookupAuthorRegistry,
+  mirrorAuthorAvatarToR2,
+  saveAuthorRegistryRecord,
+} from "../author-registry.ts";
+import { handleAuthorResolve } from "../authors.ts";
+import { handleDiscoverFeed, refreshDiscoverCatalog } from "../discover.ts";
+import { handleWebExtract } from "../extract.ts";
+import worker from "../index.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKERS_DIR = path.resolve(__dirname, "..");
+
+const SHARED_WIRE_CONTRACT_KEYS = [
+  "author_id",
+  "domain",
+  "display_name",
+  "is_personal_site",
+  "avatar_url",
+  "avatar_source",
+  "avatar_license",
+  "avatar_attribution",
+  "feed_url",
+  "bio",
+  "same_as",
+  "articles",
+  "article_count",
+  "source",
+  "enrichment_layer",
+  "enrichment_status",
+  "stale_while_revalidate",
+  "cached_at",
+  "identity_conflict",
+];
+
+// Minimal valid 1x1 PNG binary (magic bytes 89 50 4E 47 0D 0A 1A 0A + IHDR/IDAT/IEND)
+const VALID_PNG_BYTES = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+  0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+  0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+  0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+  0x42, 0x60, 0x82,
+]);
+
+// Minimal JPEG magic bytes
+const VALID_JPEG_BYTES = new Uint8Array([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46,
+  0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+  0xff, 0xd9,
+]);
+
+function createMemoryR2() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      const entry = store.get(key);
+      if (!entry) return null;
+      const isBinary = entry.value instanceof Uint8Array || entry.value instanceof ArrayBuffer;
+      const bytes = isBinary
+        ? entry.value instanceof Uint8Array
+          ? entry.value
+          : new Uint8Array(entry.value)
+        : new TextEncoder().encode(String(entry.value));
+      return {
+        key,
+        size: bytes.byteLength,
+        body: null,
+        httpMetadata: entry.options?.httpMetadata,
+        customMetadata: entry.options?.customMetadata,
+        async json() {
+          return JSON.parse(typeof entry.value === "string" ? entry.value : new TextDecoder().decode(bytes));
+        },
+        async text() {
+          return typeof entry.value === "string" ? entry.value : new TextDecoder().decode(bytes);
+        },
+        async arrayBuffer() {
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+      };
+    },
+    async put(key, value, options) {
+      store.set(key, { value, options });
+    },
+    async delete(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) store.delete(k);
+    },
+  };
+}
+
+function createMemoryQueue() {
+  const sent = [];
+  return {
+    sent,
+    async send(msg) {
+      sent.push(msg);
+    },
+    async sendBatch(items) {
+      for (const item of items) sent.push(item.body);
+    },
+  };
+}
+
+function createWaitUntilCtx() {
+  const pending = [];
+  return {
+    pending,
+    waitUntil(p) {
+      pending.push(Promise.resolve(p));
+    },
+    async flush() {
+      await Promise.all(pending);
+    },
+  };
+}
+
+describe("Author Registry V2 — Layer 1 (RSSHub / Radar / Native RSS)", () => {
+  it("parses RSS 2.0, Atom 1.0, and JSON Feed 1.1 extracting avatar, bio, covers, and up to 30 articles", () => {
+    const rssItems = Array.from({ length: 35 }, (_, idx) => {
+      const n = idx + 1;
+      return `<item>
+        <title><![CDATA[Investigation Part ${n}]]></title>
+        <link>https://example-writer.org/posts/part-${n}</link>
+        <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+        <dc:creator>Elena Vance</dc:creator>
+        <description><![CDATA[<p>Deep reporting on item ${n}.</p>]]></description>
+        <media:content url="https://cdn.example-writer.org/cover-${n}.jpg" medium="image" />
+      </item>`;
+    }).join("\n");
+
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:media="http://search.yahoo.com/mrss/" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+        <channel>
+          <title>Elena Vance Dispatches</title>
+          <description>Independent essays on geopolitics and finance.</description>
+          <itunes:image href="https://cdn.example-writer.org/elena-portrait.jpg" />
+          ${rssItems}
+        </channel>
+      </rss>`;
+
+    const parsedRss = parseFeedDocument(rssXml, "https://example-writer.org/feed.xml", "application/rss+xml");
+    assert.ok(parsedRss);
+    assert.equal(parsedRss.format, "rss");
+    assert.equal(parsedRss.avatarUrl, "https://cdn.example-writer.org/elena-portrait.jpg");
+    assert.equal(parsedRss.bio, "Independent essays on geopolitics and finance.");
+    assert.equal(parsedRss.articles.length, 30, "Must cap at 30 real articles");
+    assert.equal(parsedRss.articles[0].title, "Investigation Part 1");
+    assert.equal(parsedRss.articles[0].cover_image_url, "https://cdn.example-writer.org/cover-1.jpg");
+    assert.equal(parsedRss.articles[0].published_at, "2026-12-08T10:00:00.000Z");
+
+    const atomXml = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Marcus Atom Journal</title>
+        <subtitle>Notes on distributed systems.</subtitle>
+        <logo>https://marcus.dev/avatar.png</logo>
+        <author><name>Marcus Reid</name></author>
+        <entry>
+          <title>Consensus Without Tears</title>
+          <link rel="alternate" href="https://marcus.dev/consensus" />
+          <published>2026-11-20T08:30:00Z</published>
+          <summary>A clear walk through Raft and Paxos.</summary>
+        </entry>
+      </feed>`;
+    const parsedAtom = parseFeedDocument(atomXml, "https://marcus.dev/atom.xml", "application/atom+xml");
+    assert.ok(parsedAtom);
+    assert.equal(parsedAtom.format, "atom");
+    assert.equal(parsedAtom.avatarUrl, "https://marcus.dev/avatar.png");
+    assert.equal(parsedAtom.articles.length, 1);
+    assert.equal(parsedAtom.articles[0].url, "https://marcus.dev/consensus");
+
+    const jsonFeed = JSON.stringify({
+      version: "https://jsonfeed.org/version/1.1",
+      title: "Sora Notes",
+      description: "Essays on typography.",
+      authors: [{ name: "Sora Tanaka", avatar: "https://sora.design/portrait.webp" }],
+      items: [
+        {
+          id: "1",
+          url: "https://sora.design/optical-sizes",
+          title: "Optical Sizing in Modern UI",
+          summary: "How type responds to viewing distance.",
+          image: "https://sora.design/hero.jpg",
+          date_published: "2026-12-01T12:00:00Z",
+        },
+      ],
+    });
+    const parsedJson = parseFeedDocument(jsonFeed, "https://sora.design/feed.json", "application/feed+json");
+    assert.ok(parsedJson);
+    assert.equal(parsedJson.format, "json_feed");
+    assert.equal(parsedJson.avatarUrl, "https://sora.design/portrait.webp");
+    assert.equal(parsedJson.articles.length, 1);
+    assert.equal(parsedJson.articles[0].cover_image_url, "https://sora.design/hero.jpg");
+  });
+
+  it("resolves RSSHub Radar rules dynamically when RSSHUB_BASE_URL is configured and skips remote RSSHub when unset", async () => {
+    const radarRules = {
+      "example-journal.org": {
+        _name: "Example Journal",
+        ".": [
+          {
+            title: "Author Feed",
+            source: ["/profile/:slug", "/profile/:slug/*"],
+            target: "/example-journal/author/:slug",
+          },
+        ],
+      },
+    };
+    assert.equal(
+      matchRssHubRadarRoute(radarRules, "https://www.example-journal.org/profile/oliver-bullough"),
+      "/example-journal/author/oliver-bullough"
+    );
+
+    const originalFetch = globalThis.fetch;
+    const calledUrls = [];
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        calledUrls.push(url);
+        if (url === "https://rsshub.example.internal/api/radar/rules") {
+          return Response.json(radarRules);
+        }
+        if (url === "https://rsshub.example.internal/example-journal/author/oliver-bullough") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Oliver Bullough</title>
+              <description>Author of Moneyland and Butler to the World.</description>
+              <image><url>https://cdn.example-journal.org/oliver.jpg</url></image>
+              <item><title>Article One</title><link>https://example-journal.org/a1</link></item>
+              <item><title>Article Two</title><link>https://example-journal.org/a2</link></item>
+              <item><title>Article Three</title><link>https://example-journal.org/a3</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      // 1. When RSSHUB_BASE_URL is empty, zero RSSHub URLs are called
+      const emptyRes = await discoverAuthorViaLayer1(
+        {
+          domain: "example-journal.org",
+          authorName: "Oliver Bullough",
+          isPersonalSite: false,
+          profileUrl: "https://www.example-journal.org/profile/oliver-bullough",
+        },
+        { RSSHUB_BASE_URL: "" }
+      );
+      assert.equal(emptyRes.layer, "none");
+      assert.ok(!calledUrls.some((u) => u.includes("rsshub")));
+
+      // 2. When RSSHUB_BASE_URL is configured, Radar resolves route + caches rules in R2
+      const bucket = createMemoryR2();
+      const rsshubRes = await discoverAuthorViaLayer1(
+        {
+          domain: "example-journal.org",
+          authorName: "Oliver Bullough",
+          isPersonalSite: false,
+          profileUrl: "https://www.example-journal.org/profile/oliver-bullough",
+        },
+        { RSSHUB_BASE_URL: "https://rsshub.example.internal", CONTENT_BUCKET: bucket }
+      );
+      assert.equal(rsshubRes.layer, "rsshub");
+      assert.equal(rsshubRes.rsshubRoute, "/example-journal/author/oliver-bullough");
+      assert.equal(rsshubRes.articles.length, 3);
+      assert.equal(rsshubRes.avatarUrl, "https://cdn.example-journal.org/oliver.jpg");
+      assert.ok(bucket.store.has("authors/rsshub-radar-rules/v1.json"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("discovers native author-profile RSS (<profileUrl>/rss) dynamically via JSON-LD author.url without hardcoded sites", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://brandnew-paper.example/writers/claire-wu/rss") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <title>Claire Wu</title>
+              <item><title>Report 1</title><link>https://brandnew-paper.example/2026/r1</link></item>
+              <item><title>Report 2</title><link>https://brandnew-paper.example/2026/r2</link></item>
+              <item><title>Report 3</title><link>https://brandnew-paper.example/2026/r3</link></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const articleHtml = `<!doctype html><html><head>
+        <script type="application/ld+json">
+          {"@type":"NewsArticle","author":{"@type":"Person","name":"Claire Wu","url":"https://brandnew-paper.example/writers/claire-wu"}}
+        </script>
+      </head><body><p>Story body</p></body></html>`;
+
+      const res = await discoverAuthorViaLayer1({
+        domain: "brandnew-paper.example",
+        authorName: "Claire Wu",
+        isPersonalSite: false,
+        articleUrl: "https://brandnew-paper.example/2026/r1",
+        articleHtml,
+      });
+
+      assert.equal(res.layer, "native_rss");
+      assert.equal(res.feedUrl, "https://brandnew-paper.example/writers/claire-wu/rss");
+      assert.equal(res.articles.length, 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Author Registry V2 — Layer 2 (Firecrawl Cloud Unified Fallback)", () => {
+  it("fails closed gracefully with zero fetch calls when FIRECRAWL_API_KEY is unset", async () => {
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    try {
+      globalThis.fetch = async () => {
+        fetchCalls += 1;
+        throw new Error("Should not call fetch when FIRECRAWL_API_KEY is missing");
+      };
+
+      const s = await firecrawlSearch({}, { query: "Oliver Bullough" });
+      const sc = await firecrawlScrapeAuthor({}, "https://example.org/author/oliver");
+      const mp = await firecrawlMap({}, "https://example.org/author/oliver");
+      const bs = await firecrawlBatchScrape({}, ["https://example.org/author/oliver?page=2"]);
+      const cr = await firecrawlCrawl({}, "https://example.org/author/oliver");
+
+      assert.equal(s.ok, false);
+      assert.equal(sc, null);
+      assert.equal(mp.ok, false);
+      assert.equal(bs.ok, false);
+      assert.equal(cr.ok, false);
+      assert.equal(fetchCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("routes via Cloudflare AI Gateway Custom Provider BYOK FIRST (omitting Authorization header) and falls back cleanly to direct FIRECRAWL_API_KEY", async () => {
+    // 1. Transport priority verification
+    const byokTransport = resolveFirecrawlTransport({
+      CF_AIG_TOKEN: "aig-secret-token",
+      CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+      CF_ACCOUNT_ID: "d8f6630c7869111a5139bc5ed4d24ace",
+      CF_AIG_GATEWAY_ID: "readerpod-ai-gateway",
+      CF_AIG_BYOK_ALIAS: "default",
+      FIRECRAWL_API_KEY: "fc-should-not-be-sent-in-byok-mode",
+    });
+    assert.equal(byokTransport.mode, "cf_ai_gateway_byok");
+    assert.equal(
+      byokTransport.baseUrl,
+      "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1"
+    );
+    assert.equal(byokTransport.headers["cf-aig-authorization"], "Bearer aig-secret-token");
+    assert.equal(byokTransport.headers["cf-aig-byok-alias"], "default");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(byokTransport.headers, "Authorization"),
+      false,
+      "BYOK mode MUST OMIT Authorization header so Cloudflare AI Gateway injects the stored BYOK key"
+    );
+
+    const directTransport = resolveFirecrawlTransport({
+      CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+      FIRECRAWL_API_KEY: "fc-direct-key",
+    });
+    assert.equal(directTransport.mode, "direct");
+    assert.equal(directTransport.baseUrl, "https://api.firecrawl.dev/v1");
+    assert.equal(directTransport.headers.Authorization, "Bearer fc-direct-key");
+    assert.equal(directTransport.headers["cf-aig-authorization"], undefined);
+
+    // 2. End-to-end fetch verification for BOTH BYOK and direct modes
+    const originalFetch = globalThis.fetch;
+    const seenRequests = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const headers = new Headers(init?.headers);
+        seenRequests.push({
+          url,
+          authorization: headers.get("Authorization"),
+          cfAigAuth: headers.get("cf-aig-authorization"),
+          byokAlias: headers.get("cf-aig-byok-alias"),
+        });
+        if (url.endsWith("/v1/search")) {
+          return Response.json({
+            success: true,
+            data: [{ title: "BYOK Essay", url: "https://byok.example/essay-1" }],
+          });
+        }
+        if (url.endsWith("/v1/scrape")) {
+          return Response.json({
+            success: true,
+            data: { json: { display_name: "BYOK Writer", articles: [] } },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const byokEnv = {
+        CF_AIG_TOKEN: "aig-live-tok",
+        CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        CF_AIG_BYOK_ALIAS: "default",
+        FIRECRAWL_API_KEY: "fc-unused-in-byok",
+      };
+      const byokSearch = await firecrawlSearch(byokEnv, { query: '"BYOK Writer"' });
+      const byokScrape = await firecrawlScrapeAuthor(byokEnv, "https://byok.example/author");
+      assert.equal(byokSearch.ok, true);
+      assert.equal(byokSearch.results[0].title, "BYOK Essay");
+      assert.equal(byokScrape?.ok, true);
+
+      assert.equal(
+        seenRequests[0].url,
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/search"
+      );
+      assert.equal(seenRequests[0].cfAigAuth, "Bearer aig-live-tok");
+      assert.equal(seenRequests[0].byokAlias, "default");
+      assert.equal(seenRequests[0].authorization, null, "BYOK search MUST NOT send Authorization header");
+
+      assert.equal(
+        seenRequests[1].url,
+        "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/scrape"
+      );
+      assert.equal(seenRequests[1].authorization, null, "BYOK scrape MUST NOT send Authorization header");
+
+      // Direct fallback when CF_AIG_TOKEN is absent
+      const directSearch = await firecrawlSearch(
+        { CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl", FIRECRAWL_API_KEY: "fc-fallback-key" },
+        { query: '"Direct Writer"' }
+      );
+      assert.equal(directSearch.ok, true);
+      assert.equal(seenRequests[2].url, "https://api.firecrawl.dev/v1/search");
+      assert.equal(seenRequests[2].authorization, "Bearer fc-fallback-key");
+      assert.equal(seenRequests[2].cfAigAuth, null);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("supports all 6 Firecrawl Cloud endpoints (Search, Scrape JSON Mode, Map, Batch Scrape, Crawl, Monitor)", async () => {
+    const originalFetch = globalThis.fetch;
+    const recordedCalls = [];
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        recordedCalls.push({ url, method: init?.method, body });
+
+        assert.ok(url.startsWith("https://api.firecrawl.dev/v1/"), `Must only call Firecrawl Cloud: ${url}`);
+        assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer fc-live-test");
+
+        if (url === "https://api.firecrawl.dev/v1/search") {
+          return Response.json({
+            success: true,
+            data: {
+              news: [
+                {
+                  title: "Offshore Finance Exposed",
+                  url: "https://example-news.org/offshore",
+                  description: "Investigative piece",
+                  date: "2026-12-01T00:00:00Z",
+                },
+              ],
+              images: [
+                {
+                  title: "Author Portrait",
+                  imageUrl: "https://cdn.example-news.org/portrait.jpg",
+                  url: "https://example-news.org/author/jane",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v1/scrape") {
+          return Response.json({
+            success: true,
+            data: {
+              json: {
+                display_name: "Jane Reporter",
+                bio: "Investigative journalist.",
+                avatar_url: "https://cdn.example-news.org/jane.jpg",
+                feed_url: "https://example-news.org/author/jane/rss",
+                same_as: ["https://janereporter.com"],
+                articles: [
+                  { title: "Story A", url: "https://example-news.org/story-a" },
+                  { title: "Story B", url: "https://example-news.org/story-b" },
+                ],
+              },
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v1/map") {
+          return Response.json({
+            success: true,
+            links: [
+              "https://example-news.org/author/jane?page=2",
+              "https://example-news.org/author/jane?page=3",
+            ],
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v1/batch/scrape") {
+          return Response.json({ success: true, id: "batch-123" });
+        }
+        if (url === "https://api.firecrawl.dev/v1/batch/scrape/batch-123") {
+          return Response.json({
+            status: "completed",
+            data: [
+              { json: { articles: [{ title: "Story C", url: "https://example-news.org/story-c" }] } },
+            ],
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v1/crawl") {
+          return Response.json({ success: true, id: "crawl-456" });
+        }
+        if (url === "https://api.firecrawl.dev/v1/crawl/crawl-456") {
+          return Response.json({
+            status: "completed",
+            data: [
+              { json: { articles: [{ title: "Story D", url: "https://example-news.org/story-d" }] } },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = { FIRECRAWL_API_KEY: "fc-live-test" };
+      const searchRes = await firecrawlSearch(env, {
+        query: '"Jane Reporter"',
+        domains: ["example-news.org"],
+        tbs: "qdr:y",
+        categories: ["news", "images"],
+        scrapeOptions: { formats: ["markdown"] },
+      });
+      assert.equal(searchRes.ok, true);
+      assert.equal(searchRes.results.length, 1);
+      assert.equal(searchRes.images.length, 1);
+
+      const scrapeRes = await firecrawlScrapeAuthor(env, "https://example-news.org/author/jane");
+      assert.ok(scrapeRes?.ok);
+      assert.equal(scrapeRes.display_name, "Jane Reporter");
+      assert.equal(scrapeRes.articles.length, 2);
+
+      const mapRes = await firecrawlMap(env, "https://example-news.org/author/jane", { search: "page" });
+      assert.equal(mapRes.ok, true);
+      assert.equal(mapRes.links.length, 2);
+
+      const batchRes = await firecrawlBatchScrape(env, mapRes.links, { pollIntervalMs: 50 });
+      assert.equal(batchRes.ok, true);
+      assert.equal(batchRes.articles[0].title, "Story C");
+
+      const crawlRes = await firecrawlCrawl(env, "https://example-news.org/author/jane", {
+        pollIntervalMs: 50,
+      });
+      assert.equal(crawlRes.ok, true);
+      assert.equal(crawlRes.articles[0].title, "Story D");
+
+      const monitor = firecrawlMonitorPayload("https://example-news.org/author/jane", {
+        authorId: "uuid-1",
+        authorName: "Jane Reporter",
+      });
+      assert.ok(monitor);
+      assert.deepEqual(monitor.formats, ["markdown", "changeTracking"]);
+      assert.equal(monitor.changeTrackingOptions.tag, "author:uuid-1");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("prioritizes scraped profile articles over raw search hits and rejects contributor indexes and book reviews about the author", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.endsWith("/custom-firecrawl/v1/search")) {
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "Moneyland by Oliver Bullough review – the shadow world of the super-rich",
+                url: "https://example-daily.org/books/2018/sep/moneyland-by-oliver-bullough-review",
+              },
+              {
+                title: "B | Contributors",
+                url: "https://example-daily.org/index/contributors",
+              },
+              {
+                title: "Oliver Bullough | Example Daily",
+                url: "https://example-daily.org/profile/oliverbullough",
+              },
+              {
+                title: "Generic daily briefing mentioning Oliver Bullough",
+                url: "https://example-daily.org/news/2026/briefing-1",
+              },
+            ],
+          });
+        }
+        if (url.endsWith("/custom-firecrawl/v1/scrape")) {
+          return Response.json({
+            success: true,
+            data: {
+              json: {
+                display_name: "Oliver Bullough",
+                bio: "Investigative journalist and author.",
+                avatar_url: "https://example-daily.org/portraits/oliver.jpg",
+                articles: [
+                  {
+                    title: "This primary school is the heart of a Welsh village",
+                    url: "https://example-daily.org/education/2026/nov/primary-school-wales",
+                  },
+                  {
+                    title: "How offshore trusts reshaped London property",
+                    url: "https://example-daily.org/world/2026/oct/offshore-trusts-london",
+                  },
+                  {
+                    title: "Inside the hidden economy of golden visas",
+                    url: "https://example-daily.org/world/2026/sep/golden-visas",
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const res = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Oliver Bullough",
+          domain: "example-daily.org",
+          isPersonalSite: false,
+          existingArticlesCount: 0,
+        },
+        {
+          CF_AIG_TOKEN: "test-aig-token",
+          CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        }
+      );
+
+      assert.equal(res.usedFirecrawl, true);
+      assert.equal(res.profileUrl, "https://example-daily.org/profile/oliverbullough");
+      assert.deepEqual(
+        res.articles.map((a) => a.title),
+        [
+          "This primary school is the heart of a Welsh village",
+          "How offshore trusts reshaped London property",
+          "Inside the hidden economy of golden visas",
+        ]
+      );
+      assert.equal(
+        res.articles.some((a) => /review|contributors|briefing/i.test(a.title)),
+        false,
+        "Book reviews about the author, contributor indexes, and noisy search hits must never leak ahead of verified profile articles"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("skips Layer 2 Firecrawl Cloud completely when Layer 1 already returns avatar and >= 3 articles", async () => {
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("api.firecrawl.dev")) {
+          firecrawlCalls += 1;
+          throw new Error("Layer 2 Firecrawl must NOT be called when Layer 1 is already sufficient");
+        }
+        if (url === "https://complete-blog.example/" || url === "https://www.complete-blog.example/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Sora Patel</title>
+              <link rel="alternate" type="application/rss+xml" href="https://complete-blog.example/feed.xml" />
+            </head><body>
+              <img class="avatar" src="https://complete-blog.example/sora.png" />
+            </body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://complete-blog.example/feed.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Sora Patel</title>
+              <item><title>Post One</title><link>https://complete-blog.example/p1</link><dc:creator>Sora Patel</dc:creator></item>
+              <item><title>Post Two</title><link>https://complete-blog.example/p2</link><dc:creator>Sora Patel</dc:creator></item>
+              <item><title>Post Three</title><link>https://complete-blog.example/p3</link><dc:creator>Sora Patel</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorResolve(
+        new Request(
+          "https://api.readerpod.app/v1/authors/resolve?domain=complete-blog.example&author=Sora%20Patel&refresh=1"
+        ),
+        undefined,
+        { FIRECRAWL_API_KEY: "fc-should-not-run" }
+      );
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(firecrawlCalls, 0, "Firecrawl must NOT run when Layer 1 already delivered avatar + 3 articles");
+      assert.equal(data.enrichment_layer, "native_rss");
+      assert.equal(data.enrichment_status, "completed");
+      assert.equal(data.articles.length, 3);
+      assert.equal(data.avatar_url, "https://complete-blog.example/sora.png");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("removes the legacy articles.length === 0 deadlock: Layer 2 Firecrawl supplements when Layer 1/catalog returns only 1 article", async () => {
+    const originalFetch = globalThis.fetch;
+    let firecrawlCalls = 0;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v1/search") {
+          firecrawlCalls += 1;
+          return Response.json({
+            success: true,
+            data: [
+              {
+                title: "Oliver Bullough | Contributor",
+                url: "https://multi-paper.example/profile/oliver-bullough",
+              },
+            ],
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v1/scrape") {
+          firecrawlCalls += 1;
+          return Response.json({
+            success: true,
+            data: {
+              json: {
+                display_name: "Oliver Bullough",
+                bio: "Journalist and author of Moneyland.",
+                avatar_url: "https://cdn.multi-paper.example/oliver-headshot.png",
+                articles: [
+                  { title: "Essay Two", url: "https://multi-paper.example/2026/essay-two" },
+                  { title: "Essay Three", url: "https://multi-paper.example/2026/essay-three" },
+                  { title: "Essay Four", url: "https://multi-paper.example/2026/essay-four" },
+                ],
+              },
+            },
+          });
+        }
+        if (url === "https://cdn.multi-paper.example/oliver-headshot.png") {
+          return new Response(VALID_PNG_BYTES, {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const bucket = createMemoryR2();
+      // Pre-populate catalog with 2 distinct writers (so multi-author is detected dynamically) and 1 article for Oliver Bullough
+      await bucket.put(
+        "discover/catalog_v1.json",
+        JSON.stringify({
+          items: [
+            {
+              canonical_url: "https://multi-paper.example/2026/essay-one",
+              title: "Essay One",
+              author_name: "Oliver Bullough",
+              source_domain: "multi-paper.example",
+              source_name: "Multi Paper",
+            },
+            {
+              canonical_url: "https://multi-paper.example/2026/hannah-piece",
+              title: "Hannah Piece",
+              author_name: "Hannah Wohl",
+              source_domain: "multi-paper.example",
+              source_name: "Multi Paper",
+            },
+          ],
+        })
+      );
+
+      const req = new Request(
+        "https://api.readerpod.app/v1/authors/resolve?domain=multi-paper.example&author=Oliver%20Bullough&refresh=1"
+      );
+      const resp = await handleAuthorResolve(req, undefined, {
+        CONTENT_BUCKET: bucket,
+        FIRECRAWL_API_KEY: "fc-supplement-key",
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+
+      assert.ok(firecrawlCalls >= 2, "Layer 2 Firecrawl must run even when 1 catalog article already exists");
+      assert.equal(data.articles.length, 4, "Should combine 1 catalog article + 3 Firecrawl articles");
+      assert.equal(data.article_count, 4);
+      assert.equal(data.enrichment_layer, "firecrawl");
+      assert.equal(data.enrichment_status, "completed");
+      assert.ok(
+        data.avatar_url.startsWith("https://api.readerpod.app/v1/authors/avatar/"),
+        `Expected R2 CDN mirrored avatar URL, got: ${data.avatar_url}`
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Routes & Queue)", () => {
+  it("enforces strict multi-author isolation: Oliver Bullough and Hannah Wohl on same domain NEVER collide or write bare domain key", async () => {
+    const bucket = createMemoryR2();
+    const idOliver = await computeDeterministicAuthorId({
+      domain: "multi-outlet.example",
+      authorName: "Oliver Bullough",
+      isPersonalSite: false,
+    });
+    const idHannah = await computeDeterministicAuthorId({
+      domain: "multi-outlet.example",
+      authorName: "Hannah Wohl",
+      isPersonalSite: false,
+    });
+
+    assert.notEqual(idOliver, idHannah, "Distinct writers on same domain MUST have distinct author_ids");
+    assert.match(idOliver, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.match(idHannah, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: idOliver,
+        domain: "multi-outlet.example",
+        display_name: "Oliver Bullough",
+        normalized_name: "oliver bullough",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.example/oliver.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://multi-outlet.example/profile/oliver-bullough",
+        rsshub_route: null,
+        bio: "Author of Moneyland.",
+        same_as: [],
+        articles: [{ title: "Oliver Story", url: "https://multi-outlet.example/oliver-1" }],
+        article_count: 1,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: idHannah,
+        domain: "multi-outlet.example",
+        display_name: "Hannah Wohl",
+        normalized_name: "hannah wohl",
+        is_personal_site: false,
+        avatar_source_url: "https://cdn.example/hannah.jpg",
+        avatar_r2_key: null,
+        avatar_source: "html_avatar_img",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://hannahwohl.com",
+        rsshub_route: null,
+        bio: "Sociologist at UCSB.",
+        same_as: [],
+        articles: [{ title: "Hannah Story", url: "https://multi-outlet.example/hannah-1" }],
+        article_count: 1,
+        source: "html_avatar_img",
+        enrichment_layer: "native_signals",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    // Distinct R2 composite keys exist; bare personal-site key MUST NOT exist!
+    assert.ok(bucket.store.has(authorRegistryByCompositeKey("multi-outlet.example", "Oliver Bullough")));
+    assert.ok(bucket.store.has(authorRegistryByCompositeKey("multi-outlet.example", "Hannah Wohl")));
+    assert.equal(
+      bucket.store.has(authorRegistryPersonalSiteKey("multi-outlet.example")),
+      false,
+      "Multi-author writers MUST NEVER write bare-domain __site__ key"
+    );
+
+    // Lookup Oliver -> strictly Oliver; Lookup Hannah -> strictly Hannah; Bare domain lookup -> MISS!
+    const oliverRes = await lookupAuthorRegistry(
+      { CONTENT_BUCKET: bucket },
+      { domain: "multi-outlet.example", authorName: "Oliver Bullough" }
+    );
+    const hannahRes = await lookupAuthorRegistry(
+      { CONTENT_BUCKET: bucket },
+      { domain: "multi-outlet.example", authorName: "Hannah Wohl" }
+    );
+    const bareRes = await lookupAuthorRegistry(
+      { CONTENT_BUCKET: bucket },
+      { domain: "multi-outlet.example" }
+    );
+
+    assert.equal(oliverRes.record?.display_name, "Oliver Bullough");
+    assert.equal(oliverRes.record?.articles[0].title, "Oliver Story");
+    assert.equal(hannahRes.record?.display_name, "Hannah Wohl");
+    assert.equal(hannahRes.record?.articles[0].title, "Hannah Story");
+    assert.equal(bareRes.hit, false, "Bare domain lookup MUST fail closed for multi-author publications");
+  });
+
+  it("serves <100ms fresh Registry HIT with 0 fetches, and SWR STALE hit immediately while enqueueing author_enrich on IMPORT_QUEUE", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+
+    const freshId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Ada Lovelace",
+      isPersonalSite: true,
+    });
+    const staleId = await computeDeterministicAuthorId({
+      domain: "writer-cache.example",
+      authorName: "Grace Hopper",
+      isPersonalSite: false,
+    });
+
+    const freshIso = new Date().toISOString();
+    const staleIso = new Date(Date.now() - 30 * 60 * 60 * 1000).toISOString(); // 30h old (>= 24h)
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: freshId,
+        domain: "writer-cache.example",
+        display_name: "Ada Lovelace",
+        normalized_name: "ada lovelace",
+        is_personal_site: true,
+        avatar_source_url: "https://writer-cache.example/ada.jpg",
+        avatar_r2_key: null,
+        avatar_source: "json_ld_author_image",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: "https://writer-cache.example/feed.xml",
+        profile_url: "https://writer-cache.example/",
+        rsshub_route: null,
+        bio: "Mathematician.",
+        same_as: [],
+        articles: [{ title: "Notes on Engine", url: "https://writer-cache.example/notes" }],
+        article_count: 1,
+        source: "json_ld_author_image",
+        enrichment_layer: "native_rss",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: freshIso,
+        updated_at: freshIso,
+      }
+    );
+
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: staleId,
+        domain: "writer-cache.example",
+        display_name: "Grace Hopper",
+        normalized_name: "grace hopper",
+        is_personal_site: false,
+        avatar_source_url: "https://writer-cache.example/grace.jpg",
+        avatar_r2_key: null,
+        avatar_source: "firecrawl_scrape",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: null,
+        rsshub_route: null,
+        bio: "Compiler pioneer.",
+        same_as: [],
+        articles: [{ title: "FLOW-MATIC", url: "https://writer-cache.example/flowmatic" }],
+        article_count: 1,
+        source: "firecrawl_scrape",
+        enrichment_layer: "firecrawl",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: staleIso,
+        updated_at: staleIso,
+      }
+    );
+
+    const originalFetch = globalThis.fetch;
+    let externalFetchCount = 0;
+    try {
+      globalThis.fetch = async () => {
+        externalFetchCount += 1;
+        throw new Error("Registry HIT/STALE read-through must perform ZERO external fetches");
+      };
+
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+
+      // 1. Fresh hit via GET /v1/authors/resolve
+      const freshResp = await worker.fetch(
+        new Request(
+          "https://api.readerpod.app/v1/authors/resolve?domain=writer-cache.example&author=Ada%20Lovelace"
+        ),
+        env,
+        ctx
+      );
+      assert.equal(freshResp.status, 200);
+      assert.equal(freshResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
+      const freshData = await freshResp.json();
+      for (const key of SHARED_WIRE_CONTRACT_KEYS) {
+        assert.ok(Object.prototype.hasOwnProperty.call(freshData, key), `Missing contract key ${key}`);
+      }
+      assert.equal(freshData.enrichment_layer, "registry_cache");
+      assert.equal(freshData.stale_while_revalidate, false);
+      assert.equal(freshData.author_id, freshId);
+      assert.equal(queue.sent.length, 0);
+
+      // 2. Stale hit via GET /v1/authors/:authorId returns immediately with SWR + enqueues author_enrich
+      const staleResp = await worker.fetch(
+        new Request(`https://api.readerpod.app/v1/authors/${staleId}`),
+        env,
+        ctx
+      );
+      await ctx.flush();
+      assert.equal(staleResp.status, 200);
+      assert.equal(staleResp.headers.get("X-ReaderPod-Author-Cache"), "STALE");
+      const staleData = await staleResp.json();
+      assert.equal(staleData.author_id, staleId);
+      assert.equal(staleData.enrichment_layer, "registry_cache");
+      assert.equal(staleData.enrichment_status, "stale_refreshing");
+      assert.equal(staleData.stale_while_revalidate, true);
+      assert.equal(queue.sent.length, 1);
+      assert.equal(queue.sent[0].kind, "author_enrich");
+      assert.equal(queue.sent[0].authorId, staleId);
+      assert.equal(queue.sent[0].trigger, "stale_revalidate");
+      assert.equal(externalFetchCount, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("mirrors valid raster portraits to R2 (magic bytes + <=2MB), rejects spoofed/oversized payloads, and serves GET/HEAD /v1/authors/avatar/:key with immutable headers", async () => {
+    assert.deepEqual(detectImageMagicBytes(VALID_PNG_BYTES), { ext: "png", contentType: "image/png" });
+    assert.deepEqual(detectImageMagicBytes(VALID_JPEG_BYTES), { ext: "jpg", contentType: "image/jpeg" });
+    assert.equal(detectImageMagicBytes(new TextEncoder().encode("<html>not an image</html>")), null);
+
+    const bucket = createMemoryR2();
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://cdn.example/valid.png") {
+          return new Response(VALID_PNG_BYTES, { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        if (url === "https://cdn.example/spoofed.png") {
+          return new Response("<html>403 Forbidden</html>", {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        if (url === "https://cdn.example/huge.jpg") {
+          const big = new Uint8Array(AUTHOR_AVATAR_MAX_BYTES + 128);
+          big.set(VALID_JPEG_BYTES, 0);
+          return new Response(big, { status: 200, headers: { "Content-Type": "image/jpeg" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const okMirror = await mirrorAuthorAvatarToR2({ CONTENT_BUCKET: bucket }, "https://cdn.example/valid.png");
+      assert.equal(okMirror.mirrored, true);
+      assert.ok(okMirror.avatarKey?.endsWith(".png"));
+      assert.ok(okMirror.r2Key?.startsWith("authors/avatars/"));
+
+      const badMagic = await mirrorAuthorAvatarToR2({ CONTENT_BUCKET: bucket }, "https://cdn.example/spoofed.png");
+      assert.equal(badMagic.mirrored, false);
+      assert.equal(badMagic.reason, "invalid_magic_bytes");
+
+      const tooBig = await mirrorAuthorAvatarToR2({ CONTENT_BUCKET: bucket }, "https://cdn.example/huge.jpg");
+      assert.equal(tooBig.mirrored, false);
+      assert.equal(tooBig.reason, "exceeds_max_bytes");
+
+      // Serve via GET /v1/authors/avatar/:key through worker.fetch
+      const serveResp = await worker.fetch(
+        new Request(`https://api.readerpod.app/v1/authors/avatar/${okMirror.avatarKey}`),
+        { CONTENT_BUCKET: bucket },
+        createWaitUntilCtx()
+      );
+      assert.equal(serveResp.status, 200);
+      assert.equal(serveResp.headers.get("Content-Type"), "image/png");
+      assert.equal(serveResp.headers.get("Cache-Control"), AUTHOR_AVATAR_CACHE_CONTROL);
+      assert.equal(serveResp.headers.get("X-Content-Type-Options"), "nosniff");
+      const servedBytes = new Uint8Array(await serveResp.arrayBuffer());
+      assert.deepEqual(servedBytes, VALID_PNG_BYTES);
+
+      // HEAD support & path-traversal rejection
+      const headResp = await handleAuthorAvatarServe(
+        new Request(`https://api.readerpod.app/v1/authors/avatar/${okMirror.avatarKey}`, { method: "HEAD" }),
+        okMirror.avatarKey,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(headResp.status, 200);
+
+      const badKeyResp = await handleAuthorAvatarServe(
+        new Request("https://api.readerpod.app/v1/authors/avatar/../../secret.json"),
+        "../../secret.json",
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(badKeyResp.status, 400);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("disambiguates cross-domain matching names via Jev is_same_person and fails closed when unconfigured or uncertain", async () => {
+    const a = {
+      displayName: "Alex Rivera",
+      domain: "science-daily.example",
+      bio: "Neuroscience journalist.",
+      sameAs: [],
+    };
+    const b = {
+      displayName: "Alex Rivera",
+      domain: "finance-post.example",
+      bio: "Sovereign debt columnist.",
+      sameAs: [],
+    };
+
+    // 1. Unconfigured Jev -> fail-closed separate + identityConflict=true
+    const unconfigured = await disambiguateAuthorIdentityWithJev(a, b, {});
+    assert.equal(unconfigured.decision, "uncertain_keep_separate");
+    assert.equal(unconfigured.identityConflict, true);
+
+    // 2. Overlapping same_as -> deterministic same_person without calling Jev
+    const withOverlap = await disambiguateAuthorIdentityWithJev(
+      { ...a, sameAs: ["https://alexrivera.com/"] },
+      { ...b, sameAs: ["https://www.alexrivera.com"] },
+      {}
+    );
+    assert.equal(withOverlap.decision, "same_person");
+    assert.equal(withOverlap.identityConflict, false);
+    assert.equal(withOverlap.method, "same_as_overlap");
+
+    // 3. Jev high confidence (>=0.80) -> same_person
+    const jevSame = await disambiguateAuthorIdentityWithJev(a, b, {
+      AI: {
+        async run(model) {
+          assert.equal(model, "typesafe/jev-1.14.0");
+          return { answers: { is_same_person: { type: "noul", noul: 0.93 } }, usage: { input_tokens: 100, output_tokens: 0 } };
+        },
+      },
+    });
+    assert.equal(jevSame.decision, "same_person");
+    assert.equal(jevSame.identityConflict, false);
+
+    // 4. Jev uncertain (0.51) -> fail-closed separate + identityConflict=true
+    const jevUncertain = await disambiguateAuthorIdentityWithJev(a, b, {
+      AI: {
+        async run() {
+          return { answers: { is_same_person: { type: "noul", noul: 0.51 } }, usage: { input_tokens: 100, output_tokens: 0 } };
+        },
+      },
+    });
+    assert.equal(jevUncertain.decision, "uncertain_keep_separate");
+    assert.equal(jevUncertain.identityConflict, true);
+  });
+
+  it("handles POST /v1/authors/enrich (async 202) and worker.queue() kind='author_enrich' consumer + Django upsert sync", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const djangoUpserts = [];
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input, init) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://django-mock.internal/v1/authors/upsert") {
+          assert.equal(new Headers(init?.headers).get("X-Worker-Secret"), "shared-sec");
+          djangoUpserts.push(JSON.parse(String(init?.body || "{}")));
+          return Response.json({ ok: true });
+        }
+        if (url === "https://indie-author.example/" || url === "https://www.indie-author.example/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <title>Nora Chen</title>
+              <meta name="description" content="Essays on compiler design." />
+              <link rel="alternate" type="application/rss+xml" href="https://indie-author.example/feed.xml" />
+            </head><body><img class="avatar" src="https://indie-author.example/nora.png" /></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://indie-author.example/feed.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Nora Chen</title>
+              <item><title>SSA Form Explained</title><link>https://indie-author.example/ssa</link><dc:creator>Nora Chen</dc:creator></item>
+              <item><title>Register Allocation</title><link>https://indie-author.example/regalloc</link><dc:creator>Nora Chen</dc:creator></item>
+              <item><title>JIT Tiers</title><link>https://indie-author.example/jit</link><dc:creator>Nora Chen</dc:creator></item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://indie-author.example/nora.png") {
+          return new Response(VALID_PNG_BYTES, { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const env = {
+        CONTENT_BUCKET: bucket,
+        IMPORT_QUEUE: queue,
+        BACKEND_ORIGIN: "https://django-mock.internal",
+        WORKER_SHARED_SECRET: "shared-sec",
+      };
+
+      // 1. Async enqueue via POST /v1/authors/enrich
+      const enrichResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/authors/enrich", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            domain: "indie-author.example",
+            author_name: "Nora Chen",
+            async: true,
+          }),
+        }),
+        env,
+        ctx
+      );
+      await ctx.flush();
+      assert.equal(enrichResp.status, 202);
+      assert.equal(queue.sent.length, 1);
+      assert.equal(queue.sent[0].kind, "author_enrich");
+
+      // 2. Consume via worker.queue()
+      let acked = 0;
+      const queueCtx = createWaitUntilCtx();
+      await worker.queue(
+        {
+          queue: "readerpod-import-jobs",
+          messages: [
+            {
+              id: "msg-author-1",
+              timestamp: new Date(),
+              attempts: 1,
+              body: queue.sent[0],
+              ack() {
+                acked += 1;
+              },
+              retry() {
+                assert.fail("Should ack on successful enrichment");
+              },
+            },
+          ],
+          ackAll() {},
+          retryAll() {},
+        },
+        env,
+        queueCtx
+      );
+      await queueCtx.flush();
+
+      assert.equal(acked, 1);
+      assert.equal(djangoUpserts.length, 1);
+      assert.equal(djangoUpserts[0].display_name, "Nora Chen");
+      assert.equal(djangoUpserts[0].article_count, 3);
+      assert.ok(djangoUpserts[0].avatar_r2_key?.startsWith("authors/avatars/"));
+
+      // Verify persisted in R2 Registry by both ID and composite key
+      const savedId = djangoUpserts[0].author_id;
+      assert.ok(bucket.store.has(authorRegistryByIdKey(savedId)));
+      assert.ok(bucket.store.has(authorRegistryByCompositeKey("indie-author.example", "Nora Chen")));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+describe("Author Registry V2 — Discover & Extract Pre-Enrichment Integration", () => {
+  it("embeds pre-resolved author_id, primary_author_id, and R2-mirrored author_avatar_url on Discover cards and enqueues missing authors without blocking", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+
+    // Seed R2 Avatar + Registry for Author A, leave Author B unenriched
+    const avatarKey = `${"a".repeat(64)}.png`;
+    await bucket.put(`authors/avatars/${avatarKey}`, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+
+    const knownAuthorId = await computeDeterministicAuthorId({
+      domain: "essay-pub.example",
+      authorName: "Clara Bell",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: knownAuthorId,
+        domain: "essay-pub.example",
+        display_name: "Clara Bell",
+        normalized_name: "clara bell",
+        is_personal_site: false,
+        avatar_source_url: "https://essay-pub.example/clara.png",
+        avatar_r2_key: `authors/avatars/${avatarKey}`,
+        avatar_source: "json_ld_author_image",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: null,
+        rsshub_route: null,
+        bio: "Essayist.",
+        same_as: [],
+        articles: [],
+        article_count: 0,
+        source: "json_ld_author_image",
+        enrichment_layer: "native_signals",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    await bucket.put(
+      "discover/catalog_v1.json",
+      JSON.stringify({
+        version: 1,
+        generated_at: nowIso,
+        source_count: 2,
+        synced_sources: 2,
+        failed_sources: [],
+        item_count: 2,
+        items: [
+          {
+            id: "art-1",
+            canonical_url: "https://essay-pub.example/2026/clara-essay",
+            title: "The Architecture of Quiet Software",
+            summary: "A deep essay on durable engineering craft.",
+            author_name: "Clara Bell",
+            author_slug: "clara-bell",
+            source_slug: "essay-pub",
+            source_name: "Essay Pub",
+            source_domain: "essay-pub.example",
+            cover_image_url: "https://essay-pub.example/cover1.jpg",
+            cover_image_width: 1200,
+            cover_image_height: 800,
+            detected_language: "en",
+            topics: ["engineering"],
+            reading_time_minutes: 11,
+            word_count: 2400,
+            published_at: nowIso,
+            quality_weight: 0.95,
+          },
+          {
+            id: "art-2",
+            canonical_url: "https://other-pub.example/2026/david-essay",
+            title: "Markets and Memory",
+            summary: "How economic cycles shape institutional trust.",
+            author_name: "David Park",
+            author_slug: "david-park",
+            source_slug: "other-pub",
+            source_name: "Other Pub",
+            source_domain: "other-pub.example",
+            cover_image_url: "https://other-pub.example/cover2.jpg",
+            cover_image_width: 1200,
+            cover_image_height: 800,
+            detected_language: "en",
+            topics: ["economics"],
+            reading_time_minutes: 9,
+            word_count: 1900,
+            published_at: nowIso,
+            quality_weight: 0.9,
+          },
+        ],
+      })
+    );
+
+    const resp = await handleDiscoverFeed(
+      new Request("https://api.readerpod.app/v1/discover/feed?topics=engineering,economics"),
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      ctx
+    );
+    await ctx.flush();
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    const allCards = data.sections.flatMap((s) => s.cards);
+
+    const claraCard = allCards.find((c) => c.author_name === "Clara Bell");
+    assert.ok(claraCard, "Expected Clara Bell card in Discover feed");
+    assert.equal(claraCard.primary_author_id, knownAuthorId);
+    assert.equal(claraCard.authors[0].author_id, knownAuthorId);
+    assert.equal(
+      claraCard.author_avatar_url,
+      `https://api.readerpod.app/v1/authors/avatar/${avatarKey}`
+    );
+    assert.equal(
+      claraCard.authors[0].avatar_url,
+      `https://api.readerpod.app/v1/authors/avatar/${avatarKey}`
+    );
+
+    const davidCard = allCards.find((c) => c.author_name === "David Park");
+    assert.ok(davidCard, "Expected David Park card in Discover feed");
+    assert.ok(davidCard.primary_author_id, "Unenriched card still receives deterministic primary_author_id");
+
+    // Verify async author_enrich job enqueued for unenriched David Park (zero AI prewarm!)
+    const davidEnrichMsg = queue.sent.find(
+      (m) => m.kind === "author_enrich" && m.authorName === "David Park"
+    );
+    assert.ok(davidEnrichMsg, "Discover feed must enqueue async author_enrich for unenriched visible author");
+    assert.equal(davidEnrichMsg.trigger, "discover_feed");
+  });
+
+  it("refreshDiscoverCatalog enqueues author_enrich while keeping all zero_background_ai counters at 0", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://test-feed.example/rss.xml") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>
+              <title>Test Editorial</title>
+              <item>
+                <title>Long-form Essay on Distributed Caches</title>
+                <link>https://test-feed.example/2026/caches</link>
+                <dc:creator>Lina Morales</dc:creator>
+                <pubDate>Tue, 08 Dec 2026 09:00:00 GMT</pubDate>
+                <description>A detailed look at Cloudflare R2 read-through patterns.</description>
+              </item>
+            </channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const snap = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+        ctx,
+        [
+          {
+            slug: "test-editorial",
+            name: "Test Editorial",
+            domain: "test-feed.example",
+            feedUrl: "https://test-feed.example/rss.xml",
+            topics: ["engineering"],
+            kind: "publisher",
+            qualityWeight: 0.9,
+            typicalReadMinutes: 10,
+            licenseStatus: "verified_public_feed",
+            isActive: true,
+          },
+        ],
+        { force: true, dailyRunDate: "2026-12-09", enrichCovers: false }
+      );
+      await ctx.flush();
+
+      assert.equal(snap.item_count, 1);
+      assert.equal(queue.sent.length, 1);
+      assert.equal(queue.sent[0].kind, "author_enrich");
+      assert.equal(queue.sent[0].authorName, "Lina Morales");
+      assert.equal(queue.sent[0].trigger, "discover_refresh");
+
+      const markerObj = await bucket.get("discover/daily-run/v1/2026-12-09.json");
+      assert.ok(markerObj);
+      const marker = await markerObj.json();
+      assert.equal(marker.zero_background_ai.translation_calls, 0);
+      assert.equal(marker.zero_background_ai.summary_calls, 0);
+      assert.equal(marker.zero_background_ai.tts_calls, 0);
+      assert.equal(marker.zero_background_ai.stt_calls, 0);
+      assert.equal(marker.zero_background_ai.paid_search_calls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("POST /v1/extract attaches author_id, author_profile_url, R2-cached author_avatar_url, and enqueues async author_enrich via ctx.waitUntil", async () => {
+    const bucket = createMemoryR2();
+    const queue = createMemoryQueue();
+    const ctx = createWaitUntilCtx();
+
+    const avatarKey = `${"b".repeat(64)}.jpg`;
+    await bucket.put(`authors/avatars/${avatarKey}`, VALID_JPEG_BYTES, {
+      httpMetadata: { contentType: "image/jpeg" },
+    });
+
+    const authorId = await computeDeterministicAuthorId({
+      domain: "longform-demo.example",
+      authorName: "Elena Vance",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+    await saveAuthorRegistryRecord(
+      { CONTENT_BUCKET: bucket },
+      {
+        schema_version: 2,
+        author_id: authorId,
+        domain: "longform-demo.example",
+        display_name: "Elena Vance",
+        normalized_name: "elena vance",
+        is_personal_site: false,
+        avatar_source_url: "https://longform-demo.example/elena.jpg",
+        avatar_r2_key: `authors/avatars/${avatarKey}`,
+        avatar_source: "json_ld_author_image",
+        avatar_license: "first_party",
+        avatar_attribution: null,
+        feed_url: null,
+        profile_url: "https://longform-demo.example/authors/elena-vance",
+        rsshub_route: null,
+        bio: "Longform writer.",
+        same_as: [],
+        articles: [{ title: "Only One Article", url: "https://longform-demo.example/1" }],
+        article_count: 1,
+        source: "json_ld_author_image",
+        enrichment_layer: "native_signals",
+        enrichment_status: "partial",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      }
+    );
+
+    const html = `<!doctype html><html><head>
+      <title>Durable Systems</title>
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"Article","headline":"Durable Systems","author":{"@type":"Person","name":"Elena Vance","url":"https://longform-demo.example/authors/elena-vance"}}
+      </script>
+    </head><body><article><h1>Durable Systems</h1>
+      <p>Building resilient distributed systems requires careful attention to failure boundaries, caching contracts, and latency budgets across edge and origin layers.</p>
+      <p>When author metadata is persisted in a shared registry, clients avoid redundant scrapes and render portraits on frame zero.</p>
+    </article></body></html>`;
+
+    const resp = await handleWebExtract(
+      new Request("https://api.readerpod.app/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "https://longform-demo.example/2026/durable-systems",
+          html,
+        }),
+      }),
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
+      ctx
+    );
+    await ctx.flush();
+
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    assert.equal(data.author_id, authorId);
+    assert.equal(data.author_profile_url, "https://longform-demo.example/authors/elena-vance");
+    assert.equal(data.author_avatar_url, `https://api.readerpod.app/v1/authors/avatar/${avatarKey}`);
+    assert.equal(queue.sent.length, 1);
+    assert.equal(queue.sent[0].kind, "author_enrich");
+    assert.equal(queue.sent[0].trigger, "extract");
+    assert.equal(queue.sent[0].authorName, "Elena Vance");
+  });
+
+  it("static architecture guard: Author V2 pipeline modules contain ZERO Exa, ZERO Firecrawl Local, and ZERO hardcoded editorial domain lists", () => {
+    const files = [
+      "author-rsshub.ts",
+      "author-firecrawl.ts",
+      "author-registry.ts",
+      "authors.ts",
+    ];
+    const bannedPatterns = [
+      "api.exa.ai",
+      "EXA_API_KEY",
+      "FIRECRAWL_LOCAL_URL",
+      "MULTI_AUTHOR_HOSTS",
+      '"theguardian.com"',
+      '"nytimes.com"',
+      '"theatlantic.com"',
+      '"newyorker.com"',
+      '"economist.com"',
+      '"aeon.co"',
+      '"quantamagazine.org"',
+      '"noemamag.com"',
+      '"washingtonpost.com"',
+      '"bbc.co.uk"',
+    ];
+    for (const file of files) {
+      const src = fs.readFileSync(path.join(WORKERS_DIR, file), "utf8");
+      for (const banned of bannedPatterns) {
+        assert.equal(
+          src.includes(banned),
+          false,
+          `${file} MUST NOT contain banned dependency or hardcoded domain: ${banned}`
+        );
+      }
+    }
+  });
+});

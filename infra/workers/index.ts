@@ -2,6 +2,7 @@ import { Container, getContainer } from "@cloudflare/containers";
 import {
   handleIngestionQueue,
   RssIngestionWorkflow,
+  type ImportJobQueueMessage,
   type IngestionEnv,
   type IngestionQueueMessage,
 } from "../workflows/rss-ingestion";
@@ -12,7 +13,14 @@ import {
 } from "./email-templates";
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
 import { handleEntityResolve } from "./entity-resolver";
-import { handleAuthorResolve } from "./authors";
+import {
+  handleAuthorAvatarServe,
+  handleAuthorById,
+  handleAuthorEnrichQueue,
+  handleAuthorEnrichRequest,
+  handleAuthorResolve,
+  type AuthorEnrichQueueMessage,
+} from "./authors";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse } from "./extract";
 import { handleClassifyArticle } from "./classify";
 import {
@@ -62,12 +70,17 @@ import {
   buildSummarySystemInstruction,
 } from "./prompts";
 
-export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
+export interface Env
+  extends Omit<IngestionEnv, "IMPORT_QUEUE">,
+    Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
+  IMPORT_QUEUE: Queue<ImportJobQueueMessage | AuthorEnrichQueueMessage>;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   AI?: AiBindingLike;
   EMAIL?: SendEmail;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
+  PUBLIC_API_ORIGIN?: string;
+  RSSHUB_BASE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
   CLOUDFLARE_R2_BUCKET?: string;
@@ -80,6 +93,7 @@ export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET
   CF_AI_GATEWAY_ID?: string;
   CF_AIG_TOKEN?: string;
   CF_AIG_BYOK_ALIAS?: string;
+  CF_AIG_FIRECRAWL_PROVIDER?: string;
   CF_VERTEX_PROJECT_ID?: string;
   CF_VERTEX_REGION?: string;
   CF_VERTEX_HEDGE_REGION?: string;
@@ -93,6 +107,7 @@ export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
   FIRECRAWL_LOCAL_URL?: string;
+  FIRECRAWL_LOCAL_TOKEN?: string;
   CF_BROWSER_RUN_URL?: string;
   CF_BROWSER_RUN_TOKEN?: string;
   ALLOW_PAID_EXTRACTION_FALLBACK?: string;
@@ -122,6 +137,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   entities: 40,
   classify: 40,
   integrations: 40,
+  authors: 40,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -472,7 +488,7 @@ export async function handleLibraryImportWithEdgeSSOT(
 export function checkEdgeRateLimit(
   request: Request,
   env: Env,
-  routeGroup: "extract" | "translation" | "coreader" | "entities" | "classify" | "integrations",
+  routeGroup: "extract" | "translation" | "coreader" | "entities" | "classify" | "integrations" | "authors",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -3076,6 +3092,9 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.CF_AIG_GATEWAY_ID ? { CF_AIG_GATEWAY_ID: env.CF_AIG_GATEWAY_ID } : {}),
       ...(env.CF_AIG_TOKEN ? { CF_AIG_TOKEN: env.CF_AIG_TOKEN } : {}),
       ...(env.CF_AIG_BYOK_ALIAS ? { CF_AIG_BYOK_ALIAS: env.CF_AIG_BYOK_ALIAS } : {}),
+      ...(env.CF_AIG_FIRECRAWL_PROVIDER
+        ? { CF_AIG_FIRECRAWL_PROVIDER: env.CF_AIG_FIRECRAWL_PROVIDER }
+        : {}),
       ...(env.CF_VERTEX_PROJECT_ID ? { CF_VERTEX_PROJECT_ID: env.CF_VERTEX_PROJECT_ID } : {}),
       ...(env.CF_VERTEX_REGION ? { CF_VERTEX_REGION: env.CF_VERTEX_REGION } : {}),
       ...(env.AI_GATEWAY_MODEL ? { CLOUDFLARE_AI_GATEWAY_MODEL: env.AI_GATEWAY_MODEL } : {}),
@@ -3091,7 +3110,10 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: env.TYPESAFE_API_KEY } : {}),
       ...(env.JEV_MODEL ? { JEV_MODEL: env.JEV_MODEL } : {}),
       ...(env.JEV_MONTHLY_BUDGET_USD ? { JEV_MONTHLY_BUDGET_USD: env.JEV_MONTHLY_BUDGET_USD } : {}),
+      ...(env.FIRECRAWL_API_KEY ? { FIRECRAWL_API_KEY: env.FIRECRAWL_API_KEY } : {}),
+      ...(env.RSSHUB_BASE_URL ? { RSSHUB_BASE_URL: env.RSSHUB_BASE_URL } : {}),
       ...(env.FIRECRAWL_LOCAL_URL ? { FIRECRAWL_LOCAL_URL: env.FIRECRAWL_LOCAL_URL } : {}),
+      ...(env.FIRECRAWL_LOCAL_TOKEN ? { FIRECRAWL_LOCAL_TOKEN: env.FIRECRAWL_LOCAL_TOKEN } : {}),
       ...(env.CF_BROWSER_RUN_URL ? { CF_BROWSER_RUN_URL: env.CF_BROWSER_RUN_URL } : {}),
       ...(env.ALLOW_PAID_EXTRACTION_FALLBACK
         ? { ALLOW_PAID_EXTRACTION_FALLBACK: env.ALLOW_PAID_EXTRACTION_FALLBACK }
@@ -3272,6 +3294,33 @@ export default {
     if (request.method === "GET" && url.pathname === "/v1/authors/resolve") {
       return handleAuthorResolve(request, ctx, env);
     }
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      url.pathname.startsWith("/v1/authors/avatar/")
+    ) {
+      const avatarKey = url.pathname.slice("/v1/authors/avatar/".length).replace(/\/+$/, "");
+      return handleAuthorAvatarServe(request, avatarKey, env);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "authors");
+      if (limited) return limited;
+      return handleAuthorEnrichRequest(request, ctx, env);
+    }
+    if (request.method === "GET" && url.pathname.startsWith("/v1/authors/")) {
+      const subPath = url.pathname.slice("/v1/authors/".length).replace(/\/+$/, "");
+      if (
+        subPath &&
+        !subPath.includes("/") &&
+        subPath !== "resolve" &&
+        subPath !== "enrich" &&
+        subPath !== "upsert" &&
+        subPath !== "avatar"
+      ) {
+        return handleAuthorById(request, subPath, ctx, env);
+      }
+    }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
       if (!auth.ok) return auth.response;
@@ -3398,17 +3447,22 @@ export default {
   },
 
   async queue(
-    batch: MessageBatch<IngestionQueueMessage | DiscoverPrewarmQueueMessage>,
+    batch: MessageBatch<
+      IngestionQueueMessage | DiscoverPrewarmQueueMessage | AuthorEnrichQueueMessage
+    >,
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
+    const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
     const ingestionMessages: Message<IngestionQueueMessage>[] = [];
 
     for (const message of batch.messages) {
       const body = message.body as { kind?: string } | null;
       if (body && body.kind === "discover_prewarm") {
         prewarmMessages.push(message as Message<DiscoverPrewarmQueueMessage>);
+      } else if (body && body.kind === "author_enrich") {
+        authorEnrichMessages.push(message as Message<AuthorEnrichQueueMessage>);
       } else {
         ingestionMessages.push(message as Message<IngestionQueueMessage>);
       }
@@ -3418,6 +3472,11 @@ export default {
     // providers and without deleting the shared `IMPORT_QUEUE` or affecting `import_job` messages.
     if (prewarmMessages.length > 0) {
       drainLegacyPrewarmMessages(prewarmMessages);
+    }
+
+    // Author Registry V2 async metadata/avatar/bibliography enrichment (`kind: "author_enrich"`).
+    if (authorEnrichMessages.length > 0) {
+      await handleAuthorEnrichQueue(authorEnrichMessages, env, ctx);
     }
 
     if (ingestionMessages.length > 0) {

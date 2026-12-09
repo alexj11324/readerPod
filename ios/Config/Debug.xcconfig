@@ -8,5 +8,9 @@ CLERK_PUBLISHABLE_KEY = pk_test_cmVsYXhlZC1vcmlvbGUtMjc0Mi5jbGVyay5hY2NvdW50cy5k
 POSTHOG_HOST = https:/$()/us.i.posthog.com
 POSTHOG_PROJECT_TOKEN = phc_vnP3Z3RQnQT3FQHCEdjMRxu9DLtMxVwUSjAs7zjrxqbL
 REVENUECAT_PUBLIC_API_KEY = appl_VNnegAOmHeEzbElZkhsihvhtafT
+BRANDFETCH_CLIENT_ID = $(READERPOD_BRANDFETCH_CLIENT_ID)
 
 DEBUG_INFORMATION_FORMAT = dwarf
+
+// Optional gitignored developer-local overrides (e.g. BRANDFETCH_CLIENT_ID)
+#include? "Local.xcconfig"

@@ -691,6 +691,8 @@ public final class ReaderPodAppStore {
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
         guard !mapped.liveSections.isEmpty else { return }
+        // Immediately hydrate Frame-0 author avatars & registry IDs for every Discover card.
+        AuthorDirectory.hydrateDiscoverCards(mapped.liveSections.flatMap(\.items))
         liveDiscoverSections = mapped.liveSections
         discoverCatalog = mapped.catalogSections
         discoverRankingEngine = response.rankingEngine
@@ -1399,19 +1401,25 @@ public final class ReaderPodAppStore {
                 && item.sourceType != .podcast
                 && !Self.isEmailNewsletterItem(item)
                 && !item.canonicalURL.isEmpty
-                && AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) == nil
+                && item.authorAvatarURL == nil
+                && AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain) == nil
                 && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
             avatarHydrationAttemptedItemIDs.insert(candidate.id)
             var resolvedAvatar: URL?
+            var resolvedAuthorID = candidate.authorID
             var resolvedAuthor = candidate.authorsDisplay
             if let remoteProfile = await AuthorDirectory.resolveRemote(
                 domain: candidate.sourceDomain,
-                sampleTitle: candidate.authorsDisplay
-            ), let rawAvatar = remoteProfile.avatarURL, let url = URL(string: rawAvatar) {
+                sampleTitle: candidate.authorsDisplay,
+                authorID: candidate.authorID,
+                articleURL: candidate.canonicalURL
+            ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: candidate.authorsDisplay, candidate: remoteProfile.displayName),
+               let rawAvatar = remoteProfile.avatarURL, let url = URL(string: rawAvatar) {
                 resolvedAvatar = url
-                if !remoteProfile.displayName.isEmpty {
+                if resolvedAuthorID == nil { resolvedAuthorID = remoteProfile.authorID }
+                if !remoteProfile.displayName.isEmpty && (candidate.authorsDisplay.isEmpty || candidate.authorsDisplay.contains(".")) {
                     resolvedAuthor = remoteProfile.displayName
                 }
             } else if !Self.isEmailNewsletterItem(candidate),
@@ -1421,6 +1429,7 @@ public final class ReaderPodAppStore {
                       let extracted = await LiveWebArticleExtractor.fetchAndExtract(url: url),
                       let avatarURL = extracted.authorAvatarURL {
                 resolvedAvatar = avatarURL
+                if resolvedAuthorID == nil { resolvedAuthorID = extracted.authorID }
                 if let firstAuthor = extracted.authors.first, !firstAuthor.isEmpty {
                     resolvedAuthor = firstAuthor
                 }
@@ -1428,9 +1437,15 @@ public final class ReaderPodAppStore {
             if let resolvedAvatar {
                 AuthorAvatarCache.store(
                     url: resolvedAvatar,
+                    authorID: resolvedAuthorID,
                     itemID: candidate.id,
-                    authorName: resolvedAuthor
+                    authorName: resolvedAuthor,
+                    domain: candidate.sourceDomain
                 )
+                if let idx = items.firstIndex(where: { $0.id == candidate.id }) {
+                    items[idx].authorAvatarURL = resolvedAvatar.absoluteString
+                    if items[idx].authorID == nil { items[idx].authorID = resolvedAuthorID }
+                }
                 didUpdateArtwork = true
             }
         }
@@ -1773,20 +1788,29 @@ public final class ReaderPodAppStore {
             }
         }
 
-        // Also resolve raw-domain authors (e.g. "oliverburkeman.com") via AuthorDirectory + Edge /v1/entities/resolve
+        // Also resolve raw-domain authors (e.g. "oliverburkeman.com") via AuthorDirectory + Edge /v1/authors/resolve
         guard let refreshed = items.first(where: { $0.id == itemID }) else { return }
         let rawAuthor = refreshed.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let domain = AuthorDirectory.normalizedDomain(from: refreshed.sourceDomain)
         if !domain.isEmpty,
            rawAuthor.isEmpty || rawAuthor.contains(".") || rawAuthor.caseInsensitiveCompare(domain) == .orderedSame {
-            var resolved = AuthorDirectory.profile(forDomain: domain)
+            var resolved = AuthorDirectory.profile(forAuthorID: refreshed.authorID, authorName: nil, domain: domain)
             if resolved == nil || resolved?.avatarURL == nil {
-                resolved = await AuthorDirectory.resolveRemote(domain: domain, sampleTitle: nil)
+                resolved = await AuthorDirectory.resolveRemote(
+                    domain: domain,
+                    sampleTitle: nil,
+                    authorID: refreshed.authorID,
+                    articleURL: refreshed.canonicalURL
+                )
             }
-            if let resolved, !resolved.displayName.isEmpty,
+            if let resolved,
+               resolved.isPersonalSite || AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: resolved.displayName, domain: domain),
+               !resolved.displayName.isEmpty,
                let idx = items.firstIndex(where: { $0.id == itemID }) {
                 var updated = items[idx]
                 updated.authors = [resolved.displayName]
+                if updated.authorID == nil { updated.authorID = resolved.authorID }
+                if updated.authorAvatarURL == nil { updated.authorAvatarURL = resolved.avatarURL }
                 items[idx] = updated
                 persist(updated, includeContent: false)
             }
@@ -1849,14 +1873,45 @@ public final class ReaderPodAppStore {
         if !extracted.authors.isEmpty {
             updated.authors = extracted.authors
         }
-        let existingProfile = AuthorDirectory.profile(forDomain: updated.sourceDomain)
-        AuthorDirectory.recordDiscovered(
-            domain: updated.sourceDomain,
-            displayName: extracted.authors.first,
-            avatarURL: extracted.authorAvatarURL?.absoluteString,
-            feedURL: extracted.discoveredFeedURL?.absoluteString,
-            isPersonalSite: existingProfile?.isPersonalSite ?? false
-        )
+        if let extractedAuthorID = extracted.authorID, !extractedAuthorID.isEmpty {
+            updated.authorID = extractedAuthorID
+        }
+        if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
+            updated.authorAvatarURL = extractedAvatar
+        }
+        let primaryExtractedAuthor = extracted.authors.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existingPersonalSite = AuthorDirectory.profile(forDomain: updated.sourceDomain)
+        let isVerifiedPersonalSite = (existingPersonalSite?.isPersonalSite == true)
+            && (primaryExtractedAuthor == nil
+                || AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: primaryExtractedAuthor!, domain: updated.sourceDomain)
+                || AuthorRegistryCacheStore.isAuthorNameCompatible(requested: primaryExtractedAuthor!, candidate: existingPersonalSite?.displayName ?? ""))
+        if isVerifiedPersonalSite {
+            AuthorDirectory.recordDiscovered(
+                domain: updated.sourceDomain,
+                displayName: primaryExtractedAuthor,
+                avatarURL: extracted.authorAvatarURL?.absoluteString,
+                feedURL: extracted.discoveredFeedURL?.absoluteString,
+                isPersonalSite: true,
+                authorID: extracted.authorID
+            )
+        } else if let authorName = primaryExtractedAuthor, !authorName.isEmpty {
+            let cleanDomain = AuthorDirectory.normalizedDomain(from: updated.sourceDomain)
+            if !cleanDomain.isEmpty {
+                AuthorDirectory.recordWriterProfile(
+                    domain: cleanDomain,
+                    authorName: authorName,
+                    authorID: extracted.authorID,
+                    profile: AuthorEntityProfile(
+                        authorID: extracted.authorID,
+                        domain: cleanDomain,
+                        displayName: authorName,
+                        isPersonalSite: false,
+                        avatarURL: extracted.authorAvatarURL?.absoluteString,
+                        feedURL: extracted.discoveredFeedURL?.absoluteString
+                    )
+                )
+            }
+        }
         updated = normalizeAuthors(for: updated)
         if !extracted.summary.isEmpty {
             updated.summary = extracted.summary
@@ -1924,8 +1979,10 @@ public final class ReaderPodAppStore {
         if let authorAvatarURL = extracted.authorAvatarURL {
             AuthorAvatarCache.store(
                 url: authorAvatarURL,
+                authorID: updated.authorID,
                 itemID: updated.id,
-                authorName: updated.authorsDisplay
+                authorName: updated.authorsDisplay,
+                domain: updated.sourceDomain
             )
             artworkRevision &+= 1
         }
@@ -2671,14 +2728,15 @@ public final class ReaderPodAppStore {
             && AuthorDirectory.normalizedDomain(from: cleanedAuthors[0]) == normalizedDomain
 
         guard cleanedAuthors.isEmpty || matchesRawDomain,
-              let resolvedName = AuthorDirectory.profile(forDomain: item.sourceDomain)?.displayName,
-              !resolvedName.isEmpty,
-              AuthorDirectory.normalizedDomain(from: resolvedName) != normalizedDomain else {
+              let resolvedProfile = AuthorDirectory.profile(forDomain: item.sourceDomain),
+              resolvedProfile.isPersonalSite,
+              !resolvedProfile.displayName.isEmpty,
+              AuthorDirectory.normalizedDomain(from: resolvedProfile.displayName) != normalizedDomain else {
             return item
         }
 
         var updated = item
-        updated.authors = [resolvedName]
+        updated.authors = [resolvedProfile.displayName]
         return updated
     }
 

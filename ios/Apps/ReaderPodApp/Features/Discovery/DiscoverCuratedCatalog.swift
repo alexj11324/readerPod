@@ -41,7 +41,8 @@ public enum ArticleEditorialMetadata {
             canonicalURL: item.canonicalURL,
             title: item.title
         ), !isLikelySocialShareCardURL(cached) {
-            let avatarURL = AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay)
+            let avatarURL = item.authorAvatarURL.flatMap(URL.init(string:))
+                ?? AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain)
             if cached != avatarURL {
                 return cached
             }
@@ -81,7 +82,10 @@ public enum ArticleEditorialMetadata {
         if let hero = heroImageURL(for: item) {
             return (hero, false)
         }
-        if let cached = AuthorAvatarCache.url(itemID: item.id, authorName: item.authorsDisplay) {
+        if let rawAvatar = item.authorAvatarURL, let url = URL(string: rawAvatar) {
+            return (url, true)
+        }
+        if let cached = AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain) {
             return (cached, true)
         }
         if let seed = AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain),

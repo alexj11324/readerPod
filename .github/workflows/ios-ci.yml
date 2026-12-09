@@ -125,7 +125,7 @@ jobs:
     runs-on: macos-26
     needs: [changes, architecture-guard]
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"

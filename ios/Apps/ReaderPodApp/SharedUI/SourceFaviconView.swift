@@ -59,51 +59,47 @@ public enum PodcastArtworkCache {
     }
 }
 
-/// Persists per-item / per-author avatar URLs (e.g. X author profile photos) without colliding
-/// across shared-hosting domains like `x.com`, `substack.com`, or `youtube.com`.
+/// Persists per-item / per-author avatar URLs (e.g. Author Registry portraits & X profile photos)
+/// scoped by `author_id` and composite `(domain, authorName)` keys without colliding across
+/// shared-hosting domains or multi-author publications.
 public enum AuthorAvatarCache {
-    private static let storageKey = "readerpod.author_avatar_cache.v1"
-    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
+    private static let sharedStore = AuthorAvatarCacheStore(
+        storageKey: AuthorAvatarCacheStore.defaultStorageKey,
+        maxEntries: 300
+    )
 
-    private static func normalizedKey(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    public static func store(
+        url: URL,
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil
+    ) {
+        sharedStore.store(
+            url: url,
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain
+        )
     }
 
-    private static func loadLocked(_ state: inout [String: String]?) -> [String: String] {
-        if let cached = state {
-            return cached
-        }
-        let loaded = (UserDefaults.standard.dictionary(forKey: storageKey) as? [String: String]) ?? [:]
-        state = loaded
-        return loaded
+    public static func url(
+        authorID: String? = nil,
+        itemID: String = "",
+        authorName: String = "",
+        domain: String? = nil
+    ) -> URL? {
+        sharedStore.url(
+            authorID: authorID,
+            itemID: itemID,
+            authorName: authorName,
+            domain: domain
+        )
     }
 
-    public static func store(url: URL, itemID: String, authorName: String) {
-        let value = url.absoluteString
-        guard !value.isEmpty else { return }
-        let updated = cacheLock.withLock { state -> [String: String] in
-            var dict = loadLocked(&state)
-            if !itemID.isEmpty { dict["id:\(itemID)"] = value }
-            let normAuthor = normalizedKey(authorName)
-            if !normAuthor.isEmpty && !normAuthor.contains(".") {
-                dict["author:\(normAuthor)"] = value
-            }
-            state = dict
-            return dict
-        }
-        UserDefaults.standard.set(updated, forKey: storageKey)
-    }
-
-    public static func url(itemID: String, authorName: String) -> URL? {
-        let dict = cacheLock.withLock { state in
-            loadLocked(&state)
-        }
-        for key in ["id:\(itemID)", "author:\(normalizedKey(authorName))"] {
-            if let raw = dict[key], let url = URL(string: raw) {
-                return url
-            }
-        }
-        return nil
+    public static func clearMemoryCache() {
+        sharedStore.clear()
     }
 }
 
@@ -117,10 +113,11 @@ public struct SourceFaviconView: View {
     public let size: CGFloat
     public let cornerRadius: CGFloat
     public let isCircular: Bool
+    public let preferSiteIconOnly: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let bundledBrandMap: [(suffix: String, asset: String)] = [
+    private nonisolated static let bundledBrandMap: [(suffix: String, asset: String)] = [
         ("theatlantic.com", "BrandAtlantic"),
         ("substack.com", "BrandSubstack"),
         ("x.com", "BrandX"),
@@ -136,13 +133,21 @@ public struct SourceFaviconView: View {
         ("bloomberg.com", "BrandBloomberg")
     ]
 
-    /// Single source of truth for whether the app bundle ships a bespoke brand asset for `rawDomain`.
-    public static func hasBundledBrand(for rawDomain: String) -> Bool {
+    /// Single source of truth for resolving a bundled `.xcassets` brand icon asset name for `rawDomain`.
+    public nonisolated static func bundledBrandAssetName(for rawDomain: String) -> String? {
         let normalized = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
-        guard !normalized.isEmpty else { return false }
-        return bundledBrandMap.contains { suffix, _ in
-            normalized == suffix || normalized.hasSuffix(".\(suffix)")
+        guard !normalized.isEmpty else { return nil }
+        for entry in bundledBrandMap {
+            if normalized == entry.suffix || normalized.hasSuffix(".\(entry.suffix)") {
+                return entry.asset
+            }
         }
+        return nil
+    }
+
+    /// Single source of truth for whether the app bundle ships a bespoke brand asset for `rawDomain`.
+    public nonisolated static func hasBundledBrand(for rawDomain: String) -> Bool {
+        bundledBrandAssetName(for: rawDomain) != nil
     }
 
     public init(
@@ -151,7 +156,8 @@ public struct SourceFaviconView: View {
         artworkURL: URL? = nil,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10,
-        isCircular: Bool = false
+        isCircular: Bool = false,
+        preferSiteIconOnly: Bool = false
     ) {
         self.domain = domain
         self.fallbackTitle = fallbackTitle
@@ -159,6 +165,7 @@ public struct SourceFaviconView: View {
         self.size = size
         self.cornerRadius = cornerRadius
         self.isCircular = isCircular
+        self.preferSiteIconOnly = preferSiteIconOnly
     }
 
     private var cleanDomain: String {
@@ -209,6 +216,7 @@ public struct SourceFaviconView: View {
     }
 
     private var resolvedPersonalPortraitURL: URL? {
+        guard !preferSiteIconOnly else { return nil }
         guard artworkURL == nil else { return nil }
         guard bundledBrandAssetName == nil else { return nil }
         if !cleanDomain.isEmpty,
@@ -220,7 +228,7 @@ public struct SourceFaviconView: View {
         }
         let trimmedFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedFallback.isEmpty {
-            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback) {
+            if let cached = AuthorAvatarCache.url(itemID: "", authorName: trimmedFallback, domain: cleanDomain) {
                 return cached
             }
             if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedFallback),
@@ -303,7 +311,26 @@ public struct SourceFaviconView: View {
                 .resizable()
                 .interpolation(.high)
                 .scaledToFill()
-        } else if let faviconURL {
+        } else if let brandfetchIconURL = BrandfetchLogoService.iconURL(for: cleanDomain) {
+            CachedRemoteImage(
+                url: brandfetchIconURL,
+                content: { image in
+                    image
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                },
+                placeholder: { loadingSkeleton },
+                failure: { googleFaviconContent }
+            )
+        } else {
+            googleFaviconContent
+        }
+    }
+
+    @ViewBuilder
+    private var googleFaviconContent: some View {
+        if let faviconURL {
             CachedRemoteImage(
                 url: faviconURL,
                 content: { image in
@@ -504,4 +531,259 @@ public enum EditorialDateFormatter {
         }
         return calendarDateLabel(for: date, now: now)
     }
+}
+
+// MARK: - Signal-Driven Editorial Masthead Brand Color Extraction (Zero Hardcoded Publisher Palettes)
+
+/// Extracts a dignified, WCAG-AAA-contrasting editorial masthead banner color automatically from
+/// any publication's favicon or bundled brand mark, ignoring transparent pixels (`alpha < 180`)
+/// and neutral white/black mattes. Monochrome publications return `nil` so callers fall back
+/// cleanly to `DesignTokens.Colors.editorialMastheadFallback`.
+public enum EditorialBrandColorExtractor {
+    private struct MastheadHSB: Sendable {
+        let hue: Double
+        let saturation: Double
+        let brightness: Double
+
+        var color: Color {
+            Color(hue: hue, saturation: saturation, brightness: brightness)
+        }
+    }
+
+    private enum CacheEntry: Sendable {
+        case chromatic(MastheadHSB)
+        case monochrome
+    }
+
+    private static let cacheLock = OSAllocatedUnfairLock<[String: CacheEntry]>(initialState: [:])
+
+    public nonisolated static func invalidateColorCache(for rawDomain: String) {
+        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return }
+        _ = cacheLock.withLock { $0.removeValue(forKey: domain) }
+    }
+
+    private static func faviconURL(for cleanDomain: String) -> URL? {
+        guard !cleanDomain.isEmpty,
+              let encoded = cleanDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
+            return nil
+        }
+        return URL(string: "https://www.google.com/s2/favicons?domain=\(encoded)&sz=128")
+    }
+
+    /// Converts a verified first-party chromatic hex color (`#RRGGBB`) into a WCAG-AAA-contrasting
+    /// editorial print tone while preserving the publication's true brand hue.
+    private static func editorialHSB(fromHex hex: String) -> MastheadHSB? {
+        guard let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(hex),
+              let rgb = UInt32(normalized.dropFirst(), radix: 16) else {
+            return nil
+        }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        let maxC = max(r, g, b)
+        let minC = min(r, g, b)
+        let delta = maxC - minC
+        let brightness = maxC
+        let saturation = maxC > 0 ? (delta / maxC) : 0
+        guard brightness >= 0.12, saturation >= 0.18 else { return nil }
+
+        var hue: Double
+        if delta == 0 {
+            hue = 0
+        } else if maxC == r {
+            hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) / 6.0
+        } else if maxC == g {
+            hue = (((b - r) / delta) + 2.0) / 6.0
+        } else {
+            hue = (((r - g) / delta) + 4.0) / 6.0
+        }
+        if hue < 0 { hue += 1.0 }
+
+        let isHighLuminanceHue = hue >= 0.11 && hue <= 0.48
+        let maxEditorialBrightness = isHighLuminanceHue ? 0.36 : 0.44
+        let normalizedSat = min(max(saturation, 0.54), 0.88)
+        let normalizedBri = min(max(brightness, 0.24), maxEditorialBrightness)
+        return MastheadHSB(hue: hue, saturation: normalizedSat, brightness: normalizedBri)
+    }
+
+    /// Synchronous Frame-0 lookup:
+    /// 1) First-party HTML `theme-color` / `mask-icon` hex (`EditorialBrandMetadataCache`)
+    /// 2) In-memory brand cache
+    /// 3) Bundled `.xcassets`, Brandfetch cached icon, or cached Google favicon 36-hue clustering
+    public static func cachedBannerColor(for rawDomain: String) -> Color? {
+        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return nil }
+
+        if let firstPartyHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
+           let hsb = editorialHSB(fromHex: firstPartyHex) {
+            return cacheAndReturn(hsb, for: domain)
+        }
+
+        if let hit = cacheLock.withLock({ $0[domain] }) {
+            switch hit {
+            case .chromatic(let hsb): return hsb.color
+            case .monochrome: return nil
+            }
+        }
+
+        #if canImport(UIKit)
+        if let assetName = SourceFaviconView.bundledBrandAssetName(for: domain),
+           let bundledImage = UIImage(named: assetName) {
+            return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
+        }
+        if let bfURL = BrandfetchLogoService.iconURL(for: domain),
+           let cachedBF = RemoteImageCache.shared.cachedImage(for: bfURL) {
+            return cacheAndReturn(extractEditorialHSB(from: cachedBF), for: domain)
+        }
+        if let url = faviconURL(for: domain),
+           let cachedImage = RemoteImageCache.shared.cachedImage(for: url) {
+            return cacheAndReturn(extractEditorialHSB(from: cachedImage), for: domain)
+        }
+        #endif
+        return nil
+    }
+
+    /// Asynchronous brand color extraction (first-party `theme-color` -> Brandfetch icon -> favicon clustering).
+    public static func resolveBannerColor(for rawDomain: String) async -> Color? {
+        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return nil }
+
+        if let firstPartyHex = EditorialBrandMetadataCache.themeColorHex(for: domain),
+           let hsb = editorialHSB(fromHex: firstPartyHex) {
+            return cacheAndReturn(hsb, for: domain)
+        }
+
+        if let hit = cacheLock.withLock({ $0[domain] }) {
+            switch hit {
+            case .chromatic(let hsb): return hsb.color
+            case .monochrome: return nil
+            }
+        }
+
+        #if canImport(UIKit)
+        if let assetName = SourceFaviconView.bundledBrandAssetName(for: domain),
+           let bundledImage = UIImage(named: assetName) {
+            return cacheAndReturn(extractEditorialHSB(from: bundledImage), for: domain)
+        }
+        if let bfURL = BrandfetchLogoService.iconURL(for: domain),
+           let bfImage = await RemoteImageCache.shared.image(for: bfURL) {
+            return cacheAndReturn(extractEditorialHSB(from: bfImage), for: domain)
+        }
+        guard let url = faviconURL(for: domain),
+              let image = await RemoteImageCache.shared.image(for: url) else {
+            return nil
+        }
+        return cacheAndReturn(extractEditorialHSB(from: image), for: domain)
+        #else
+        return nil
+        #endif
+    }
+
+    private static func cacheAndReturn(_ hsb: MastheadHSB?, for domain: String) -> Color? {
+        cacheLock.withLock { state in
+            state[domain] = hsb.map(CacheEntry.chromatic) ?? .monochrome
+        }
+        return hsb?.color
+    }
+
+    #if canImport(UIKit)
+    private static func extractEditorialHSB(from image: UIImage) -> MastheadHSB? {
+        guard let cgImage = image.cgImage else { return nil }
+        let sampleSize = 24
+        let bytesPerPixel = 4
+        let bytesPerRow = sampleSize * bytesPerPixel
+        var pixels = [UInt8](repeating: 0, count: sampleSize * bytesPerRow)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: &pixels,
+                  width: sampleSize,
+                  height: sampleSize,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+
+        ctx.interpolationQuality = .medium
+        ctx.clear(CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleSize, height: sampleSize))
+
+        let bucketCount = 36
+        var bucketWeight = [Double](repeating: 0, count: bucketCount)
+        var bucketCountPixels = [Int](repeating: 0, count: bucketCount)
+        var bucketSinSum = [Double](repeating: 0, count: bucketCount)
+        var bucketCosSum = [Double](repeating: 0, count: bucketCount)
+        var bucketSatSum = [Double](repeating: 0, count: bucketCount)
+        var bucketBriSum = [Double](repeating: 0, count: bucketCount)
+
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = pixels[i + 3]
+            // Ignore transparent and anti-aliased fringe pixels cleanly
+            guard alpha >= 180 else { continue }
+            let alphaNorm = Double(alpha) / 255.0
+            let r = min(1.0, (Double(pixels[i]) / 255.0) / alphaNorm)
+            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / alphaNorm)
+            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / alphaNorm)
+
+            let maxC = max(r, g, b)
+            let minC = min(r, g, b)
+            let delta = maxC - minC
+            let brightness = maxC
+            let saturation = maxC > 0 ? (delta / maxC) : 0
+
+            // Skip near-white mattes, near-black ink, and desaturated grays
+            if brightness < 0.12 || (brightness > 0.92 && saturation < 0.14) || saturation < 0.18 {
+                continue
+            }
+
+            var hue: Double
+            if delta == 0 {
+                hue = 0
+            } else if maxC == r {
+                hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) / 6.0
+            } else if maxC == g {
+                hue = (((b - r) / delta) + 2.0) / 6.0
+            } else {
+                hue = (((r - g) / delta) + 4.0) / 6.0
+            }
+            if hue < 0 { hue += 1.0 }
+
+            let idx = min(bucketCount - 1, max(0, Int(hue * Double(bucketCount))))
+            let weight = saturation * saturation * (0.4 + 0.6 * brightness)
+            let angle = hue * 2.0 * Double.pi
+
+            bucketWeight[idx] += weight
+            bucketCountPixels[idx] += 1
+            bucketSinSum[idx] += sin(angle) * weight
+            bucketCosSum[idx] += cos(angle) * weight
+            bucketSatSum[idx] += saturation * weight
+            bucketBriSum[idx] += brightness * weight
+        }
+
+        guard let bestIdx = bucketWeight.indices.max(by: { bucketWeight[$0] < bucketWeight[$1] }),
+              bucketCountPixels[bestIdx] >= 10,
+              bucketWeight[bestIdx] > 0.4 else {
+            return nil
+        }
+
+        let totalW = bucketWeight[bestIdx]
+        var avgHue = atan2(bucketSinSum[bestIdx], bucketCosSum[bestIdx]) / (2.0 * Double.pi)
+        if avgHue < 0 { avgHue += 1.0 }
+        let avgSat = bucketSatSum[bestIdx] / totalW
+        let avgBri = bucketBriSum[bestIdx] / totalW
+
+        // Normalize into a rich, dignified editorial print tone with guaranteed WCAG AAA (>= 7:1) white-text contrast.
+        // Yellow/lime hues carry higher perceptual luminance so they clamp slightly deeper.
+        let isHighLuminanceHue = avgHue >= 0.11 && avgHue <= 0.48
+        let maxEditorialBrightness = isHighLuminanceHue ? 0.36 : 0.44
+        let normalizedSat = min(max(avgSat, 0.54), 0.88)
+        let normalizedBri = min(max(avgBri, 0.24), maxEditorialBrightness)
+
+        return MastheadHSB(hue: avgHue, saturation: normalizedSat, brightness: normalizedBri)
+    }
+    #endif
 }

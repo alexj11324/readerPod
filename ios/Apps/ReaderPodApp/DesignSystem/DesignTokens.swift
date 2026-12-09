@@ -135,6 +135,30 @@ public enum DesignTokens {
         public static let obsidianSurface = Color(red: 0.082, green: 0.084, blue: 0.095)
         /// Subtle obsidian hairline border for dark monochrome cards.
         public static let obsidianBorder = Color.white.opacity(0.14)
+
+        /// Dignified deep editorial ink fallback for the Apple News–style publication masthead
+        /// when a site's icon is monochrome (e.g. NYT, Paul Graham) or still loading.
+        public static func editorialMastheadFallback(
+            for theme: ReaderTheme,
+            colorScheme: ColorScheme
+        ) -> Color {
+            switch theme {
+            case .sepia, .dawn:
+                return Color(red: 0.19, green: 0.15, blue: 0.11)
+            case .forest:
+                return Color(red: 0.08, green: 0.16, blue: 0.12)
+            case .winter:
+                return Color(red: 0.10, green: 0.15, blue: 0.22)
+            case .dark, .carbon, .pureBlack:
+                return Color(red: 0.11, green: 0.12, blue: 0.14)
+            case .light, .paper:
+                return Color(red: 0.09, green: 0.10, blue: 0.13)
+            case .matchSystem:
+                return colorScheme == .dark
+                    ? Color(red: 0.11, green: 0.12, blue: 0.14)
+                    : Color(red: 0.09, green: 0.10, blue: 0.13)
+            }
+        }
     }
 
     // MARK: - Dynamic Type Typography Helpers

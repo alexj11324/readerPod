@@ -15,7 +15,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
     public let audioStreamURL: URL?
     public let isPodcast: Bool
     public let discoveredFeedURL: URL?
+    public let authorID: String?
     public let authorAvatarURL: URL?
+    public let authorProfileURL: URL?
     public let publishedAt: Date?
     public let accessState: AccessState
     public let paywallPolicy: String?
@@ -31,7 +33,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         audioStreamURL: URL?,
         isPodcast: Bool,
         discoveredFeedURL: URL? = nil,
+        authorID: String? = nil,
         authorAvatarURL: URL? = nil,
+        authorProfileURL: URL? = nil,
         publishedAt: Date? = nil,
         accessState: AccessState = .publicFull,
         paywallPolicy: String? = nil,
@@ -46,7 +50,9 @@ public struct ExtractedWebArticle: Sendable, Equatable {
         self.audioStreamURL = audioStreamURL
         self.isPodcast = isPodcast
         self.discoveredFeedURL = discoveredFeedURL
+        self.authorID = authorID
         self.authorAvatarURL = authorAvatarURL
+        self.authorProfileURL = authorProfileURL
         self.publishedAt = publishedAt
         self.accessState = accessState
         self.paywallPolicy = paywallPolicy
@@ -149,6 +155,9 @@ public enum LiveWebArticleExtractor {
 
     public static func publisherDisplayName(for rawHost: String) -> String {
         let host = cleanPublisherHost(for: rawHost)
+        if let discovered = EditorialBrandMetadataCache.siteName(for: host), !discovered.isEmpty {
+            return discovered
+        }
         let knownNames: [String: String] = [
             "wsj.com": "The Wall Street Journal",
             "washingtonpost.com": "The Washington Post",
@@ -349,7 +358,11 @@ public enum LiveWebArticleExtractor {
         struct EdgeExtractResponse: Decodable {
             let title: String?
             let authors: [String]?
+            let site_name: String?
+            let theme_color: String?
+            let author_id: String?
             let author_avatar_url: String?
+            let author_profile_url: String?
             let summary: String?
             let hero_image_url: String?
             let hero_video_url: String?
@@ -509,7 +522,18 @@ public enum LiveWebArticleExtractor {
 
             let heroImageURL = (heroImageString ?? heroVideoPosterString)
                 .flatMap { URL(string: $0) }
+            if let host = url.host {
+                EditorialBrandMetadataCache.record(
+                    domain: host,
+                    siteName: trimmedNonEmpty(decoded.site_name),
+                    themeColorHex: trimmedNonEmpty(decoded.theme_color)
+                )
+            }
+            let authorID = trimmedNonEmpty(decoded.author_id)
             let authorAvatarURL = decoded.author_avatar_url
+                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            let authorProfileURL = decoded.author_profile_url
                 .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .flatMap { $0.isEmpty ? nil : URL(string: $0) }
             let publishedAt = parseEdgeISO8601Date(decoded.published_at)
@@ -530,7 +554,9 @@ public enum LiveWebArticleExtractor {
                 audioStreamURL: nil,
                 isPodcast: false,
                 discoveredFeedURL: nil,
+                authorID: authorID,
                 authorAvatarURL: authorAvatarURL,
+                authorProfileURL: authorProfileURL,
                 publishedAt: publishedAt,
                 accessState: isPaywallHandoff ? .paywallPreview : .publicFull,
                 paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
@@ -2508,6 +2534,12 @@ public enum LiveWebArticleExtractor {
 
         let rawAuthor = extractMetaContent(in: html, keys: ["author", "article:author", "parsely-author", "dc.creator"])
         let siteName = extractMetaContent(in: html, keys: ["og:site_name", "application-name"])
+        let themeColorHex = extractFirstPartyThemeColorHex(in: html)
+        EditorialBrandMetadataCache.record(
+            domain: cleanHost,
+            siteName: siteName ?? jsonLD.publisherName,
+            themeColorHex: themeColorHex
+        )
         var authors: [String] = []
         if !jsonLD.authorNames.isEmpty {
             authors = jsonLD.authorNames
@@ -3275,6 +3307,30 @@ public enum LiveWebArticleExtractor {
         for key in keys {
             if let value = found[key] {
                 return value
+            }
+        }
+        return nil
+    }
+
+    private static func extractFirstPartyThemeColorHex(in html: String) -> String? {
+        let headScope = String(html.prefix(65_536))
+        let metaRegex = /<meta\b[^>]*>/.ignoresCase()
+        for match in headScope.matches(of: metaRegex) {
+            let tag = String(match.output)
+            let name = extractHTMLAttribute("name", from: tag)?.lowercased()
+            guard name == "theme-color" || name == "msapplication-tilecolor" else { continue }
+            if let content = extractHTMLAttribute("content", from: tag),
+               let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(content) {
+                return normalized
+            }
+        }
+        let linkRegex = /<link\b[^>]*>/.ignoresCase()
+        for match in headScope.matches(of: linkRegex) {
+            let tag = String(match.output)
+            guard extractHTMLAttribute("rel", from: tag)?.lowercased() == "mask-icon" else { continue }
+            if let color = extractHTMLAttribute("color", from: tag),
+               let normalized = EditorialBrandMetadataCache.normalizedChromaticHex(color) {
+                return normalized
             }
         }
         return nil

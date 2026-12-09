@@ -10,7 +10,9 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = MainActor.assumeIsolated {
+            XCUIApplication()
+        }
     }
 
     @MainActor

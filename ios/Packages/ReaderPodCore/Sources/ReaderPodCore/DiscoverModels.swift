@@ -98,10 +98,34 @@ public struct DiscoverReasonLabel: Codable, Equatable, Hashable, Sendable {
 public struct DiscoverAuthor: Codable, Equatable, Hashable, Sendable {
     public let name: String
     public let slug: String
+    public let authorID: String?
+    public let avatarURL: String?
 
-    public init(name: String, slug: String) {
+    enum CodingKeys: String, CodingKey {
+        case name
+        case slug
+        case authorID = "author_id"
+        case avatarURL = "avatar_url"
+    }
+
+    public init(
+        name: String,
+        slug: String,
+        authorID: String? = nil,
+        avatarURL: String? = nil
+    ) {
         self.name = name
         self.slug = slug
+        self.authorID = authorID
+        self.avatarURL = avatarURL
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? ""
+        self.authorID = try container.decodeIfPresent(String.self, forKey: .authorID)
+        self.avatarURL = try container.decodeIfPresent(String.self, forKey: .avatarURL)
     }
 }
 
@@ -116,6 +140,8 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let translatedSummary: String?
     public let translationDisclosure: String?
     public let authors: [DiscoverAuthor]
+    public let primaryAuthorID: String?
+    public let authorAvatarURL: String?
     public let sourceName: String
     public let sourceDomain: String
     public let coverImageURL: String?
@@ -142,6 +168,8 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case translatedSummary = "translated_summary"
         case translationDisclosure = "translation_disclosure"
         case authors
+        case primaryAuthorID = "primary_author_id"
+        case authorAvatarURL = "author_avatar_url"
         case sourceName = "source_name"
         case sourceDomain = "source_domain"
         case coverImageURL = "cover_image_url"
@@ -169,6 +197,8 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         translatedSummary: String? = nil,
         translationDisclosure: String? = nil,
         authors: [DiscoverAuthor] = [],
+        primaryAuthorID: String? = nil,
+        authorAvatarURL: String? = nil,
         sourceName: String,
         sourceDomain: String,
         coverImageURL: String? = nil,
@@ -194,6 +224,8 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.translatedSummary = translatedSummary
         self.translationDisclosure = translationDisclosure
         self.authors = authors
+        self.primaryAuthorID = primaryAuthorID ?? authors.first?.authorID
+        self.authorAvatarURL = authorAvatarURL ?? authors.first?.avatarURL
         self.sourceName = sourceName
         self.sourceDomain = sourceDomain
         self.coverImageURL = coverImageURL
@@ -221,7 +253,10 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.translatedTitle = try container.decodeIfPresent(String.self, forKey: .translatedTitle)
         self.translatedSummary = try container.decodeIfPresent(String.self, forKey: .translatedSummary)
         self.translationDisclosure = try container.decodeIfPresent(String.self, forKey: .translationDisclosure)
-        self.authors = try container.decodeIfPresent([DiscoverAuthor].self, forKey: .authors) ?? []
+        let decodedAuthors = try container.decodeIfPresent([DiscoverAuthor].self, forKey: .authors) ?? []
+        self.authors = decodedAuthors
+        self.primaryAuthorID = try container.decodeIfPresent(String.self, forKey: .primaryAuthorID) ?? decodedAuthors.first?.authorID
+        self.authorAvatarURL = try container.decodeIfPresent(String.self, forKey: .authorAvatarURL) ?? decodedAuthors.first?.avatarURL
         self.sourceName = try container.decode(String.self, forKey: .sourceName)
         self.sourceDomain = try container.decode(String.self, forKey: .sourceDomain)
         self.coverImageURL = try container.decodeIfPresent(String.self, forKey: .coverImageURL)

@@ -7,6 +7,13 @@
 > - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `license_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy `embedding` and `UserPreference.interest_embedding` remain nullable for safe compatibility only (zero writes/reads in Discover V2).
 > - New Zone A / Governance tables: `CuratorProfile`, `ArticleDiscoveryEvidence`, `ArticleDecision` (persisted Jev classification/triage/composite score keyed by `(catalog_item, content_version, evidence_level, question_set_version)`), `ArticlePairRelation` (semantic dedup & directed related-value judgements), `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger` (7-day zero-background-AI & cost audit), `ProviderCallLedger`.
 
+> **2026-12-09 Author Registry V2 Schema Delta (`0005_author_registry_v2`, `ADR-0020`)**:
+> - `PublisherProfile` (`discovery_publisher_profile`): adds `is_multi_author` (`BOOLEAN`, default `false`) and `rsshub_namespace` (`VARCHAR`, default `""`).
+> - `AuthorProfile` (`discovery_author_profile`): adds `enrichment_layer` (`VARCHAR`, default `"pending"`), `enrichment_status` (`VARCHAR`, default `"pending"`), `last_enriched_at` (`TIMESTAMPTZ`, nullable), and `article_count` (`INTEGER`, default `0`).
+> - New Zone A Author Registry tables: `AuthorIdentity` (`discovery_author_identity`), `AuthorArticle` (`discovery_author_article`), and `AuthorEnrichmentJob` (`discovery_author_enrichment_job`).
+> - `DiscoveryCatalogItem.authors` and Discover card payloads carry optional additive `author_id` + `avatar_url` per author plus top-level `primary_author_id` + `author_avatar_url` hydrated from `AuthorProfile` for Frame-0 avatar rendering.
+> - Edge R2 Read-Through Index (`authors/by-id/<author_id>.json`, `authors/by-key/<domain>::<normalized_name>.json`), R2 Avatar Mirror/CDN (`authors/avatars/<sha256>.<ext>` via `GET /v1/authors/avatar/{key}`), `IMPORT_QUEUE` `kind="author_enrich"`, and iOS `author_directory_v3.json` enforce strict multi-author isolation with zero bare-domain cache poisoning.
+
 ## 1. Entity Relationship Overview
 
 ```text
@@ -16,6 +23,13 @@ DiscoverySource (1) ────< (N) DiscoveryCatalogItem (1) ──── (1) 
                                    ├──< (0..N) EditorialPick (Django Admin curated)
                                    ├──< (0..N) ExternalTrendSignal (HN API / permitted hotlists)
                                    └──< (0..N) PlatformEngagementSignal (aggregated, non-PII)
+
+[Zone A: Author & Publisher Registry V2 (ADR-0020)]
+PublisherProfile (domain UNIQUE, is_multi_author, rsshub_namespace)
+AuthorProfile (author_id PK, enrichment_layer, enrichment_status, article_count)
+   ├──< (0..N) AuthorIdentity (domain, platform, profile_slug, profile_url_hash, rsshub_route, feed_url)
+   ├──< (0..N) AuthorArticle (canonical_url, url_hash, acquisition_layer -> optional CatalogItem / CanonicalArticle)
+   └──< (0..N) AuthorEnrichmentJob (idempotency_key UNIQUE, status, layer_used, firecrawl_endpoints_used)
 
 [Zone B: User-Private Personalization & Feedback]
 User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, personalization_enabled)
@@ -54,7 +68,7 @@ User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, person
 | `title` | `TEXT` | NOT NULL | Original-language title |
 | `summary` | `TEXT` | Default `''` | Clean original-language excerpt (<= 320 chars) |
 | `cover_image_url` | `TEXT` | NULL | Sanitized/proxied Zone A R2 artwork URL |
-| `authors` | `JSONB` | Default `[]` | `[{ "name": string, "slug": string }]` |
+| `authors` | `JSONB` | Default `[]` | `[{ "name": string, "slug": string, "author_id"?: UUID, "avatar_url"?: string }]` (hydrated from `AuthorProfile` in Discover responses alongside card-level `primary_author_id` and `author_avatar_url`) |
 | `source_name` | `VARCHAR(255)` | NOT NULL | Publication display name |
 | `source_domain` | `VARCHAR(255)` | NOT NULL, INDEX | Used for per-domain diversity caps |
 | `detected_language` | `VARCHAR(16)` | NOT NULL, INDEX | BCP-47 tag (e.g., `en`, `zh-Hans`, `ja`) |
@@ -139,14 +153,133 @@ User (1) ──── (0..1) UserDiscoveryPreference (interest_embedding, person
 
 **Uniqueness**: `UNIQUE (user_id, target_type, target_value)`.
 
-## 3. Caching & Local iOS/iPadOS Schema
+---
+
+## 2B. Author & Publisher Registry V2 Entities (Migration `0005_author_registry_v2` — Zone A, `ADR-0020`)
+
+All Author & Publisher Registry tables store strictly **Zone A public metadata** (never Zone B private user records or Zone C paywalled article bodies).
+
+### `PublisherProfile` (PostgreSQL: `discovery_publisher_profile` — Zone A)
+| Field | Type | Constraints | Notes |
+| :--- | :--- | :--- | :--- |
+| `id` | `UUID` | PK | |
+| `domain` | `VARCHAR(255)` | UNIQUE, NOT NULL, INDEX | Normalized lowercase host without `www.` |
+| `display_name` | `VARCHAR(255)` | NOT NULL | Canonical publication display name |
+| `is_multi_author` | `BOOLEAN` | Default `false` | **V2 (`0005`)**: Derived from web/schema/feed signals (never hardcoded editorial whitelists); blocks bare-domain author fallback |
+| `rsshub_namespace` | `VARCHAR(128)` | Default `''` | **V2 (`0005`)**: Resolved RSSHub community namespace (when applicable) |
+| `logo_source_url` | `VARCHAR(1000)` | Default `''` | Publisher logo (never substituted as a human author portrait per `ADR-0012`) |
+| `logo_r2_key` | `VARCHAR(512)` | Default `''` | R2-cached first-party publisher logo key |
+| `logo_source` | `VARCHAR(64)` | Default `''` | Provenance (`json_ld_org_logo`, `apple_touch_icon`, etc.) |
+| `logo_cache_allowed` | `BOOLEAN` | Default `false` | |
+| `feed_url` | `VARCHAR(1000)` | Default `''` | Canonical publication RSS/Atom/JSON feed URL |
+| `verified_at` | `TIMESTAMPTZ` | NULL | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
+
+### `AuthorProfile` (PostgreSQL: `discovery_author_profile` — Zone A)
+| Field | Type | Constraints | Notes |
+| :--- | :--- | :--- | :--- |
+| `id` | `UUID` | PK | Canonical `author_id` exposed across Django, Edge Worker, and iOS |
+| `display_name` | `VARCHAR(255)` | NOT NULL, INDEX | Human display name |
+| `normalized_name` | `VARCHAR(255)` | NOT NULL, INDEX | NFKC lowercase whitespace-collapsed canonical key |
+| `bio` | `TEXT` | Default `''` | Author bio / description |
+| `personal_website` | `VARCHAR(1000)` | Default `''` | Verified personal homepage (empty for multi-author-only staff writers) |
+| `primary_domain` | `VARCHAR(255)` | Default `''`, INDEX | Primary normalized host; paired with `normalized_name` in `idx_author_norm_name_domain` |
+| `same_as_urls` | `JSONB` | Default `[]` | Canonicalized cross-domain identity URLs (GitHub, Mastodon, X, Wikipedia, personal site) |
+| `social_handles` | `JSONB` | Default `{}` | Structured handle map (`{"github": "...", "x": "..."}`) |
+| `avatar_source_url` | `VARCHAR(1000)` | Default `''` | Upstream verified portrait source URL |
+| `avatar_r2_key` | `VARCHAR(512)` | Default `''` | R2 mirrored portrait key (`authors/avatars/<sha256>.<ext>`) |
+| `avatar_source` | `VARCHAR(64)` | Default `''` | Provenance (`json_ld_author_image`, `rss_author_avatar`, `firecrawl_json`, `wikipedia_portrait`, etc.) |
+| `avatar_license` | `VARCHAR(128)` | Default `''` | `first_party` \| `cc0` \| `public_domain` \| `cc_by` \| `cc_by_sa` \| `platform_profile` \| `unknown` |
+| `avatar_attribution` | `VARCHAR(255)` | Default `''` | Required attribution string for CC/Wikimedia portraits |
+| `avatar_cache_allowed` | `BOOLEAN` | Default `false` | `true` only for cache-permitted licenses (`ADR-0012`) |
+| `feed_url` | `VARCHAR(1000)` | Default `''` | Canonical author RSS/Atom/JSON/RSSHub feed URL |
+| `identity_conflict` | `BOOLEAN` | Default `false`, INDEX | `true` when same-name cross-domain ambiguity cannot be resolved safely (fail-closed) |
+| `enrichment_layer` | `VARCHAR(32)` | Default `'pending'` | **V2 (`0005`)**: `pending` \| `rsshub` \| `native_rss` \| `firecrawl_cloud` \| `hybrid` \| `registry_cache` |
+| `enrichment_status` | `VARCHAR(32)` | Default `'pending'` | **V2 (`0005`)**: `pending` \| `completed` \| `partial` \| `stale_refreshing` \| `failed` |
+| `last_enriched_at` | `TIMESTAMPTZ` | NULL | **V2 (`0005`)**: Drives 24h Stale-While-Revalidate freshness window |
+| `article_count` | `INTEGER` | Default `0` | **V2 (`0005`)**: Denormalized count of deduplicated `AuthorArticle` rows |
+| `verified_at` | `TIMESTAMPTZ` | NULL | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
+
+**Lookup Priority & Multi-Author Isolation Invariant**:
+1. Lookup order is strictly: (a) `author_id` UUID -> (b) `AuthorIdentity` `(domain, profile_url_hash / profile_slug)` -> (c) `same_as_urls` overlap -> (d) exact `(normalized_name, primary_domain)` match.
+2. Bare-domain lookup MUST NEVER resolve an individual writer on a multi-author publication (`is_multi_author = true` / `is_personal_site = false`) or return a profile whose `display_name` conflicts with the requested author.
+3. Cross-domain same-name merges without overlapping `same_as_urls` MAY invoke TypeSafe Jev (`is_same_person`); if unconfigured, over budget, or uncertain, records remain separate with `identity_conflict = true`.
+
+### `AuthorIdentity` (PostgreSQL: `discovery_author_identity` — Zone A, New in `0005`)
+| Field | Type | Constraints | Notes |
+| :--- | :--- | :--- | :--- |
+| `id` | `UUID` | PK | |
+| `author_id` | `UUID` | NOT NULL, FK -> `AuthorProfile` (`CASCADE`) | Owning canonical person entity |
+| `domain` | `VARCHAR(255)` | NOT NULL, INDEX | Normalized host for this identity surface |
+| `platform` | `VARCHAR(64)` | Default `'web'` | e.g., `web`, `substack`, `medium`, `github`, `x`, `rsshub` |
+| `profile_slug` | `VARCHAR(255)` | Default `''` | Publication-scoped author slug (e.g., `/profile/oliver-bullough`) |
+| `profile_url` | `TEXT` | Default `''` | Canonical author profile URL on `domain` |
+| `profile_url_hash` | `CHAR(64)` | Default `''`, INDEX | SHA-256 of normalized `profile_url` |
+| `rsshub_route` | `VARCHAR(512)` | Default `''` | Resolved RSSHub route path (Layer 1) |
+| `feed_url` | `TEXT` | Default `''` | Per-identity RSS/Atom/JSON feed URL |
+| `verified_at` | `TIMESTAMPTZ` | NULL | |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
+
+**Uniqueness**: Partial `UNIQUE (domain, profile_url_hash)` where `profile_url_hash <> ''`.
+
+### `AuthorArticle` (PostgreSQL: `discovery_author_article` — Zone A, New in `0005`)
+| Field | Type | Constraints | Notes |
+| :--- | :--- | :--- | :--- |
+| `id` | `UUID` | PK | |
+| `author_id` | `UUID` | NOT NULL, FK -> `AuthorProfile` (`CASCADE`) | Owning canonical author |
+| `canonical_url` | `TEXT` | NOT NULL | Normalized article URL |
+| `url_hash` | `CHAR(64)` | NOT NULL, INDEX | SHA-256 of `canonical_url` |
+| `title` | `TEXT` | NOT NULL | Original-language article title |
+| `summary` | `TEXT` | Default `''` | Original publisher/feed excerpt (never AI-synthesized) |
+| `source_domain` | `VARCHAR(255)` | NOT NULL, INDEX | Normalized host of the article |
+| `cover_image_url` | `TEXT` | Default `''` | Optional article artwork URL |
+| `published_at` | `TIMESTAMPTZ` | NULL | Honest publish timestamp (`NULL` when unknown) |
+| `reading_time_minutes` | `INTEGER` | Default `5` | Estimated reading time |
+| `acquisition_layer` | `VARCHAR(32)` | Default `'rsshub'` | `rsshub` \| `native_rss` \| `firecrawl_cloud` \| `discover` \| `extract` |
+| `catalog_item_id` | `UUID` | NULL, FK -> `DiscoveryCatalogItem` (`SET NULL`) | Optional link to Discover catalog entry |
+| `canonical_article_id` | `UUID` | NULL, FK -> `CanonicalArticle` (`SET NULL`) | Optional link to Zone A canonical article |
+| `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
+
+**Uniqueness**: `UNIQUE (author_id, url_hash)`.
+
+### `AuthorEnrichmentJob` (PostgreSQL: `discovery_author_enrichment_job` — Zone A, New in `0005`)
+| Field | Type | Constraints | Notes |
+| :--- | :--- | :--- | :--- |
+| `id` | `UUID` | PK | |
+| `author_id` | `UUID` | NULL, FK -> `AuthorProfile` (`SET NULL`) | Populated once resolved/upserted |
+| `requested_name` | `VARCHAR(255)` | NOT NULL | Author name requested for enrichment |
+| `requested_domain` | `VARCHAR(255)` | NOT NULL | Normalized host requested for enrichment |
+| `requested_article_url` | `TEXT` | Default `''` | Optional triggering article URL |
+| `status` | `VARCHAR(24)` | NOT NULL | `queued` \| `running` \| `completed` \| `partial` \| `failed` |
+| `layer_used` | `VARCHAR(32)` | Default `''` | `rsshub` \| `native_rss` \| `firecrawl_cloud` \| `hybrid` |
+| `firecrawl_endpoints_used` | `JSONB` | Default `[]` | Subset of `["search", "scrape_json", "map", "batch_scrape", "crawl", "monitor"]` |
+| `articles_discovered` | `INTEGER` | Default `0` | Count of deduplicated articles discovered in this run |
+| `error_message` | `TEXT` | Default `''` | Non-fatal failure diagnostics |
+| `idempotency_key` | `VARCHAR(160)` | UNIQUE, NOT NULL | Prevents duplicate concurrent/daily enrichment runs |
+| `started_at` | `TIMESTAMPTZ` | NULL | |
+| `completed_at` | `TIMESTAMPTZ` | NULL | |
+| `created_at` | `TIMESTAMPTZ` | NOT NULL | |
+
+## 3. Caching, Queue & Local iOS/iPadOS Schema
 
 ### Cloudflare KV Edge Cache (Zone A Cold-Start Only)
 - Key: `discover:cold_start:v1:<lang_or_orig>` (TTL: 5 minutes) — caches the non-personalized cold-start `Top Picks`, `Trending`, and `Timeless Classics` section payloads so anonymous and first-launch users get sub-100ms edge responses without waking Django Containers unnecessarily.
 
-### Local iOS/iPadOS `GRDB.swift` Snapshot Tables
+### Cloudflare R2 Author Registry Index & Avatar Mirror/CDN (Zone A, `ADR-0020`)
+- `authors/by-id/<author_id>.json` — Full `AuthorRegistryRecord` JSON for `< 100ms` O(1) read-through (`GET /v1/authors/{author_id}` and `GET /v1/authors/resolve`), with 24h freshness window and Stale-While-Revalidate (`stale_while_revalidate: true`).
+- `authors/by-key/<domain>::<normalized_name>.json` — Composite writer index record guaranteeing strict multi-author isolation (never keyed by bare domain for multi-author publications).
+- `authors/avatars/<sha256>.<ext>` — R2-mirrored author portraits (permitted licenses only per `ADR-0012`, image magic-byte & `Content-Type` validated, `<= 2 MB` size cap), served via `GET /v1/authors/avatar/{key}` with `Cache-Control: public, max-age=604800, immutable`.
+
+### Cloudflare Queue (`IMPORT_QUEUE`) Async Enrichment Message
+- Discriminator: `kind: "author_enrich"`
+- Schema: `{ "kind": "author_enrich", "author_id"?: UUID, "author_name": string, "domain": string, "article_url"?: string, "profile_url"?: string, "force_refresh"?: boolean, "idempotency_key": string, "enqueued_at": ISO8601 }`
+- Scope invariant: Strictly resolves author metadata, avatar mirror, identities, and bibliography via Layer 1 (`RSSHub / Native RSS`) -> Layer 2 (`Firecrawl Cloud`) -> Layer 3 (`R2 + Django POST /v1/authors/upsert`) + optional Jev `is_same_person` disambiguation. Zero translation, summary, TTS, STT, or embedding calls.
+
+### Local iOS/iPadOS `GRDB.swift` Snapshot & Author Directory Schema
 - `local_discover_sections` (`section_key` PK, `position`, `title`, `subtitle`, `layout`, `fetched_at`)
-- `local_discover_cards` (`section_key`, `position`, `catalog_item_id`, `article_id`, `payload_json`, `is_dismissed_locally`) — enables instant cold open and offline Discover browsing without blank spinners.
+- `local_discover_cards` (`section_key`, `position`, `catalog_item_id`, `article_id`, `payload_json`, `is_dismissed_locally`) — stores pre-resolved `authors[].author_id`, `authors[].avatar_url`, `primary_author_id`, and `author_avatar_url` for Frame-0 avatar display offline and on cold open.
+- `author_directory_v3.json` (migrated from `author_directory_v2.json`): caches `AuthorEntityProfile` keyed by `"id:<author_id>"` and composite `"writer:<domain>:<normalized_author_name>"` (and bare domain ONLY when `isPersonalSite == true`). First-load v2 -> v3 migration explicitly purges any legacy bare-domain entry where `isPersonalSite == false` to eliminate cross-author cache poisoning permanently.
 
 ## 4. Section Assembly & Fallback Rules
 
