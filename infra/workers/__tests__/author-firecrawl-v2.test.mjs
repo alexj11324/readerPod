@@ -18,6 +18,7 @@ import {
   firecrawlMap,
   firecrawlScrapeAuthor,
   firecrawlSearch,
+  isCleanAuthorWorkItem,
   isFirecrawlConfigured,
   parseArchivePageMarkdownAndLinks,
   resolveFirecrawlTransport,
@@ -254,10 +255,241 @@ describe("Firecrawl Cloud v2 Strategy A — Transport, Cost Reduction & Determin
   it("classifies content_kind accurately across article, podcast, newsletter, x_article, and video", () => {
     assert.equal(classifyFirecrawlContentKind("https://open.spotify.com/episode/abc123"), "podcast");
     assert.equal(classifyFirecrawlContentKind("https://podcasts.apple.com/us/podcast/ep/id1?i=2"), "podcast");
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://news-daily.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+        "The other Post Office scandal – podcast"
+      ),
+      "podcast"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://news-daily.example/news/audio/2026/sep/25/a-long-read-audio-edition",
+        "A Long Read Audio Edition"
+      ),
+      "podcast"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://news-daily.example/world/2026/sep/25/hidden-wealth-report",
+        "Hidden Wealth Report – podcast"
+      ),
+      "podcast"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://news-daily.example/world/2026/sep/25/hidden-wealth-report",
+        "Hidden Wealth Report | Podcast"
+      ),
+      "podcast"
+    );
+    assert.equal(
+      classifyFirecrawlContentKind(
+        "https://news-daily.example/world/2026/sep/25/how-podcasts-changed-journalism",
+        "How Podcasts Changed Journalism"
+      ),
+      "article"
+    );
     assert.equal(classifyFirecrawlContentKind("https://writer.substack.com/p/deep-dive"), "newsletter");
     assert.equal(classifyFirecrawlContentKind("https://x.com/dkundel/status/190000001"), "x_article");
-    assert.equal(classifyFirecrawlContentKind("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "video");
+    assert.equal(
+      classifyFirecrawlContentKind("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "Full Interview | Podcast"),
+      "video"
+    );
     assert.equal(classifyFirecrawlContentKind("https://independent-essay.example/2026/11/slug"), "article");
+  });
+
+  it("rejects .docx/.doc/.pdf CVs and retail bookstore search/product catalog URLs in scrape, /v2/search, and isCleanAuthorWorkItem, while classifying /audio/ episodes as podcast", async () => {
+    // 1. Direct isCleanAuthorWorkItem assertions
+    const badItems = [
+      {
+        title: "See Hannah Wohl's CV",
+        url: "https://soc.northwestern.example/files/Wohl%20CV%20Nov%202025.docx",
+      },
+      {
+        title: "HANNAH WOHL - Sociology - Northwestern",
+        url: "https://soc.northwestern.example/files/Hannah%20Wohl%20CV.pdf",
+      },
+      {
+        title: "Course Syllabus Slides",
+        url: "https://soc.northwestern.example/files/Syllabus%202026.pptx",
+      },
+      {
+        title: "See Hannah Wohl's CV",
+        url: "https://hannahwohl.example/hannah-wohl-cv",
+      },
+      {
+        title: "Curriculum Vitae",
+        url: "https://hannahwohl.example/vita",
+      },
+      {
+        title: "Hannah Wohl CV",
+        url: "https://hannahwohl.example/profile-vita",
+      },
+      {
+        title: "Oliver Bullough: Books",
+        url: "https://www.amazon.com/Books-Oliver-Bullough/s?rh=n%3A283155%2Cp_27%3AOliver+Bullough",
+      },
+      {
+        title: "Search Results for Oliver Bullough",
+        url: "https://books-retail.example/s?k=Oliver+Bullough",
+      },
+      {
+        title: "Keyword Book Search",
+        url: "https://books-retail.example/s?field-keywords=Oliver+Bullough",
+      },
+      {
+        title: "Moneyland Hardcover Edition",
+        url: "https://books-retail.example/Moneyland-Oliver-Bullough/dp/125020870X",
+      },
+      {
+        title: "Butler to the World",
+        url: "https://books-retail.example/gp/product/125020870X",
+      },
+      {
+        title: "Oliver Bullough Bookstore Catalog",
+        url: "https://books-retail.example/author/oliver-bullough",
+      },
+      {
+        title: "Oliver Bullough: Books",
+        url: "https://books-retail.example/oliver-bullough-books",
+      },
+      {
+        title: "Reading Lists",
+        url: "https://review-site.example/reading-lists/",
+      },
+      {
+        title: "50 Years of BR",
+        url: "https://review-site.example/50-years/",
+      },
+      {
+        title: "Biography & Memoir",
+        url: "https://book-publisher.example/books/biography-memoir",
+        summary: "Explore our Biography & Memoir titles.",
+      },
+      {
+        title: "Health & Wellness",
+        url: "https://book-publisher.example/books/health-and-wellness",
+      },
+      {
+        title: "Mind, Body, Spirit",
+        url: "https://book-publisher.example/books/mind-body-spirit",
+      },
+    ];
+
+    for (const bad of badItems) {
+      assert.equal(
+        isCleanAuthorWorkItem(bad, { authorName: "Oliver Bullough", isPersonalSite: false }),
+        false,
+        `isCleanAuthorWorkItem must reject: ${bad.title} (${bad.url})`
+      );
+    }
+
+    // Legitimate dated works & publisher audio podcast articles MUST pass
+    assert.equal(
+      isCleanAuthorWorkItem(
+        {
+          title: "The other Post Office scandal – podcast",
+          url: "https://news-daily.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+          published_at: "2026-09-25T00:00:00.000Z",
+          content_kind: "article",
+        },
+        { authorName: "Oliver Bullough", isPersonalSite: false }
+      ),
+      true
+    );
+    assert.equal(
+      isCleanAuthorWorkItem(
+        {
+          title: "How to Write a Tech CV",
+          url: "https://career-blog.example/2026/05/how-to-write-a-tech-cv",
+          published_at: "2026-05-01T00:00:00.000Z",
+        },
+        { authorName: "Jane Writer", isPersonalSite: false }
+      ),
+      true
+    );
+
+    // 2. Markdown archive scrape rejects .docx/.pdf CVs and bookstore links, and tags /audio/ as podcast
+    const md = [
+      "# Hannah Wohl",
+      "",
+      "- [See Hannah Wohl's CV](https://soc.northwestern.example/files/Wohl%20CV%20Nov%202025.docx)",
+      "- [HANNAH WOHL - Sociology - Northwestern](https://soc.northwestern.example/files/Hannah%20Wohl%20CV.pdf)",
+      "- [Oliver Bullough: Books](https://www.amazon.com/Books-Oliver-Bullough/s?rh=n%3A283155)",
+      "- [Moneyland Paperback](https://books-retail.example/Moneyland/dp/125020870X)",
+      "- [Butler to the World](https://books-retail.example/gp/product/125020870X)",
+      "- [What are OnlyFans creators really selling?](https://news-daily.example/news/2026/dec/08/what-are-onlyfans-creators-really-selling)",
+      "- [The other Post Office scandal – podcast](https://news-daily.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast)",
+    ].join("\n");
+
+    const parsed = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://news-daily.example/profile/hannah-wohl",
+      markdown: md,
+      authorName: "Hannah Wohl",
+      isPersonalSite: false,
+    });
+    assert.deepEqual(
+      parsed.articles.map((a) => ({ title: a.title, kind: a.content_kind })),
+      [
+        { title: "What are OnlyFans creators really selling?", kind: "article" },
+        { title: "The other Post Office scandal – podcast", kind: "podcast" },
+      ]
+    );
+
+    // 3. Firecrawl /v2/search rejects .docx/.pdf CVs and bookstore search URLs while keeping /audio/ podcasts
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://api.firecrawl.dev/v2/search") {
+          return Response.json({
+            success: true,
+            data: {
+              web: [
+                {
+                  title: "See Hannah Wohl's CV",
+                  url: "https://soc.northwestern.example/files/Wohl%20CV%20Nov%202025.docx",
+                },
+                {
+                  title: "HANNAH WOHL - Sociology - Northwestern",
+                  url: "https://soc.northwestern.example/files/Hannah%20Wohl%20CV.pdf",
+                },
+                {
+                  title: "Oliver Bullough: Books",
+                  url: "https://www.amazon.com/Books-Oliver-Bullough/s?rh=n%3A283155",
+                },
+                {
+                  title: "The other Post Office scandal – podcast",
+                  url: "https://news-daily.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+                  description: "Audio investigation episode.",
+                },
+              ],
+            },
+          });
+        }
+        if (url === "https://api.firecrawl.dev/v2/map") {
+          return Response.json({ success: true, links: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const searchResult = await enrichAuthorViaFirecrawl(
+        {
+          authorName: "Oliver Bullough",
+          domain: "news-daily.example",
+          isPersonalSite: false,
+          existingArticlesCount: 0,
+        },
+        { FIRECRAWL_API_KEY: "fc-doc-retail-test" }
+      );
+      assert.deepEqual(
+        searchResult.articles.map((a) => ({ title: a.title, content_kind: a.content_kind })),
+        [{ title: "The other Post Office scandal – podcast", content_kind: "podcast" }]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
 

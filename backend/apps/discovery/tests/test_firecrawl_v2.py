@@ -576,6 +576,272 @@ def test_run_layer2_firecrawl_prefers_effective_domain_profile_over_third_party_
     assert len(res.articles) >= 20
 
 
+def test_parse_firecrawl_rejects_office_documents_cvs_and_retail_bookstore_links():
+    markdown = "\n".join(
+        [
+            "# Hannah Wohl | Example Daily",
+            "",
+            "![Hannah Wohl](https://cdn.example-daily.org/portraits/hannah-wohl.jpg)",
+            "",
+            # Office / document downloads (including URL-encoded filenames)
+            "- [See Hannah Wohl's CV](https://dept.univ.example/files/Wohl%20CV%20Nov%202025.docx)",
+            "- [HANNAH WOHL - Sociology - University](https://dept.univ.example/files/Hannah%20Wohl%20CV.pdf)",
+            "- [Updated Resume Document](https://dept.univ.example/files/Hannah%20Wohl%20CV.pdf%20)",
+            "- [Complete Publication List Archive](https://dept.univ.example/files/pubs-2026.doc)",
+            "- [Annual Conference Slide Deck](https://dept.univ.example/files/keynote-slides.pptx)",
+            "- [Legacy Lecture Presentation](https://dept.univ.example/files/lecture.ppt)",
+            "- [Fieldwork Survey Dataset Workbook](https://dept.univ.example/files/dataset.xlsx)",
+            "- [Historical Tables Spreadsheet](https://dept.univ.example/files/tables.xls)",
+            "- [Working Paper Rich Text Draft](https://dept.univ.example/files/paper.rtf)",
+            "- [OpenDocument Research Notes](https://dept.univ.example/files/notes.odt)",
+            "- [Downloadable Monograph Edition](https://dept.univ.example/files/monograph.epub)",
+            # Retail bookstore search & product catalog URLs
+            "- [Oliver Bullough: Books](https://retail-books.example/Books-Oliver-Bullough/s?rh=n%3A283155%2Cp_27%3AOliver+Bullough)",
+            "- [All Titles by Author in Bookstore](https://retail-books.example/s?k=Hannah+Wohl&i=stripbooks)",
+            "- [Catalog Search Results for Author](https://retail-books.example/s?field-keywords=Hannah+Wohl)",
+            "- [Hardcover Monograph Product Page](https://retail-books.example/Bound-by-Creativity/dp/0226797252)",
+            "- [Paperback Edition Store Listing](https://retail-books.example/gp/product/0226797252)",
+            # HTML CV / book-list titles on non-document URLs
+            "- [Curriculum Vitae](https://dept.univ.example/faculty-vita/hannah-wohl-vita)",
+            "- [See Hannah Wohl's CV](https://dept.univ.example/faculty-vita/view-profile-cv)",
+            "- [Hannah Wohl CV](https://dept.univ.example/faculty-vita/latest)",
+            "- [Hannah Wohl: Books](https://catalog-site.example/listings/hannah-wohl)",
+            "",
+            # Genuine articles and publisher audio podcasts that MUST pass
+            "## [How Creative Judgment Works in Contemporary Art Markets](https://example-daily.org/culture/2026/10/14/creative-judgment-art-markets)",
+            "Oct 14, 2026 — Ethnographic study of gallery valuations.",
+            "",
+            "## [How to Write a Stronger CV for Academic Markets](https://example-daily.org/essays/2026/10/18/stronger-cv-academic-markets)",
+            "",
+            "## [Why Print Books Keep Outselling Digital Predictions](https://example-daily.org/culture/2026/10/20/why-print-books-outsell-predictions)",
+            "",
+            "## [The other Post Office scandal – podcast](https://example-daily.org/news/audio/2026/sep/25/the-other-post-office-scandal-podcast)",
+            "Sep 25, 2026 — Audio investigation into institutional accountability.",
+            "",
+            "## [Inside the Gallery Economy — Podcast](https://example-daily.org/culture/2026/oct/01/inside-the-gallery-economy)",
+        ]
+    )
+
+    parsed = parse_firecrawl_archive_markdown_and_links(
+        page_url="https://example-daily.org/profile/hannah-wohl",
+        markdown=markdown,
+        links=[],
+        metadata={"title": "Hannah Wohl | Example Daily"},
+        author_name="Hannah Wohl",
+        is_personal_site=False,
+    )
+
+    by_title = {a["title"]: a for a in parsed["articles"]}
+    assert set(by_title) == {
+        "How Creative Judgment Works in Contemporary Art Markets",
+        "How to Write a Stronger CV for Academic Markets",
+        "Why Print Books Keep Outselling Digital Predictions",
+        "The other Post Office scandal – podcast",
+        "Inside the Gallery Economy — Podcast",
+    }
+    assert by_title["How Creative Judgment Works in Contemporary Art Markets"]["content_kind"] == "article"
+    assert by_title["How to Write a Stronger CV for Academic Markets"]["content_kind"] == "article"
+    assert by_title["Why Print Books Keep Outselling Digital Predictions"]["content_kind"] == "article"
+    assert by_title["The other Post Office scandal – podcast"]["content_kind"] == "podcast"
+    assert by_title["Inside the Gallery Economy — Podcast"]["content_kind"] == "podcast"
+
+
+def test_run_layer2_firecrawl_search_rejects_documents_and_retail_and_classifies_audio_podcasts():
+    scraped_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        if url_str == "https://api.firecrawl.dev/v2/search":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "web": [
+                            # .pdf CV inside /people/ must NEVER be selected as profile_url or article
+                            {
+                                "url": "https://dept.univ.example/people/hannah-wohl/Hannah%20Wohl%20CV.pdf",
+                                "title": "HANNAH WOHL - Sociology - University",
+                                "description": "Curriculum vitae PDF download.",
+                            },
+                            # .docx CV download
+                            {
+                                "url": "https://dept.univ.example/sites/default/files/Wohl%20CV%20Nov%202025.docx",
+                                "title": "See Hannah Wohl's CV",
+                                "description": "Downloadable Word document CV.",
+                            },
+                            # Office / ebook downloads
+                            {
+                                "url": "https://dept.univ.example/files/seminar-slides.pptx",
+                                "title": "Sociology of Aesthetics Seminar Slides",
+                                "description": "Presentation deck.",
+                            },
+                            {
+                                "url": "https://dept.univ.example/files/book-sample.epub",
+                                "title": "Bound by Creativity Sample Chapters",
+                                "description": "EPUB download.",
+                            },
+                            # Retail bookstore search & product catalog URLs
+                            {
+                                "url": "https://retail-books.example/Books-Hannah-Wohl/s?rh=n%3A283155%2Cp_27%3AHannah+Wohl",
+                                "title": "Hannah Wohl: Books",
+                                "description": "Shop books by Hannah Wohl.",
+                            },
+                            {
+                                "url": "https://retail-books.example/s?k=Hannah+Wohl",
+                                "title": "Search Books by Hannah Wohl",
+                                "description": "Online retail catalog search.",
+                            },
+                            {
+                                "url": "https://retail-books.example/Bound-by-Creativity/dp/0226797252",
+                                "title": "Bound by Creativity Hardcover Edition",
+                                "description": "Buy new or used.",
+                            },
+                            {
+                                "url": "https://retail-books.example/gp/product/0226797252",
+                                "title": "Bound by Creativity Product Listing",
+                                "description": "Bookstore product details.",
+                            },
+                            # HTML CV / book-list title without document extension
+                            {
+                                "url": "https://dept.univ.example/hannah-wohl-academic-record",
+                                "title": "Hannah Wohl — Curriculum Vitae",
+                                "description": "Academic CV page.",
+                            },
+                            # Real author profile on primary domain
+                            {
+                                "url": "https://example-daily.org/profile/hannah-wohl",
+                                "title": "Hannah Wohl | Example Daily",
+                            },
+                            # Real cross-web publisher audio podcast + article
+                            {
+                                "url": "https://other-daily.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+                                "title": "The other Post Office scandal – podcast",
+                                "description": "Long-form audio report.",
+                            },
+                            {
+                                "url": "https://other-daily.example/culture/2026/nov/10/creative-vision-in-art-worlds",
+                                "title": "Creative Vision in Contemporary Art Worlds",
+                                "description": "Essay on aesthetic consensus.",
+                            },
+                        ],
+                        "news": [],
+                    },
+                },
+            )
+        if url_str == "https://api.firecrawl.dev/v2/scrape":
+            target = body.get("url", "")
+            scraped_urls.append(target)
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "markdown": "\n".join(
+                            [
+                                "# Hannah Wohl | Example Daily",
+                                "",
+                                "![Hannah Wohl](https://cdn.example-daily.org/portraits/hannah-wohl.jpg)",
+                                "",
+                                "## [How Galleries Price Emerging Artists](https://example-daily.org/culture/2026/11/01/how-galleries-price-emerging-artists)",
+                                "Nov 01, 2026 — Market sociology essay.",
+                            ]
+                        ),
+                        "links": [],
+                        "metadata": {"sourceURL": target, "author": "Hannah Wohl"},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    fc = FirecrawlCloudAuthorClient(
+        api_key="fc-doc-retail-test",
+        cf_aig_token="",
+        cf_aig_firecrawl_provider="",
+        http_client=mock_client,
+    )
+    layer1 = AuthorAcquisitionResult(
+        display_name="Hannah Wohl",
+        domain="example-daily.org",
+        is_multi_author_signal=True,
+    )
+    res = run_layer2_firecrawl(
+        layer1=layer1,
+        author_name="Hannah Wohl",
+        domain="example-daily.org",
+        firecrawl_client=fc,
+    )
+
+    assert res.profile_url == "https://example-daily.org/profile/hannah-wohl"
+    assert scraped_urls == ["https://example-daily.org/profile/hannah-wohl"]
+
+    by_title = {a["title"]: a for a in res.articles}
+    assert set(by_title) == {
+        "How Galleries Price Emerging Artists",
+        "The other Post Office scandal – podcast",
+        "Creative Vision in Contemporary Art Worlds",
+    }
+    assert by_title["The other Post Office scandal – podcast"]["content_kind"] == "podcast"
+    assert by_title["Creative Vision in Contemporary Art Worlds"]["content_kind"] == "article"
+    assert not any(
+        any(ext in a["url"].lower() for ext in (".docx", ".pdf", ".pptx", ".epub"))
+        or "/s?" in a["url"].lower()
+        or "/dp/" in a["url"].lower()
+        or "/gp/product/" in a["url"].lower()
+        for a in res.articles
+    )
+
+
+def test_classify_firecrawl_content_kind_publisher_audio_and_podcast_titles():
+    assert (
+        classify_firecrawl_content_kind(
+            "https://example-daily.org/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+            title="The other Post Office scandal – podcast",
+        )
+        == "podcast"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://example-daily.org/audio/2026/sep/25/morning-briefing",
+            title="Morning Briefing",
+        )
+        == "podcast"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://example-daily.org/world/2026/sep/25/deep-dive-podcast/",
+            title="Deep Dive Special",
+        )
+        == "podcast"
+    )
+    for sep in ("-", "–", "—", "|"):
+        assert (
+            classify_firecrawl_content_kind(
+                "https://example-daily.org/world/2026/sep/25/special-investigation",
+                title=f"Special Investigation {sep} podcast",
+            )
+            == "podcast"
+        )
+    # Non-podcast guardrails (zero false positives)
+    assert classify_firecrawl_content_kind("https://example-daily.org/audio/", title="Audio Hub") == "article"
+    assert (
+        classify_firecrawl_content_kind(
+            "https://example-daily.org/world/2026/sep/25/podcast-advertising-trends",
+            title="Why Podcast Advertising Is Shifting",
+        )
+        == "article"
+    )
+    assert (
+        classify_firecrawl_content_kind(
+            "https://www.youtube.com/watch?v=abc123",
+            title="Live Interview – podcast",
+        )
+        == "video"
+    )
+
+
 def test_author_enrichment_static_d9_and_v2_guards():
     src = (Path(__file__).resolve().parent.parent / "author_enrichment.py").read_text(encoding="utf-8").lower()
     assert "api.firecrawl.dev/v1" not in src
@@ -592,5 +858,6 @@ def test_author_enrichment_static_d9_and_v2_guards():
         "bostonreview.net",
         "hachettebookgroup.com",
         "soc.ucsb.edu",
+        "amazon.com",
     ):
         assert forbidden not in src

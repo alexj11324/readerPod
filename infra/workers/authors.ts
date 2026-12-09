@@ -20,6 +20,7 @@ import {
   FIRECRAWL_TRIGGER_MIN_ARTICLES,
   enrichAuthorViaFirecrawl,
   fetchNextAuthorArchivePagesViaFirecrawl,
+  isCleanAuthorWorkItem,
   isFirecrawlConfigured,
   shouldTriggerFirecrawlFallback,
   type FirecrawlEnv,
@@ -38,6 +39,7 @@ import {
   extractArticleOwnDomain,
   fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
+  healAuthorRegistryRecord,
   lookupAuthorRegistry,
   mergePaginationLedgers,
   mirrorAuthorAvatarToR2,
@@ -1505,7 +1507,18 @@ function extractArticlesFromHtmlChunk(
     if (!cleanPath || cleanPath === "/" || cleanPath.toLowerCase() === normalizedPagePath) {
       continue;
     }
-    if (/\.(?:jpg|jpeg|png|gif|webp|svg|ico|pdf|zip|mp3|mp4|css|js|xml|json)$/i.test(cleanPath)) {
+    const decodedCleanPath = (() => {
+      try {
+        return decodeURIComponent(cleanPath);
+      } catch {
+        return cleanPath;
+      }
+    })();
+    if (
+      /\.(?:jpg|jpeg|png|gif|webp|svg|ico|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|odt|epub|zip|mp3|mp4|css|js|xml|json)$/i.test(
+        decodedCleanPath
+      )
+    ) {
       continue;
     }
 
@@ -1553,7 +1566,7 @@ function extractArticlesFromHtmlChunk(
       reading_time_minutes: null,
       source_domain: extractArticleOwnDomain(canonicalArticleUrl, domain),
       source_name: sourceName,
-      content_kind: normalizeAuthorContentKind(null, { url: canonicalArticleUrl }),
+      content_kind: normalizeAuthorContentKind(null, { url: canonicalArticleUrl, title }),
       audio_url: null,
     });
   }
@@ -2456,6 +2469,7 @@ async function fetchR2CatalogArticlesForAuthor(
           source_name: item.source_name || item.source_domain || query.authorName || null,
           content_kind: normalizeAuthorContentKind(item.content_kind, {
             url,
+            title,
             audioUrl: item.audio_url,
           }),
           audio_url: item.audio_url ?? null,
@@ -2898,16 +2912,15 @@ function formatRegistryRecordAsPayload(
       ? "completed"
       : record.enrichment_status;
 
-  const allArticles = (Array.isArray(record.articles) ? record.articles : []).map(
-    normalizeRegistryArticle
-  );
+  const { record: healedRecord } = healAuthorRegistryRecord(record);
+  const allArticles = healedRecord.articles;
   const limit = Math.max(1, Math.min(MAX_AUTHOR_PAGE_SIZE, options.pageSize ?? DEFAULT_AUTHOR_PAGE_SIZE));
   const firstPageArticles = allArticles.slice(0, limit);
   const { nextArchiveUrls } = mergePaginationLedgers({
-    existingFetched: record.fetched_page_urls,
-    existingNext: record.next_archive_urls,
+    existingFetched: healedRecord.fetched_page_urls,
+    existingNext: healedRecord.next_archive_urls,
   });
-  const totalCount = Math.max(record.article_count || 0, allArticles.length);
+  const totalCount = healedRecord.article_count;
   const hasMore = allArticles.length > firstPageArticles.length || nextArchiveUrls.length > 0;
   const nextCursor = hasMore ? String(firstPageArticles.length) : null;
   const { contentKinds, sourceDomains } = computeAuthorArticleFacets(allArticles);
@@ -2957,13 +2970,17 @@ function buildAuthorJsonResponse(
   });
 }
 
-function createArticleAppender(maxCount = MAX_RESOLVED_ARTICLES) {
+function createArticleAppender(
+  maxCount = MAX_RESOLVED_ARTICLES,
+  cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
+) {
   const articles: ResolvedAuthorArticle[] = [];
   const seenUrls = new Set<string>();
   const seenTitles = new Set<string>();
 
   const append = (article: ResolvedAuthorArticle) => {
     if (articles.length >= maxCount) return;
+    if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
     const urlKey = canonicalizeArticleUrlForDedup(normalized.url);
     const titleKey = normalized.title.trim().toLowerCase();
@@ -3115,13 +3132,24 @@ async function finalizeAndPersistAuthorRecord(
     }
   }
 
-  const mergedArticlesResult = existingRecord?.articles?.length
+  const cleanOptions = {
+    authorName: params.displayName || params.requestedAuthor || null,
+    isPersonalSite: params.isPersonalSite,
+  };
+  const cleanIncomingArticles = params.articles
+    .filter((article) => isCleanAuthorWorkItem(article, cleanOptions))
+    .map(normalizeRegistryArticle);
+  const cleanExistingArticles = (existingRecord?.articles || [])
+    .filter((article) => isCleanAuthorWorkItem(article, cleanOptions))
+    .map(normalizeRegistryArticle);
+
+  const mergedArticlesResult = cleanExistingArticles.length
     ? await deduplicateAndMergeArticles(
-        params.articles,
-        existingRecord.articles,
+        cleanIncomingArticles,
+        cleanExistingArticles,
         MAX_PERSISTED_AUTHOR_ARTICLES
       )
-    : await deduplicateAndMergeArticles([], params.articles, MAX_PERSISTED_AUTHOR_ARTICLES);
+    : await deduplicateAndMergeArticles([], cleanIncomingArticles, MAX_PERSISTED_AUTHOR_ARTICLES);
   const persistedArticles = mergedArticlesResult.merged;
 
   const mergedLedgers = mergePaginationLedgers({
@@ -3291,7 +3319,10 @@ async function enrichXAuthor(
   if (handle) sameAs.add(`https://x.com/${handle}`);
   if (personalDomain) sameAs.add(`https://${personalDomain}`);
 
-  const { articles, append: appendArticle } = createArticleAppender();
+  const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
+    authorName: displayName,
+    isPersonalSite: true,
+  });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
   const podcastPromise =
@@ -3642,7 +3673,10 @@ async function enrichMultiAuthorWriter(
   let rsshubRoute: string | null = null;
   let publisherAuthorProfileUrl: string | null = null;
   const sameAs = new Set<string>();
-  const { articles, append: appendArticle } = createArticleAppender();
+  const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
+    authorName: rawAuthor,
+    isPersonalSite: false,
+  });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
 
@@ -4089,7 +4123,10 @@ async function enrichPersonalSiteAuthor(
   let bio = signals.jsonLdAuthorBio || wikipediaBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl;
   let rsshubRoute: string | null = null;
-  const { articles, append: appendArticle } = createArticleAppender();
+  const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
+    authorName: displayName,
+    isPersonalSite: true,
+  });
   const fetchedPageUrls: string[] = [];
   const nextArchiveUrls: string[] = [];
   if (homepagePage) {
@@ -4445,6 +4482,10 @@ export async function handleAuthorById(
     );
   }
 
+  if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
+    await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+  }
+
   if (lookup.isStale) {
     const enqueuePromise = enqueueAuthorEnrichJob(
       env,
@@ -4713,6 +4754,10 @@ export async function handleAuthorArticlesPage(
     );
   }
 
+  if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
+    await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+  }
+
   const record = lookup.record;
   const existingArticles = (Array.isArray(record.articles) ? record.articles : []).map(
     normalizeRegistryArticle
@@ -4729,6 +4774,7 @@ export async function handleAuthorArticlesPage(
           (item) =>
             normalizeAuthorContentKind(item.content_kind, {
               url: item.url,
+              title: item.title,
               audioUrl: item.audio_url,
             }) === kind
         );
@@ -4743,6 +4789,9 @@ export async function handleAuthorArticlesPage(
     existingArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES;
 
   if (!needsMoreFromArchives) {
+    if (lookup.didAutoHeal && env?.CONTENT_BUCKET) {
+      await saveAuthorRegistryRecord(env, record, { ctx });
+    }
     const slice = cachedFiltered.slice(offset, offset + limit);
     const hasMoreInCache = cachedFiltered.length > offset + slice.length;
     const hasUnseenArchives =
@@ -4756,7 +4805,7 @@ export async function handleAuthorArticlesPage(
     const payload: AuthorArticlesPagePayload = {
       author_id: record.author_id,
       articles: slice,
-      article_count: Math.max(record.article_count || 0, existingArticles.length),
+      article_count: record.article_count,
       returned_count: slice.length,
       cursor: String(offset),
       next_cursor: nextCursor,
@@ -4808,13 +4857,21 @@ export async function handleAuthorArticlesPage(
   const newlyFetchedUrls: string[] = [];
   const newlyDiscoveredNextUrls: string[] = [];
   const incomingArticles: ResolvedAuthorArticle[] = [];
+  const pageCleanOptions = {
+    authorName: record.display_name,
+    isPersonalSite: record.is_personal_site,
+  };
   for (const res of fetchResults) {
     newlyFetchedUrls.push(res.pageUrl);
     if (res.finalUrl && res.finalUrl !== res.pageUrl) {
       newlyFetchedUrls.push(res.finalUrl);
     }
     newlyDiscoveredNextUrls.push(...res.discoveredNextUrls);
-    incomingArticles.push(...res.articles);
+    for (const art of res.articles) {
+      if (isCleanAuthorWorkItem(art, pageCleanOptions)) {
+        incomingArticles.push(art);
+      }
+    }
   }
 
   const { merged: mergedArticles, addedCount } = await deduplicateAndMergeArticles(
@@ -4922,6 +4979,9 @@ export async function handleAuthorResolve(
     });
 
     if (lookup.hit && lookup.record) {
+      if (lookup.didAutoHeal) {
+        await saveAuthorRegistryRecord(env, lookup.record, { ctx });
+      }
       if (lookup.isStale) {
         const enqueuePromise = enqueueAuthorEnrichJob(
           env,

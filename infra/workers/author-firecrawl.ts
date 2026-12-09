@@ -375,7 +375,7 @@ const PROFILE_URL_SEGMENT_RE =
 const NON_ARTICLE_DIRECTORY_PATH_RE =
   /(?:^|\/)(?:profile|profiles|author|authors|writer|writers|contributor|contributors|index\/contributors|topics?|tags?|category|categories|section|sections|search|about|contact|subscribe|subscriptions?|signin|sign-in|signup|sign-up|login|logout|account|myaccount|privacy|terms|legal|cookies|help|helpdesk|support|order-support|careers|jobs|advertise|press|publicity|media-kit|masthead|submissions?|permissions?|rights|shop|store|cart|checkout|orders|donate|sponsors?|imprints?|genres?|browse|reading-lists?|collections?|catalog|membership|accessibility|events?|faculty|departments?|academics?|admissions?|courses?|programs?|undergraduate|graduate|research-areas?|people|staff|sitemap|faqs?|register)(?:\/|$)/i;
 const BARE_SECTION_INDEX_PATH_RE =
-  /^\/(?:issues|articles|essays|posts|books|newsletters|podcasts|videos|research|news|opinion|features|magazine|archive|archives|writing|blog|reviews|fiction|poetry|culture|politics|science|business|world|sport|lifestyle)\/?$/i;
+  /^\/(?:issues|articles|essays|posts|books|newsletters|podcasts|audio|videos|research|news|opinion|features|magazine|archive|archives|writing|blog|reviews|fiction|poetry|culture|politics|science|business|world|sport|lifestyle)\/?$/i;
 const CHROME_SUBDOMAIN_RE =
   /^(?:support|help|helpdesk|shop|store|subscribe|subscriptions|account|myaccount|login|auth|careers|jobs|donate|press|events|admissions|checkout|cart|orders)\./i;
 const HELPDESK_SAAS_SUFFIXES = [
@@ -391,8 +391,19 @@ const STRICT_PAGINATION_URL_RE =
 const PAGINATION_LABEL_RE =
   /^(?:next(?:\s+page)?|older(?:\s+(?:posts?|articles?|entries|stories))?|more(?:\s+(?:posts?|articles?|stories))?|load\s+more|see\s+more|show\s+more|page\s+\d+|\d+|»|›|→|next\s*»|older\s*→)$/i;
 const STATIC_ASSET_EXT_RE =
-  /\.(?:jpg|jpeg|png|gif|webp|avif|svg|ico|pdf|zip|gz|tar|css|js|mjs|woff2?|ttf|eot|xml|json)$/i;
+  /\.(?:jpg|jpeg|png|gif|webp|avif|svg|ico|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|odt|epub|zip|gz|tar|css|js|mjs|woff2?|ttf|eot|xml|json)$/i;
+const RETAIL_SEARCH_PATH_RE = /(?:^|\/)s$/i;
+const RETAIL_PRODUCT_CATALOG_PATH_RE =
+  /(?:^|\/)(?:dp|gp\/product|gp\/aw\/d|exec\/obidos\/asin|stores\/author)(?:\/|$)/i;
+const RETAIL_AUTHOR_ASIN_PATH_RE = /(?:^|\/)e\/B[0-9][0-9A-Z]{8}(?:\/|$)/;
+const DOCUMENT_LIKE_PATH_RE = /(?:^|\/)(?:cv|curriculum-vitae|resume)(?:\/|$)/i;
+const UNCONDITIONAL_CV_TITLE_RE =
+  /(?:\bcurriculum\s+vitae\b|\b(?:see|view|download)\s+.+\bcv\b)/i;
+const CV_OR_BOOKSTORE_TITLE_RE = /(?:\bcv\s*(?:\([^)]*\))?$|:\s*books?\s*$)/i;
 const AUDIO_EXT_RE = /\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)/i;
+const AUDIO_OR_PODCAST_PATH_RE = /(?:^|\/)(?:podcasts?|episodes?|audio)\/[^/]+/i;
+const PODCAST_SLUG_SUFFIX_RE = /-podcast\/?$/i;
+const PODCAST_TITLE_SUFFIX_RE = /[-–—|]\s*podcast\s*$/i;
 const FEED_URL_HINT_RE =
   /(?:\/(?:rss|feed|atom|index\.xml|rss\.xml|feed\.xml|atom\.xml|feed\.json)(?:\/|$)|\.(?:rss|atom)(?:$|[?#]))/i;
 const AVATAR_URL_HINT_RE = /(?:avatar|portrait|headshot|profile|author|bio[-_]?pic|mugshot)/i;
@@ -813,7 +824,7 @@ export function classifyFirecrawlContentKind(
   if (host === "open.spotify.com" && (pathname.startsWith("/episode/") || pathname.startsWith("/show/"))) {
     return "podcast";
   }
-  if (/\/(?:podcasts?|episodes?)\/[^/]+/i.test(pathname)) {
+  if (AUDIO_OR_PODCAST_PATH_RE.test(pathname) || PODCAST_SLUG_SUFFIX_RE.test(pathname)) {
     return "podcast";
   }
 
@@ -832,6 +843,10 @@ export function classifyFirecrawlContentKind(
     /^\/[^/]+\/(?:status|article)\//i.test(pathname)
   ) {
     return "x_article";
+  }
+
+  if (title && PODCAST_TITLE_SUFFIX_RE.test(title.trim())) {
+    return "podcast";
   }
 
   if (
@@ -1365,6 +1380,143 @@ function hasDatedOrDeepArticleSlug(url: string): boolean {
   }
 }
 
+function hasStaticAssetExtension(pathname: string): boolean {
+  const trimmed = pathname.replace(/\/+$/, "").trim();
+  if (!trimmed) return false;
+  if (STATIC_ASSET_EXT_RE.test(trimmed)) return true;
+  try {
+    const decoded = decodeURIComponent(trimmed).replace(/\/+$/, "").trim();
+    if (decoded && STATIC_ASSET_EXT_RE.test(decoded)) return true;
+  } catch {
+    // Malformed percent-encoding; raw pathname check already ran above
+  }
+  return false;
+}
+
+function isRetailOrBookstoreCatalogUrl(parsed: URL): boolean {
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (RETAIL_SEARCH_PATH_RE.test(cleanPath)) {
+    const sp = parsed.searchParams;
+    if (sp.has("rh") || sp.has("k") || sp.has("field-keywords")) {
+      return true;
+    }
+  }
+  if (RETAIL_PRODUCT_CATALOG_PATH_RE.test(cleanPath)) {
+    return true;
+  }
+  if (RETAIL_AUTHOR_ASIN_PATH_RE.test(cleanPath)) {
+    return true;
+  }
+  return false;
+}
+
+function isCvOrBookstoreTitle(
+  title: string,
+  parsed: URL,
+  publishedAt: string | null
+): boolean {
+  const clean = title.trim();
+  if (!clean) return false;
+  if (UNCONDITIONAL_CV_TITLE_RE.test(clean)) return true;
+  if (!CV_OR_BOOKSTORE_TITLE_RE.test(clean)) return false;
+
+  let decodedPath = parsed.pathname;
+  try {
+    decodedPath = decodeURIComponent(parsed.pathname);
+  } catch {
+    // Fallback to raw pathname
+  }
+  const isDocumentLike =
+    hasStaticAssetExtension(parsed.pathname) || DOCUMENT_LIKE_PATH_RE.test(decodedPath);
+  const isUndated = !publishedAt && !hasDatedArticleUrl(parsed.toString());
+  return isUndated || isDocumentLike;
+}
+
+/**
+ * Canonical signal-driven hygiene filter for author work items across scraping, search,
+ * R2 read-through auto-healing, and cache merge (ZERO hardcoded publication domain lists).
+ */
+export function isCleanAuthorWorkItem(
+  article: {
+    title: string;
+    url: string;
+    published_at?: string | null;
+    summary?: string | null;
+    content_kind?: string | null;
+    audio_url?: string | null;
+  },
+  options?: { authorName?: string | null; isPersonalSite?: boolean }
+): boolean {
+  const rawTitle = typeof article.title === "string" ? article.title.trim() : "";
+  const rawUrl = typeof article.url === "string" ? article.url.trim() : "";
+  if (!rawTitle || !rawUrl) return false;
+  if (SOCIAL_SHARE_HOSTS_OR_PATHS_RE.test(rawUrl)) return false;
+  if (FEED_URL_HINT_RE.test(rawUrl)) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  } catch {
+    return false;
+  }
+
+  if (isChromeOrHelpdeskHost(parsed.hostname)) return false;
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (!cleanPath || cleanPath === "/") return false;
+  if (hasStaticAssetExtension(parsed.pathname)) return false;
+  if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
+  if (STRICT_PAGINATION_URL_RE.test(rawUrl)) return false;
+
+  const inferredKind = classifyFirecrawlContentKind(
+    rawUrl,
+    rawTitle,
+    article.summary ?? null,
+    article.audio_url ?? null
+  );
+  const rawKind = (article.content_kind || "").trim().toLowerCase();
+  const effectiveKind: FirecrawlContentKind =
+    rawKind === "podcast" ||
+    rawKind === "newsletter" ||
+    rawKind === "x_article" ||
+    rawKind === "video"
+      ? rawKind
+      : inferredKind;
+
+  if (
+    effectiveKind !== "podcast" &&
+    effectiveKind !== "video" &&
+    effectiveKind !== "x_article"
+  ) {
+    if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
+    if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
+  }
+
+  if (isChromeOrBoilerplateTitle(rawTitle)) return false;
+  if (isCvOrBookstoreTitle(rawTitle, parsed, article.published_at ?? null)) return false;
+
+  const authorName = options?.authorName?.trim() || "";
+  if (authorName && isBookReviewAboutAuthor(rawTitle, authorName)) {
+    return false;
+  }
+
+  const isPersonalSite = Boolean(options?.isPersonalSite);
+  if (
+    !isPersonalSite &&
+    isPureTaxonomyLabel(rawTitle) &&
+    !article.published_at &&
+    effectiveKind !== "podcast" &&
+    effectiveKind !== "video" &&
+    effectiveKind !== "x_article" &&
+    !hasDatedArticleUrl(rawUrl)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 function hasGenuineMultiAuthorWorkSignal(input: {
   title: string;
   url: string;
@@ -1373,7 +1525,6 @@ function hasGenuineMultiAuthorWorkSignal(input: {
   contentKind: FirecrawlContentKind;
 }): boolean {
   if (input.publishedAt !== null) return true;
-  if (input.summary !== null) return true;
   if (
     input.contentKind === "podcast" ||
     input.contentKind === "video" ||
@@ -1384,6 +1535,7 @@ function hasGenuineMultiAuthorWorkSignal(input: {
   if (isPureTaxonomyLabel(input.title)) {
     return hasDatedArticleUrl(input.url);
   }
+  if (input.summary !== null) return true;
   if (hasDescriptiveHeadline(input.title)) return true;
   if (hasDatedOrDeepArticleSlug(input.url)) return true;
   return false;
@@ -1413,7 +1565,8 @@ function isValidWorkUrl(candidateUrl: string, pageUrl: string): boolean {
     if (isChromeOrHelpdeskHost(parsed.hostname)) return false;
     const pathname = parsed.pathname.replace(/\/+$/, "");
     if (!pathname || pathname === "/") return false;
-    if (STATIC_ASSET_EXT_RE.test(pathname)) return false;
+    if (hasStaticAssetExtension(parsed.pathname)) return false;
+    if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
     if (FEED_URL_HINT_RE.test(candidateUrl)) return false;
     if (STRICT_PAGINATION_URL_RE.test(candidateUrl)) return false;
 
@@ -1726,6 +1879,22 @@ export function parseArchivePageMarkdownAndLinks(input: {
     const contentKind = classifyFirecrawlContentKind(absHref, titleCandidate, summary, audioUrl);
 
     if (
+      !isCleanAuthorWorkItem(
+        {
+          title: titleCandidate,
+          url: absHref,
+          published_at: publishedAt,
+          summary,
+          content_kind: contentKind,
+          audio_url: audioUrl,
+        },
+        { authorName: input.authorName, isPersonalSite }
+      )
+    ) {
+      continue;
+    }
+
+    if (
       !isPersonalSite &&
       !hasGenuineMultiAuthorWorkSignal({
         title: titleCandidate,
@@ -1809,7 +1978,8 @@ function normalizeFirecrawlArticleList(
   rawArticles: unknown,
   baseUrl: string,
   fallbackSourceName: string | null,
-  limit = MAX_ENRICHED_ARTICLES
+  limit = MAX_ENRICHED_ARTICLES,
+  cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
 ): FirecrawlAuthorArticle[] {
   if (!Array.isArray(rawArticles)) return [];
   const out: FirecrawlAuthorArticle[] = [];
@@ -1829,20 +1999,41 @@ function normalizeFirecrawlArticleList(
     const sourceDomain = extractDomainFromUrl(url) || fallbackSourceName;
     const summary = sanitizeText(obj.summary ?? obj.description, 320);
     const audioUrl = sanitizeHttpUrl(obj.audio_url ?? obj.audioUrl, url);
-    const rawKind = typeof obj.content_kind === "string" ? obj.content_kind : null;
+    const publishedAt = normalizeIsoDate(obj.published_at ?? obj.publishedDate ?? obj.date);
+    const rawKind = typeof obj.content_kind === "string" ? obj.content_kind.trim().toLowerCase() : null;
+    const inferredKind = classifyFirecrawlContentKind(url, title, summary, audioUrl);
     const contentKind: FirecrawlContentKind =
-      rawKind === "article" ||
       rawKind === "podcast" ||
       rawKind === "newsletter" ||
       rawKind === "x_article" ||
       rawKind === "video"
         ? rawKind
-        : classifyFirecrawlContentKind(url, title, summary, audioUrl);
+        : rawKind === "article"
+          ? inferredKind === "podcast"
+            ? "podcast"
+            : "article"
+          : inferredKind;
+
+    if (
+      !isCleanAuthorWorkItem(
+        {
+          title,
+          url,
+          published_at: publishedAt,
+          summary,
+          content_kind: contentKind,
+          audio_url: audioUrl,
+        },
+        cleanOptions
+      )
+    ) {
+      continue;
+    }
 
     out.push({
       title,
       url,
-      published_at: normalizeIsoDate(obj.published_at ?? obj.publishedDate ?? obj.date),
+      published_at: publishedAt,
       summary,
       source_name: sanitizeText(obj.source_name, 100) || sourceDomain,
       source_domain: sourceDomain,
@@ -1917,7 +2108,9 @@ function parseScrapeDataObject(
   const jsonArticles = normalizeFirecrawlArticleList(
     jsonBlock.articles,
     resolvedUrl,
-    extractDomainFromUrl(resolvedUrl)
+    extractDomainFromUrl(resolvedUrl),
+    MAX_ENRICHED_ARTICLES,
+    { authorName: options.authorName, isPersonalSite: options.isPersonalSite }
   );
   const mdArticles = parsedMd?.articles || [];
 
@@ -2753,6 +2946,13 @@ function isProfilePageCandidate(url: string, authorName: string): boolean {
   if (!host || isChromeOrHelpdeskHost(host)) return false;
   if (FEED_URL_HINT_RE.test(url)) return false;
   if (/\/index\/contributors?(?:\/|$)/i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    if (hasStaticAssetExtension(parsed.pathname)) return false;
+    if (isRetailOrBookstoreCatalogUrl(parsed)) return false;
+  } catch {
+    return false;
+  }
   if (PROFILE_URL_SEGMENT_RE.test(url)) return true;
   const slug = authorName
     .trim()
@@ -2789,44 +2989,18 @@ function isArticleOwnedByAuthor(
   article: FirecrawlAuthorArticle,
   input: Pick<FirecrawlAuthorEnrichmentInput, "authorName" | "domain" | "isPersonalSite" | "handle">
 ): boolean {
-  const artHost = extractDomainFromUrl(article.url);
-  if (!artHost || isChromeOrHelpdeskHost(artHost)) return false;
-  const cleanDomain = input.domain.toLowerCase().replace(/^www\./, "");
-
-  // Reject bare homepage links, chrome subdomains, section indexes, and directory/profile pages as articles
-  let kind: FirecrawlContentKind = "article";
-  try {
-    const p = new URL(article.url);
-    if (isChromeOrHelpdeskHost(p.hostname)) return false;
-    const cleanPath = p.pathname.replace(/\/+$/, "");
-    if (!cleanPath || cleanPath === "/") return false;
-    kind =
-      article.content_kind ||
-      classifyFirecrawlContentKind(article.url, article.title, article.summary, article.audio_url);
-    if (kind !== "podcast" && kind !== "video" && kind !== "x_article") {
-      if (BARE_SECTION_INDEX_PATH_RE.test(cleanPath)) return false;
-      if (NON_ARTICLE_DIRECTORY_PATH_RE.test(cleanPath)) return false;
-    }
-  } catch {
-    return false;
-  }
-
-  if (isChromeOrBoilerplateTitle(article.title)) return false;
-  if (input.authorName && isBookReviewAboutAuthor(article.title, input.authorName)) {
-    return false;
-  }
   if (
-    !input.isPersonalSite &&
-    isPureTaxonomyLabel(article.title) &&
-    !article.published_at &&
-    !article.summary &&
-    kind !== "podcast" &&
-    kind !== "video" &&
-    kind !== "x_article" &&
-    !hasDatedArticleUrl(article.url)
+    !isCleanAuthorWorkItem(article, {
+      authorName: input.authorName,
+      isPersonalSite: input.isPersonalSite,
+    })
   ) {
     return false;
   }
+
+  const artHost = extractDomainFromUrl(article.url);
+  if (!artHost) return false;
+  const cleanDomain = input.domain.toLowerCase().replace(/^www\./, "");
 
   // On a verified personal site, same-domain articles belong to this author
   if (input.isPersonalSite && (artHost === cleanDomain || artHost.endsWith(`.${cleanDomain}`))) {

@@ -16,6 +16,7 @@
  */
 
 import { getContainer } from "@cloudflare/containers";
+import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import { scheduleR2Write, sha256Hex } from "./r2-cache";
 
@@ -175,6 +176,14 @@ export interface AuthorRegistryLookupResult {
   isFresh: boolean;
   isStale: boolean;
   matchedBy: "author_id" | "composite_key" | "same_as" | "personal_site" | "none";
+  didAutoHeal?: boolean;
+}
+
+export interface AuthorRegistryHealResult {
+  record: AuthorRegistryRecord;
+  droppedCount: number;
+  reclassifiedCount: number;
+  didHeal: boolean;
 }
 
 export interface AvatarMirrorResult {
@@ -266,14 +275,16 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
   }
 }
 
+const PODCAST_TITLE_SUFFIX_RE = /[-–—|]\s*podcast\s*$/i;
+
 export function normalizeAuthorContentKind(
   raw: string | null | undefined,
-  options?: { url?: string | null; audioUrl?: string | null }
+  options?: { url?: string | null; title?: string | null; audioUrl?: string | null }
 ): AuthorContentKind {
   let cleaned = (raw || "").trim().toLowerCase();
   if (cleaned === "podcast_episode") cleaned = "podcast";
   if (cleaned === "x_post") cleaned = "x_article";
-  if (VALID_CONTENT_KIND_SET.has(cleaned)) {
+  if (cleaned && cleaned !== "article" && VALID_CONTENT_KIND_SET.has(cleaned)) {
     return cleaned as AuthorContentKind;
   }
 
@@ -282,11 +293,33 @@ export function normalizeAuthorContentKind(
     return "podcast";
   }
 
-  const host = normalizeRegistryDomain(options?.url);
-  if (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com")) {
+  const url = (options?.url || "").trim();
+  const title = (options?.title || "").trim();
+  const host = normalizeRegistryDomain(url);
+  const isXPlatform =
+    host === "x.com" ||
+    host.endsWith(".x.com") ||
+    host === "twitter.com" ||
+    host.endsWith(".twitter.com");
+  const isVideoPlatform =
+    host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be";
+
+  if (url && !isXPlatform && !isVideoPlatform) {
+    if (classifyFirecrawlContentKind(url, title || null, null, audio || null) === "podcast") {
+      return "podcast";
+    }
+  } else if (!url && title && PODCAST_TITLE_SUFFIX_RE.test(title)) {
+    return "podcast";
+  }
+
+  if (cleaned === "article") {
+    return "article";
+  }
+
+  if (isXPlatform) {
     return "x_article";
   }
-  if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be") {
+  if (isVideoPlatform) {
     return "video";
   }
   if (host === "podcasts.apple.com" || host.endsWith(".podcasts.apple.com")) {
@@ -404,9 +437,80 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     source_name: cleanSourceName,
     content_kind: normalizeAuthorContentKind(article.content_kind, {
       url: article.url,
+      title: article.title,
       audioUrl: cleanAudioUrl,
     }),
     audio_url: cleanAudioUrl,
+  };
+}
+
+/**
+ * Auto-heals a cached or incoming AuthorRegistryRecord by purging poisoned non-work items
+ * (chrome/storefront/taxonomy/CV downloads/retail search pages) via `isCleanAuthorWorkItem`
+ * and re-normalizing `content_kind` so previously cached `/audio/` & `– podcast` episodes
+ * upgrade cleanly to `"podcast"`.
+ */
+export function healAuthorRegistryRecord(
+  record: AuthorRegistryRecord
+): AuthorRegistryHealResult {
+  const rawArticles = Array.isArray(record.articles) ? record.articles : [];
+  const cleanOptions = {
+    authorName: record.display_name || record.normalized_name || null,
+    isPersonalSite: Boolean(record.is_personal_site),
+  };
+
+  const healedArticles: RegistryAuthorArticle[] = [];
+  let droppedCount = 0;
+  let reclassifiedCount = 0;
+
+  for (const raw of rawArticles) {
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      typeof raw.title !== "string" ||
+      typeof raw.url !== "string"
+    ) {
+      droppedCount += 1;
+      continue;
+    }
+    if (!isCleanAuthorWorkItem(raw, cleanOptions)) {
+      droppedCount += 1;
+      continue;
+    }
+    const normalized = normalizeRegistryArticle(raw);
+    const prevKind =
+      typeof raw.content_kind === "string" ? raw.content_kind.trim().toLowerCase() : "";
+    if (
+      (prevKind && prevKind !== normalized.content_kind) ||
+      (!prevKind && normalized.content_kind === "podcast")
+    ) {
+      reclassifiedCount += 1;
+    }
+    healedArticles.push(normalized);
+  }
+
+  const cappedArticles = healedArticles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
+  const rawArticleCount =
+    typeof record.article_count === "number" && Number.isFinite(record.article_count)
+      ? record.article_count
+      : rawArticles.length;
+  const adjustedCount =
+    droppedCount > 0
+      ? Math.max(cappedArticles.length, rawArticleCount - droppedCount)
+      : Math.max(rawArticleCount, cappedArticles.length);
+
+  const didHeal =
+    droppedCount > 0 || reclassifiedCount > 0 || adjustedCount !== rawArticleCount;
+
+  return {
+    record: {
+      ...record,
+      articles: cappedArticles,
+      article_count: adjustedCount,
+    },
+    droppedCount,
+    reclassifiedCount,
+    didHeal,
   };
 }
 
@@ -420,6 +524,7 @@ export function computeAuthorArticleFacets(
   for (const raw of articles) {
     const kind = normalizeAuthorContentKind(raw.content_kind, {
       url: raw.url,
+      title: raw.title,
       audioUrl: raw.audio_url,
     });
     kindSet.add(kind);
@@ -511,13 +616,25 @@ export async function deduplicateAndMergeArticles(
     const existingIdx = indexByHash.get(urlHash);
     if (existingIdx !== undefined) {
       const prev = merged[existingIdx];
+      const mergedAudioUrl = prev.audio_url ?? norm.audio_url;
+      const mergedKind = normalizeAuthorContentKind(
+        prev.content_kind === "article" && norm.content_kind && norm.content_kind !== "article"
+          ? norm.content_kind
+          : prev.content_kind,
+        {
+          url: prev.url,
+          title: prev.title,
+          audioUrl: mergedAudioUrl,
+        }
+      );
       merged[existingIdx] = {
         ...prev,
         published_at: prev.published_at ?? norm.published_at,
         summary: prev.summary ?? norm.summary,
         cover_image_url: prev.cover_image_url ?? norm.cover_image_url,
         reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
-        audio_url: prev.audio_url ?? norm.audio_url,
+        audio_url: mergedAudioUrl,
+        content_kind: mergedKind,
       };
       continue;
     }
@@ -778,8 +895,16 @@ export async function lookupAuthorRegistry(
   if (cleanAuthorId) {
     const rec = await readRecordOrAliasById(bucket, cleanAuthorId);
     if (rec) {
-      const fresh = isRegistryRecordFresh(rec, nowMs);
-      return { hit: true, record: rec, isFresh: fresh, isStale: !fresh, matchedBy: "author_id" };
+      const healed = healAuthorRegistryRecord(rec);
+      const fresh = isRegistryRecordFresh(healed.record, nowMs);
+      return {
+        hit: true,
+        record: healed.record,
+        isFresh: fresh,
+        isStale: !fresh,
+        matchedBy: "author_id",
+        didAutoHeal: healed.didHeal,
+      };
     }
   }
 
@@ -809,13 +934,15 @@ export async function lookupAuthorRegistry(
         if (cleanName && parsed.display_name && registryNamesConflict(cleanName, parsed.display_name)) {
           continue;
         }
-        const fresh = isRegistryRecordFresh(parsed as AuthorRegistryRecord, nowMs);
+        const healed = healAuthorRegistryRecord(parsed as AuthorRegistryRecord);
+        const fresh = isRegistryRecordFresh(healed.record, nowMs);
         return {
           hit: true,
-          record: parsed as AuthorRegistryRecord,
+          record: healed.record,
           isFresh: fresh,
           isStale: !fresh,
           matchedBy: "composite_key",
+          didAutoHeal: healed.didHeal,
         };
       } catch {
         // continue
@@ -839,8 +966,16 @@ export async function lookupAuthorRegistry(
         if (cleanName && rec.display_name && registryNamesConflict(cleanName, rec.display_name)) {
           continue;
         }
-        const fresh = isRegistryRecordFresh(rec, nowMs);
-        return { hit: true, record: rec, isFresh: fresh, isStale: !fresh, matchedBy: "same_as" };
+        const healed = healAuthorRegistryRecord(rec);
+        const fresh = isRegistryRecordFresh(healed.record, nowMs);
+        return {
+          hit: true,
+          record: healed.record,
+          isFresh: fresh,
+          isStale: !fresh,
+          matchedBy: "same_as",
+          didAutoHeal: healed.didHeal,
+        };
       } catch {
         // continue
       }
@@ -854,13 +989,15 @@ export async function lookupAuthorRegistry(
       if (obj) {
         const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
         if (parsed && typeof parsed.author_id === "string" && parsed.is_personal_site === true) {
-          const fresh = isRegistryRecordFresh(parsed as AuthorRegistryRecord, nowMs);
+          const healed = healAuthorRegistryRecord(parsed as AuthorRegistryRecord);
+          const fresh = isRegistryRecordFresh(healed.record, nowMs);
           return {
             hit: true,
-            record: parsed as AuthorRegistryRecord,
+            record: healed.record,
             isFresh: fresh,
             isStale: !fresh,
             matchedBy: "personal_site",
+            didAutoHeal: healed.didHeal,
           };
         }
       }
@@ -937,17 +1074,15 @@ export async function saveAuthorRegistryRecord(
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return;
 
-  const normalizedArticles = (Array.isArray(record.articles) ? record.articles : [])
-    .slice(0, MAX_PERSISTED_AUTHOR_ARTICLES)
-    .map(normalizeRegistryArticle);
+  const { record: healedRecord } = healAuthorRegistryRecord(record);
   const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
-    existingFetched: record.fetched_page_urls,
-    existingNext: record.next_archive_urls,
+    existingFetched: healedRecord.fetched_page_urls,
+    existingNext: healedRecord.next_archive_urls,
   });
   const normalizedRecord: AuthorRegistryRecord = {
-    ...record,
-    articles: normalizedArticles,
-    article_count: Math.max(record.article_count || 0, normalizedArticles.length),
+    ...healedRecord,
+    articles: healedRecord.articles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES),
+    article_count: healedRecord.article_count,
     fetched_page_urls: fetchedPageUrls,
     next_archive_urls: nextArchiveUrls,
   };
@@ -1444,39 +1579,38 @@ export function scheduleDjangoAuthorSync(
   const backendOrigin = (env?.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
   if (!hasContainer && !backendOrigin) return;
 
-  const normalizedArticles = (Array.isArray(record.articles) ? record.articles : [])
-    .slice(0, MAX_PERSISTED_AUTHOR_ARTICLES)
-    .map(normalizeRegistryArticle);
+  const { record: healedRecord } = healAuthorRegistryRecord(record);
+  const normalizedArticles = healedRecord.articles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
   const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
-    existingFetched: record.fetched_page_urls,
-    existingNext: record.next_archive_urls,
+    existingFetched: healedRecord.fetched_page_urls,
+    existingNext: healedRecord.next_archive_urls,
   });
 
   const workerSecret = (env?.WORKER_SHARED_SECRET || env?.INTERNAL_WORKER_SECRET || "").trim();
   const payload = {
-    author_id: record.author_id,
-    domain: record.domain,
-    display_name: record.display_name,
-    is_personal_site: record.is_personal_site,
-    avatar_url: options.publicAvatarUrl ?? record.avatar_source_url,
-    avatar_source_url: record.avatar_source_url,
-    avatar_r2_key: record.avatar_r2_key,
-    avatar_source: record.avatar_source,
-    avatar_license: record.avatar_license,
-    avatar_attribution: record.avatar_attribution,
-    feed_url: record.feed_url,
-    profile_url: record.profile_url,
-    rsshub_route: record.rsshub_route,
-    bio: record.bio,
-    same_as: record.same_as,
+    author_id: healedRecord.author_id,
+    domain: healedRecord.domain,
+    display_name: healedRecord.display_name,
+    is_personal_site: healedRecord.is_personal_site,
+    avatar_url: options.publicAvatarUrl ?? healedRecord.avatar_source_url,
+    avatar_source_url: healedRecord.avatar_source_url,
+    avatar_r2_key: healedRecord.avatar_r2_key,
+    avatar_source: healedRecord.avatar_source,
+    avatar_license: healedRecord.avatar_license,
+    avatar_attribution: healedRecord.avatar_attribution,
+    feed_url: healedRecord.feed_url,
+    profile_url: healedRecord.profile_url,
+    rsshub_route: healedRecord.rsshub_route,
+    bio: healedRecord.bio,
+    same_as: healedRecord.same_as,
     articles: normalizedArticles,
-    article_count: Math.max(record.article_count || 0, normalizedArticles.length),
+    article_count: healedRecord.article_count,
     fetched_page_urls: fetchedPageUrls,
     next_archive_urls: nextArchiveUrls,
-    enrichment_layer: record.enrichment_layer,
-    enrichment_status: record.enrichment_status,
-    identity_conflict: record.identity_conflict,
-    cached_at: record.cached_at,
+    enrichment_layer: healedRecord.enrichment_layer,
+    enrichment_status: healedRecord.enrichment_status,
+    identity_conflict: healedRecord.identity_conflict,
+    cached_at: healedRecord.cached_at,
   };
 
   const task = (async () => {

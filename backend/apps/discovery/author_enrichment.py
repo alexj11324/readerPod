@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
 from uuid import UUID
 
 import feedparser
@@ -99,10 +99,17 @@ _PAGINATION_LABEL_RE = re.compile(
     re.IGNORECASE,
 )
 _STATIC_ASSET_EXT_RE = re.compile(
-    r"\.(?:jpg|jpeg|png|gif|webp|avif|svg|ico|pdf|zip|gz|tar|css|js|mjs|woff2?|ttf|eot|xml|json)$",
+    r"\.(?:jpg|jpeg|png|gif|webp|avif|svg|ico|pdf|docx|doc|pptx|ppt|xlsx|xls|rtf|odt|epub|"
+    r"zip|gz|tar|css|js|mjs|woff2?|ttf|eot|xml|json)$",
     re.IGNORECASE,
 )
 _AUDIO_EXT_RE = re.compile(r"\.(?:mp3|m4a|ogg|wav|aac)(?:[?#]|$)", re.IGNORECASE)
+_RETAIL_SEARCH_PATH_RE = re.compile(r"(?:^|/)s(?:/ref=[^/]*)?/?$", re.IGNORECASE)
+_RETAIL_SEARCH_QUERY_PARAMS = frozenset({"rh", "k", "field-keywords"})
+_RETAIL_PRODUCT_PATH_RE = re.compile(r"(?:^|/)(?:dp|gp/product)/[^/?#]+", re.IGNORECASE)
+_PUBLISHER_AUDIO_PATH_RE = re.compile(r"(?:^|/)audio/[^/]+", re.IGNORECASE)
+_PODCAST_SLUG_SUFFIX_RE = re.compile(r"-podcast/?$", re.IGNORECASE)
+_PODCAST_TITLE_SUFFIX_RE = re.compile(r"[-–—|]\s*podcast\s*$", re.IGNORECASE)
 _FEED_URL_HINT_RE = re.compile(
     r"(?:/(?:rss|feed|atom|index\.xml|rss\.xml|feed\.xml|atom\.xml|feed\.json)(?:/|$)|\.(?:rss|atom)(?:$|[?#]))",
     re.IGNORECASE,
@@ -328,6 +335,10 @@ _BOILERPLATE_TITLE_RE = re.compile(
     r"\d+\+?\s+years?\s+of\s+[a-z0-9.&'-]+(?:\s+[a-z0-9.&'-]+){0,2}|"
     r"(?:skip\s+to|accept\s+cookies|we\s+use\s+cookies|already\s+a\s+subscriber|all\s+rights\s+reserved)\b.*"
     r")$",
+    re.IGNORECASE,
+)
+_CV_OR_BOOK_LIST_TITLE_RE = re.compile(
+    r"(?:\bcurriculum\s+vitae\b|\bsee\s+.+\bcv\b|\bcv\b\s*$|:\s*books?\s*$)",
     re.IGNORECASE,
 )
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
@@ -1366,7 +1377,11 @@ def classify_firecrawl_content_kind(
         pathname.startswith("/episode/") or pathname.startswith("/show/")
     ):
         return "podcast"
-    if re.search(r"/(?:podcasts?|episodes?)/[^/]+", pathname):
+    if (
+        re.search(r"/(?:podcasts?|episodes?)/[^/]+", pathname)
+        or _PUBLISHER_AUDIO_PATH_RE.search(pathname)
+        or _PODCAST_SLUG_SUFFIX_RE.search(pathname)
+    ):
         return "podcast"
 
     if (
@@ -1383,6 +1398,9 @@ def classify_firecrawl_content_kind(
         r"/(?:newsletters?|issues?)/[^/]+", pathname
     ):
         return "newsletter"
+
+    if _PODCAST_TITLE_SUFFIX_RE.search((title or "").strip()):
+        return "podcast"
 
     combined = f"{title} {summary}"
     if re.search(r"\b(?:podcast\s+episode|episode\s+#?\d+|ep\.\s*\d+)\b", combined, re.IGNORECASE):
@@ -1544,8 +1562,35 @@ def _is_chrome_or_helpdesk_host(url_or_host: str) -> bool:
     return any(host == suffix or host.endswith(f".{suffix}") for suffix in _HELPDESK_SAAS_SUFFIXES)
 
 
+def _is_static_asset_or_document_url(url: str) -> bool:
+    """Reject static assets and downloadable office/PDF/EPUB documents (handles URL-encoded paths)."""
+    parsed = urlsplit(url)
+    raw_path = (parsed.path or "").strip().rstrip("/")
+    if not raw_path or raw_path == "/":
+        return False
+    if _STATIC_ASSET_EXT_RE.search(raw_path):
+        return True
+    decoded_path = unquote(raw_path).strip().rstrip("/")
+    return bool(decoded_path and _STATIC_ASSET_EXT_RE.search(decoded_path))
+
+
+def _is_retail_bookstore_catalog_url(url: str) -> bool:
+    """Reject retail bookstore search/product catalog URLs via URL structure (ZERO domain lists)."""
+    parsed = urlsplit(url)
+    path = (parsed.path or "").strip()
+    if not path:
+        return False
+    if _RETAIL_PRODUCT_PATH_RE.search(path):
+        return True
+    if _RETAIL_SEARCH_PATH_RE.search(path):
+        query_keys = {k.lower() for k, _ in parse_qsl(parsed.query, keep_blank_values=True)}
+        if query_keys & _RETAIL_SEARCH_QUERY_PARAMS:
+            return True
+    return False
+
+
 def _is_chrome_or_boilerplate_title(title: str) -> bool:
-    """Reject site chrome, CTA, legal, storefront, promo, and academic-directory link labels."""
+    """Reject site chrome, CTA, legal, storefront, promo, CV/book-list, and academic-directory link labels."""
     clean = re.sub(r"\s+", " ", (title or "")).strip()
     if not clean:
         return True
@@ -1556,6 +1601,7 @@ def _is_chrome_or_boilerplate_title(title: str) -> bool:
         or bool(re.search(r"\bcontributors?\s+index\b", lower))
         or bool(_PAGINATION_LABEL_RE.match(clean))
         or bool(_BOILERPLATE_TITLE_RE.match(clean))
+        or bool(_CV_OR_BOOK_LIST_TITLE_RE.search(clean))
     ):
         return True
     return False
@@ -1861,7 +1907,11 @@ def parse_firecrawl_archive_markdown_and_links(
         canon_h = canonicalize_firecrawl_url(abs_href)
         if not canon_h or canon_h == canon_page or canon_h in seen_art_canon:
             continue
-        if _is_chrome_or_helpdesk_host(abs_href):
+        if (
+            _is_chrome_or_helpdesk_host(abs_href)
+            or _is_static_asset_or_document_url(abs_href)
+            or _is_retail_bookstore_catalog_url(abs_href)
+        ):
             continue
 
         parsed_h = urlsplit(abs_href)
@@ -1869,7 +1919,6 @@ def parse_firecrawl_archive_markdown_and_links(
         if (
             not h_path
             or h_path == "/"
-            or _STATIC_ASSET_EXT_RE.search(h_path)
             or _FEED_URL_HINT_RE.search(abs_href)
             or _BARE_INDEX_SECTION_PATH_RE.match(h_path)
         ):
@@ -2502,7 +2551,14 @@ def _merge_firecrawl_structured(
             continue
         url = str(raw_art.get("url") or "").strip()
         title = str(raw_art.get("title") or "").strip()
-        if url.startswith(("http://", "https://")) and title:
+        if (
+            url.startswith(("http://", "https://"))
+            and title
+            and not _is_chrome_or_helpdesk_host(url)
+            and not _is_static_asset_or_document_url(url)
+            and not _is_retail_bookstore_catalog_url(url)
+            and not _is_chrome_or_boilerplate_title(title)
+        ):
             item_domain = normalize_domain(url)
             audio_url = str(raw_art.get("audio_url") or "").strip() or (
                 url if _AUDIO_EXT_RE.search(url) else ""
@@ -2768,7 +2824,11 @@ def run_layer2_firecrawl(
                 r_title = str(row.get("title") or "").strip()
                 if not r_url.startswith(("http://", "https://")):
                     continue
-                if _is_chrome_or_helpdesk_host(r_url):
+                if (
+                    _is_chrome_or_helpdesk_host(r_url)
+                    or _is_static_asset_or_document_url(r_url)
+                    or _is_retail_bookstore_catalog_url(r_url)
+                ):
                     continue
                 r_path = urlsplit(r_url).path
                 slug_match = _AUTHOR_PATH_SEGMENT_RE.search(r_path)
@@ -2783,7 +2843,6 @@ def run_layer2_firecrawl(
                 if (
                     not r_path_clean
                     or r_path_clean == "/"
-                    or _STATIC_ASSET_EXT_RE.search(r_path_clean)
                     or _FEED_URL_HINT_RE.search(r_url)
                     or _BARE_INDEX_SECTION_PATH_RE.match(r_path_clean)
                 ):

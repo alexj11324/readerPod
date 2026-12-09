@@ -4,13 +4,16 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_PERSISTED_AUTHOR_ARTICLES,
+  authorRegistryByCompositeKey,
   authorRegistryByIdKey,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
   fetchFreePodcastEpisodesForAuthor,
+  healAuthorRegistryRecord,
   lookupAuthorRegistry,
   mergePaginationLedgers,
   normalizeArchivePageUrl,
+  normalizeAuthorContentKind,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 import {
@@ -1020,6 +1023,313 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
         stored.record?.fetched_page_urls?.includes(
           "https://syndicate-news.example/all-feed.atom?page=2"
         )
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("auto-heals poisoned pre-fix R2 records on read-through & Page 2 pagination and upgrades /audio/ episodes to podcast", async () => {
+    // 1. Direct normalizeAuthorContentKind upgrades legacy "article" /audio/ and "– podcast" works to "podcast"
+    assert.equal(
+      normalizeAuthorContentKind("article", {
+        url: "https://daily-paper.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+        title: "The other Post Office scandal – podcast",
+      }),
+      "podcast"
+    );
+    assert.equal(
+      normalizeAuthorContentKind("article", {
+        url: "https://daily-paper.example/world/2026/sep/25/deep-report",
+        title: "Deep Report – podcast",
+      }),
+      "podcast"
+    );
+    assert.equal(
+      normalizeAuthorContentKind("article", {
+        url: "https://daily-paper.example/world/2026/sep/25/deep-report",
+        title: "Deep Report on Markets",
+      }),
+      "article"
+    );
+
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "daily-paper.example",
+      authorName: "Oliver Bullough",
+      isPersonalSite: false,
+    });
+    const nowIso = new Date().toISOString();
+
+    const cleanPage1 = [
+      ...Array.from({ length: 18 }, (_, i) =>
+        makeSampleArticle(i + 1, {
+          title: `Investigative Report #${i + 1}: Tracking Illicit Wealth`,
+          url: `https://daily-paper.example/world/2026/nov/${String((i % 27) + 1).padStart(2, "0")}/report-${i + 1}`,
+          source_name: "Daily Paper",
+          content_kind: "article",
+        })
+      ),
+      makeSampleArticle(19, {
+        title: "The other Post Office scandal – podcast",
+        url: "https://daily-paper.example/news/audio/2026/sep/25/the-other-post-office-scandal-podcast",
+        source_name: "Daily Paper",
+        content_kind: "article", // Pre-fix misclassified as article!
+        audio_url: null,
+      }),
+      makeSampleArticle(20, {
+        title: "Who really owns London's mansions? – podcast",
+        url: "https://daily-paper.example/news/audio/2026/aug/14/who-really-owns-londons-mansions-podcast",
+        source_name: "Daily Paper",
+        content_kind: "article", // Pre-fix misclassified as article!
+        audio_url: null,
+      }),
+    ];
+
+    const poisonedPage2 = [
+      { title: "Reading Lists", url: "https://review-site.example/reading-lists/", published_at: null, summary: null, content_kind: "article" },
+      { title: "50 Years of BR", url: "https://review-site.example/50-years/", published_at: null, summary: null, content_kind: "article" },
+      { title: "Biography & Memoir", url: "https://book-publisher.example/books/biography-memoir", published_at: null, summary: null, content_kind: "article" },
+      { title: "Health & Wellness", url: "https://book-publisher.example/books/health-and-wellness", published_at: null, summary: null, content_kind: "article" },
+      { title: "Mind, Body, Spirit", url: "https://book-publisher.example/books/mind-body-spirit", published_at: null, summary: null, content_kind: "article" },
+      { title: "Oliver Bullough: Books", url: "https://www.amazon.com/Books-Oliver-Bullough/s?rh=n%3A283155%2Cp_27%3AOliver+Bullough", published_at: null, summary: null, content_kind: "article" },
+      { title: "See Oliver Bullough's CV", url: "https://univ.example/files/Bullough%20CV%20Nov%202025.docx", published_at: null, summary: null, content_kind: "article" },
+      { title: "OLIVER BULLOUGH - CV", url: "https://univ.example/files/Oliver%20Bullough%20CV.pdf", published_at: null, summary: null, content_kind: "article" },
+      { title: "Moneyland Hardcover", url: "https://books-retail.example/Moneyland/dp/125020870X", published_at: null, summary: null, content_kind: "article" },
+      { title: "Butler to the World", url: "https://books-retail.example/gp/product/125020870X", published_at: null, summary: null, content_kind: "article" },
+      { title: "eCommerce Order Support", url: "https://support.books-retail.example/order-support", published_at: null, summary: null, content_kind: "article" },
+    ];
+
+    const preFixPoisonedRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "daily-paper.example",
+      display_name: "Oliver Bullough",
+      normalized_name: "oliver bullough",
+      is_personal_site: false,
+      avatar_source_url: "https://daily-paper.example/oliver.jpg",
+      avatar_r2_key: null,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://daily-paper.example/profile/oliverbullough",
+      rsshub_route: null,
+      bio: "Investigative journalist and author.",
+      same_as: [],
+      articles: [...cleanPage1, ...poisonedPage2],
+      article_count: 31,
+      fetched_page_urls: ["https://daily-paper.example/profile/oliverbullough"],
+      next_archive_urls: [],
+      source: "json_ld_author_image",
+      enrichment_layer: "firecrawl",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const healPreview = healAuthorRegistryRecord(preFixPoisonedRecord);
+    assert.equal(healPreview.droppedCount, 11);
+    assert.equal(healPreview.reclassifiedCount, 2);
+    assert.equal(healPreview.didHeal, true);
+    assert.equal(healPreview.record.article_count, 20);
+
+    // Seed raw pre-fix poisoned JSON directly into R2 (bypassing saveAuthorRegistryRecord)
+    const rawJson = JSON.stringify(preFixPoisonedRecord);
+    await bucket.put(authorRegistryByIdKey(authorId), rawJson);
+    await bucket.put(authorRegistryByCompositeKey("daily-paper.example", "Oliver Bullough"), rawJson);
+
+    // 2. Read-through on GET /v1/authors/resolve auto-heals immediately & persists clean record to R2
+    const resolveResp = await handleAuthorResolve(
+      new Request("https://api.readerpod.app/v1/authors/resolve?domain=daily-paper.example&author=Oliver%20Bullough"),
+      undefined,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(resolveResp.status, 200);
+    assert.equal(resolveResp.headers.get("X-ReaderPod-Author-Cache"), "HIT");
+    const resolved = await resolveResp.json();
+    assert.equal(resolved.articles.length, 20);
+    assert.equal(resolved.article_count, 20, "article_count must drop poisoned junk items");
+    assert.equal(resolved.has_more, false, "Poisoned Page 2 must vanish once auto-healed");
+    assert.deepEqual(resolved.content_kinds, ["article", "podcast"]);
+    assert.equal(
+      resolved.articles.filter((a) => a.content_kind === "podcast").length,
+      2,
+      "Both /news/audio/...-podcast episodes must upgrade to content_kind='podcast'"
+    );
+
+    // Verify raw R2 JSON on disk was permanently auto-healed (zero poisoned URLs remain)
+    const rawAfterHeal = JSON.parse(await (await bucket.get(authorRegistryByIdKey(authorId))).text());
+    assert.equal(rawAfterHeal.articles.length, 20);
+    assert.equal(rawAfterHeal.article_count, 20);
+    assert.equal(
+      rawAfterHeal.articles.some((a) => a.url.includes("amazon.com") || a.title === "Reading Lists"),
+      false
+    );
+
+    // 3. Re-seed poisoned R2 and hit Page 2 pagination endpoint directly -> 0 junk returned, podcast filter works
+    await bucket.put(authorRegistryByIdKey(authorId), rawJson);
+    const page2Resp = await handleAuthorArticlesPage(
+      new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20&kind=all`),
+      authorId,
+      undefined,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(page2Resp.status, 200);
+    const page2Data = await page2Resp.json();
+    assert.equal(page2Data.returned_count, 0, "Page 2 must return 0 poisoned pre-fix items");
+    assert.equal(page2Data.article_count, 20);
+    assert.equal(page2Data.has_more, false);
+
+    const podResp = await handleAuthorArticlesPage(
+      new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=0&limit=20&kind=podcast`),
+      authorId,
+      undefined,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(podResp.status, 200);
+    const podData = await podResp.json();
+    assert.equal(podData.returned_count, 2);
+    assert.ok(podData.articles.every((a) => a.content_kind === "podcast"));
+  });
+
+  it("purges 100% of stale pre-fix R2 junk and upgrades /audio/ episodes to podcast during refresh=1 merge", async () => {
+    const bucket = createMemoryR2();
+    const authorId = await computeDeterministicAuthorId({
+      domain: "fresh-daily.example",
+      authorName: "Oliver Bullough",
+      isPersonalSite: false,
+      sameAs: ["https://fresh-daily.example/profile/oliverbullough"],
+    });
+    const nowIso = new Date().toISOString();
+
+    // Seed pre-fix R2 record with 2 real historical works (1 article + 1 /audio/ podcast misclassified as article) + 6 junk items
+    const preFixPoisoned = {
+      schema_version: 2,
+      author_id: authorId,
+      domain: "fresh-daily.example",
+      display_name: "Oliver Bullough",
+      normalized_name: "oliver bullough",
+      is_personal_site: false,
+      avatar_source_url: "https://fresh-daily.example/oliver.jpg",
+      avatar_r2_key: null,
+      avatar_source: "json_ld_author_image",
+      avatar_license: "first_party",
+      avatar_attribution: null,
+      feed_url: null,
+      profile_url: "https://fresh-daily.example/profile/oliverbullough",
+      rsshub_route: null,
+      bio: "Investigative journalist.",
+      same_as: ["https://fresh-daily.example/profile/oliverbullough"],
+      articles: [
+        makeSampleArticle(101, {
+          title: "Historical Investigation from 2025",
+          url: "https://fresh-daily.example/world/2025/oct/10/historical-investigation",
+          published_at: "2025-10-10T00:00:00Z",
+          source_name: "Fresh Daily",
+          content_kind: "article",
+        }),
+        makeSampleArticle(102, {
+          title: "Inside the Shadow Economy – podcast",
+          url: "https://fresh-daily.example/news/audio/2025/nov/12/inside-the-shadow-economy-podcast",
+          published_at: "2025-11-12T00:00:00Z",
+          source_name: "Fresh Daily",
+          content_kind: "article", // Pre-fix misclassified as article!
+          audio_url: null,
+        }),
+        { title: "Reading Lists", url: "https://review-site.example/reading-lists/", published_at: null, summary: null, content_kind: "article" },
+        { title: "50 Years of BR", url: "https://review-site.example/50-years/", published_at: null, summary: null, content_kind: "article" },
+        { title: "Biography & Memoir", url: "https://book-pub.example/books/biography-memoir", published_at: null, summary: null, content_kind: "article" },
+        { title: "Health & Wellness", url: "https://book-pub.example/books/health-and-wellness", published_at: null, summary: null, content_kind: "article" },
+        { title: "Oliver Bullough: Books", url: "https://www.amazon.com/Books-Oliver-Bullough/s?rh=n%3A283155", published_at: null, summary: null, content_kind: "article" },
+        { title: "See Oliver Bullough's CV", url: "https://univ.example/docs/Bullough%20CV.docx", published_at: null, summary: null, content_kind: "article" },
+      ],
+      article_count: 8,
+      fetched_page_urls: ["https://fresh-daily.example/profile/oliverbullough"],
+      next_archive_urls: [],
+      source: "json_ld_author_image",
+      enrichment_layer: "native_signals",
+      enrichment_status: "completed",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    const rawPoisonedJson = JSON.stringify(preFixPoisoned);
+    await bucket.put(authorRegistryByIdKey(authorId), rawPoisonedJson);
+    await bucket.put(authorRegistryByCompositeKey("fresh-daily.example", "Oliver Bullough"), rawPoisonedJson);
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url === "https://fresh-daily.example/" || url === "https://www.fresh-daily.example/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <script type="application/ld+json">{"@type":"NewsMediaOrganization","name":"Fresh Daily"}</script>
+            </head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://fresh-daily.example/2026/lead-investigation") {
+          return new Response(
+            `<!doctype html><html><head>
+              <script type="application/ld+json">
+                {"@type":"NewsArticle","publisher":{"@type":"NewsMediaOrganization","name":"Fresh Daily"},"author":{"@type":"Person","name":"Oliver Bullough","url":"https://fresh-daily.example/profile/oliverbullough"}}
+              </script>
+            </head><body><h1>Lead Investigation</h1></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://fresh-daily.example/profile/oliverbullough") {
+          const links = Array.from(
+            { length: 20 },
+            (_, i) =>
+              `<article><a href="/world/2026/dec/01/fresh-report-${i + 1}">Fresh Investigative Report #${i + 1}</a></article>`
+          ).join("\n");
+          return new Response(
+            `<!doctype html><html><body><main>
+              <img class="author-avatar" src="https://fresh-daily.example/oliver.jpg" alt="Oliver Bullough" />
+              ${links}
+              <a href="https://univ.example/files/Bullough%20CV.docx">See Oliver Bullough's CV</a>
+            </main></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const resp = await handleAuthorResolve(
+        new Request(
+          "https://api.readerpod.app/v1/authors/resolve?domain=fresh-daily.example&author=Oliver%20Bullough&url=https%3A%2F%2Ffresh-daily.example%2F2026%2Flead-investigation&refresh=1"
+        ),
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.author_id, authorId);
+      assert.equal(data.articles.length, 20, "Page 1 must contain 20 clean fresh works");
+      assert.equal(data.article_count, 22, "Only 20 fresh + 2 clean historical works survive (0/6 junk carryover!)");
+      assert.deepEqual(data.content_kinds, ["article", "podcast"]);
+
+      const p2Resp = await handleAuthorArticlesPage(
+        new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=20&limit=20&kind=all`),
+        authorId,
+        undefined,
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(p2Resp.status, 200);
+      const p2 = await p2Resp.json();
+      assert.equal(p2.returned_count, 2);
+      assert.equal(p2.has_more, false);
+      assert.deepEqual(
+        p2.articles.map((a) => ({ title: a.title, content_kind: a.content_kind })),
+        [
+          { title: "Historical Investigation from 2025", content_kind: "article" },
+          { title: "Inside the Shadow Economy – podcast", content_kind: "podcast" },
+        ]
       );
     } finally {
       globalThis.fetch = originalFetch;
