@@ -790,7 +790,12 @@ def test_layer2_firecrawl_cloud_fallback_full_pipeline_and_endpoints():
         return httpx.Response(404)
 
     mock_client = httpx.Client(transport=httpx.MockTransport(handler))
-    fc_client = FirecrawlCloudAuthorClient(api_key="fc-live-test-key", http_client=mock_client)
+    fc_client = FirecrawlCloudAuthorClient(
+        api_key="fc-live-test-key",
+        cf_aig_token="",
+        cf_aig_firecrawl_provider="",
+        http_client=mock_client,
+    )
 
     # Also test Firecrawl Cloud Search image + time filtering directly
     img_resp = fc_client.search(
@@ -853,8 +858,14 @@ def test_layer2_fail_closed_when_firecrawl_key_unset():
         )
 
     mock_client = httpx.Client(transport=httpx.MockTransport(handler))
-    fc_client = FirecrawlCloudAuthorClient(api_key="", http_client=mock_client)
+    fc_client = FirecrawlCloudAuthorClient(
+        api_key="",
+        cf_aig_token="",
+        cf_aig_firecrawl_provider="",
+        http_client=mock_client,
+    )
     assert fc_client.is_configured is False
+    assert fc_client.routing_mode == "unconfigured"
 
     job, payload = enrich_author(
         author_name="Quiet Writer",
@@ -870,6 +881,115 @@ def test_layer2_fail_closed_when_firecrawl_key_unset():
     assert "not configured" in job.error_message.lower()
     assert payload is not None
     assert payload["enrichment_status"] == "partial"
+
+
+def test_layer2_firecrawl_cloudflare_ai_gateway_byok_primary_and_direct_fallback(monkeypatch):
+    """Verify CF AI Gateway custom-firecrawl BYOK primary (no Authorization header) + direct fallback."""
+    from django.conf import settings as django_settings
+
+    assert hasattr(django_settings, "CF_AIG_FIRECRAWL_PROVIDER")
+
+    seen_requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((str(request.url), {k.lower(): v for k, v in request.headers.items()}))
+        if str(request.url).endswith("/v1/search"):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": [
+                        {
+                            "url": "https://byok-journal.example/2026/article-1",
+                            "title": "BYOK Gateway Routing",
+                        }
+                    ],
+                },
+            )
+        if str(request.url).endswith("/v1/scrape"):
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "json": {
+                            "display_name": "Kai Chen",
+                            "bio": "Systems writer.",
+                            "avatar_url": "https://byok-journal.example/kai.jpg",
+                            "articles": [],
+                        }
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+
+    # 1. BYOK takes priority over direct FIRECRAWL_API_KEY when CF_AIG_TOKEN + CF_AIG_FIRECRAWL_PROVIDER set
+    monkeypatch.setenv("CF_AIG_TOKEN", "aig-secret-token")
+    monkeypatch.setenv("CF_AIG_FIRECRAWL_PROVIDER", "custom-firecrawl")
+    monkeypatch.setenv("CF_AI_GATEWAY_ACCOUNT_ID", "d8f6630c7869111a5139bc5ed4d24ace")
+    monkeypatch.setenv("CF_AI_GATEWAY_ID", "readerpod-ai-gateway")
+    monkeypatch.setenv("CF_AIG_BYOK_ALIAS", "default")
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-direct-should-not-be-used")
+
+    byok_client = FirecrawlCloudAuthorClient(http_client=mock_client)
+    assert byok_client.is_configured is True
+    assert byok_client.routing_mode == "cf_ai_gateway_byok"
+    assert (
+        byok_client.base_url
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1"
+    )
+
+    search_res = byok_client.search(query='"Kai Chen"', domain="byok-journal.example")
+    assert search_res is not None
+    scrape_res = byok_client.scrape_author("https://byok-journal.example/authors/kai-chen", author_name="Kai Chen")
+    assert scrape_res is not None
+
+    assert len(seen_requests) == 2
+    search_url, search_headers = seen_requests[0]
+    scrape_url, scrape_headers = seen_requests[1]
+    assert (
+        search_url
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/search"
+    )
+    assert (
+        scrape_url
+        == "https://gateway.ai.cloudflare.com/v1/d8f6630c7869111a5139bc5ed4d24ace/readerpod-ai-gateway/custom-firecrawl/v1/scrape"
+    )
+    for hdrs in (search_headers, scrape_headers):
+        assert hdrs.get("cf-aig-authorization") == "Bearer aig-secret-token"
+        assert hdrs.get("cf-aig-byok-alias") == "default"
+        # CRITICAL: MUST OMIT Authorization header so Cloudflare AI Gateway injects BYOK key!
+        assert "authorization" not in hdrs
+
+    # 2. Direct FIRECRAWL_API_KEY fallback when CF_AIG_FIRECRAWL_PROVIDER is unset
+    seen_requests.clear()
+    monkeypatch.delenv("CF_AIG_FIRECRAWL_PROVIDER", raising=False)
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-direct-fallback-key")
+
+    direct_client = FirecrawlCloudAuthorClient(http_client=mock_client)
+    assert direct_client.is_configured is True
+    assert direct_client.routing_mode == "direct_cloud"
+    assert direct_client.base_url == "https://api.firecrawl.dev/v1"
+
+    fallback_res = direct_client.search(query='"Kai Chen"', domain="byok-journal.example")
+    assert fallback_res is not None
+    assert len(seen_requests) == 1
+    direct_url, direct_headers = seen_requests[0]
+    assert direct_url == "https://api.firecrawl.dev/v1/search"
+    assert direct_headers.get("authorization") == "Bearer fc-direct-fallback-key"
+    assert "cf-aig-authorization" not in direct_headers
+
+    # 3. Fail-closed when both BYOK and direct FIRECRAWL_API_KEY are unset
+    seen_requests.clear()
+    monkeypatch.delenv("CF_AIG_TOKEN", raising=False)
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    unconfigured_client = FirecrawlCloudAuthorClient(http_client=mock_client)
+    assert unconfigured_client.is_configured is False
+    assert unconfigured_client.routing_mode == "unconfigured"
+    assert unconfigured_client.search(query='"Kai Chen"', domain="byok-journal.example") is None
+    assert seen_requests == []
 
 
 def test_architectural_guards_zero_firecrawl_local_zero_exa_zero_domain_whitelists():

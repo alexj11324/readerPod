@@ -57,6 +57,10 @@ from apps.extraction.security import UnsafeURLError, assert_safe_public_url
 logger = logging.getLogger(__name__)
 
 FIRECRAWL_CLOUD_API_BASE = "https://api.firecrawl.dev/v1"
+CF_AIG_GATEWAY_HOST = "gateway.ai.cloudflare.com"
+DEFAULT_CF_ACCOUNT_ID = "d8f6630c7869111a5139bc5ed4d24ace"
+DEFAULT_CF_AIG_GATEWAY_ID = "readerpod-ai-gateway"
+_CF_AIG_PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 MIN_SUFFICIENT_ARTICLES = 3
 MAX_ARTICLES_PER_AUTHOR = 30
 DEFAULT_HTTP_TIMEOUT_SECONDS = 12.0
@@ -161,6 +165,34 @@ def _get_firecrawl_api_key(explicit: str | None = None) -> str:
         return explicit.strip()
     configured = getattr(settings, "FIRECRAWL_API_KEY", "") or os.environ.get("FIRECRAWL_API_KEY", "")
     return str(configured).strip()
+
+
+def _get_cf_aig_setting(
+    explicit: str | None,
+    setting_names: tuple[str, ...],
+    env_names: tuple[str, ...],
+    default: str = "",
+) -> str:
+    if explicit is not None:
+        return explicit.strip()
+    for name in env_names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    for name in setting_names:
+        val = str(getattr(settings, name, "") or "").strip()
+        if val:
+            return val
+    return default
+
+
+def _normalize_cf_aig_provider_slug(raw: str) -> str:
+    clean = (raw or "").strip().strip("/").lower()
+    if not clean:
+        return ""
+    if not _CF_AIG_PROVIDER_SLUG_RE.match(clean):
+        raise ValueError(f"Invalid Cloudflare AI Gateway provider slug: {raw!r}")
+    return clean
 
 
 def _safe_http_get(
@@ -930,10 +962,20 @@ def run_layer1_rsshub_and_native(
 
 
 class FirecrawlCloudAuthorClient:
-    """Layer 2 Firecrawl Cloud fallback client (exclusively `https://api.firecrawl.dev/v1/`).
+    """Layer 2 Firecrawl Cloud fallback client (Cloudflare AI Gateway BYOK primary + direct fallback).
+
+    Routing priority:
+      1. Cloudflare AI Gateway Custom Provider BYOK when `CF_AIG_TOKEN` and
+         `CF_AIG_FIRECRAWL_PROVIDER` (e.g. `custom-firecrawl`) are configured:
+         `https://gateway.ai.cloudflare.com/v1/{account_id}/{gateway_id}/{provider}/v1/{path}`
+         with `cf-aig-authorization: Bearer <token>` (and optional `cf-aig-byok-alias`) —
+         strictly OMITS `Authorization` header so Cloudflare AI Gateway injects the stored BYOK key.
+      2. Direct Firecrawl Cloud (`https://api.firecrawl.dev/v1/{path}`) with
+         `Authorization: Bearer <FIRECRAWL_API_KEY>` when `FIRECRAWL_API_KEY` is configured.
+      3. Fail-closed cleanly when neither is configured (zero network calls).
 
     Supports Search, Scrape (JSON Mode), Map, Batch Scrape, Crawl, and Monitor hook metadata.
-    Strictly rejects Firecrawl Local / non-Cloud endpoints and fails closed when API key is unset.
+    Strictly rejects Firecrawl Local / non-Cloud endpoints.
     """
 
     def __init__(
@@ -941,25 +983,83 @@ class FirecrawlCloudAuthorClient:
         *,
         api_key: str | None = None,
         base_url: str = FIRECRAWL_CLOUD_API_BASE,
+        cf_aig_token: str | None = None,
+        cf_aig_firecrawl_provider: str | None = None,
+        cf_account_id: str | None = None,
+        cf_aig_gateway_id: str | None = None,
+        cf_aig_byok_alias: str | None = None,
         http_client: httpx.Client | None = None,
         timeout: float = 20.0,
     ) -> None:
         clean_base = base_url.strip().rstrip("/")
         parsed = urlsplit(clean_base)
-        if parsed.scheme != "https" or (parsed.hostname or "").lower() != "api.firecrawl.dev":
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in {"api.firecrawl.dev", CF_AIG_GATEWAY_HOST}:
             raise ValueError(
-                "FirecrawlCloudAuthorClient strictly requires https://api.firecrawl.dev/v1 (Firecrawl Local prohibited)."
+                "FirecrawlCloudAuthorClient strictly requires https://api.firecrawl.dev/v1 or Cloudflare AI Gateway (Firecrawl Local prohibited)."
             )
-        self.base_url = clean_base
         self.api_key = _get_firecrawl_api_key(api_key)
+        self.cf_aig_token = _get_cf_aig_setting(
+            cf_aig_token,
+            ("CF_AIG_TOKEN", "CLOUDFLARE_AI_GATEWAY_TOKEN"),
+            ("CF_AIG_TOKEN", "CLOUDFLARE_AI_GATEWAY_TOKEN"),
+        )
+        self.cf_aig_firecrawl_provider = _normalize_cf_aig_provider_slug(
+            _get_cf_aig_setting(
+                cf_aig_firecrawl_provider,
+                ("CF_AIG_FIRECRAWL_PROVIDER",),
+                ("CF_AIG_FIRECRAWL_PROVIDER",),
+            )
+        )
+        self.cf_account_id = _get_cf_aig_setting(
+            cf_account_id,
+            ("CF_AI_GATEWAY_ACCOUNT_ID",),
+            ("CF_ACCOUNT_ID", "CF_AI_GATEWAY_ACCOUNT_ID"),
+            default=DEFAULT_CF_ACCOUNT_ID,
+        )
+        self.cf_aig_gateway_id = _get_cf_aig_setting(
+            cf_aig_gateway_id,
+            ("CF_AI_GATEWAY_ID",),
+            ("CF_AIG_GATEWAY_ID", "CF_AI_GATEWAY_ID"),
+            default=DEFAULT_CF_AIG_GATEWAY_ID,
+        )
+        self.cf_aig_byok_alias = _get_cf_aig_setting(
+            cf_aig_byok_alias,
+            ("CF_AIG_BYOK_ALIAS",),
+            ("CF_AIG_BYOK_ALIAS",),
+        )
+
+        if self.cf_aig_token and self.cf_aig_firecrawl_provider:
+            self.routing_mode = "cf_ai_gateway_byok"
+            self.base_url = (
+                f"https://{CF_AIG_GATEWAY_HOST}/v1/{self.cf_account_id}/"
+                f"{self.cf_aig_gateway_id}/{self.cf_aig_firecrawl_provider}/v1"
+            )
+        elif self.api_key:
+            self.routing_mode = "direct_cloud"
+            self.base_url = clean_base
+        else:
+            self.routing_mode = "unconfigured"
+            self.base_url = clean_base
+
         self._client = http_client
         self.timeout = timeout
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_key)
+        return self.routing_mode in {"cf_ai_gateway_byok", "direct_cloud"}
 
     def _headers(self) -> dict[str, str]:
+        if self.routing_mode == "cf_ai_gateway_byok":
+            # MUST omit Authorization header so Cloudflare AI Gateway injects the stored BYOK key
+            headers: dict[str, str] = {
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+                "cf-aig-authorization": f"Bearer {self.cf_aig_token}",
+            }
+            if self.cf_aig_byok_alias:
+                headers["cf-aig-byok-alias"] = self.cf_aig_byok_alias
+            return headers
         return {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
