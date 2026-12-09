@@ -443,10 +443,10 @@ public struct ArticleReaderView: View {
                                     onRemoveSpecificHighlight: { target in
                                         removeHighlightWithUndo(target)
                                     },
-                                    onListenFromHere: {
-                                        startAudio(startingAt: block.locatorID, expandPlayer: false)
-                                    },
-                                    onOpenFullScreen: { activeFullScreenMedia = .image($0) }
+                                    onListenFromHere: { startAudio(startingAt: block.locatorID, expandPlayer: false) },
+                                    onOpenFullScreen: { activeFullScreenMedia = .image($0) },
+                                    tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
+                                    codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID)
                                 )
                                 .id(block.locatorID)
                             }

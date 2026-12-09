@@ -485,6 +485,16 @@ public extension ReaderPodAppStore {
                 updated.summary = extracted.summary
             }
             updated.blocks = extracted.blocks
+            ArticleDocumentProjectionCache.shared.cacheExtracted(
+                articleID: updated.articleID,
+                blocks: extracted.blocks,
+                markdownBody: extracted.markdownBody,
+                contentSha256: extracted.contentSha256,
+                tables: extracted.projectedTables,
+                codeLanguages: extracted.projectedCodeLanguages,
+                locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
+            )
+            persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
             updated.accessState = extracted.accessState
             updated.fallbackReason = extracted.paywallPolicy
             updated.importStatus = "ready"
@@ -954,6 +964,7 @@ public extension ReaderPodAppStore {
 
     internal func clearLocalCachesAndNotifications() {
         LiveTranslationCache.shared.clearAll()
+        ArticleDocumentProjectionCache.shared.clearAll()
         ArticleAISummaryCache.shared.clearAll()
         AuthorDirectory.clearCache()
         AuthorAvatarCache.clearMemoryCache()

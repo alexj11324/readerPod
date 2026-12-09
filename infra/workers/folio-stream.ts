@@ -39,11 +39,13 @@ export interface FolioSseStreamParams {
   vertexModel: string;
   blockTextById: Map<string, string>;
   validIds: Set<string>;
+  locatorAliases?: ReadonlyMap<string, string>;
   summaryCacheHit?: FolioSummaryCacheHit | null;
   summaryCacheKey?: string | null;
   extractInlineLocatorCitations: (
     markdown: string,
-    blockTextById: Map<string, string>
+    blockTextById: Map<string, string>,
+    locatorAliases?: ReadonlyMap<string, string>
   ) => { cleanedMarkdown: string; citations: Array<{ locator_id: string; quoted_text: string }> };
   extractSuggestedFollowUps: (markdown: string) => {
     cleanedMarkdown: string;
@@ -447,6 +449,7 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
     vertexModel,
     blockTextById,
     validIds,
+    locatorAliases,
     summaryCacheHit,
     summaryCacheKey,
     extractInlineLocatorCitations,
@@ -456,11 +459,15 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
   const encoder = new TextEncoder();
   const defaultProviderModel = `google-vertex-ai/${vertexModel}`;
 
+  const resolveCanonicalLocator = (id: string): string => locatorAliases?.get(id) ?? id;
+
   // Fast-path R2 cache HIT for Summary mode
   if (summaryCacheHit && summaryCacheHit.answer_markdown.trim()) {
     const cachedAnswer = summaryCacheHit.answer_markdown;
     const providerModel = summaryCacheHit.provider_model || defaultProviderModel;
-    const cachedCitations = (summaryCacheHit.citations || []).filter((c) => validIds.has(c.locator_id));
+    const cachedCitations = (summaryCacheHit.citations || [])
+      .map((c) => ({ ...c, locator_id: resolveCanonicalLocator(c.locator_id) }))
+      .filter((c) => validIds.has(c.locator_id));
     const body =
       sseLine({
         type: "delta",
@@ -717,7 +724,8 @@ export function handleFolioSseStream(params: FolioSseStreamParams): Response {
         const { cleanedMarkdown: withoutFollowUps, followUps } = extractSuggestedFollowUps(rawText);
         const { cleanedMarkdown, citations: extractedCitations } = extractInlineLocatorCitations(
           withoutFollowUps,
-          blockTextById
+          blockTextById,
+          locatorAliases
         );
         const citations = extractedCitations.filter((c) => validIds.has(c.locator_id));
 

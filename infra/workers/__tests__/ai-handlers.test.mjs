@@ -4,6 +4,7 @@ import { beforeEach, describe, it } from "node:test";
 import worker, {
   callVertexGeminiDetailed,
   checkEdgeRateLimit,
+  computeTranslationCacheKeys,
   extractInlineLocatorCitations,
   extractSuggestedFollowUps,
   handleCachedTtsSynthesize,
@@ -1487,15 +1488,20 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         cache_misses: 3,
       });
 
-      // Verify all newly translated uncached blocks were persisted to R2
+      // Verify all newly translated uncached blocks were persisted to R2 under cache/translations/v2/
       for (const [src, expectedText] of [
         [b2Src, "流式翻译显著降低了读者的感知延迟。"],
         [b3Src, "段落分隔符绝不能泄漏到实时增量更新中。"],
         [b4Src, "最后一段验证收尾标签清理与 R2 持久化缓存。"],
       ]) {
-        const hash = await sha256Hex(`${targetLang}\n${normalizeCacheText(src)}`);
-        const obj = await bucket.get(`cache/translations/v1/${targetLang}/${hash}.json`);
-        assert.ok(obj, `Expected R2 cache entry for ${src}`);
+        const { v2Key } = await computeTranslationCacheKeys({
+          targetLang,
+          text: src,
+          articleTitle: "Low-Latency Streaming Translation",
+          articleContext: cachedSrc,
+        });
+        const obj = await bucket.get(v2Key);
+        assert.ok(obj, `Expected R2 v2 cache entry (${v2Key}) for ${src}`);
         const saved = await obj.json();
         assert.equal(saved.translated_text, expectedText);
       }

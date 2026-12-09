@@ -1,0 +1,252 @@
+{
+  "schema_version": 1,
+  "content_format": "markdown_v1",
+  "dialect": "gfm+math+footnotes+controlled-html",
+  "offset_encoding": "utf16",
+  "cases": [
+    {
+      "id": "conf-01-prose-inline-spans",
+      "description": "Heading, inline bold/italic/code/strike/link with UTF-16 offsets, divider, blockquote",
+      "markdown_body": "# Designing Calm Readers\n\nModern reading requires **clarity**, *restraint*, `fast AST`, ~~noise~~, and [open specs](https://example.org/spec).\n\n---\n\n> Simplicity is prerequisite for reliability.",
+      "expected_blocks": [
+        {
+          "position": 0,
+          "block_type": "heading",
+          "level": 1,
+          "plain_text": "Designing Calm Readers",
+          "locator_id": "blk_v1_0000_db9daa25",
+          "rich_spans": []
+        },
+        {
+          "position": 1,
+          "block_type": "paragraph",
+          "level": null,
+          "plain_text": "Modern reading requires clarity, restraint, fast AST, noise, and open specs.",
+          "locator_id": "blk_v1_0001_110f2333",
+          "rich_spans": [
+            {
+              "start": 24,
+              "end": 31,
+              "kind": "bold",
+              "href": null
+            },
+            {
+              "start": 33,
+              "end": 42,
+              "kind": "italic",
+              "href": null
+            },
+            {
+              "start": 44,
+              "end": 52,
+              "kind": "code",
+              "href": null
+            },
+            {
+              "start": 54,
+              "end": 59,
+              "kind": "strike",
+              "href": null
+            },
+            {
+              "start": 65,
+              "end": 75,
+              "kind": "link",
+              "href": "https://example.org/spec"
+            }
+          ]
+        },
+        {
+          "position": 2,
+          "block_type": "divider",
+          "level": null,
+          "plain_text": "",
+          "locator_id": "blk_v1_0002_002cd6bb",
+          "rich_spans": []
+        },
+        {
+          "position": 3,
+          "block_type": "blockquote",
+          "level": null,
+          "plain_text": "Simplicity is prerequisite for reliability.",
+          "locator_id": "blk_v1_0003_df847c3b",
+          "rich_spans": []
+        }
+      ]
+    },
+    {
+      "id": "conf-02-cjk-surrogate-utf16",
+      "description": "CJK, emoji surrogate pair (2 UTF-16 units), combining accent, and UTF-16 span offsets",
+      "markdown_body": "中文排版 🚀 **核心原则**与 café 的 [说明](https://example.org/cjk)。",
+      "expected_blocks": [
+        {
+          "position": 0,
+          "block_type": "paragraph",
+          "level": null,
+          "plain_text": "中文排版 🚀 核心原则与 café 的 说明。",
+          "locator_id": "blk_v1_0000_0efe878f",
+          "rich_spans": [
+            {
+              "start": 8,
+              "end": 12,
+              "kind": "bold",
+              "href": null
+            },
+            {
+              "start": 22,
+              "end": 24,
+              "kind": "link",
+              "href": "https://example.org/cjk"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "conf-03-lists-code-table-formula-image",
+      "description": "Nested list items, fenced code, GFM table, fenced math formula, standalone image",
+      "markdown_body": "- Top item one\n  - Nested child item\n- Top item two\n\n```swift\nlet x = 42\n```\n\n| Parser | License |\n| --- | --- |\n| markdown-it | MIT |\n| swift-markdown | Apache-2.0 |\n\n```math\nE = mc^2\n```\n\n![Diagram caption](https://cdn.example.org/fig1.png)",
+      "expected_blocks": [
+        {
+          "position": 0,
+          "block_type": "list_item",
+          "level": 1,
+          "plain_text": "Top item one",
+          "locator_id": "blk_v1_0000_63b2e02d",
+          "rich_spans": []
+        },
+        {
+          "position": 1,
+          "block_type": "list_item",
+          "level": 2,
+          "plain_text": "Nested child item",
+          "locator_id": "blk_v1_0001_24100238",
+          "rich_spans": []
+        },
+        {
+          "position": 2,
+          "block_type": "list_item",
+          "level": 1,
+          "plain_text": "Top item two",
+          "locator_id": "blk_v1_0002_db4bfdee",
+          "rich_spans": []
+        },
+        {
+          "position": 3,
+          "block_type": "code",
+          "level": null,
+          "plain_text": "let x = 42",
+          "locator_id": "blk_v1_0003_bb46ed2a",
+          "rich_spans": []
+        },
+        {
+          "position": 4,
+          "block_type": "table",
+          "level": null,
+          "plain_text": "Parser | License\nmarkdown-it | MIT\nswift-markdown | Apache-2.0",
+          "locator_id": "blk_v1_0004_c98a1b04",
+          "rich_spans": []
+        },
+        {
+          "position": 5,
+          "block_type": "formula",
+          "level": null,
+          "plain_text": "E = mc^2",
+          "locator_id": "blk_v1_0005_2820951a",
+          "rich_spans": []
+        },
+        {
+          "position": 6,
+          "block_type": "image",
+          "level": null,
+          "plain_text": "Diagram caption",
+          "media_ref": "https://cdn.example.org/fig1.png",
+          "locator_id": "blk_v1_0006_bcde4a1f",
+          "rich_spans": []
+        }
+      ]
+    },
+    {
+      "id": "conf-04-xss-link-filter-and-rtl",
+      "description": "Unsafe javascript: links stripped from rich_spans while keeping safe links and RTL prose intact",
+      "markdown_body": "Visit [click me](javascript:alert(1)) and [safe link](https://example.org/ok).\n\nمرحبا بالعالم في قارئ النصوص",
+      "expected_blocks": [
+        {
+          "position": 0,
+          "block_type": "paragraph",
+          "level": null,
+          "plain_text": "Visit click me and safe link.",
+          "locator_id": "blk_v1_0000_2411e8c6",
+          "rich_spans": [
+            {
+              "start": 19,
+              "end": 28,
+              "kind": "link",
+              "href": "https://example.org/ok"
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "block_type": "paragraph",
+          "level": null,
+          "plain_text": "مرحبا بالعالم في قارئ النصوص",
+          "locator_id": "blk_v1_0001_40985648",
+          "rich_spans": []
+        }
+      ]
+    },
+    {
+      "id": "conf-05-sidecar-media-and-legacy-locator",
+      "description": "Sidecar promotes cover metadata and preserves historical legacy_v1_locator_id without silent re-anchoring",
+      "markdown_body": "![Lead cover photo](https://cdn.example.org/hero.jpg)\n\nOpening paragraph with preserved legacy locator.",
+      "sidecar": {
+        "schema_version": 1,
+        "content_format": "markdown_v1",
+        "dialect": "gfm+math+footnotes+controlled-html",
+        "offset_encoding": "utf16",
+        "content_sha256": "110bcd5fa34040ba5102b6c2dca37453b975492330dbb82f42888e83c6e4dd75",
+        "blocks": [
+          {
+            "locator_id": "blk_v1_0000_legacy01",
+            "position": 0,
+            "block_type": "cover",
+            "level": null,
+            "media_ref": "https://cdn.example.org/hero.jpg",
+            "caption": "Lead cover photo",
+            "legacy_v1_locator_id": "blk_v1_0000_legacy01"
+          },
+          {
+            "locator_id": "blk_v1_0001_legacy02",
+            "position": 1,
+            "block_type": "paragraph",
+            "level": null,
+            "legacy_v1_locator_id": "blk_v1_0001_legacy02"
+          }
+        ],
+        "locator_aliases": {
+          "blk_v1_0001_oldalias": "blk_v1_0001_legacy02"
+        }
+      },
+      "expected_blocks": [
+        {
+          "position": 0,
+          "block_type": "cover",
+          "level": null,
+          "plain_text": "Lead cover photo",
+          "media_ref": "https://cdn.example.org/hero.jpg",
+          "locator_id": "blk_v1_0000_legacy01",
+          "rich_spans": []
+        },
+        {
+          "position": 1,
+          "block_type": "paragraph",
+          "level": null,
+          "plain_text": "Opening paragraph with preserved legacy locator.",
+          "locator_id": "blk_v1_0001_legacy02",
+          "rich_spans": []
+        }
+      ]
+    }
+  ]
+}

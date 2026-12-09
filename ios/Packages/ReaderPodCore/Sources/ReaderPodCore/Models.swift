@@ -89,6 +89,290 @@ public enum BulkActionKind: String, Codable, CaseIterable, Sendable {
     case removeTags = "remove_tags"
 }
 
+public enum JSONValue: Codable, Hashable, Sendable {
+    case string(String)
+    case int(Int)
+    case double(Double)
+    case bool(Bool)
+    case array([JSONValue])
+    case object([String: JSONValue])
+    case null
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+            return
+        }
+        if let boolValue = try? container.decode(Bool.self) {
+            self = .bool(boolValue)
+            return
+        }
+        if let intValue = try? container.decode(Int.self) {
+            self = .int(intValue)
+            return
+        }
+        if let doubleValue = try? container.decode(Double.self) {
+            self = .double(doubleValue)
+            return
+        }
+        if let stringValue = try? container.decode(String.self) {
+            self = .string(stringValue)
+            return
+        }
+        if let arrayValue = try? container.decode([JSONValue].self) {
+            self = .array(arrayValue)
+            return
+        }
+        if let objectValue = try? container.decode([String: JSONValue].self) {
+            self = .object(objectValue)
+            return
+        }
+        throw DecodingError.dataCorruptedError(
+            in: container,
+            debugDescription: "Unsupported JSONValue payload"
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .string(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .bool(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        case .null:
+            try container.encodeNil()
+        }
+    }
+
+    public var stringValue: String? {
+        if case .string(let value) = self { return value }
+        return nil
+    }
+
+    public var intValue: Int? {
+        if case .int(let value) = self { return value }
+        return nil
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case .double(let value): return value
+        case .int(let value): return Double(value)
+        default: return nil
+        }
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let value) = self { return value }
+        return nil
+    }
+
+    public var arrayValue: [JSONValue]? {
+        if case .array(let value) = self { return value }
+        return nil
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let value) = self { return value }
+        return nil
+    }
+}
+
+public struct RichSpan: Codable, Hashable, Sendable {
+    public let start: Int
+    public let end: Int
+    public let kind: String
+    public let href: String?
+
+    public init(start: Int, end: Int, kind: String, href: String? = nil) {
+        self.start = start
+        self.end = end
+        self.kind = kind
+        self.href = href
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case start
+        case end
+        case kind
+        case href
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.start = try container.decode(Int.self, forKey: .start)
+        self.end = try container.decode(Int.self, forKey: .end)
+        self.kind = try container.decode(String.self, forKey: .kind)
+        self.href = try container.decodeIfPresent(String.self, forKey: .href)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(start, forKey: .start)
+        try container.encode(end, forKey: .end)
+        try container.encode(kind, forKey: .kind)
+        try container.encode(href, forKey: .href)
+    }
+}
+
+public struct MarkdownTableData: Codable, Hashable, Sendable {
+    public let headers: [String]
+    public let rows: [[String]]
+    public let alignments: [String]
+
+    public init(headers: [String], rows: [[String]], alignments: [String] = []) {
+        self.headers = headers
+        self.rows = rows
+        self.alignments = alignments
+    }
+}
+
+public struct MarkdownSidecarBlock: Codable, Hashable, Sendable {
+    public let locatorID: String
+    public let position: Int
+    public let blockType: String
+    public let level: Int?
+    public let mdStart: Int?
+    public let mdEnd: Int?
+    public let plainTextSha256: String?
+    public let mediaRef: String?
+    public let caption: String?
+    public let alt: String?
+    public let mediaMeta: [String: JSONValue]?
+    public let richSpans: [RichSpan]?
+    public let legacyV1LocatorID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case locatorID = "locator_id"
+        case position
+        case blockType = "block_type"
+        case level
+        case mdStart = "md_start"
+        case mdEnd = "md_end"
+        case plainTextSha256 = "plain_text_sha256"
+        case mediaRef = "media_ref"
+        case caption
+        case alt
+        case mediaMeta = "media_meta"
+        case richSpans = "rich_spans"
+        case legacyV1LocatorID = "legacy_v1_locator_id"
+    }
+
+    public init(
+        locatorID: String,
+        position: Int,
+        blockType: String,
+        level: Int? = nil,
+        mdStart: Int? = nil,
+        mdEnd: Int? = nil,
+        plainTextSha256: String? = nil,
+        mediaRef: String? = nil,
+        caption: String? = nil,
+        alt: String? = nil,
+        mediaMeta: [String: JSONValue]? = nil,
+        richSpans: [RichSpan]? = nil,
+        legacyV1LocatorID: String? = nil
+    ) {
+        self.locatorID = locatorID
+        self.position = position
+        self.blockType = blockType
+        self.level = level
+        self.mdStart = mdStart
+        self.mdEnd = mdEnd
+        self.plainTextSha256 = plainTextSha256
+        self.mediaRef = mediaRef
+        self.caption = caption
+        self.alt = alt
+        self.mediaMeta = mediaMeta
+        self.richSpans = richSpans
+        self.legacyV1LocatorID = legacyV1LocatorID
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.locatorID = try container.decode(String.self, forKey: .locatorID)
+        self.position = try container.decode(Int.self, forKey: .position)
+        self.blockType = try container.decode(String.self, forKey: .blockType)
+        self.level = try container.decodeIfPresent(Int.self, forKey: .level)
+        self.mdStart = try container.decodeIfPresent(Int.self, forKey: .mdStart)
+        self.mdEnd = try container.decodeIfPresent(Int.self, forKey: .mdEnd)
+        self.plainTextSha256 = try container.decodeIfPresent(String.self, forKey: .plainTextSha256)
+        self.mediaRef = try container.decodeIfPresent(String.self, forKey: .mediaRef)
+        self.caption = try container.decodeIfPresent(String.self, forKey: .caption)
+        self.alt = try container.decodeIfPresent(String.self, forKey: .alt)
+        self.mediaMeta = try container.decodeIfPresent([String: JSONValue].self, forKey: .mediaMeta)
+        self.richSpans = try container.decodeIfPresent([RichSpan].self, forKey: .richSpans)
+        self.legacyV1LocatorID = try container.decodeIfPresent(String.self, forKey: .legacyV1LocatorID)
+    }
+
+    public var mediaMetaJSON: String? {
+        guard let mediaMeta, !mediaMeta.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(mediaMeta) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+public struct MarkdownSidecar: Codable, Hashable, Sendable {
+    public let schemaVersion: Int
+    public let contentFormat: String
+    public let dialect: String
+    public let offsetEncoding: String
+    public let contentSha256: String
+    public let blocks: [MarkdownSidecarBlock]
+    public let locatorAliases: [String: String]?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case contentFormat = "content_format"
+        case dialect
+        case offsetEncoding = "offset_encoding"
+        case contentSha256 = "content_sha256"
+        case blocks
+        case locatorAliases = "locator_aliases"
+    }
+
+    public init(
+        schemaVersion: Int = 1,
+        contentFormat: String = "markdown_v1",
+        dialect: String = "gfm+math+footnotes+controlled-html",
+        offsetEncoding: String = "utf16",
+        contentSha256: String = "",
+        blocks: [MarkdownSidecarBlock] = [],
+        locatorAliases: [String: String]? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.contentFormat = contentFormat
+        self.dialect = dialect
+        self.offsetEncoding = offsetEncoding
+        self.contentSha256 = contentSha256
+        self.blocks = blocks
+        self.locatorAliases = locatorAliases
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.contentFormat = try container.decodeIfPresent(String.self, forKey: .contentFormat) ?? "markdown_v1"
+        self.dialect = try container.decodeIfPresent(String.self, forKey: .dialect) ?? "gfm+math+footnotes+controlled-html"
+        self.offsetEncoding = try container.decodeIfPresent(String.self, forKey: .offsetEncoding) ?? "utf16"
+        self.contentSha256 = try container.decodeIfPresent(String.self, forKey: .contentSha256) ?? ""
+        self.blocks = try container.decodeIfPresent([MarkdownSidecarBlock].self, forKey: .blocks) ?? []
+        self.locatorAliases = try container.decodeIfPresent([String: String].self, forKey: .locatorAliases)
+    }
+}
+
 public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
     public var id: String { locatorID }
     public let locatorID: String
@@ -97,6 +381,7 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
     public let level: Int?
     public let plainText: String
     public let mediaRef: String?
+    public let richSpans: [RichSpan]?
 
     enum CodingKeys: String, CodingKey {
         case locatorID = "locator_id"
@@ -105,6 +390,7 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         case level
         case plainText = "plain_text"
         case mediaRef = "media_ref"
+        case richSpans = "rich_spans"
     }
 
     public init(
@@ -113,7 +399,8 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         blockType: String,
         level: Int? = nil,
         plainText: String,
-        mediaRef: String? = nil
+        mediaRef: String? = nil,
+        richSpans: [RichSpan]? = nil
     ) {
         self.locatorID = locatorID
         self.position = position
@@ -121,6 +408,18 @@ public struct ContentBlock: Codable, Equatable, Sendable, Identifiable {
         self.level = level
         self.plainText = plainText
         self.mediaRef = mediaRef
+        self.richSpans = richSpans
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.locatorID = try container.decode(String.self, forKey: .locatorID)
+        self.position = try container.decode(Int.self, forKey: .position)
+        self.blockType = try container.decode(String.self, forKey: .blockType)
+        self.level = try container.decodeIfPresent(Int.self, forKey: .level)
+        self.plainText = try container.decode(String.self, forKey: .plainText)
+        self.mediaRef = try container.decodeIfPresent(String.self, forKey: .mediaRef)
+        self.richSpans = try container.decodeIfPresent([RichSpan].self, forKey: .richSpans)
     }
 }
 
@@ -192,6 +491,10 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
     public let detectedLanguage: String
     public let blocks: [ContentBlock]
     public let transcript: TranscriptPayload?
+    public let contentFormat: String?
+    public let markdownBody: String?
+    public let contentSha256: String?
+    public let sidecar: MarkdownSidecar?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
@@ -200,6 +503,10 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         case detectedLanguage = "detected_language"
         case blocks
         case transcript
+        case contentFormat = "content_format"
+        case markdownBody = "markdown_body"
+        case contentSha256 = "content_sha256"
+        case sidecar
     }
 
     public init(
@@ -208,7 +515,11 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         contentVersion: Int,
         detectedLanguage: String,
         blocks: [ContentBlock],
-        transcript: TranscriptPayload? = nil
+        transcript: TranscriptPayload? = nil,
+        contentFormat: String? = nil,
+        markdownBody: String? = nil,
+        contentSha256: String? = nil,
+        sidecar: MarkdownSidecar? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.articleID = articleID
@@ -216,6 +527,24 @@ public struct ArticleContentPayload: Codable, Equatable, Sendable {
         self.detectedLanguage = detectedLanguage
         self.blocks = blocks
         self.transcript = transcript
+        self.contentFormat = contentFormat
+        self.markdownBody = markdownBody
+        self.contentSha256 = contentSha256
+        self.sidecar = sidecar
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.articleID = try container.decode(String.self, forKey: .articleID)
+        self.contentVersion = try container.decode(Int.self, forKey: .contentVersion)
+        self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
+        self.blocks = try container.decodeIfPresent([ContentBlock].self, forKey: .blocks) ?? []
+        self.transcript = try container.decodeIfPresent(TranscriptPayload.self, forKey: .transcript)
+        self.contentFormat = try container.decodeIfPresent(String.self, forKey: .contentFormat)
+        self.markdownBody = try container.decodeIfPresent(String.self, forKey: .markdownBody)
+        self.contentSha256 = try container.decodeIfPresent(String.self, forKey: .contentSha256)
+        self.sidecar = try container.decodeIfPresent(MarkdownSidecar.self, forKey: .sidecar)
     }
 }
 
@@ -532,6 +861,11 @@ public struct APIErrorResponse: Codable, Equatable, Sendable {
 }
 
 public enum LocatorBuilder {
+    public static func sha256Hex(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     public static func blockLocator(position: Int, plainText: String) -> String {
         let normalized = plainText
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -551,5 +885,25 @@ public enum LocatorBuilder {
         let digest = SHA256.hash(data: Data(payload.utf8))
         let prefix = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
         return String(format: "trn_v1_%04d_%@", position, prefix)
+    }
+
+    /// Resolves a historical or aliased locator ID against a sidecar's `locatorAliases` table,
+    /// walking chained aliases up to a fixed hop ceiling to guarantee termination on cycles.
+    public static func resolveLocator(_ locatorID: String, aliases: [String: String]?) -> String {
+        guard let aliases, !aliases.isEmpty else { return locatorID }
+        var current = locatorID
+        var visited: Set<String> = [current]
+        for _ in 0..<8 {
+            guard let next = aliases[current], !next.isEmpty, visited.insert(next).inserted else {
+                break
+            }
+            current = next
+        }
+        return current
+    }
+
+    /// Validates canonical block locators including 4+ digit positions (`blk_v1_0000_...`, `blk_v1_10000_...`).
+    public static func isValidBlockLocator(_ locatorID: String) -> Bool {
+        locatorID.wholeMatch(of: /^blk_v1_[0-9]{4,}_[a-f0-9]{8}$/) != nil
     }
 }
