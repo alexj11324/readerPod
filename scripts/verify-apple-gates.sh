@@ -709,7 +709,7 @@ if ci_mode:
 
     runtime_log_ok = True
     runtime_fault_patterns = [
-        ("MAIN_THREAD_CHECKER", re.compile(r"Main Thread Checker:|libMainThreadChecker|must be used from main thread only", re.I)),
+        ("MAIN_THREAD_CHECKER", re.compile(r"Main Thread Checker:|must be used from main thread only|libMainThreadChecker\.dylib.*(?:error|warning|violation|abort)", re.I)),
         ("THREAD_PERFORMANCE_CHECKER", re.compile(r"Thread Performance Checker:|Thread running at QOS_CLASS_.*waiting on a lower QoS thread|This method should not be called on the main thread as it may lead to UI unresponsiveness", re.I)),
         ("ADDRESS_SANITIZER", re.compile(r"ERROR:\s*AddressSanitizer:|heap-buffer-overflow|stack-use-after-return|use-after-free", re.I)),
         ("THREAD_SANITIZER", re.compile(r"WARNING:\s*ThreadSanitizer:|SUMMARY:\s*ThreadSanitizer:\s*data race", re.I)),
@@ -944,10 +944,16 @@ open(p, "w", encoding="utf-8").write(txt)
 PY
   expect_fail "13/14 dropped ios-ui-tests from ios-ci-gate.needs" "$s13" "0"
 
-  # 14. Captured runtime log containing Main Thread Checker / Thread Performance Checker diagnostic fails closed
+  # 14. Clean DYLD_INSERT_LIBRARIES=.../libMainThreadChecker.dylib passes, while Main Thread Checker violation fails closed
   local s14="$sandbox/case14"
   copy_sandbox "$s14"
   mkdir -p "$s14/build"
+  printf 'DYLD_INSERT_LIBRARIES=/Applications/Xcode.app/Contents/Developer/usr/lib/libMainThreadChecker.dylib\nTest Suite All tests passed.\n' > "$s14/build/clean-runtime.log"
+  if ! run_validation "$s14" "" "1" --runtime-log "build/clean-runtime.log" >/dev/null 2>&1; then
+    echo "FAIL: Self-test '14a/14 clean DYLD_INSERT_LIBRARIES runtime log' unexpectedly failed!" >&2
+    exit 1
+  fi
+  echo "PASS: Self-test '14a/14 clean DYLD_INSERT_LIBRARIES runtime log' passed cleanly (no false positive)."
   printf 'Main Thread Checker: UI API called on a background thread: -[UIView setNeedsLayout]\n' > "$s14/build/runtime.log"
   expect_fail "14/14 runtime log containing Main Thread Checker violation fails closed" "$s14" "1" --runtime-log "build/runtime.log"
 

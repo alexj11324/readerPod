@@ -227,7 +227,7 @@ jobs:
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -clonedSourcePackagesDirPath .spm-cache \
-            "${TPC_ARGS[@]}" \
+            ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
             -resultBundlePath ../build/ReaderPod-RuntimeAPI.xcresult \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPod-RuntimeAPI.log
       - name: Verify Fail-Closed .xcresult Artifact & Clean Runtime Diagnostic Log

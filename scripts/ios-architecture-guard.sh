@@ -1787,7 +1787,11 @@ r66_zip_re = re.compile(
     re.I,
 )
 r66_xml_delegate_re = re.compile(r"\bXMLParserDelegate\b")
-r66_feed_tag_re = re.compile(r'"(?:item|entry|channel|rss|pubDate|enclosure|content:encoded)"', re.I)
+r66_strong_feed_tag_re = re.compile(r'"(?:channel|rss|pubDate|enclosure|content:encoded)"', re.I)
+r66_rss_item_re = re.compile(r'"item"', re.I)
+r66_rss_companion_re = re.compile(r'"(?:pubDate|channel|rss|enclosure|description|guid)"', re.I)
+r66_atom_entry_re = re.compile(r'"entry"', re.I)
+r66_atom_companion_re = re.compile(r'"(?:feed|published|updated|summary)"', re.I)
 r66_regex_feed_re = re.compile(r"<(?:item|entry|channel)\b[^>]*>.*?</(?:item|entry|channel)>", re.I)
 r66_mime_re = re.compile(
     r"\b(?:parseRawMime|parseMimeHeaders|decodeQuotedPrintable|QuotedPrintableDecoder|MultipartMimeParser)\b"
@@ -1835,12 +1839,16 @@ for path in all_prod_swift_files:
                 )
             break
 
-    # 66b: Duplicate RSS/Atom feed XML parser (Apple Foundation.XMLParser for non-feed EPUB OPF/XHTML is allowed)
+    # 66b: Duplicate RSS/Atom feed XML parser (Apple Foundation.XMLParser for EPUB OPF <manifest><item/> / XHTML is allowed)
     xml_hit = None
     cs_blob = "\n".join(comment_stripped)
-    has_feed_tags = bool(r66_feed_tag_re.search(cs_blob))
+    has_feed_signals = bool(
+        r66_strong_feed_tag_re.search(cs_blob)
+        or (r66_rss_item_re.search(cs_blob) and r66_rss_companion_re.search(cs_blob))
+        or (r66_atom_entry_re.search(cs_blob) and r66_atom_companion_re.search(cs_blob))
+    )
     for idx, (code, cs) in enumerate(zip(code_lines, comment_stripped), 1):
-        if r66_regex_feed_re.search(cs) or (has_feed_tags and r66_xml_delegate_re.search(code)):
+        if r66_regex_feed_re.search(cs) or (has_feed_signals and r66_xml_delegate_re.search(code)):
             xml_hit = idx
             break
     if xml_hit is not None:

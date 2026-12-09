@@ -735,7 +735,7 @@ runCase("gate-c:entitlements-app-group-mismatch", "Mismatched ShareExtension App
 });
 
 // 12b. Native First / OSS Second Duplicate Parser Guard (Rule 66) + Debt Expiry
-runCase("gate-c:native-first-no-duplicate-parser", "Duplicate ZIP/RSS-XML/MIME/HTML-to-Markdown parsers fail non-zero; Apple XMLParser for non-feed EPUB OPF passes & expired debt fails", () => {
+runCase("gate-c:native-first-no-duplicate-parser", "Duplicate ZIP/RSS-XML/MIME/HTML-to-Markdown parsers fail non-zero; Apple XMLParser for EPUB OPF manifest <item> passes & expired debt fails", () => {
   withFixture((root) => {
     writeRel(
       root,
@@ -743,7 +743,9 @@ runCase("gate-c:native-first-no-duplicate-parser", "Duplicate ZIP/RSS-XML/MIME/H
       `import Foundation
 private struct CustomZipReader { let sig: UInt32 = 0x04034b50 }
 private final class AdHocRSSDelegate: NSObject, XMLParserDelegate {
+    let channelTag = "channel"
     let itemTag = "item"
+    let pubDateTag = "pubDate"
 }
 func parseRawMime(_ data: Data) -> String { "" }
 func htmlToMarkdown(_ html: String) -> String { html }
@@ -755,19 +757,26 @@ func htmlToMarkdown(_ html: String) -> String { html }
     assert.equal(hits.length, 4, `Expected 4 duplicate parser hits (ZIP, RSS XML, MIME, HTML->MD), got:\n${res.output}`);
   });
 
-  // Positive: non-feed Apple Foundation.XMLParser for EPUB OPF/XHTML (Task 5 #50) passes cleanly
+  // Positive: Apple Foundation.XMLParser for EPUB OPF <manifest><item/> & <spine> (Task 5 #50) passes cleanly
   withFixture((root) => {
     writeRel(
       root,
       "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/EPUBOpfDelegate.swift",
       `import Foundation
 final class EPUBOpfDelegate: NSObject, XMLParserDelegate {
-    let spineTag = "spine"
+    func handleElement(_ name: String) {
+        switch name {
+        case "manifest", "item", "spine", "itemref":
+            break
+        default:
+            break
+        }
+    }
 }
 `
     );
     const res = runGuard(IOS_GUARD, root);
-    assert.equal(res.status, 0, `Expected non-feed EPUB XMLParserDelegate to pass:\n${res.output}`);
+    assert.equal(res.status, 0, `Expected EPUB OPF XMLParserDelegate with case "item" to pass:\n${res.output}`);
   });
 
   // Tracked FileImportParsers.swift ZIP debt passes before expiry and fails closed after expiry
