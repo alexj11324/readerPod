@@ -26,23 +26,23 @@
     "advisory"
   ],
   "summary": {
-    "total_rules": 140,
+    "total_rules": 143,
     "by_category": {
       "compiler": 5,
       "swiftlint": 28,
-      "ast": 12,
-      "static_guard": 82,
+      "ast": 13,
+      "static_guard": 84,
       "supply_chain": 8,
       "runtime_a11y": 2,
       "manual_review": 3
     },
     "by_enforcement_level": {
-      "pr_blocking": 136,
+      "pr_blocking": 139,
       "nightly": 1,
       "release": 1,
       "advisory": 2
     },
-    "total_debt_exceptions": 8
+    "total_debt_exceptions": 11
   },
   "rules": [
     {
@@ -1222,7 +1222,7 @@
       "id": "NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW",
       "source": "scripts/ios-architecture-guard.sh#R60",
       "category": "ast",
-      "title": "Ban synchronous Data(contentsOf:) directly inside SwiftUI View body/@ViewBuilder/init hot paths",
+      "title": "Ban synchronous Data/NSData/String(contentsOf:), resourceValues, FileManager reads, and DispatchSemaphore.wait inside SwiftUI View body/@ViewBuilder/init/scroll callbacks",
       "official_reference": "Issue #31 Gate C / Apple WWDC SwiftUI Performance & Main-Thread I/O",
       "scope": "ios/Apps/{ReaderPodApp,ShareExtension} (struct : View outside Services/)",
       "enforcement_level": "pr_blocking",
@@ -1315,6 +1315,70 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": "gate-c:module-dependency-direction"
+    },
+    {
+      "id": "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+      "source": "scripts/ios-architecture-guard.sh#R66",
+      "category": "ast",
+      "title": "Ban duplicate hand-rolled ZIP/EPUB archive parsers, duplicate Swift RSS/Atom XML feed parsers, MIME parsers, and regex HTML-to-Markdown converters",
+      "official_reference": "ADR-0031 Native First / OSS Second / ADR-0038 / Issue #31",
+      "scope": "ios/{Apps/ReaderPodApp,Apps/ShareExtension,Packages/ReaderPodCore/Sources}",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [
+        {
+          "target": "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift",
+          "reason": "Pre-existing MinimalZIPArchive pending replacement with mature ZIPFoundation in Task 5 (#50).",
+          "owner": "@task5-file-import",
+          "expires_on": "2027-02-28",
+          "tracking_issue": "#50"
+        },
+        {
+          "target": "ios/Apps/ReaderPodApp/Services/RSSFeedFetcher.swift",
+          "reason": "Legacy client RSS/Atom XMLParserDelegate fallback pending migration to Edge feedsmith SSOT in Task 1 (#49).",
+          "owner": "@task1-reliability",
+          "expires_on": "2027-02-28",
+          "tracking_issue": "#49"
+        },
+        {
+          "target": "ios/Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift",
+          "reason": "Legacy single podcast RSS enclosure fallback pending consolidation onto Edge feedsmith SSOT (#38/#49).",
+          "owner": "@task1-reliability",
+          "expires_on": "2027-02-28",
+          "tracking_issue": "#38"
+        }
+      ],
+      "negative_test_id": "gate-c:native-first-no-duplicate-parser"
+    },
+    {
+      "id": "NO_DIRECT_PAID_OR_AI_BYPASS",
+      "source": "scripts/ios-architecture-guard.sh#R67",
+      "category": "static_guard",
+      "title": "Ban direct iOS calls to paid third-party AI/extraction/media hosts bypassing Cloudflare Edge Gateway and Gate D quota controls",
+      "official_reference": "ADR-0031 / Issue #31 / Gate D (#32)",
+      "scope": "ios/{Apps/ReaderPodApp,Apps/ShareExtension,Packages/ReaderPodCore/Sources}",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": "gate-c:no-direct-paid-ai-bypass"
+    },
+    {
+      "id": "NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION",
+      "source": "scripts/ios-architecture-guard.sh#R68",
+      "category": "static_guard",
+      "title": "Prevent reintroduction of removed legacy custom tab bar shims (BorderlessTabBar, readerPodTabPillGlass, readerPodHorizontalGlassLens, horizontalGlassLens)",
+      "official_reference": "ADR-0031 Native First / Apple iOS 26 TabView HIG",
+      "scope": "ios/{Apps/ReaderPodApp,Apps/ShareExtension,Packages/ReaderPodCore/Sources}",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": "gate-c:no-dead-custom-tabbar-reintroduction"
     },
     {
       "id": "SWIFTLINT_LEGACY_CGGEOMETRY_FUNCTIONS",

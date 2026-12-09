@@ -185,8 +185,12 @@ jobs:
         working-directory: ios
         run: |
           set -euo pipefail
-          rm -rf "../build/Diagnostics-${{ matrix.plan }}.xcresult"
+          rm -rf "../build/Diagnostics-${{ matrix.plan }}.xcresult" "../build/Diagnostics-${{ matrix.plan }}.log"
           mkdir -p ../build
+          TPC_ARGS=()
+          if [ "${{ matrix.plan }}" = "RuntimeAPI" ] && xcodebuild -help 2>&1 | grep -q "enableThreadPerformanceChecker"; then
+            TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
           xcodebuild test \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \
@@ -194,15 +198,17 @@ jobs:
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -clonedSourcePackagesDirPath .spm-cache \
+            "${TPC_ARGS[@]}" \
             -resultBundlePath "../build/Diagnostics-${{ matrix.plan }}.xcresult" \
-            CODE_SIGNING_ALLOWED=NO
-      - name: Verify Fail-Closed .xcresult Artifact & Toolchain Metadata
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "../build/Diagnostics-${{ matrix.plan }}.log"
+      - name: Verify Fail-Closed .xcresult Artifact, Clean Runtime Log & Toolchain Metadata
         run: |
           set -euo pipefail
           bash scripts/verify-apple-gates.sh \
             --ci-mode \
             --require-tool xcodebuild \
             --require-xcresult "build/Diagnostics-${{ matrix.plan }}.xcresult" \
+            --require-clean-runtime-log "build/Diagnostics-${{ matrix.plan }}.log" \
             --json-report "build/Diagnostics-${{ matrix.plan }}-report.json"
       - name: Prove Opt-In Negative Main Thread Checker Probe Fails Non-Zero
         if: github.event_name == 'workflow_dispatch' && inputs.run_negative_probe_proof == true && matrix.plan == 'RuntimeAPI'

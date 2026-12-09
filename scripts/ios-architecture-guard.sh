@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (65 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (68 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -1247,7 +1247,10 @@ r57_view_decl_re = re.compile(
 )
 r57_view_builder_decl_re = re.compile(r"@ViewBuilder\b[^{()]*\b(?:var|func)\s+\w+")
 r57_callback_mod_tail_re = re.compile(
-    r"\.(?:onAppear|onDisappear|onChange|task|onSubmit|onReceive|onTapGesture|onLongPressGesture|refreshable|onOpenURL|onContinueUserActivity|onGeometryChange|onScrollGeometryChange|onScrollTargetVisibilityChange|onPreferenceChange|onMove|onDelete|onDrag|onDrop|onHover|onKeyPress)\s*$"
+    r"\.(?:onAppear|onDisappear|onChange|task|onSubmit|onReceive|onTapGesture|onLongPressGesture|refreshable|onOpenURL|onContinueUserActivity|onPreferenceChange|onMove|onDelete|onDrag|onDrop|onHover|onKeyPress)\s*$"
+)
+r60_scroll_cb_mod_re = re.compile(
+    r"\.(?:onGeometryChange|onScrollGeometryChange|onScrollTargetVisibilityChange|onChanged)\s*$|\bfunc\s+scrollViewDidScroll\s*\("
 )
 r57_callback_label_tail_re = re.compile(
     r"\b(?:action|perform|completion|dismiss|set|on[A-Z][A-Za-z0-9_]*)\s*:\s*$"
@@ -1260,7 +1263,14 @@ r57_other_decl_re = re.compile(
 r60_view_struct_re = re.compile(r"(?<!\.)\bstruct\s+\w+[^{]*:\s*[^{]*\bView\b", re.S)
 r60_type_decl_re = re.compile(r"(?<!\.)\b(?:struct|class|enum|actor)\s+\w+")
 r60_init_decl_re = re.compile(r"(?<!\.)\binit\s*[?!]?\s*(?:<[^>]+>\s*)?\(")
-r60_sync_disk_io_re = re.compile(r"\bData\s*\(\s*contentsOf\s*:")
+r60_sync_disk_io_re = re.compile(
+    r"\bData\s*\(\s*contentsOf\s*:|"
+    r"\bNSData\s*\(\s*contentsOf\s*:|"
+    r"\bString\s*\(\s*contentsOf\s*:|"
+    r"\.resourceValues\s*\(\s*forKeys\s*:|"
+    r"\bFileManager\.default\.(?:contents\s*\(\s*atPath\s*:|contentsOfDirectory\s*\(|attributesOfItem\s*\(|fileExists\s*\()|"
+    r"\bDispatchSemaphore\b[^{;\n]*\.wait\s*\("
+)
 
 r58_ann_for_re = re.compile(r"\bstore\.annotations\s*\(\s*for:")
 
@@ -1274,11 +1284,12 @@ for path in (app_swift_files + ext_swift_files):
     brace_depth = 0
     paren_depth = 0
     # Entries: (brace_depth_before_open, kind) where kind in
-    # {"foreach", "view_body", "view_init", "view_struct", "non_view_type", "callback", "other_decl"}
+    # {"foreach", "view_body", "view_init", "scroll_cb", "view_struct", "non_view_type", "callback", "other_decl"}
     scope_stack = []
     # Paren depths at which `ForEach(` opened
     pending_foreach_parens = []
     recent_header = ""
+    last_closed_scroll_cb_depth = -1
 
     def _in_foreach():
         return any(k == "foreach" for _, k in scope_stack)
@@ -1293,7 +1304,7 @@ for path in (app_swift_files + ext_swift_files):
 
     def _in_sync_view_body():
         for _, k in reversed(scope_stack):
-            if k in ("callback", "other_decl", "view_struct", "non_view_type"):
+            if k in ("callback", "scroll_cb", "other_decl", "view_struct", "non_view_type"):
                 return False
             if k == "view_body":
                 return True
@@ -1303,13 +1314,13 @@ for path in (app_swift_files + ext_swift_files):
         for _, k in reversed(scope_stack):
             if k in ("callback", "other_decl", "non_view_type"):
                 return False
-            if k in ("view_body", "view_init"):
+            if k in ("view_body", "view_init", "scroll_cb"):
                 return True
         return False
 
     def _in_callback():
         for _, k in reversed(scope_stack):
-            if k == "callback":
+            if k in ("callback", "scroll_cb"):
                 return True
             if k in ("foreach", "view_body", "view_init", "other_decl", "view_struct", "non_view_type"):
                 return False
@@ -1349,8 +1360,14 @@ for path in (app_swift_files + ext_swift_files):
 
                 # Classify block for Rules 57, 58, and 60 scope tracking
                 is_view_decl = bool(r57_view_decl_re.search(stmt_hdr)) or bool(r57_view_builder_decl_re.search(stmt_hdr))
+                is_scroll_cb_action = (
+                    last_closed_scroll_cb_depth == brace_depth
+                    and bool(re.match(r"^action\s*:$", hdr))
+                )
                 if is_view_decl:
                     pushed_kinds.append("view_body")
+                elif r60_scroll_cb_mod_re.search(tail_before_parens) or r60_scroll_cb_mod_re.search(stmt_hdr) or is_scroll_cb_action:
+                    pushed_kinds.append("scroll_cb")
                 elif (
                     r57_callback_label_tail_re.search(hdr)
                     or r57_callback_mod_tail_re.search(tail_before_parens)
@@ -1370,14 +1387,19 @@ for path in (app_swift_files + ext_swift_files):
                 elif r57_other_decl_re.search(stmt_hdr) and not r57_view_decl_re.search(stmt_hdr):
                     pushed_kinds.append("other_decl")
 
+                last_closed_scroll_cb_depth = -1
                 for k in pushed_kinds:
                     scope_stack.append((brace_depth, k))
                 brace_depth += 1
                 recent_header = ""
             elif part == "}":
                 brace_depth = max(0, brace_depth - 1)
+                closed_scroll_cb = False
                 while scope_stack and brace_depth <= scope_stack[-1][0]:
-                    scope_stack.pop()
+                    _, popped_kind = scope_stack.pop()
+                    if popped_kind == "scroll_cb":
+                        closed_scroll_cb = True
+                last_closed_scroll_cb_depth = brace_depth if closed_scroll_cb else -1
                 recent_header = ""
             else:
                 # Rule 56: .onGeometryChange( or GeometryReader( inside ForEach
@@ -1411,14 +1433,16 @@ for path in (app_swift_files + ext_swift_files):
                                 "Do not chain store.annotations(for:).filter inside ForEach (O(blocks x annotations) per render); pre-group with Dictionary(grouping:) before ForEach or use O(1) store.annotations(for:locatorID:)."
                             )
 
-                # Rule 60: Synchronous Data(contentsOf:) inside SwiftUI View body / @ViewBuilder / View.init hot paths
-                if not is_service_file and _in_sync_view_hot_path() and r60_sync_disk_io_re.search(part):
-                    emit(
-                        "NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW",
-                        path,
-                        line_no,
-                        "Do not call synchronous Data(contentsOf:) directly inside SwiftUI View body, @ViewBuilder, or View.init; offload disk/network reads to an async .task or background service."
-                    )
+                # Rule 60: Synchronous disk/blocking I/O inside SwiftUI View body / @ViewBuilder / View.init / scroll callbacks
+                if not is_service_file and _in_sync_view_hot_path():
+                    m_r60 = r60_sync_disk_io_re.search(part)
+                    if m_r60:
+                        emit(
+                            "NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW",
+                            path,
+                            line_no,
+                            f"Do not call synchronous file/disk/blocking I/O `{m_r60.group(0).strip()}` directly inside SwiftUI View body, @ViewBuilder, View.init, or scroll callbacks; offload I/O to an async .task or background actor/service."
+                        )
 
                 # Track ForEach(...) paren balance precisely across lines (fast-path when no ForEach active)
                 if not pending_foreach_parens and "ForEach" not in part:
@@ -1693,11 +1717,194 @@ for path in ext_swift_files:
                 idx + 1,
                 f"ShareExtension builds with APPLICATION_EXTENSION_API_ONLY=YES and must not use extension-unsafe API or upward app import: {m.group(0).strip()}"
             )
+
+def _strip_comments_keep_strings(lines):
+    """Strip Swift // and nested /* ... */ comments while keeping string literal contents intact."""
+    out = []
+    block_depth = 0
+    in_string = False
+    for raw in lines:
+        i = 0
+        n = len(raw)
+        buf = []
+        while i < n:
+            ch = raw[i]
+            nxt = raw[i + 1] if i + 1 < n else ""
+            if block_depth > 0:
+                if ch == "/" and nxt == "*":
+                    block_depth += 1
+                    i += 2
+                elif ch == "*" and nxt == "/":
+                    block_depth -= 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_string:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    buf.append(raw[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+                continue
+            if ch == '"':
+                in_string = True
+                buf.append(ch)
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        out.append("".join(buf))
+    return out
+
+import datetime as _dt
+_guard_date_env = os.environ.get("READERPOD_GUARD_DATE", "").strip()
+_guard_today = _dt.date.fromisoformat(_guard_date_env) if _guard_date_env else _dt.date.today()
+
+# Rule 66: Native First / OSS Second Duplicate Parser Guard (ADR-0031, Issue #31)
+# Blocks introducing duplicate hand-rolled ZIP/EPUB binary archive parsers, duplicate Swift XML/RSS/Atom
+# feed parsers, hand-rolled MIME parsers, or regex HTML-to-Markdown converters in production Swift targets.
+# Dated temporary debt exceptions exist ONLY for tracked legacy files (fail closed automatically on expiry).
+r66_zip_debt = {
+    "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift": ("#50", "@task5-file-import", "2027-02-28"),
+}
+r66_xml_debt = {
+    "ios/Apps/ReaderPodApp/Services/RSSFeedFetcher.swift": ("#49", "@task1-reliability", "2027-02-28"),
+    "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift": ("#50", "@task5-file-import", "2027-02-28"),
+    "ios/Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift": ("#38", "@task1-reliability", "2027-02-28"),
+}
+r66_zip_re = re.compile(
+    r"\b(?:0x04034b50|0x06054b50|0x02014b50|MinimalZIPArchive|ZipArchiveParser|EPUBArchiveReader)\b",
+    re.I,
+)
+r66_xml_delegate_re = re.compile(r"\bXMLParserDelegate\b")
+r66_feed_tag_re = re.compile(r'"(?:item|entry|channel|rss|pubDate|enclosure|content:encoded)"', re.I)
+r66_regex_feed_re = re.compile(r"<(?:item|entry|channel)\b[^>]*>.*?</(?:item|entry|channel)>", re.I)
+r66_mime_re = re.compile(
+    r"\b(?:parseRawMime|parseMimeHeaders|decodeQuotedPrintable|QuotedPrintableDecoder|MultipartMimeParser)\b"
+)
+r66_html_md_re = re.compile(
+    r"\b(?:func\s+(?:htmlToMarkdown|convertHTMLToMarkdown|convertHtmlToMarkdown)|(?:struct|enum|class)\s+HTMLToMarkdown\w*)\b"
+)
+
+# Rule 67: Direct Paid AI / Extraction / Media Host Bypass Guard (ADR-0031, Gate C/D)
+r67_paid_host_re = re.compile(
+    r"https?://(?:api\.openai\.com|api\.anthropic\.com|generativelanguage\.googleapis\.com|"
+    r"api\.firecrawl\.dev|api\.elevenlabs\.io|api\.deepgram\.com|api\.groq\.com|api\.fish\.audio)\b",
+    re.I,
+)
+
+# Rule 68: Dead Legacy Custom Tab Bar Reintroduction Guard (ADR-0031, Issue #31)
+r68_dead_tabbar_re = re.compile(
+    r"\b(?:struct\s+BorderlessTabBar|readerPodTabPillGlass|readerPodHorizontalGlassLens|horizontalGlassLens)\b"
+)
+
+for path in all_prod_swift_files:
+    rel_path = os.path.relpath(path, root_dir).replace("\\", "/")
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    comment_stripped = _strip_comments_keep_strings(raw_lines)
+
+    # 66a: Duplicate ZIP/EPUB binary archive parser
+    for idx, code in enumerate(code_lines, 1):
+        m = r66_zip_re.search(code)
+        if m:
+            debt = r66_zip_debt.get(rel_path)
+            if debt is None:
+                emit(
+                    "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+                    path,
+                    idx,
+                    f"Native First / OSS Second (ADR-0031): Do not introduce a hand-rolled ZIP/EPUB parser (`{m.group(0)}`); adopt a mature ZIP library (tracked under #50)."
+                )
+            elif _guard_today > _dt.date.fromisoformat(debt[2]):
+                emit(
+                    "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+                    path,
+                    idx,
+                    f"Temporary ZIP parser debt in {rel_path} ({debt[0]}, owner {debt[1]}) EXPIRED on {debt[2]}."
+                )
+            break
+
+    # 66b: Duplicate RSS/Atom feed XML parser (Apple Foundation.XMLParser for non-feed EPUB OPF/XHTML is allowed)
+    xml_hit = None
+    cs_blob = "\n".join(comment_stripped)
+    has_feed_tags = bool(r66_feed_tag_re.search(cs_blob))
+    for idx, (code, cs) in enumerate(zip(code_lines, comment_stripped), 1):
+        if r66_regex_feed_re.search(cs) or (has_feed_tags and r66_xml_delegate_re.search(code)):
+            xml_hit = idx
+            break
+    if xml_hit is not None:
+        debt = r66_xml_debt.get(rel_path)
+        if debt is None:
+            emit(
+                "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+                path,
+                xml_hit,
+                "Native First / OSS Second (ADR-0031 / ADR-0038): Do not introduce a duplicate RSS/Atom XML feed parser in Swift; consume Edge canonical feedsmith SSOT."
+            )
+        elif _guard_today > _dt.date.fromisoformat(debt[2]):
+            emit(
+                "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+                path,
+                xml_hit,
+                f"Temporary RSS/Atom XML parser debt in {rel_path} ({debt[0]}, owner {debt[1]}) EXPIRED on {debt[2]}."
+            )
+
+    # 66c & 66d: Hand-rolled MIME email parser or regex HTML-to-Markdown converter (zero debt)
+    for idx, code in enumerate(code_lines, 1):
+        m_mime = r66_mime_re.search(code)
+        if m_mime:
+            emit(
+                "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+                path,
+                idx,
+                f"Native First / OSS Second (ADR-0038): Hand-rolled MIME parser `{m_mime.group(0)}` is forbidden on iOS; Edge postal-mime is SSOT."
+            )
+        m_md = r66_html_md_re.search(code)
+        if m_md:
+            emit(
+                "NATIVE_FIRST_NO_DUPLICATE_PARSER",
+                path,
+                idx,
+                f"Native First / OSS Second (ADR-0019 / ADR-0031): Duplicate HTML-to-Markdown converter `{m_md.group(0)}` is forbidden on iOS; Edge defuddle/full is SSOT."
+            )
+
+    # 67: Direct paid AI/extraction/media API call bypassing Edge Gateway
+    for idx, cs in enumerate(comment_stripped, 1):
+        m_paid = r67_paid_host_re.search(cs)
+        if m_paid:
+            emit(
+                "NO_DIRECT_PAID_OR_AI_BYPASS",
+                path,
+                idx,
+                f"Direct paid third-party AI/extraction/media API call `{m_paid.group(0)}` is forbidden on iOS; route through Cloudflare Edge Gateway (`LiveServicesManager.apiBaseURL`) so quota/cost controls cannot be bypassed."
+            )
+
+    # 68: Reintroduction of removed legacy custom tab bar shims
+    for idx, code in enumerate(code_lines, 1):
+        m_dead = r68_dead_tabbar_re.search(code)
+        if m_dead:
+            emit(
+                "NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION",
+                path,
+                idx,
+                f"Removed legacy custom tab bar symbol `{m_dead.group(0)}` must not be reintroduced; iPhone navigation uses native SwiftUI TabView + Tab(...)."
+            )
 PYEOF
 )
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (65 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (68 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

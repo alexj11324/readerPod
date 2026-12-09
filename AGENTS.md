@@ -97,7 +97,7 @@ Pure documentation edits, typo fixes, dependency bumps without behavior changes,
 
 ## 7. Permanent Big-Tech Anti-Regression & UI Craft Engineering Standards (Binding)
 
-Every coding agent, subagent, and contributor MUST follow these 9-domain standards (full audit and roadmap in [docs/architecture/big-tech-qa-and-anti-regression-audit.md](docs/architecture/big-tech-qa-and-anti-regression-audit.md)):
+Every coding agent, subagent, and contributor MUST follow these 10-domain standards (full audit and roadmap in [docs/architecture/big-tech-qa-and-anti-regression-audit.md](docs/architecture/big-tech-qa-and-anti-regression-audit.md)):
 
 1. **D1 — iOS Runtime Stability, Concurrency & Performance**: Maintain Swift 6 strict concurrency (`complete`, warnings-as-errors) with zero `nonisolated(unsafe)` data races. Run Thread Sanitizer (`--sanitize=thread`) on `ReaderPodCore` tests, preserve `MetricKit` crash/hang/OOM telemetry, keep launch/scroll-hitch/retain-cycle budgets green, and verify zero `.ips` crash deltas on physical devices when modifying runtime/UI code.
 2. **D2 — UI, Visual, Accessibility & Multi-Form-Factor Regression**: All UI tests MUST be deterministic (zero `sleep()`, stable `accessibilityIdentifier`s decoupled from localized copy) and invoke `XCUIApplication.performAccessibilityAudit()`. Verify Light/Dark, Dynamic Type (`Default` + `AX3`), `iPhone` + `iPad`, and `en` + `zh-Hans` without breaking layout or truncation.
@@ -127,6 +127,10 @@ Every coding agent, subagent, and contributor MUST follow these 9-domain standar
      3. **Explicit Boundary Between Sanctioned Registries vs. Banned Logic Heuristics**:
         - *Sanctioned Registries (must remain Single Source of Truth + parity-tested)*: legal/copyright paywall compliance (`KNOWN_PAYWALLED_DOMAINS` / `PAYWALL_ALLOWLIST_DOMAINS`), compiled `.xcassets` brand icon manifests (`SourceFaviconView.bundledBrandMap`), editorial seed catalogs, and third-party API/protocol adapters (`x.com`, `youtube.com`, `podcasts.apple.com`, `mp.weixin.qq.com`).
         - *Banned Heuristics (blocked in CI by Rule 53 in `scripts/ios-architecture-guard.sh` and `infra/workers/__tests__/architecture-guard.test.mjs`)*: hardcoded newspaper/magazine multi-author lists, CSS-class hero whitelists, social-card domain blacklists, per-publisher geometry guesses, and duplicate copies of any sanctioned registry.
+10. **D10 — Native First / OSS Second & Apple Official Diagnostic Gate Discipline (`ADR-0031`, `#29`, `#31`)**:
+    - **Strict Evaluation Order**: Whenever adding or rewriting text layout, annotations, selection, search, navigation, animations, file/archive parsing, compression, or image caching/decoding capabilities on Apple platforms, evaluate in order: (1) Apple official public SDK (`iOS 18.0+`, progressive `iOS 26+` enhancements behind `#available` with clean iOS 18 fallbacks), (2) mature permissively licensed OSS (MIT/BSD/Apache-2.0 — zero GPL/AGPL copying, zero unapproved LGPL), (3) existing ReaderPod Edge/Backend SSOT services (`defuddle/full`, `feedsmith`, `postal-mime`), (4) custom implementation ONLY with documented gap evidence, owner, and ISO expiry date in `docs/governance/native-first-oss-inventory.md` / `code-architecture-rule-registry.json` (zero wildcard suppressions).
+    - **Anti-Dogmatism**: Do NOT hand-roll duplicate ZIP/EPUB, RSS/Atom XML, MIME, or HTML→Markdown parsers for "zero-dependency" purity, and do NOT blindly rewrite proven high-value dependencies (`GRDB.swift`, `MarkdownUI`, `ClerkKit`, `RevenueCat`, `PostHog`, native `AudioToolbox` streaming MP3).
+    - **Versioned Apple Diagnostics & Honest Status Reporting**: Keep `docs/governance/apple-diagnostics-gate-registry.json`, `docs/governance/code-architecture-rule-registry.json`, and committed `ios/TestPlans/*.xctestplan` (`FastCore`, `RuntimeAPI`, `ASan`, `TSan`, `UBSan`, `ReleasePerformance`, `DiagnosticDeep`) wired via `ios/project.yml`. Keep ASan and TSan strictly separate (TSan is 64-bit Simulator/macOS ONLY, never physical iPhone hardware), never mix sanitizers with Release performance baselines, never mask runtime/MTC/TPC/sanitizer faults with test retries, and report `BLOCKED` / `NOT_APPLICABLE` honestly (never fake `PASS` on Linux or for post-MVP macOS App UI).
 
 ### Mandatory Verification Commands Before Declaring Done
 
@@ -136,8 +140,20 @@ Run every command applicable to the domains you touched (all non-interactive) an
 # Enterprise CI workflow, Ruleset & Mergify governance guard
 bash scripts/ci-governance-guard.sh
 
-# iOS static architecture, HIG & Anti-AI-Slop guard (55 rules)
+# iOS static architecture, Swift AST, HIG, Native-First & Anti-AI-Slop guard (68 rules)
 bash scripts/ios-architecture-guard.sh
+
+# Supply-chain, lockfile, copyleft license, xcconfig & PrivacyInfo guard
+bash scripts/supply-chain-and-release-guard.sh
+
+# Gate C positive/negative guard proof suite & 100% rule registry parity
+node scripts/test-gate-c-guards.mjs
+
+# Gate A Apple Diagnostics registry, Test Plans & 14 fail-closed negative self-tests
+bash scripts/verify-apple-gates.sh --validate-only && bash scripts/verify-apple-gates.sh --self-test
+
+# ADR Issue-binding & index check
+bash scripts/adr-governance-check.sh
 
 # Swift 6 concurrency & data-race verification (Thread Sanitizer)
 swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread

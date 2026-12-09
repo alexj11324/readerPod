@@ -270,9 +270,9 @@ public struct CleanCoreModel: Sendable {
   return tmpRoot;
 }
 
-function runGuard(scriptPath, fixtureRoot) {
+function runGuard(scriptPath, fixtureRoot, extraEnv = {}) {
   const res = spawnSync("bash", [scriptPath], {
-    env: { ...process.env, READERPOD_GUARD_ROOT: fixtureRoot },
+    env: { ...process.env, READERPOD_GUARD_ROOT: fixtureRoot, ...extraEnv },
     encoding: "utf8",
   });
   return {
@@ -312,8 +312,8 @@ runCase("gate-c:clean-baseline", "Clean synthetic fixture passes both iOS & supp
   });
 });
 
-// 1. Sync Data(contentsOf:) in SwiftUI View body / init vs clean .task / Services / co-located cache class
-runCase("gate-c:sync-disk-io-view-body", "Sync Data(contentsOf:) fails in View.body & View.init; passes in .task, Services/, & co-located cache class", () => {
+// 1. Sync Data(contentsOf:), resourceValues, FileManager reads in SwiftUI View body/init/scroll callbacks vs clean .task / Services / co-located cache class
+runCase("gate-c:sync-disk-io-view-body", "Sync Data(contentsOf:), resourceValues & FileManager reads fail in View.body, View.init & scroll callbacks; pass in .task, Services/, & co-located cache class", () => {
   withFixture((root) => {
     writeRel(
       root,
@@ -323,14 +323,20 @@ struct BadBodyView: View {
     let url: URL
     var body: some View {
         let _ = try? Data(contentsOf: url)
-        Text("bad")
+        ScrollView { Text("bad") }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y
+            } action: { _, _ in
+                _ = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+            }
     }
 }
 `
     );
     const res = runGuard(IOS_GUARD, root);
-    assert.notEqual(res.status, 0, "Expected non-zero exit for Data(contentsOf:) in View.body");
-    assert.match(res.output, /\[NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW\]/);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for sync I/O in View.body & scroll callback");
+    const hits = res.output.split("\n").filter((l) => l.includes("[NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW]"));
+    assert.ok(hits.length >= 2, `Expected >=2 Rule 60 hits (body + scroll callback), got:\n${res.output}`);
   });
 
   withFixture((root) => {
@@ -341,6 +347,7 @@ struct BadBodyView: View {
 struct BadInitView: View {
     let raw: Data?
     init(url: URL) {
+        _ = try? url.resourceValues(forKeys: [.fileSizeKey])
         self.raw = try? Data(contentsOf: url)
     }
     var body: some View { Text("bad") }
@@ -348,8 +355,9 @@ struct BadInitView: View {
 `
     );
     const res = runGuard(IOS_GUARD, root);
-    assert.notEqual(res.status, 0, "Expected non-zero exit for Data(contentsOf:) in View.init");
-    assert.match(res.output, /\[NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW\]/);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for Data(contentsOf:) / resourceValues in View.init");
+    const hits = res.output.split("\n").filter((l) => l.includes("[NO_SYNC_DISK_IO_IN_SWIFTUI_VIEW]"));
+    assert.ok(hits.length >= 2, `Expected >=2 Rule 60 hits in View.init, got:\n${res.output}`);
   });
 
   withFixture((root) => {
@@ -723,6 +731,95 @@ runCase("gate-c:entitlements-app-group-mismatch", "Mismatched ShareExtension App
     const supRes = runGuard(SUPPLY_GUARD, root);
     assert.notEqual(supRes.status, 0, "Expected supply-chain guard non-zero exit for mismatched App Group");
     assert.match(supRes.output, /\[SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS\]/);
+  });
+});
+
+// 12b. Native First / OSS Second Duplicate Parser Guard (Rule 66) + Debt Expiry
+runCase("gate-c:native-first-no-duplicate-parser", "Duplicate ZIP/RSS-XML/MIME/HTML-to-Markdown parsers fail non-zero; Apple XMLParser for non-feed EPUB OPF passes & expired debt fails", () => {
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Services/DuplicateParsers.swift",
+      `import Foundation
+private struct CustomZipReader { let sig: UInt32 = 0x04034b50 }
+private final class AdHocRSSDelegate: NSObject, XMLParserDelegate {
+    let itemTag = "item"
+}
+func parseRawMime(_ data: Data) -> String { "" }
+func htmlToMarkdown(_ html: String) -> String { html }
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for duplicate parsers");
+    const hits = res.output.split("\n").filter((l) => l.includes("[NATIVE_FIRST_NO_DUPLICATE_PARSER]"));
+    assert.equal(hits.length, 4, `Expected 4 duplicate parser hits (ZIP, RSS XML, MIME, HTML->MD), got:\n${res.output}`);
+  });
+
+  // Positive: non-feed Apple Foundation.XMLParser for EPUB OPF/XHTML (Task 5 #50) passes cleanly
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/EPUBOpfDelegate.swift",
+      `import Foundation
+final class EPUBOpfDelegate: NSObject, XMLParserDelegate {
+    let spineTag = "spine"
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.equal(res.status, 0, `Expected non-feed EPUB XMLParserDelegate to pass:\n${res.output}`);
+  });
+
+  // Tracked FileImportParsers.swift ZIP debt passes before expiry and fails closed after expiry
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift",
+      `import Foundation
+private struct MinimalZIPArchive { let sig: UInt32 = 0x04034b50 }
+`
+    );
+    const beforeExp = runGuard(IOS_GUARD, root, { READERPOD_GUARD_DATE: "2026-12-09" });
+    assert.equal(beforeExp.status, 0, `Expected tracked #50 ZIP debt to pass before expiry:\n${beforeExp.output}`);
+    const afterExp = runGuard(IOS_GUARD, root, { READERPOD_GUARD_DATE: "2027-03-01" });
+    assert.notEqual(afterExp.status, 0, "Expected expired #50 ZIP debt to fail closed");
+    assert.match(afterExp.output, /EXPIRED/);
+  });
+});
+
+// 12c. Direct paid third-party AI/extraction/media API bypass (Rule 67)
+runCase("gate-c:no-direct-paid-ai-bypass", "Direct api.openai.com / api.firecrawl.dev calls fail non-zero; Edge Gateway URL passes", () => {
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Services/DirectPaidClient.swift",
+      `import Foundation
+let directOpenAI = "https://api.openai.com/v1/responses"
+let directFirecrawl = "https://api.firecrawl.dev/v1/scrape"
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for direct paid API host calls");
+    const hits = res.output.split("\n").filter((l) => l.includes("[NO_DIRECT_PAID_OR_AI_BYPASS]"));
+    assert.equal(hits.length, 2, `Expected 2 paid API bypass hits, got:\n${res.output}`);
+  });
+});
+
+// 12d. Removed legacy BorderlessTabBar stack reintroduction (Rule 68)
+runCase("gate-c:no-dead-custom-tabbar-reintroduction", "Reintroducing BorderlessTabBar or readerPodTabPillGlass fails non-zero", () => {
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/DesignSystem/LegacyTabShim.swift",
+      `import SwiftUI
+struct BorderlessTabBar: View {
+    var body: some View { EmptyView() }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for reintroduced BorderlessTabBar");
+    assert.match(res.output, /\[NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION\]/);
   });
 });
 

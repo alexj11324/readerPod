@@ -7,8 +7,10 @@ on:
     paths:
       - "ios/**"
       - "scripts/ios-architecture-guard.sh"
+      - "scripts/test-gate-c-guards.mjs"
       - "scripts/verify-apple-gates.sh"
       - "docs/governance/apple-diagnostics-gate-registry.json"
+      - "docs/governance/code-architecture-rule-registry.json"
       - ".github/workflows/ios-ci.yml"
       - ".github/workflows/ios-diagnostics-nightly.yml"
 
@@ -39,7 +41,7 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -53,8 +55,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Run iOS Architecture Guard
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Run iOS Architecture & Native-First AST Guard (68 Rules)
         run: bash scripts/ios-architecture-guard.sh
+      - name: Run Gate C Positive & Negative Guard Fixture Suite
+        run: node scripts/test-gate-c-guards.mjs
       - name: Validate Apple Diagnostics Gate Registry & Test Plans
         run: bash scripts/verify-apple-gates.sh --validate-only
       - name: Verify Apple Diagnostics Gate Fail-Closed Self-Test
@@ -115,6 +122,29 @@ jobs:
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate
+      - name: Verify Effective Swift 6 & Extension-Safe Build Settings
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          APP_SETTINGS=$(xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -scheme ReaderPodApp \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -showBuildSettings)
+          echo "$APP_SETTINGS" | grep -Fq 'SWIFT_VERSION = 6.0'
+          echo "$APP_SETTINGS" | grep -Fq 'SWIFT_STRICT_CONCURRENCY = complete'
+          echo "$APP_SETTINGS" | grep -Fq 'SWIFT_TREAT_WARNINGS_AS_ERRORS = YES'
+          EXT_SETTINGS=$(xcodebuild \
+            -project ReaderPod.xcodeproj \
+            -target ShareExtension \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -clonedSourcePackagesDirPath .spm-cache \
+            -showBuildSettings)
+          echo "$EXT_SETTINGS" | grep -Fq 'APPLICATION_EXTENSION_API_ONLY = YES'
+          echo "PASS: Effective Debug build settings verified (Swift 6 complete, warnings-as-errors, extension-safe ShareExtension)."
       - name: Build ReaderPodApp for Simulator
         working-directory: ios
         run: |
@@ -128,7 +158,7 @@ jobs:
             build
 
   ios-ui-tests:
-    name: Run ReaderPodUITests (iOS Simulator)
+    name: Run RuntimeAPI Unit & Functional UI Tests (iOS Simulator)
     runs-on: macos-26
     needs: [changes, architecture-guard]
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
@@ -180,12 +210,16 @@ jobs:
           ')
           echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
           echo "Selected iOS Simulator UDID: ${SIM_UDID}"
-      - name: Run ReaderPodUITests under RuntimeAPI Test Plan (Zero Retry Masking)
+      - name: Run RuntimeAPI Test Plan (ReaderPodAppTests + Functional ReaderPodUITests, Zero Retry Masking)
         working-directory: ios
         run: |
           set -euo pipefail
-          rm -rf ../build/ReaderPodUITests-RuntimeAPI.xcresult
+          rm -rf ../build/ReaderPod-RuntimeAPI.xcresult ../build/ReaderPod-RuntimeAPI.log
           mkdir -p ../build
+          TPC_ARGS=()
+          if xcodebuild -help 2>&1 | grep -q "enableThreadPerformanceChecker"; then
+            TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
           xcodebuild test \
             -project ReaderPod.xcodeproj \
             -scheme ReaderPodApp \
@@ -193,28 +227,31 @@ jobs:
             -configuration Debug \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
             -clonedSourcePackagesDirPath .spm-cache \
-            -only-testing:ReaderPodUITests \
-            -resultBundlePath ../build/ReaderPodUITests-RuntimeAPI.xcresult \
-            CODE_SIGNING_ALLOWED=NO
-      - name: Verify Fail-Closed .xcresult Artifact
+            "${TPC_ARGS[@]}" \
+            -resultBundlePath ../build/ReaderPod-RuntimeAPI.xcresult \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee ../build/ReaderPod-RuntimeAPI.log
+      - name: Verify Fail-Closed .xcresult Artifact & Clean Runtime Diagnostic Log
         run: |
           set -euo pipefail
           bash scripts/verify-apple-gates.sh \
             --ci-mode \
             --require-tool xcodebuild \
-            --require-xcresult build/ReaderPodUITests-RuntimeAPI.xcresult
-      - name: Upload UITest RuntimeAPI xcresult
+            --require-xcresult build/ReaderPod-RuntimeAPI.xcresult \
+            --require-clean-runtime-log build/ReaderPod-RuntimeAPI.log
+      - name: Upload RuntimeAPI xcresult & Log
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: ReaderPodUITests-RuntimeAPI-xcresult
-          path: build/ReaderPodUITests-RuntimeAPI.xcresult
+          name: ReaderPod-RuntimeAPI-xcresult
+          path: |
+            build/ReaderPod-RuntimeAPI.xcresult
+            build/ReaderPod-RuntimeAPI.log
           retention-days: 7
           if-no-files-found: ignore
 
   ios-ci-gate:
     name: iOS Core & Build Gate
-    needs: [changes, architecture-guard, swift-package-tests, ios-app-build]
+    needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-ui-tests]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -233,16 +270,18 @@ jobs:
           fi
           if [ "${{ needs.architecture-guard.result }}" != "success" ] \
             || [ "${{ needs.swift-package-tests.result }}" != "success" ] \
-            || [ "${{ needs.ios-app-build.result }}" != "success" ]; then
-            echo "::error::iOS Core & Build Gate failed (architecture-guard=${{ needs.architecture-guard.result }}, swift-package-tests=${{ needs.swift-package-tests.result }}, ios-app-build=${{ needs.ios-app-build.result }})."
+            || [ "${{ needs.ios-app-build.result }}" != "success" ] \
+            || [ "${{ needs.ios-ui-tests.result }}" != "success" ]; then
+            echo "::error::iOS Core & Build Gate failed (architecture-guard=${{ needs.architecture-guard.result }}, swift-package-tests=${{ needs.swift-package-tests.result }}, ios-app-build=${{ needs.ios-app-build.result }}, ios-ui-tests=${{ needs.ios-ui-tests.result }})."
             exit 1
           fi
-          echo "PASS: iOS Core & Build Gate green (architecture guard + TSan + Simulator build)."
+          echo "PASS: iOS Core & Build Gate green (68-rule architecture guard + Gate C fixtures + TSan Core + Simulator build + RuntimeAPI MTC/TPC/UI gate)."
           {
             echo "### iOS Core & Build Gate — Passed"
             echo "| Check | Status |"
             echo "|---|---|"
-            echo "| Architecture Guard | \`${{ needs.architecture-guard.result }}\` |"
-            echo "| ReaderPodCore TSan | \`${{ needs.swift-package-tests.result }}\` |"
-            echo "| Simulator Build | \`${{ needs.ios-app-build.result }}\` |"
+            echo "| Architecture & Native-First AST Guard (68 rules) | \`${{ needs.architecture-guard.result }}\` |"
+            echo "| ReaderPodCore TSan (iOS/macOS Core) | \`${{ needs.swift-package-tests.result }}\` |"
+            echo "| Simulator Build & Effective Settings | \`${{ needs.ios-app-build.result }}\` |"
+            echo "| RuntimeAPI Unit & Functional UI Gate (MTC/TPC) | \`${{ needs.ios-ui-tests.result }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"

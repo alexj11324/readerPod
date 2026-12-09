@@ -100,14 +100,14 @@ Enforced fail-closed by [`scripts/supply-chain-and-release-guard.sh`](../../scri
 
 Audit executed on commit `9e55159` (`origin/main`) via full-repo symbol search (`rg`) across `ios/`, `docs/`, and `scripts/`:
 
-### 5.1 `BorderlessTabBar.swift` & Orphaned Custom Tab-Lens Helpers (Confirmed Unused at Runtime)
+### 5.1 `BorderlessTabBar.swift` & Orphaned Custom Tab-Lens Helpers (Removed & Guarded by Rule 68)
 
 | Symbol / File | Live Runtime Callers | Build / Project References | Disposition |
 | :--- | :--- | :--- | :--- |
-| `struct BorderlessTabBar: View` (`ios/Apps/ReaderPodApp/DesignSystem/BorderlessTabBar.swift:12`) | **0 callers** anywhere in `ReaderPodApp`, `ShareExtension`, `Tests`, or `UITests`. Superseded by native Apple `TabView` + `Tab` + `.tabBarMinimizeBehavior(.onScrollDown)` + `.tabViewBottomAccessory` in `MainTabView.swift`. | Listed in XcodeGen-generated `ios/ReaderPod.xcodeproj/project.pbxproj` (lines 68, 270, 522, 983). | **Confirmed dead code.** Do NOT delete blindly on Linux without regenerating `ReaderPod.xcodeproj`; remove file + `readerPodTabPillGlass` + `readerPodHorizontalGlassLens` in a dedicated macOS-verified cleanup PR running `xcodegen generate` + `xcodebuild`. |
-| `View.readerPodTabPillGlass(restingTint:)` (`ios/Apps/ReaderPodApp/DesignSystem/LiquidGlassModifiers.swift:55`) | **1 caller**: `BorderlessTabBar.swift:91` only. | Compiled as part of `LiquidGlassModifiers.swift`. | Remove together with `BorderlessTabBar.swift` in the macOS-verified cleanup PR. |
-| `View.readerPodHorizontalGlassLens(...)` (`ios/Packages/ReaderPodCore/Sources/ReaderPodShaders/ProceduralDitheringView.swift:137`) & `horizontalGlassLens` Metal kernel | **1 caller**: `BorderlessTabBar.swift:110` only. | Compiled in `ReaderPodShaders` package target. | Remove together with `BorderlessTabBar.swift` in the macOS-verified cleanup PR. |
-| `PaperDitheringView`, `ProceduralDitheringBackground`, `LiquidMetalProBadge` (`ReaderPodShaders`) | **Actively referenced** in `OnboardingView.swift:80`, `OnboardingPostCarouselFlow.swift:975`, `ProPaywallView.swift:154`, `VoiceOrbView.swift`, `ProfileSheetView.swift`. | Linked by `ReaderPodApp` via `ios/project.yml:55`. | **KEEP — active production UI shaders.** |
+| `struct BorderlessTabBar: View` (`ios/Apps/ReaderPodApp/DesignSystem/BorderlessTabBar.swift`) | **0 callers** anywhere in `ReaderPodApp`, `ShareExtension`, `Tests`, or `UITests`. Superseded by native Apple `TabView` + `Tab` + `.tabBarMinimizeBehavior(.onScrollDown)` + `.tabViewBottomAccessory` in `MainTabView.swift`. | Removed from source tree and `ios/ReaderPod.xcodeproj/project.pbxproj`; regenerated cleanly on macOS CI via `xcodegen generate`. | **Removed** (verified on macOS CI; reintroduction permanently blocked by Rule 68 `NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION`). |
+| `View.readerPodTabPillGlass(restingTint:)` & `ReaderPodTabPillModifier` (`ios/Apps/ReaderPodApp/DesignSystem/LiquidGlassModifiers.swift`) | Former sole caller was `BorderlessTabBar.swift:91`. | Removed cleanly from `LiquidGlassModifiers.swift`. | **Removed** (blocked by Rule 68). |
+| `View.readerPodHorizontalGlassLens(...)`, `HorizontalGlassLensModifier` (`ProceduralDitheringView.swift`) & `horizontalGlassLens` Metal kernel (`Dithering.metal`) | Former sole caller was `BorderlessTabBar.swift:110`. | Removed cleanly from `ReaderPodShaders`. | **Removed** (blocked by Rule 68). |
+| `PaperDitheringView`, `ProceduralDitheringBackground`, `LiquidMetalProBadge`, `ElevenLabsStaticOrbView` (`ReaderPodShaders`) | **Actively referenced** in `OnboardingView.swift`, `OnboardingPostCarouselFlow.swift`, `ProPaywallView.swift`, `VoiceOrbView.swift`, `ProfileSheetView.swift`. | Linked by `ReaderPodApp` via `ios/project.yml:55`. | **KEEP — active production UI shaders.** |
 
 ### 5.2 iOS 18–26 `#available(...)` Compatibility Fallbacks (All 16 Sites Active — MUST KEEP)
 
@@ -123,10 +123,10 @@ Because `ios/project.yml` declares `deploymentTarget.iOS: "18.0"`, every `#avail
 
 ## 6. Static Analysis Tooling & Non-Duplication Policy
 
-Per Issue `#31` ("不要新增平行 lint 系统或重复规则"):
+Per Issue `#31` ("不要新增平行 lint 系统或重复规则") and [`ADR-0031`](../adr/ADR-0031-native-first-oss-second-and-apple-gates.md):
 
 1. **SwiftLint (`strict` mode, `.swiftlint.yml`)**: Runs on macOS CI (`SwiftLint Strict Gate (macOS)` in `sdd-governance-check.yml` and `ios-release.yml`) for built-in Swift safety/modernization rules and narrow custom regexes (`no_nsregularexpression`, `no_legacy_dateformatter`, `no_nsorderedset`, `no_legacy_bytecountformatter`, `no_timer_scheduled`, `no_responder_chain_uiapplication`, `no_nskeyedarchiver`, `no_legacy_nsurlconnection`, `no_uiwebview`).
-2. **Scope-Aware Architecture Guard (`scripts/ios-architecture-guard.sh`, 65 rules)**: Runs on `ubuntu-latest` in < 2 seconds on every iOS PR via `ios-ci.yml`. Uses a Swift comment/string/regex lexical stripper (`_strip_swift_lines`) and brace/paren scope stack (`ForEach`, `view_struct`, `non_view_type`, `view_body`, `view_init`, `callback`) for Rules 36, 39, 56–65.
+2. **Scope-Aware Architecture Guard (`scripts/ios-architecture-guard.sh`, 68 rules)**: Runs on `ubuntu-latest` in < 2 seconds on every iOS PR via `ios-ci.yml`. Uses a Swift comment/string/regex lexical stripper (`_strip_swift_lines`) and brace/paren scope stack (`ForEach`, `view_struct`, `non_view_type`, `view_body`, `view_init`, `scroll_cb`, `callback`) for Rules 36, 39, 56–68 (including Native First duplicate-parser prevention, paid AI/extraction gateway enforcement, and dead custom tab bar prevention).
    - **SwiftSyntax Evaluation**: Do NOT add a parallel SwiftSyntax CLI tool that duplicates existing SwiftLint or `ios-architecture-guard.sh` checks (compiling SwiftSyntax on macOS CI adds substantial build time). Introduce a SwiftSyntax rule module ONLY when a high-risk rule genuinely requires full Swift AST/type-checker semantics beyond lexical scoping, and pin its version to match the Swift 6 toolchain.
    - **Scope Honesty**: Static guards prevent structural anti-patterns but NEVER claim to prove all runtime performance properties; scroll hitches, memory growth, and energy regressions remain gated by Gate B (`ReaderPodPerformanceUITests`, `MetricKit`, physical-device Instruments).
 3. **Formatter Selection**: Choose at most ONE formatter (`swift-format` from `swiftlang/swift-format` preferred over third-party `SwiftFormat` for Swift 6 alignment) if automated formatting is adopted later — never run both concurrently.
