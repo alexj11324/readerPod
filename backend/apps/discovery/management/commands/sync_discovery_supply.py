@@ -108,12 +108,13 @@ def _normalize_entry_authors(entry: Any, fallback_author: str = "") -> list[dict
     return result
 
 
-def _extract_entry_published_at(entry: Any) -> datetime:
+def _extract_entry_published_at(entry: Any) -> datetime | None:
+    """Return real parsed publish date or None when missing (Issue #11 §3B: never fabricate now())."""
     for field in ("published_parsed", "updated_parsed"):
         parsed_time = entry.get(field)
         if parsed_time:
             try:
-                return datetime(
+                dt = datetime(
                     parsed_time.tm_year,
                     parsed_time.tm_mon,
                     parsed_time.tm_mday,
@@ -122,9 +123,11 @@ def _extract_entry_published_at(entry: Any) -> datetime:
                     parsed_time.tm_sec,
                     tzinfo=UTC,
                 )
+                if 1995 <= dt.year <= 2100:
+                    return dt
             except (TypeError, ValueError):
                 continue
-    return timezone.now()
+    return None
 
 
 def _extract_entry_cover_image(entry: Any) -> str | None:
@@ -341,7 +344,11 @@ def ingest_curated_feed(
                     "topics": normalized_topics,
                     "reading_time_minutes": reading_minutes,
                     "published_at": published_at,
-                    "quality_score": curated.quality_weight,
+                    "discovered_at": timezone.now(),
+                    "quality_score": None,
+                    "quality_score_source": "",
+                    "ranking_features": {"source_prior": curated.quality_weight},
+                    "content_hash": url_hash,
                     "is_timeless_classic": is_classic,
                     "is_dead_link": False,
                     "is_suppressed": False,
@@ -429,8 +436,37 @@ class Command(BaseCommand):
             default=DEFAULT_MAX_ENTRIES_PER_FEED,
             help="Maximum number of entries to ingest per RSS/Atom feed (default: 15).",
         )
+        parser.add_argument(
+            "--daily-v2",
+            action="store_true",
+            default=False,
+            help="Run the Discover V2 24h free-first daily supply pipeline (with Jev if configured).",
+        )
 
     def handle(self, *args: Any, **options: Any) -> None:
+        if options.get("daily_v2"):
+            from apps.discovery.supply import (
+                run_daily_discover_pipeline,
+                seed_discover_v2_multi_category_sources,
+            )
+
+            seed_curated_sources(limit=options.get("limit"))
+            seed_discover_v2_multi_category_sources()
+            ledger = run_daily_discover_pipeline()
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Discover V2 daily run ({ledger.run_date}) complete: "
+                    f"sources_synced={ledger.sources_synced}, "
+                    f"skipped_license={ledger.sources_skipped_license}, "
+                    f"raw_candidates={ledger.raw_candidates}, "
+                    f"items_created={ledger.items_created}, "
+                    f"jev_calls={ledger.jev_calls}, "
+                    f"jev_cost=${ledger.jev_estimated_cost_usd:.5f}, "
+                    f"zero_bg_ai=(tr={ledger.translation_calls},sum={ledger.summary_calls},tts={ledger.tts_calls},stt={ledger.stt_calls},emb={ledger.embedding_calls})."
+                )
+            )
+            return
+
         seed_only: bool = bool(options["seed_only"])
         limit: int | None = options["limit"]
         max_entries: int = int(options["max_entries_per_feed"])

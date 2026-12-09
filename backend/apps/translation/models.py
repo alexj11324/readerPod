@@ -26,7 +26,8 @@ class UserLanguagePreference(models.Model):
     default_reader_mode = models.CharField(
         max_length=24, choices=ReaderDisplayMode.choices, default=ReaderDisplayMode.ORIGINAL
     )
-    translate_discover_cards = models.BooleanField(default=True)
+    # 2026-12-09 Discover V2 Decision (#8/#11/#14): Discover defaults to original language only.
+    translate_discover_cards = models.BooleanField(default=False)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

@@ -18,8 +18,12 @@ from django.utils import timezone
 
 from apps.accounts.models import UserProfile
 from apps.discovery.embeddings import EMBEDDING_DIMENSIONS, format_pgvector_literal
+from apps.discovery.jev.client import JevDecisionClient
+from apps.discovery.jev.scoring import compute_discover_rank_score
 from apps.discovery.models import (
+    ArticlePairRelation,
     CatalogItem,
+    DiscoverRecommendationSnapshot,
     DiscoverySource,
     EditorialPick,
     ExternalTrendSignal,
@@ -30,7 +34,7 @@ from apps.discovery.models import (
 )
 from apps.discovery.reranker import (
     GoogleRankingAPIClient,
-    RerankCandidate,
+    apply_publisher_diversity_cap,
 )
 from apps.extraction.security import (
     UnsafeURLError,
@@ -142,11 +146,18 @@ def _upsert_public_catalog_item(
     published_at: datetime | None = None,
     word_count: int = 1125,
     cover_image_url: str | None = None,
-    quality_score: float = 0.8,
+    quality_score: float | None = None,
     is_timeless_classic: bool = False,
     embedding: list[float] | None = None,
+    content_kind: str = CatalogItem.ContentKind.ARTICLE,
+    audio_enclosure_url: str = "",
 ) -> CatalogItem:
-    """Create or update a Zone A public_full CanonicalArticle + CatalogItem with SSRF & dedup guards."""
+    """Create or update a Zone A public CanonicalArticle + CatalogItem with SSRF & dedup guards.
+
+    Discover V2 honesty rules (Issue #11 §3B):
+    - `published_at` stays `None` when unknown (never fabricated with ingestion time; `discovered_at` is separate).
+    - `quality_score` stays `None` when unassessed (never hardcoded to 0.92).
+    """
     safe_url = assert_safe_public_url(raw_url)
     canonical_url, url_hash = canonicalize_url(safe_url)
     domain = (urlsplit(canonical_url).hostname or "").lower()
@@ -154,7 +165,6 @@ def _upsert_public_catalog_item(
     norm_topics = normalize_topics(
         topics if topics is not None else (source.default_topics if source else [])
     )
-    pub_dt = published_at or timezone.now()
     reading_minutes = max(1, round(word_count / READING_WPM)) if word_count else 5
     clean_summary = re.sub(r"<[^>]+>", " ", summary or "")
     clean_summary = re.sub(r"\s+", " ", clean_summary).strip()[:320]
@@ -169,15 +179,18 @@ def _upsert_public_catalog_item(
                 "source_domain": domain,
                 "title": title.strip()[:500],
                 "authors": [a["name"] for a in norm_authors],
-                "published_at": pub_dt,
+                "published_at": published_at,
                 "detected_language": detected_language or "en",
                 "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
                 "word_count": word_count,
             },
         )
-        if article.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
+        if article.access_state not in {
+            CanonicalArticle.AccessState.PUBLIC_FULL,
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        }:
             raise ValueError(
-                f"Cannot ingest non-public_full article ({article.access_state}) into Zone A catalog."
+                f"Cannot ingest non-public article ({article.access_state}) into Zone A catalog."
             )
 
         item, created = CatalogItem.objects.get_or_create(
@@ -195,8 +208,18 @@ def _upsert_public_catalog_item(
                 "detected_language": detected_language or (source.language_hint if source else "en"),
                 "topics": norm_topics,
                 "reading_time_minutes": reading_minutes,
-                "published_at": pub_dt,
+                "published_at": published_at,
+                "discovered_at": timezone.now(),
                 "quality_score": quality_score,
+                "quality_score_source": "explicit" if quality_score is not None else "",
+                "content_kind": content_kind,
+                "rights_state": (
+                    CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL
+                    if article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+                    else CatalogItem.RightsState.METADATA_ONLY
+                ),
+                "content_hash": url_hash,
+                "audio_enclosure_url": audio_enclosure_url,
                 "is_timeless_classic": is_timeless_classic,
                 "embedding": embedding,
             },
@@ -227,8 +250,8 @@ def ingest_rss_source(
     http_get: Callable[[str], str] = _default_http_get,
     max_entries: int = 20,
 ) -> list[CatalogItem]:
-    """Zero-user cold-start ingestion from a compliant public RSS/Atom feed."""
-    if not source.is_active:
+    """Zero-user cold-start ingestion from a compliant, license-verified public RSS/Atom feed."""
+    if not source.is_collection_permitted:
         return []
     assert_safe_public_url(source.feed_url)
 
@@ -250,7 +273,7 @@ def ingest_rss_source(
         summary = entry.get("summary") or entry.get("description") or ""
         author = entry.get("author")
         authors = [author] if author else []
-        pub_dt = timezone.now()
+        pub_dt: datetime | None = None
         if entry.get("published_parsed"):
             t = entry.published_parsed
             pub_dt = datetime(t.tm_year, t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, tzinfo=UTC)
@@ -417,38 +440,18 @@ def _recompute_platform_engagement(
         )
 
 
-def _update_user_interest_embedding(user: UserProfile, pref: UserPreference) -> None:
-    if not pref.personalization_enabled:
+def _invalidate_user_snapshots(user: UserProfile | None) -> None:
+    if user is None:
         return
-    qs = UserSignal.objects.select_related("catalog_item").filter(
-        user=user,
-        is_anomaly_flagged=False,
+    DiscoverRecommendationSnapshot.objects.filter(user=user, is_invalidated=False).update(
+        is_invalidated=True,
+        updated_at=timezone.now(),
     )
-    if pref.last_reset_at is not None:
-        qs = qs.filter(created_at__gt=pref.last_reset_at)
-    recent_signals = list(qs.order_by("-created_at")[:25])
 
-    vectors: list[tuple[list[float], float]] = []
-    for sig in recent_signals:
-        emb = sig.catalog_item.embedding
-        if isinstance(emb, list) and emb:
-            weight = EVENT_WEIGHTS.get(sig.event_type, 1.0)
-            vectors.append((emb, weight))
 
-    if not vectors:
-        return
-    dim = len(vectors[0][0])
-    total_w = 0.0
-    centroid = [0.0] * dim
-    for vec, w in vectors:
-        if len(vec) != dim:
-            continue
-        for i in range(dim):
-            centroid[i] += float(vec[i]) * w
-        total_w += w
-    if total_w > 0.0:
-        pref.interest_embedding = [round(v / total_w, 6) for v in centroid]
-        pref.save(update_fields=["interest_embedding", "updated_at"])
+def _update_user_interest_embedding(user: UserProfile, pref: UserPreference) -> None:
+    """Deprecated in Discover V2 (2026-12-09 Issue #11): interest embeddings are no longer computed."""
+    return None
 
 
 def record_engagement_event(
@@ -506,8 +509,8 @@ def record_engagement_event(
         )
         if created and not is_anomaly:
             _recompute_platform_engagement(item, now=ts, min_unique_users=min_unique_users)
-            pref, _ = UserPreference.objects.get_or_create(user=user)
-            _update_user_interest_embedding(user, pref)
+            UserPreference.objects.get_or_create(user=user)
+            _invalidate_user_snapshots(user)
 
     return not is_anomaly
 
@@ -548,6 +551,7 @@ def update_preferences(
         updated.append("preferred_topics")
     if updated:
         pref.save(update_fields=[*updated, "updated_at"])
+        _invalidate_user_snapshots(user)
     return pref
 
 
@@ -558,7 +562,7 @@ def submit_feedback(
     target_type: str,
     target_value: str,
 ) -> bool:
-    """Apply or undo 'Not Interested' feedback idempotently."""
+    """Apply or undo 'Not Interested' feedback idempotently and immediately invalidate snapshots."""
     clean_value = target_value.strip()
     if target_type in {
         UserDiscoveryFeedback.TargetType.AUTHOR,
@@ -575,6 +579,7 @@ def submit_feedback(
             target_value=clean_value,
             defaults={"feedback_kind": "not_interested"},
         )
+        _invalidate_user_snapshots(user)
         return True
     if action == "undo_not_interested":
         UserDiscoveryFeedback.objects.filter(
@@ -582,6 +587,7 @@ def submit_feedback(
             target_type=target_type,
             target_value=clean_value,
         ).delete()
+        _invalidate_user_snapshots(user)
         return True
     raise ValueError(f"Unsupported feedback action: {action}")
 
@@ -597,6 +603,7 @@ def reset_personalization(user: UserProfile, scope: str) -> UserPreference:
             pref.save(update_fields=["interest_embedding", "last_reset_at", "updated_at"])
         if scope in {"dismissals", "all"}:
             UserDiscoveryFeedback.objects.filter(user=user).delete()
+        _invalidate_user_snapshots(user)
     return pref
 
 
@@ -608,7 +615,13 @@ class _SuppressionFilter:
     topics: set[str]
 
     def is_suppressed(self, item: CatalogItem) -> bool:
-        if item.is_dead_link or item.is_suppressed:
+        if (
+            item.is_dead_link
+            or item.is_suppressed
+            or item.triage_action == CatalogItem.TriageAction.SUPPRESS_FROM_DISCOVER
+            or item.canonical_duplicate_of_id is not None
+            or item.rights_state == CatalogItem.RightsState.WITHDRAWN
+        ):
             return True
         if str(item.id) in self.articles or str(item.article_id) in self.articles:
             return True
@@ -735,6 +748,9 @@ def _serialize_card(
         "topics": list(item.topics or []),
         "reading_time_minutes": max(1, item.reading_time_minutes),
         "published_at": item.published_at,
+        "content_kind": item.content_kind,
+        "audio_enclosure_url": item.audio_enclosure_url or None,
+        "duration_seconds": item.duration_seconds,
         "reason": reason,
         "is_saved": item.article_id in saved_article_ids,
     }
@@ -751,6 +767,55 @@ def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[Us
 
 
 STAGE1_RECALL_LIMIT = 100
+SQL_BOUNDED_RECALL_LIMIT = 150
+_LEXICAL_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]{3,}")
+_LEXICAL_STOPWORDS = frozenset(
+    {"the", "and", "for", "that", "with", "from", "this", "into", "about", "what", "how", "why", "are"}
+)
+
+
+def _tokenize_text(text: str) -> set[str]:
+    return {t for t in _LEXICAL_TOKEN_RE.findall((text or "").lower()) if t not in _LEXICAL_STOPWORDS}
+
+
+def _active_discover_base_qs() -> QuerySet[CatalogItem]:
+    """Indexed Zone A active catalog queryset excluding suppressed, dead, withdrawn, and folded duplicates."""
+    return CatalogItem.objects.select_related("article").filter(
+        is_dead_link=False,
+        is_suppressed=False,
+        canonical_duplicate_of__isnull=True,
+        triage_action__in=[
+            CatalogItem.TriageAction.PASS,
+            CatalogItem.TriageAction.DOWNRANK,
+            CatalogItem.TriageAction.UNCERTAIN,
+        ],
+        article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        article__access_state__in=[
+            CanonicalArticle.AccessState.PUBLIC_FULL,
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        ],
+    ).exclude(rights_state=CatalogItem.RightsState.WITHDRAWN)
+
+
+def _sql_bounded_candidate_recall(
+    *,
+    base_qs: QuerySet[CatalogItem],
+    exclude_ids: set[UUID],
+    suppression: _SuppressionFilter,
+    limit: int = SQL_BOUNDED_RECALL_LIMIT,
+    max_age_days: int | None = None,
+    now: datetime | None = None,
+) -> list[CatalogItem]:
+    """Bounded SQL candidate recall using indexed recency ordering and SQL LIMIT (ZERO full-table Python scan)."""
+    qs = base_qs
+    if exclude_ids:
+        qs = qs.exclude(id__in=list(exclude_ids))
+    if max_age_days is not None:
+        ref_now = now or timezone.now()
+        cutoff = ref_now - timedelta(days=max_age_days)
+        qs = qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
+    bounded_rows = list(qs.order_by("-published_at", "-discovered_at")[: max(1, min(limit, 250))])
+    return [item for item in bounded_rows if not suppression.is_suppressed(item)]
 
 
 def _stage1_vector_recall(
@@ -761,10 +826,9 @@ def _stage1_vector_recall(
     suppression: _SuppressionFilter,
     limit: int = STAGE1_RECALL_LIMIT,
 ) -> dict[UUID, tuple[CatalogItem, float]]:
-    """Stage 1 recall: PostgreSQL pgvector `<=>` cosine distance when on Postgres, else Python cosine_similarity."""
+    """Deprecated legacy rollback helper (Discover V2 uses `_sql_bounded_candidate_recall` + Jev)."""
     if not query_embedding:
         return {}
-
     if connection.vendor == "postgresql" and len(query_embedding) == EMBEDDING_DIMENSIONS:
         try:
             vec_literal = format_pgvector_literal(query_embedding)
@@ -803,46 +867,8 @@ def _stage1_vector_recall(
                     if item_id in items_by_id
                 }
         except Exception as exc:
-            logger.warning("pgvector Stage 1 recall failed; falling back to Python cosine: %s", exc)
-
-    # SQLite or non-768-dim fallback: Python cosine similarity
-    scored: list[tuple[float, CatalogItem]] = []
-    for item in base_qs:
-        if item.id in exclude_ids or suppression.is_suppressed(item):
-            continue
-        if not item.embedding:
-            continue
-        sim = cosine_similarity(query_embedding, item.embedding)
-        scored.append((sim, item))
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    return {item.id: (item, sim) for sim, item in scored[:limit]}
-
-
-def _build_for_you_query(pref: UserPreference, recent_signals: list[UserSignal]) -> str:
-    parts: list[str] = []
-    topics = normalize_topics(pref.preferred_topics)
-    if topics:
-        parts.append(f"Topics: {', '.join(topics[:8])}")
-    recent_titles = [
-        sig.catalog_item.title.strip()
-        for sig in recent_signals[:5]
-        if sig.catalog_item and sig.catalog_item.title
-    ]
-    if recent_titles:
-        parts.append(f"Recently read: {'; '.join(recent_titles)}")
-    return " | ".join(parts).strip()
-
-
-def _build_anchor_query(anchor: CatalogItem) -> str:
-    parts: list[str] = []
-    if anchor.title:
-        parts.append(anchor.title.strip())
-    if anchor.summary:
-        parts.append(anchor.summary.strip()[:300])
-    topics = normalize_topics(anchor.topics)
-    if topics:
-        parts.append(f"Topics: {', '.join(topics[:6])}")
-    return " | ".join(parts).strip()
+            logger.warning("pgvector legacy recall failed: %s", exc)
+    return {}
 
 
 def _assemble_section_candidates(
@@ -853,15 +879,12 @@ def _assemble_section_candidates(
     recent_signals: list[UserSignal],
     suppression: _SuppressionFilter,
     now: datetime,
+    jev_client: JevDecisionClient | None = None,
     reranker: GoogleRankingAPIClient | None = None,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
-    """Return ordered (CatalogItem, RecommendationReason dict) candidates and optional subtitle override."""
-    base_qs = CatalogItem.objects.select_related("article").filter(
-        is_dead_link=False,
-        is_suppressed=False,
-        article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-        article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
-    )
+    """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
+    _ = reranker  # Deprecated legacy parameter ignored in Discover V2 (zero Google Ranking API calls)
+    base_qs = _active_discover_base_qs()
 
     if section_key == "top_picks":
         picks = (
@@ -872,7 +895,7 @@ def _assemble_section_candidates(
                 starts_at__lte=now,
             )
             .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now))
-            .order_by("priority", "-starts_at")
+            .order_by("priority", "-starts_at")[:30]
         )
         candidates: list[tuple[CatalogItem, dict[str, Any]]] = []
         for pick in picks:
@@ -899,7 +922,7 @@ def _assemble_section_candidates(
                 starts_at__lte=now,
             )
             .filter(Q(ends_at__isnull=True) | Q(ends_at__gt=now))
-            .order_by("priority", "-starts_at")
+            .order_by("priority", "-starts_at")[:40]
         )
         seen: set[UUID] = set()
         candidates = []
@@ -917,7 +940,7 @@ def _assemble_section_candidates(
                         },
                     )
                 )
-        for item in base_qs.filter(is_timeless_classic=True).order_by("-quality_score", "-published_at"):
+        for item in base_qs.filter(is_timeless_classic=True).order_by("-quality_score", "-published_at")[:60]:
             if item.id not in seen and not suppression.is_suppressed(item):
                 candidates.append(
                     (
@@ -933,14 +956,13 @@ def _assemble_section_candidates(
         return candidates, None
 
     if section_key == "trending":
-        # 1. Platform trending ONLY if meets_min_threshold=True (never fabricate!)
         platform_rows = (
             PlatformEngagementSignal.objects.select_related("catalog_item", "catalog_item__article")
             .filter(
                 window_bucket=PlatformEngagementSignal.WindowBucket.HOURS_24,
                 meets_min_threshold=True,
             )
-            .order_by("-decayed_score")
+            .order_by("-decayed_score")[:40]
         )
         candidates = []
         seen = set()
@@ -959,10 +981,9 @@ def _assemble_section_candidates(
                     )
                 )
 
-        # 2. Honest External Trending fallback (e.g., Hacker News) when platform volume is below threshold
         ext_rows = (
             ExternalTrendSignal.objects.select_related("catalog_item", "catalog_item__article")
-            .order_by("external_rank", "-external_score", "-captured_at")
+            .order_by("external_rank", "-external_score", "-captured_at")[:50]
         )
         for ext in ext_rows:
             if ext.catalog_item.id not in seen and not suppression.is_suppressed(ext.catalog_item):
@@ -994,41 +1015,30 @@ def _assemble_section_candidates(
         if not recent_signals and not preferred_topics:
             return [], None
 
-        # Collect topic & author affinity from recent signals
+        # Time-decayed topic & author affinity from real events + explicit topics
         topic_affinity: dict[str, float] = {t: 1.5 for t in preferred_topics}
         author_affinity: dict[str, float] = {}
         for sig in recent_signals:
-            w = EVENT_WEIGHTS.get(sig.event_type, 1.0)
+            age_days = max(0.0, (now - sig.created_at).total_seconds() / 86400.0)
+            decay = math.exp(-math.log(2.0) * age_days / 14.0)
+            w = EVENT_WEIGHTS.get(sig.event_type, 1.0) * decay
             for t in sig.catalog_item.topics or []:
                 slug = slugify_token(str(t))
                 topic_affinity[slug] = topic_affinity.get(slug, 0.0) + w
             for a in normalize_authors(sig.catalog_item.authors):
                 author_affinity[a["slug"]] = author_affinity.get(a["slug"], 0.0) + w
 
-        # Stage 1: Vector recall (pgvector <=> on Postgres, Python cosine on SQLite)
-        vector_recall = _stage1_vector_recall(
-            query_embedding=pref.interest_embedding,
+        # Bounded SQL recall across the FULL qualified recent catalog (NOT truncated to Top Picks!)
+        bounded_pool = _sql_bounded_candidate_recall(
             base_qs=base_qs,
             exclude_ids=read_item_ids,
             suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+            now=now,
         )
 
-        # Merge vector recall with topic/author affinity recall
-        candidate_pool: dict[UUID, CatalogItem] = {
-            item_id: item for item_id, (item, _) in vector_recall.items()
-        }
-        for item in base_qs:
-            if item.id in read_item_ids or item.id in candidate_pool or suppression.is_suppressed(item):
-                continue
-            candidate_pool[item.id] = item
-
-        stage1_candidates: list[RerankCandidate] = []
-        for item in candidate_pool.values():
-            sim = (
-                vector_recall[item.id][1]
-                if item.id in vector_recall
-                else cosine_similarity(pref.interest_embedding, item.embedding)
-            )
+        pre_ranked: list[tuple[float, CatalogItem, dict[str, Any]]] = []
+        for item in bounded_pool:
             matched_topics = [
                 slugify_token(str(t))
                 for t in (item.topics or [])
@@ -1039,15 +1049,21 @@ def _assemble_section_candidates(
                 a for a in normalize_authors(item.authors) if a["slug"] in author_affinity
             ]
             author_score = sum(author_affinity[a["slug"]] for a in matched_authors)
-
-            if sim <= 0.1 and topic_score <= 0.0 and author_score <= 0.0:
+            if topic_score <= 0.0 and author_score <= 0.0:
                 continue
 
-            freshness = _freshness_decay(item.published_at, now)
-            total_score = (sim * 3.0) + (topic_score * 0.6) + (author_score * 0.8) + (
-                item.quality_score * 0.5
-            ) + (freshness * 0.4)
-
+            rf = item.ranking_features or {}
+            score = compute_discover_rank_score(
+                published_at=item.published_at,
+                discovered_at=item.discovered_at,
+                now=now,
+                timeliness_type=str(rf.get("timeliness_type") or "timely_discussion"),
+                jev_composite_score=item.quality_score,
+                triage_action=item.triage_action,
+                topic_affinity=topic_score,
+                author_affinity=author_score,
+                source_prior=float(rf.get("source_prior") or 0.5),
+            )
             if matched_authors and author_score >= topic_score:
                 reason = {
                     "reason_type": "favorite_author",
@@ -1055,95 +1071,112 @@ def _assemble_section_candidates(
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
-            elif matched_topics:
+            else:
                 reason = {
                     "reason_type": "topic_match",
                     "label": f"Matches your interest in {matched_topics[0]}",
                     "is_external_signal": False,
                     "anchor_article_id": None,
                 }
-            else:
-                anchor = recent_signals[0].catalog_item
-                reason = {
-                    "reason_type": "because_you_read",
-                    "label": f"Because you read {anchor.title}",
-                    "is_external_signal": False,
-                    "anchor_article_id": anchor.article_id,
-                }
-            stage1_candidates.append(
-                RerankCandidate(item=item, reason=reason, stage1_score=total_score)
-            )
+            pre_ranked.append((score, item, reason))
 
-        stage1_candidates.sort(key=lambda c: c.stage1_score, reverse=True)
-        active_reranker = reranker or GoogleRankingAPIClient()
-        rerank_result = active_reranker.rerank(
-            stage1_candidates,
-            query=_build_for_you_query(pref, recent_signals),
-            section_key="for_you",
-            query_embedding=pref.interest_embedding,
+        pre_ranked.sort(key=lambda row: row[0], reverse=True)
+
+        # Optional selective Jev personalized rerank on top candidates (anonymized topics only, budget-capped)
+        if jev_client is not None and jev_client.is_configured and pre_ranked:
+            top_topics = [
+                t for t, _ in sorted(topic_affinity.items(), key=lambda kv: kv[1], reverse=True)[:6]
+            ]
+            rerank_scores = jev_client.rerank_for_anonymized_profile(
+                preferred_topics=top_topics,
+                preferred_depth="practitioner",
+                candidates=[row[1] for row in pre_ranked[:10]],
+                max_candidates=10,
+            )
+            if rerank_scores:
+                pre_ranked = [
+                    (score + rerank_scores.get(item.id, 0.0) * 1.5, item, reason)
+                    for score, item, reason in pre_ranked
+                ]
+                pre_ranked.sort(key=lambda row: row[0], reverse=True)
+
+        diversified = apply_publisher_diversity_cap(
+            [(item, reason) for _, item, reason in pre_ranked],
             max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
-            now=now,
-            distinct_id=str(user.id),
         )
-        return rerank_result.candidates, None
+        return diversified, None
 
     if section_key == "because_you_read":
         if not recent_signals:
             return [], None
         anchor = recent_signals[0].catalog_item
         anchor_topics = set(normalize_topics(anchor.topics))
+        anchor_tokens = _tokenize_text(f"{anchor.title} {anchor.summary}")
         exclude_ids = read_item_ids | {anchor.id}
 
-        # Stage 1: Vector recall (pgvector <=> on Postgres, Python cosine on SQLite)
-        vector_recall = _stage1_vector_recall(
-            query_embedding=anchor.embedding,
+        # Reuse persisted Zone A directed related relations when present + SQL-bounded recall
+        persisted_related = {
+            rel.target_item_id: rel
+            for rel in ArticlePairRelation.objects.filter(
+                source_item=anchor,
+                direction_mode=ArticlePairRelation.DirectionMode.DIRECTED_RELATED,
+                validated_duplicate=False,
+            ).order_by("-related_score")[:30]
+        }
+        bounded_pool = _sql_bounded_candidate_recall(
             base_qs=base_qs,
             exclude_ids=exclude_ids,
             suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+            now=now,
         )
 
-        candidate_pool = {item_id: item for item_id, (item, _) in vector_recall.items()}
-        for item in base_qs:
-            if item.id in exclude_ids or item.id in candidate_pool or suppression.is_suppressed(item):
+        scored_related: list[tuple[float, CatalogItem, dict[str, Any]]] = []
+        for item in bounded_pool:
+            rel_row = persisted_related.get(item.id)
+            if rel_row is not None and rel_row.validated_duplicate:
                 continue
-            candidate_pool[item.id] = item
-
-        stage1_candidates = []
-        for item in candidate_pool.values():
-            sim = (
-                vector_recall[item.id][1]
-                if item.id in vector_recall
-                else cosine_similarity(anchor.embedding, item.embedding)
-            )
             overlap = len(anchor_topics.intersection(normalize_topics(item.topics)))
-            if sim <= 0.15 and overlap == 0:
+            item_tokens = _tokenize_text(f"{item.title} {item.summary}")
+            lex_overlap = len(anchor_tokens & item_tokens)
+            jev_rel_score = rel_row.related_score if rel_row is not None else 0.0
+            if overlap == 0 and lex_overlap < 2 and jev_rel_score < 0.45:
                 continue
-            score = (sim * 4.0) + (overlap * 1.2) + (item.quality_score * 0.3)
-            stage1_candidates.append(
-                RerankCandidate(
-                    item=item,
-                    reason={
+
+            rf = item.ranking_features or {}
+            score = (
+                (jev_rel_score * 3.5)
+                + (overlap * 1.3)
+                + (min(lex_overlap, 6) * 0.45)
+                + compute_discover_rank_score(
+                    published_at=item.published_at,
+                    discovered_at=item.discovered_at,
+                    now=now,
+                    timeliness_type=str(rf.get("timeliness_type") or "timely_discussion"),
+                    jev_composite_score=item.quality_score,
+                    triage_action=item.triage_action,
+                    source_prior=float(rf.get("source_prior") or 0.5),
+                )
+            )
+            scored_related.append(
+                (
+                    score,
+                    item,
+                    {
                         "reason_type": "because_you_read",
                         "label": f"Because you read {anchor.title}",
                         "is_external_signal": False,
                         "anchor_article_id": anchor.article_id,
                     },
-                    stage1_score=score,
                 )
             )
-        stage1_candidates.sort(key=lambda c: c.stage1_score, reverse=True)
-        active_reranker = reranker or GoogleRankingAPIClient()
-        rerank_result = active_reranker.rerank(
-            stage1_candidates,
-            query=_build_anchor_query(anchor),
-            section_key="because_you_read",
-            query_embedding=anchor.embedding,
+        scored_related.sort(key=lambda row: row[0], reverse=True)
+        diversified = apply_publisher_diversity_cap(
+            [(item, reason) for _, item, reason in scored_related],
             max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
-            now=now,
-            distinct_id=str(user.id),
         )
         subtitle = f"Because you read {anchor.title}"
-        return rerank_result.candidates, subtitle
+        return diversified, subtitle
 
     if section_key == "favorite_authors":
         if not recent_signals:
@@ -1155,10 +1188,15 @@ def _assemble_section_candidates(
         if not read_authors:
             return [], None
 
+        bounded_pool = _sql_bounded_candidate_recall(
+            base_qs=base_qs,
+            exclude_ids=read_item_ids,
+            suppression=suppression,
+            limit=SQL_BOUNDED_RECALL_LIMIT,
+            now=now,
+        )
         candidates = []
-        for item in base_qs.order_by("-published_at"):
-            if item.id in read_item_ids or suppression.is_suppressed(item):
-                continue
+        for item in bounded_pool:
             matched = [a for a in normalize_authors(item.authors) if a["slug"] in read_authors]
             if matched:
                 candidates.append(
@@ -1198,15 +1236,17 @@ def build_discover_feed(
     preferred_lang: str | None = None,
     limit_per_section: int = 10,
     now: datetime | None = None,
+    jev_client: JevDecisionClient | None = None,
     reranker: GoogleRankingAPIClient | None = None,
+    include_cached_translations: bool = False,
 ) -> dict[str, Any]:
-    """Assemble the Section-based Editorial Discover feed with two-stage recall & reranking."""
+    """Assemble the Discover V2 feed using SQL-bounded recall + TypeSafe Jev (ZERO embeddings / Google Ranking / auto-translation)."""
+    _ = reranker  # Deprecated legacy parameter (zero Google Ranking API calls in Discover V2)
     ts = now or timezone.now()
     pref = get_or_create_preferences(user) if user is not None else None
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
     suppression = _load_suppression_filter(user)
     personalization_state = determine_personalization_state(user, pref, recent_signals)
-    active_reranker = reranker or GoogleRankingAPIClient()
 
     saved_article_ids: set[UUID] = set()
     if user is not None:
@@ -1225,7 +1265,7 @@ def build_discover_feed(
             recent_signals=recent_signals,
             suppression=suppression,
             now=ts,
-            reranker=active_reranker,
+            jev_client=jev_client,
         )
         capped = _apply_diversity_cap(
             candidates,
@@ -1242,7 +1282,12 @@ def build_discover_feed(
         )
         all_item_ids.extend(item.id for item, _ in page_items)
 
-    translations = _lookup_card_translations(all_item_ids, preferred_lang)
+    # Discover V2 (2026-12-09): original titles/summaries by default; never trigger translation API calls.
+    translations = (
+        _lookup_card_translations(all_item_ids, preferred_lang)
+        if include_cached_translations
+        else {}
+    )
 
     sections_payload = []
     for section_key, title, subtitle, layout, has_more, page_items in assembled_sections:
@@ -1252,7 +1297,7 @@ def build_discover_feed(
                 reason,
                 saved_article_ids=saved_article_ids,
                 translations=translations,
-                preferred_lang=preferred_lang,
+                preferred_lang=preferred_lang if include_cached_translations else None,
             )
             for item, reason in page_items
         ]
@@ -1267,11 +1312,34 @@ def build_discover_feed(
             }
         )
 
-    return {
+    result = {
         "personalization_state": personalization_state,
         "generated_at": ts,
         "sections": sections_payload,
     }
+
+    # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset)
+    scope_key = f"user:{user.id}:limit:{limit_per_section}" if user is not None else f"anon:limit:{limit_per_section}"
+    DiscoverRecommendationSnapshot.objects.update_or_create(
+        snapshot_scope_key=scope_key,
+        defaults={
+            "user": user,
+            "interest_version": pref.updated_at.isoformat() if pref else "anon",
+            "policy_version": "discover_v2",
+            "catalog_version": ts.strftime("%Y-%m-%d"),
+            "ranking_engine": "jev_system_one" if (jev_client and jev_client.is_configured) else "sql_rules_hybrid",
+            "payload_json": {
+                "personalization_state": personalization_state,
+                "section_keys": [s["section_key"] for s in sections_payload],
+                "card_count": sum(len(s["cards"]) for s in sections_payload),
+            },
+            "is_invalidated": False,
+            "generated_at": ts,
+            "expires_at": ts + timedelta(hours=24),
+        },
+    )
+
+    return result
 
 
 def _encode_cursor(offset: int) -> str:
@@ -1300,9 +1368,12 @@ def get_discover_section_page(
     cursor: str | None = None,
     limit: int = 20,
     now: datetime | None = None,
+    jev_client: JevDecisionClient | None = None,
     reranker: GoogleRankingAPIClient | None = None,
+    include_cached_translations: bool = False,
 ) -> dict[str, Any]:
     """Return a paginated 'See All' list for a single Discover section with diversity cap."""
+    _ = reranker
     if section_key not in SECTION_META:
         raise KeyError(f"Unknown section_key: {section_key}")
     offset = _decode_cursor(cursor)
@@ -1310,7 +1381,6 @@ def get_discover_section_page(
     pref = get_or_create_preferences(user) if user is not None else None
     recent_signals = _get_user_recent_signals(user, pref) if (user and pref) else []
     suppression = _load_suppression_filter(user)
-    active_reranker = reranker or GoogleRankingAPIClient()
 
     candidates, _ = _assemble_section_candidates(
         section_key,
@@ -1319,7 +1389,7 @@ def get_discover_section_page(
         recent_signals=recent_signals,
         suppression=suppression,
         now=ts,
-        reranker=active_reranker,
+        jev_client=jev_client,
     )
     capped_candidates = _apply_diversity_cap(
         candidates,
@@ -1336,7 +1406,11 @@ def get_discover_section_page(
         saved_article_ids = set(
             LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
         )
-    translations = _lookup_card_translations([item.id for item, _ in page_slice], preferred_lang)
+    translations = (
+        _lookup_card_translations([item.id for item, _ in page_slice], preferred_lang)
+        if include_cached_translations
+        else {}
+    )
     title = SECTION_META[section_key][0]
     cards = [
         _serialize_card(
@@ -1344,7 +1418,7 @@ def get_discover_section_page(
             reason,
             saved_article_ids=saved_article_ids,
             translations=translations,
-            preferred_lang=preferred_lang,
+            preferred_lang=preferred_lang if include_cached_translations else None,
         )
         for item, reason in page_slice
     ]
@@ -1363,76 +1437,82 @@ def get_related_catalog_items(
     user: UserProfile | None = None,
     limit: int = 5,
     preferred_lang: str | None = None,
+    jev_client: JevDecisionClient | None = None,
     reranker: GoogleRankingAPIClient | None = None,
     now: datetime | None = None,
+    include_cached_translations: bool = False,
 ) -> list[dict[str, Any]]:
-    """Two-stage related-articles retrieval: Stage 1 pgvector/cosine recall -> Stage 2 Ranking API + diversity cap."""
+    """Discover V2 SQL-bounded + Jev related-articles retrieval (ZERO Google Ranking / pgvector calls)."""
+    _ = reranker
     ts = now or timezone.now()
+    base_qs = _active_discover_base_qs()
     anchor = anchor_item
     if anchor is None and article_id is not None:
-        anchor = (
-            CatalogItem.objects.select_related("article")
-            .filter(
-                article_id=article_id,
-                is_dead_link=False,
-                is_suppressed=False,
-                article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-                article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
-            )
-            .first()
-        )
+        anchor = base_qs.filter(article_id=article_id).first()
     if anchor is None:
+        return []
+    # Never share/expose Zone B/C private anchors via public related lookup
+    if anchor.article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC:
         return []
 
     suppression = _load_suppression_filter(user)
-    base_qs = CatalogItem.objects.select_related("article").filter(
-        is_dead_link=False,
-        is_suppressed=False,
-        article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-        article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
-    )
     exclude_ids = {anchor.id}
+    if user is not None:
+        exclude_ids |= set(
+            UserSignal.objects.filter(user=user, is_anomaly_flagged=False).values_list(
+                "catalog_item_id", flat=True
+            )
+        )
 
-    # Stage 1: Vector recall (pgvector <=> on Postgres, Python cosine on SQLite)
-    vector_recall = _stage1_vector_recall(
-        query_embedding=anchor.embedding,
+    persisted_related = {
+        rel.target_item_id: rel
+        for rel in ArticlePairRelation.objects.filter(
+            source_item=anchor,
+            direction_mode=ArticlePairRelation.DirectionMode.DIRECTED_RELATED,
+        )
+    }
+
+    bounded_pool = _sql_bounded_candidate_recall(
         base_qs=base_qs,
         exclude_ids=exclude_ids,
         suppression=suppression,
+        limit=SQL_BOUNDED_RECALL_LIMIT,
+        now=ts,
     )
-
-    candidate_pool: dict[UUID, CatalogItem] = {
-        item_id: item for item_id, (item, _) in vector_recall.items()
-    }
-    for item in base_qs:
-        if item.id in exclude_ids or item.id in candidate_pool or suppression.is_suppressed(item):
-            continue
-        candidate_pool[item.id] = item
 
     anchor_topics = set(normalize_topics(anchor.topics))
     anchor_authors = {a["slug"] for a in normalize_authors(anchor.authors)}
+    anchor_tokens = _tokenize_text(f"{anchor.title} {anchor.summary}")
 
-    stage1_candidates: list[RerankCandidate] = []
-    for item in candidate_pool.values():
-        sim = (
-            vector_recall[item.id][1]
-            if item.id in vector_recall
-            else cosine_similarity(anchor.embedding, item.embedding)
-        )
+    scored_candidates: list[tuple[float, CatalogItem, dict[str, Any]]] = []
+    for item in bounded_pool:
+        rel_row = persisted_related.get(item.id)
+        if rel_row is not None and rel_row.validated_duplicate:
+            continue
         matched_topics = sorted(anchor_topics.intersection(normalize_topics(item.topics)))
         matched_authors = [
             a for a in normalize_authors(item.authors) if a["slug"] in anchor_authors
         ]
-        if sim <= 0.15 and not matched_topics and not matched_authors:
+        lex_overlap = len(anchor_tokens & _tokenize_text(f"{item.title} {item.summary}"))
+        jev_rel_score = rel_row.related_score if rel_row is not None else 0.0
+        if not matched_topics and not matched_authors and lex_overlap < 2 and jev_rel_score < 0.45:
             continue
 
-        freshness = _freshness_decay(item.published_at, ts)
+        rf = item.ranking_features or {}
         score = (
-            (sim * 4.0)
-            + (len(matched_topics) * 1.2)
-            + (len(matched_authors) * 1.5)
-            + (item.quality_score * 0.3)
-            + (freshness * 0.2)
+            (jev_rel_score * 3.5)
+            + (len(matched_topics) * 1.3)
+            + (len(matched_authors) * 1.6)
+            + (min(lex_overlap, 6) * 0.45)
+            + compute_discover_rank_score(
+                published_at=item.published_at,
+                discovered_at=item.discovered_at,
+                now=ts,
+                timeliness_type=str(rf.get("timeliness_type") or "timely_discussion"),
+                jev_composite_score=item.quality_score,
+                triage_action=item.triage_action,
+                source_prior=float(rf.get("source_prior") or 0.5),
+            )
         )
         if matched_authors:
             reason = {
@@ -1448,22 +1528,31 @@ def get_related_catalog_items(
                 "is_external_signal": False,
                 "anchor_article_id": anchor.article_id,
             }
-        stage1_candidates.append(RerankCandidate(item=item, reason=reason, stage1_score=score))
+        scored_candidates.append((score, item, reason))
 
-    if not stage1_candidates:
+    if not scored_candidates:
         return []
 
-    stage1_candidates.sort(key=lambda c: c.stage1_score, reverse=True)
-    active_reranker = reranker or GoogleRankingAPIClient()
-    rerank_result = active_reranker.rerank(
-        stage1_candidates,
-        query=_build_anchor_query(anchor),
-        section_key="related_articles",
-        query_embedding=anchor.embedding,
-        top_n=max(1, limit),
+    scored_candidates.sort(key=lambda row: row[0], reverse=True)
+
+    # Optionally score top un-evaluated Zone A related pairs via Jev and persist for cross-user reuse
+    if jev_client is not None and jev_client.is_configured:
+        rescored: list[tuple[float, CatalogItem, dict[str, Any]]] = []
+        for score, item, reason in scored_candidates[: max(limit * 2, 8)]:
+            if item.id not in persisted_related:
+                _, ev, _ = jev_client.evaluate_and_persist_related_pair(anchor, item)
+                if ev is not None:
+                    if ev.is_duplicate:
+                        continue
+                    score += ev.related_score * 3.5
+            rescored.append((score, item, reason))
+        rescored.sort(key=lambda row: row[0], reverse=True)
+        scored_candidates = rescored + scored_candidates[max(limit * 2, 8) :]
+
+    diversified = apply_publisher_diversity_cap(
+        [(item, reason) for _, item, reason in scored_candidates],
+        limit=max(1, limit),
         max_per_publisher=MAX_PER_DOMAIN_OR_AUTHOR,
-        now=ts,
-        distinct_id=str(user.id) if user is not None else "anonymous",
     )
 
     saved_article_ids: set[UUID] = set()
@@ -1471,8 +1560,10 @@ def get_related_catalog_items(
         saved_article_ids = set(
             LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
         )
-    translations = _lookup_card_translations(
-        [item.id for item, _ in rerank_result.candidates], preferred_lang
+    translations = (
+        _lookup_card_translations([item.id for item, _ in diversified], preferred_lang)
+        if include_cached_translations
+        else {}
     )
     return [
         _serialize_card(
@@ -1480,7 +1571,7 @@ def get_related_catalog_items(
             reason,
             saved_article_ids=saved_article_ids,
             translations=translations,
-            preferred_lang=preferred_lang,
+            preferred_lang=preferred_lang if include_cached_translations else None,
         )
-        for item, reason in rerank_result.candidates[:limit]
+        for item, reason in diversified[:limit]
     ]

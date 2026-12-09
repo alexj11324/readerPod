@@ -1,7 +1,15 @@
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { isBlocklistedDomain } from "./extract";
+import {
+  classifyDiscoverArticleWithJev,
+  isJevConfigured,
+  rerankCandidatesWithJev,
+  resolveJevTransport,
+  type JevEnv,
+  type JevRouteMode,
+} from "./jev";
 
-export interface DiscoverEnv extends PostHogEnv {
+export interface DiscoverEnv extends PostHogEnv, JevEnv {
   CONTENT_BUCKET?: R2Bucket;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
@@ -26,7 +34,26 @@ export type DiscoverSignalType =
   | "thumbs_down"
   | "dismiss";
 
-export type RankingEngineName = "google_ranking_api" | "hybrid_semantic_freshness";
+export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
+
+export type DiscoverSourceAdapter =
+  | "rss"
+  | "hn_api"
+  | "apple_podcasts_episodes"
+  | "xworkmind_ranking";
+
+export type DiscoverSourceLicenseStatus =
+  | "verified_public_feed"
+  | "verified_free_api"
+  | "verified_commercial"
+  | "restricted_pending_license";
+
+export type DiscoverContentKind =
+  | "article"
+  | "x_article"
+  | "x_post"
+  | "podcast_episode"
+  | "video";
 
 export interface DiscoverSourceDef {
   slug: string;
@@ -35,9 +62,23 @@ export interface DiscoverSourceDef {
   feedUrl: string;
   topics: string[];
   defaultAuthor?: string;
-  kind: "publisher" | "author" | "newsletter";
+  kind: "publisher" | "author" | "newsletter" | "podcast" | "curator";
   qualityWeight: number;
   typicalReadMinutes: number;
+  adapter?: DiscoverSourceAdapter;
+  sourceCategory?:
+    | "x_articles"
+    | "substack"
+    | "medium"
+    | "cross_media_curated"
+    | "traditional_media"
+    | "independent_blog"
+    | "tech_community"
+    | "podcast_episodes";
+  licenseStatus?: DiscoverSourceLicenseStatus;
+  isActive?: boolean;
+  termsUrl?: string;
+  blockerNote?: string;
 }
 
 export interface DiscoverCatalogArticle {
@@ -55,17 +96,35 @@ export interface DiscoverCatalogArticle {
   topics: string[];
   reading_time_minutes: number;
   word_count: number;
-  published_at: string;
+  published_at: string | null;
+  discovered_at?: string;
   quality_weight: number;
+  content_kind?: DiscoverContentKind;
+  rights_state?: "metadata_only" | "public_or_licensed_full";
+  external_guid?: string | null;
+  audio_enclosure_url?: string | null;
+  duration_seconds?: number | null;
+  external_bookmarks?: number | null;
+  jev_assessed?: boolean;
+  jev_composite_score?: number | null;
+  jev_triage_action?: "pass" | "downrank" | "suppress_from_discover" | "uncertain";
 }
 
 export interface DiscoverCatalogSnapshot {
   version: 1;
   generated_at: string;
+  daily_run_date?: string;
+  cadence_hours?: 24;
   source_count: number;
   synced_sources: number;
+  skipped_unlicensed_sources?: string[];
   failed_sources: string[];
   item_count: number;
+  xworkmind_item_count?: number;
+  podcast_item_count?: number;
+  jev_route_mode?: JevRouteMode;
+  jev_enriched_count?: number;
+  jev_last_error?: string | null;
   items: DiscoverCatalogArticle[];
 }
 
@@ -85,7 +144,10 @@ export interface DiscoverCard {
   detected_language: string;
   topics: string[];
   reading_time_minutes: number;
-  published_at: string;
+  published_at: string | null;
+  content_kind?: DiscoverContentKind;
+  audio_enclosure_url?: string | null;
+  duration_seconds?: number | null;
   score: number;
   reason: {
     reason_type: string;
@@ -125,13 +187,14 @@ export interface UserSignalProfile {
 }
 
 const CATALOG_R2_KEY = "discover/catalog_v1.json";
-const CATALOG_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const FEED_FETCH_TIMEOUT_MS = 4_500;
-const GOOGLE_RANKING_TIMEOUT_MS = 2_500;
-const MAX_ITEMS_PER_SOURCE = 12;
-const MAX_CATALOG_ITEMS = 280;
+const SOURCE_STATE_R2_KEY = "discover/source-state/v1.json";
+export const DISCOVER_CADENCE_HOURS = 24 as const;
+const CATALOG_TTL_MS = DISCOVER_CADENCE_HOURS * 60 * 60 * 1000; // 24 hours (Issue #11)
+const FEED_FETCH_TIMEOUT_MS = 6_000;
+const MAX_ITEMS_PER_SOURCE = 35;
+const MAX_CATALOG_ITEMS = 2_500; // Retain full qualified metadata catalog (never truncate to 20-30)
 const PUBLISHER_DIVERSITY_CAP = 2;
-const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-crawler)";
+const USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
 
 export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
   "top_picks",
@@ -225,7 +288,7 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     slug: "works-in-progress",
     name: "Works in Progress",
     domain: "worksinprogress.co",
-    feedUrl: "https://worksinprogress.co/feed.xml",
+    feedUrl: "https://worksinprogress.co/rss.xml",
     topics: ["economics", "science", "history"],
     kind: "publisher",
     qualityWeight: 0.97,
@@ -444,6 +507,122 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = [
     kind: "author",
     qualityWeight: 0.92,
     typicalReadMinutes: 12,
+    sourceCategory: "independent_blog",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  // --- Discover V2 Free-First Multi-Category Supply (Issue #11, 2026-12-09) ---
+  {
+    slug: "kagi-small-web",
+    name: "Kagi Small Web",
+    domain: "kagi.com",
+    feedUrl: "https://kagi.com/api/v1/smallweb/feed/",
+    topics: ["tech", "culture", "science"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  {
+    slug: "longreads",
+    name: "Longreads",
+    domain: "longreads.com",
+    feedUrl: "https://longreads.com/feed/",
+    topics: ["culture", "history", "society"],
+    kind: "curator",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 16,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  {
+    slug: "arts-and-letters-daily",
+    name: "Arts & Letters Daily",
+    domain: "aldaily.com",
+    feedUrl: "https://www.aldaily.com/feed/",
+    topics: ["philosophy", "culture", "history"],
+    kind: "curator",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  {
+    slug: "techmeme",
+    name: "Techmeme",
+    domain: "techmeme.com",
+    feedUrl: "https://www.techmeme.com/feed.xml",
+    topics: ["tech", "ai", "business"],
+    kind: "curator",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 4,
+    adapter: "rss",
+    sourceCategory: "tech_community",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  {
+    slug: "lobsters",
+    name: "Lobsters",
+    domain: "lobste.rs",
+    feedUrl: "https://lobste.rs/rss",
+    topics: ["engineering", "tech"],
+    kind: "curator",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "tech_community",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
+  },
+  {
+    slug: "hacker-news-top",
+    name: "Hacker News",
+    domain: "news.ycombinator.com",
+    feedUrl: "https://hacker-news.firebaseio.com/v0/topstories.json",
+    topics: ["tech", "engineering", "ai"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 6,
+    adapter: "hn_api",
+    sourceCategory: "tech_community",
+    licenseStatus: "verified_free_api",
+    isActive: true,
+  },
+  {
+    slug: "apple-podcasts-top-episodes",
+    name: "Apple Podcasts Top Episodes",
+    domain: "podcasts.apple.com",
+    feedUrl: "https://rss.marketingtools.apple.com/api/v2/us/podcasts/top/25/podcast-episodes.json",
+    topics: ["culture", "tech", "science"],
+    kind: "podcast",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 30,
+    adapter: "apple_podcasts_episodes",
+    sourceCategory: "podcast_episodes",
+    licenseStatus: "verified_free_api",
+    isActive: true,
+  },
+  {
+    slug: "xworkmind-overseas",
+    name: "XWorkMind Overseas Bookmarks",
+    domain: "xworkmind.com",
+    feedUrl: "https://xworkmind.com/en/rankings/articles?sort=bookmarks&zone=overseas",
+    topics: ["ai", "tech", "business"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "xworkmind_ranking",
+    sourceCategory: "x_articles",
+    licenseStatus: "verified_public_feed",
+    isActive: true,
   },
 ];
 
@@ -756,14 +935,86 @@ function normalizeTopics(sourceTopics: string[], rawCategories: string[]): strin
   return Array.from(set).slice(0, 5);
 }
 
-function parseIsoDate(raw: string, fallbackIso: string): string {
+function parseIsoDate(raw: string): string | null {
   const cleaned = stripHtmlTags(raw);
-  if (!cleaned) return fallbackIso;
+  if (!cleaned) return null;
   const parsed = new Date(cleaned);
-  if (Number.isNaN(parsed.getTime())) return fallbackIso;
+  if (Number.isNaN(parsed.getTime())) return null;
   const year = parsed.getUTCFullYear();
-  if (year < 1995 || year > 2100) return fallbackIso;
+  if (year < 1995 || year > 2100) return null;
   return parsed.toISOString();
+}
+
+export function isDiscoverSourcePermitted(source: DiscoverSourceDef): boolean {
+  if (source.isActive === false) return false;
+  if (source.licenseStatus === "restricted_pending_license") return false;
+  return true;
+}
+
+export function parseApplePodcastsTopEpisodesJson(
+  payload: unknown,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString()
+): DiscoverCatalogArticle[] {
+  const root = payload as {
+    feed?: {
+      results?: Array<{
+        id?: string;
+        name?: string;
+        artistName?: string;
+        kind?: string;
+        url?: string;
+        artworkUrl100?: string;
+        releaseDate?: string;
+        genres?: Array<{ name?: string }>;
+      }>;
+    };
+  };
+  const results = Array.isArray(root?.feed?.results) ? root.feed.results : [];
+  const items: DiscoverCatalogArticle[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const ep of results.slice(0, MAX_ITEMS_PER_SOURCE)) {
+    // Strictly episode-level entries only (never confuse Top Shows with Top Episodes)
+    if (ep.kind && ep.kind !== "podcast-episodes") continue;
+    const title = stripHtmlTags(ep.name || "");
+    const canonicalUrl = canonicalizeUrl(ep.url || "");
+    if (!title || !canonicalUrl) continue;
+    const guid = ep.id ? `apple-episode:${ep.id}` : canonicalUrl;
+    if (seenKeys.has(guid)) continue;
+    seenKeys.add(guid);
+
+    const authorName = stripHtmlTags(ep.artistName || "") || source.name;
+    const genreNames = (ep.genres || []).map((g) => g.name || "").filter(Boolean);
+    const topics = normalizeTopics(source.topics, genreNames);
+    const artwork = ep.artworkUrl100 ? ep.artworkUrl100.replace("100x100bb", "600x600bb") : null;
+
+    items.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary: "", // Original episode description fetched only when legally available; never LLM-generated
+      author_name: authorName,
+      author_slug: slugify(authorName),
+      source_slug: source.slug,
+      source_name: authorName,
+      source_domain: "podcasts.apple.com",
+      cover_image_url: artwork,
+      detected_language: "en",
+      topics,
+      reading_time_minutes: source.typicalReadMinutes,
+      word_count: 0,
+      published_at: parseIsoDate(ep.releaseDate || ""),
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "podcast_episode",
+      rights_state: "metadata_only",
+      external_guid: guid,
+      audio_enclosure_url: null,
+      duration_seconds: null,
+    });
+  }
+  return items;
 }
 
 export function parseRssOrAtomFeed(
@@ -808,9 +1059,7 @@ export function parseRssOrAtomFeed(
     if (summary.length > 260) {
       summary = `${summary.slice(0, 257).replace(/\s+\S*$/, "").trimEnd()}...`;
     }
-    if (!summary) {
-      summary = `Published by ${source.name}.`;
-    }
+    // Honest metadata rule (Issue #11 §3B): omit summary when publisher provided none — never fabricate filler or call Gemini.
 
     const wordsInFeed = primaryText ? primaryText.split(/\s+/).filter(Boolean).length : 0;
     const readingTimeMinutes =
@@ -828,7 +1077,7 @@ export function parseRssOrAtomFeed(
       stripHtmlTags(rawAuthor).replace(/^by\s+/i, "").trim() || source.defaultAuthor || source.name;
 
     const rawDate = extractTagContent(block, ["pubDate", "published", "updated", "dc:date"]);
-    const publishedAt = parseIsoDate(rawDate, nowIso);
+    const publishedAt = parseIsoDate(rawDate);
 
     const categories = extractAllTagContents(block, "category");
     const catAttrRegex = /<category\b[^>]*\bterm\s*=\s*["']([^"']+)["'][^>]*\/?>/gi;
@@ -855,14 +1104,147 @@ export function parseRssOrAtomFeed(
       reading_time_minutes: readingTimeMinutes,
       word_count: wordCount,
       published_at: publishedAt,
+      discovered_at: nowIso,
       quality_weight: source.qualityWeight,
+      content_kind: "article",
+      rights_state: "metadata_only",
     });
   }
 
   return results;
 }
 
-async function fetchSingleFeed(
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/**
+ * Parse XWorkMind overseas bookmarks ranking page (Next.js SSR + RSC payload) into up to 100
+ * X Article catalog candidates. Uses honest `published_at: null` and empty `summary: ""`.
+ * Full text extraction on read uses free FxTwitter (`api.fxtwitter.com`).
+ */
+export function parseXWorkMindRankingsHtml(
+  rawHtml: string,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString(),
+  maxItems: number = 100
+): DiscoverCatalogArticle[] {
+  if (!rawHtml || rawHtml.length < 200) return [];
+  const unescaped = rawHtml.replace(/\\"/g, '"');
+
+  const pairs: Array<{ handle: string; statusId: string }> = [];
+  const seenStatusIds = new Set<string>();
+  const urlRe = /https:\/\/x\.com\/([A-Za-z0-9_]{1,40})\/status\/(\d{10,25})/g;
+  let m: RegExpExecArray | null;
+  while ((m = urlRe.exec(unescaped)) !== null) {
+    const handle = m[1];
+    const statusId = m[2];
+    if (seenStatusIds.has(statusId)) continue;
+    seenStatusIds.add(statusId);
+    pairs.push({ handle, statusId });
+    if (pairs.length >= maxItems) break;
+  }
+  if (pairs.length === 0) return [];
+
+  const titleById = new Map<string, string>();
+  // Pass 1: SSR HTML cards (top 12)
+  const htmlTitleRe =
+    /<a[^>]*title="([^"]{3,300})"[^>]*href="\/en\/rankings\/articles\/[^/]+\/(\d{10,25})"/g;
+  while ((m = htmlTitleRe.exec(rawHtml)) !== null) {
+    const title = decodeHtmlEntities(m[1]).trim();
+    const sid = m[2];
+    if (!titleById.has(sid) && !/^(View summary|Open this|Rank )/i.test(title)) {
+      titleById.set(sid, title);
+    }
+  }
+  // Pass 2: Next.js RSC chunks (all 100 entries)
+  const rscTitleRe =
+    /"href":"\/en\/rankings\/articles\/[^/]+\/(\d{10,25})"[^}]{0,240}?"title":"([^"]{3,300})"/g;
+  while ((m = rscTitleRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    const title = decodeHtmlEntities(m[2]).replace(/\$\$/g, "$").trim();
+    if (!titleById.has(sid) && !/^(View summary|Open this|Rank )/i.test(title)) {
+      titleById.set(sid, title);
+    }
+  }
+
+  const bookmarksById = new Map<string, number>();
+  const bmRe = /\/en\/rankings\/articles\/[^/]+\/(\d{10,25})[\s\S]{0,900}?Bookmarks ([0-9,]+)/g;
+  while ((m = bmRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    if (!bookmarksById.has(sid)) {
+      const parsed = Number.parseInt(m[2].replace(/,/g, ""), 10);
+      if (Number.isFinite(parsed)) bookmarksById.set(sid, parsed);
+    }
+  }
+
+  const coverById = new Map<string, string>();
+  const coverRe =
+    /\/en\/rankings\/articles\/[^/]+\/(\d{10,25})[\s\S]{0,800}?(https:\/\/pbs\.twimg\.com\/media\/[^"&\\\s]+)/g;
+  while ((m = coverRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    if (!coverById.has(sid)) {
+      coverById.set(sid, m[2]);
+    }
+  }
+
+  const results: DiscoverCatalogArticle[] = [];
+  for (const { handle, statusId } of pairs) {
+    const canonicalUrl = `https://x.com/${handle}/status/${statusId}`;
+    const title = titleById.get(statusId) || `X Article by @${handle}`;
+    const bookmarks = bookmarksById.get(statusId) ?? null;
+    const coverImageUrl = coverById.get(statusId) ?? null;
+
+    results.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary: "",
+      author_name: `@${handle}`,
+      author_slug: slugify(handle),
+      source_slug: source.slug,
+      source_name: source.name,
+      source_domain: "x.com",
+      cover_image_url: coverImageUrl,
+      detected_language: "en",
+      topics: [...source.topics],
+      reading_time_minutes: source.typicalReadMinutes,
+      word_count: source.typicalReadMinutes * 225,
+      published_at: null,
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "x_article",
+      rights_state: "metadata_only",
+      external_guid: `x:${statusId}`,
+      external_bookmarks: bookmarks,
+    });
+  }
+  return results;
+}
+
+interface SourceConditionalState {
+  etag?: string;
+  lastModified?: string;
+  lastRunDate?: string;
+}
+
+function dailyRunMarkerKey(runDateUtc: string): string {
+  return `discover/daily-run/v1/${runDateUtc}.json`;
+}
+
+export async function isDailyDiscoverRunDue(
+  env: DiscoverEnv,
+  runDateUtc: string = new Date().toISOString().slice(0, 10)
+): Promise<boolean> {
+  if (!env.CONTENT_BUCKET) return true;
+  try {
+    const existing = await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc));
+    return existing === null;
+  } catch {
+    return true;
+  }
+}
+
+async function fetchHackerNewsTopSource(
   source: DiscoverSourceDef,
   nowIso: string
 ): Promise<{ source: DiscoverSourceDef; items: DiscoverCatalogArticle[]; ok: boolean }> {
@@ -871,20 +1253,159 @@ async function fetchSingleFeed(
   try {
     const resp = await fetch(source.feedUrl, {
       method: "GET",
-      redirect: "follow",
       signal: controller.signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
-      },
+      headers: { "User-Agent": USER_AGENT, Accept: "application/json" },
     });
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       return { source, items: [], ok: false };
     }
+    const ids = (await resp.json()) as number[];
+    if (!Array.isArray(ids) || ids.length === 0) return { source, items: [], ok: false };
+    const topIds = ids.slice(0, 20);
+    const stories = await Promise.all(
+      topIds.map(async (id) => {
+        try {
+          const itemResp = await fetch(
+            `https://hacker-news.firebaseio.com/v0/item/${id}.json`,
+            { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": USER_AGENT } }
+          );
+          if (!itemResp.ok) return null;
+          return (await itemResp.json()) as {
+            id?: number;
+            title?: string;
+            url?: string;
+            by?: string;
+            score?: number;
+            time?: number;
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+    const items: DiscoverCatalogArticle[] = [];
+    for (const st of stories) {
+      if (!st?.url || !st.title) continue;
+      const canonical = canonicalizeUrl(st.url);
+      if (!canonical) continue;
+      let domain = source.domain;
+      try {
+        domain = new URL(canonical).hostname.replace(/^www\./, "").toLowerCase();
+      } catch {
+        // fallback to source domain
+      }
+      items.push({
+        id: stableArticleId(canonical),
+        canonical_url: canonical,
+        title: stripHtmlTags(st.title),
+        summary: "",
+        author_name: st.by || "Hacker News",
+        author_slug: slugify(st.by || "hacker-news"),
+        source_slug: source.slug,
+        source_name: source.name,
+        source_domain: domain,
+        cover_image_url: null,
+        detected_language: "en",
+        topics: [...source.topics],
+        reading_time_minutes: source.typicalReadMinutes,
+        word_count: source.typicalReadMinutes * 225,
+        published_at:
+          typeof st.time === "number" ? new Date(st.time * 1000).toISOString() : null,
+        discovered_at: nowIso,
+        quality_weight: source.qualityWeight,
+        content_kind: "article",
+        rights_state: "metadata_only",
+        external_guid: st.id ? `hn:${st.id}` : null,
+      });
+    }
+    return { source, items, ok: items.length > 0 };
+  } catch {
+    return { source, items: [], ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSingleFeed(
+  source: DiscoverSourceDef,
+  nowIso: string,
+  prevState?: SourceConditionalState
+): Promise<{
+  source: DiscoverSourceDef;
+  items: DiscoverCatalogArticle[];
+  ok: boolean;
+  notModified?: boolean;
+  etag?: string;
+  lastModified?: string;
+}> {
+  if (!isDiscoverSourcePermitted(source)) {
+    return { source, items: [], ok: false };
+  }
+  if (source.adapter === "hn_api") {
+    return fetchHackerNewsTopSource(source, nowIso);
+  }
+
+  const controller = new AbortController();
+  const timeoutMs =
+    source.adapter === "xworkmind_ranking" ? 10_000 : FEED_FETCH_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers: Record<string, string> = {
+      "User-Agent": source.adapter === "xworkmind_ranking" ? BROWSER_USER_AGENT : USER_AGENT,
+      Accept:
+        source.adapter === "apple_podcasts_episodes"
+          ? "application/json"
+          : source.adapter === "xworkmind_ranking"
+            ? "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            : "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+    };
+    if (prevState?.etag && source.adapter !== "xworkmind_ranking") {
+      headers["If-None-Match"] = prevState.etag;
+    }
+    if (prevState?.lastModified && source.adapter !== "xworkmind_ranking") {
+      headers["If-Modified-Since"] = prevState.lastModified;
+    }
+
+    const resp = await fetch(source.feedUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers,
+    });
+    if (resp.status === 304) {
+      await resp.body?.cancel().catch(() => {});
+      return {
+        source,
+        items: [],
+        ok: true,
+        notModified: true,
+        etag: resp.headers.get("etag") || prevState?.etag,
+        lastModified: resp.headers.get("last-modified") || prevState?.lastModified,
+      };
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false };
+    }
+    const etag = resp.headers.get("etag") || undefined;
+    const lastModified = resp.headers.get("last-modified") || undefined;
+
+    if (source.adapter === "apple_podcasts_episodes") {
+      const json = await resp.json();
+      const items = parseApplePodcastsTopEpisodesJson(json, source, nowIso);
+      return { source, items, ok: items.length > 0, etag, lastModified };
+    }
+
+    if (source.adapter === "xworkmind_ranking") {
+      const html = await resp.text();
+      const items = parseXWorkMindRankingsHtml(html, source, nowIso, 100);
+      return { source, items, ok: items.length > 0, etag, lastModified };
+    }
+
     const xml = await resp.text();
     const items = parseRssOrAtomFeed(xml, source, nowIso);
-    return { source, items, ok: items.length > 0 };
+    return { source, items, ok: items.length > 0, etag, lastModified };
   } catch {
     return { source, items: [], ok: false };
   } finally {
@@ -895,25 +1416,86 @@ async function fetchSingleFeed(
 export async function refreshDiscoverCatalog(
   env: DiscoverEnv,
   ctx?: ExecutionContext,
-  sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES
+  sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
+  options?: { dailyRunDate?: string; force?: boolean }
 ): Promise<DiscoverCatalogSnapshot> {
-  if (inFlightRefresh && sources === CURATED_DISCOVER_SOURCES) {
+  if (inFlightRefresh && sources === CURATED_DISCOVER_SOURCES && !options?.force) {
     return inFlightRefresh;
   }
 
   const run = async (): Promise<DiscoverCatalogSnapshot> => {
     const startedAt = Date.now();
     const nowIso = new Date().toISOString();
+    const runDateUtc = options?.dailyRunDate || nowIso.slice(0, 10);
 
-    const settled = await Promise.all(sources.map((src) => fetchSingleFeed(src, nowIso)));
+    // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
+    // retain previous valid metadata instead of dropping items or escalating to paid providers.
+    let priorItems: DiscoverCatalogArticle[] = [];
+    let sourceStates: Record<string, SourceConditionalState> = {};
+    if (env.CONTENT_BUCKET) {
+      try {
+        const prevObj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
+        if (prevObj) {
+          const prevSnap = (await prevObj.json()) as DiscoverCatalogSnapshot;
+          if (Array.isArray(prevSnap?.items)) {
+            priorItems = prevSnap.items;
+          }
+        }
+      } catch {
+        // Ignore prior catalog read error
+      }
+      try {
+        const stObj = await env.CONTENT_BUCKET.get(SOURCE_STATE_R2_KEY);
+        if (stObj) {
+          sourceStates = (await stObj.json()) as Record<string, SourceConditionalState>;
+        }
+      } catch {
+        sourceStates = {};
+      }
+    }
+
+    const permittedSources: DiscoverSourceDef[] = [];
+    const skippedUnlicensedSources: string[] = [];
+    for (const src of sources) {
+      if (isDiscoverSourcePermitted(src)) {
+        permittedSources.push(src);
+      } else {
+        skippedUnlicensedSources.push(src.slug);
+      }
+    }
+
+    const settled = await Promise.all(
+      permittedSources.map((src) => fetchSingleFeed(src, nowIso, sourceStates[src.slug]))
+    );
 
     const byUrl = new Map<string, DiscoverCatalogArticle>();
+    // Seed with prior legitimate items from sources that returned 304 or failed transiently
+    const refreshedSourceSlugs = new Set<string>();
+    for (const res of settled) {
+      if (res.ok && !res.notModified && res.items.length > 0) {
+        refreshedSourceSlugs.add(res.source.slug);
+      }
+    }
+    const priorByUrl = new Map<string, DiscoverCatalogArticle>();
+    for (const oldItem of priorItems) {
+      priorByUrl.set(oldItem.canonical_url, oldItem);
+      if (!refreshedSourceSlugs.has(oldItem.source_slug)) {
+        byUrl.set(oldItem.canonical_url, oldItem);
+      }
+    }
+
     let syncedSources = 0;
     const failedSources: string[] = [];
+    const nextSourceStates: Record<string, SourceConditionalState> = { ...sourceStates };
 
     for (const res of settled) {
       if (res.ok) {
         syncedSources += 1;
+        nextSourceStates[res.source.slug] = {
+          etag: res.etag ?? nextSourceStates[res.source.slug]?.etag,
+          lastModified: res.lastModified ?? nextSourceStates[res.source.slug]?.lastModified,
+          lastRunDate: runDateUtc,
+        };
       } else {
         failedSources.push(res.source.slug);
       }
@@ -927,33 +1509,146 @@ export async function refreshDiscoverCatalog(
         ) {
           continue;
         }
+        // Preserve previously persisted Jev assessment so existing URLs are NEVER re-scored
+        const priorAssessed = priorByUrl.get(item.canonical_url);
+        const mergedItem: DiscoverCatalogArticle = priorAssessed?.jev_assessed
+          ? {
+              ...item,
+              topics: priorAssessed.topics.length > 0 ? priorAssessed.topics : item.topics,
+              jev_assessed: true,
+              jev_composite_score: priorAssessed.jev_composite_score,
+              jev_triage_action: priorAssessed.jev_triage_action,
+            }
+          : item;
         const existing = byUrl.get(item.canonical_url);
-        if (!existing || item.quality_weight > existing.quality_weight) {
-          byUrl.set(item.canonical_url, item);
+        if (!existing || mergedItem.quality_weight > existing.quality_weight) {
+          byUrl.set(item.canonical_url, mergedItem);
         }
       }
     }
 
+    const sortTimestamp = (item: DiscoverCatalogArticle): number =>
+      Date.parse(item.published_at || item.discovered_at || "") || 0;
+
     const items = Array.from(byUrl.values())
-      .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at))
+      .sort((a, b) => sortTimestamp(b) - sortTimestamp(a))
       .slice(0, MAX_CATALOG_ITEMS);
+
+    // Bounded TypeSafe Jev Article Intelligence pass via native Cloudflare env.AI binding
+    // Enriches up to 24 unassessed items per refresh in parallel batches of 6 (preserving idempotency via `jev_assessed`).
+    const jevRouteMode = resolveJevTransport(env).mode;
+    let jevEnrichedCount = 0;
+    let jevLastError: string | null = null;
+    if (isJevConfigured(env) && items.length > 0) {
+      // Sample across diverse sources (including XWorkMind, Podcasts, RSS) so enrichment covers the whole catalog
+      const unassessedAll = items.filter((it) => !it.jev_assessed);
+      const selected: DiscoverCatalogArticle[] = [];
+      const perSourcePicked = new Map<string, number>();
+      for (const item of unassessedAll) {
+        if (selected.length >= 24) break;
+        const cnt = perSourcePicked.get(item.source_slug) ?? 0;
+        if (cnt >= 3) continue;
+        perSourcePicked.set(item.source_slug, cnt + 1);
+        selected.push(item);
+      }
+      for (let i = 0; i < selected.length; i += 6) {
+        const batch = selected.slice(i, i + 6);
+        const decisions = await Promise.all(
+          batch.map((item) =>
+            classifyDiscoverArticleWithJev(env, {
+              title: item.title,
+              summary: item.summary,
+              source_name: item.source_name,
+              source_domain: item.source_domain,
+              content_kind: item.content_kind,
+            })
+          )
+        );
+        let fatalErr = false;
+        for (let j = 0; j < batch.length; j += 1) {
+          const item = batch[j];
+          const decision = decisions[j];
+          if (!decision.ok) {
+            jevLastError = `http_${decision.httpStatus ?? 0}:${decision.errorDetail || "unavailable"}`;
+            fatalErr = true;
+            continue;
+          }
+          jevEnrichedCount += 1;
+          item.jev_assessed = true;
+          item.jev_composite_score = decision.compositeScore ?? null;
+          item.jev_triage_action = decision.triageAction;
+          if (decision.primaryTopic) {
+            const mergedTopics = [
+              decision.primaryTopic,
+              ...decision.secondaryTopics,
+              ...item.topics,
+            ];
+            item.topics = Array.from(new Set(mergedTopics)).slice(0, 5);
+          }
+        }
+        if (fatalErr) break;
+      }
+    }
+
+    const xworkmindItemCount = items.filter((it) => it.source_slug === "xworkmind-overseas").length;
+    const podcastItemCount = items.filter((it) => it.content_kind === "podcast_episode").length;
 
     const snapshot: DiscoverCatalogSnapshot = {
       version: 1,
       generated_at: nowIso,
-      source_count: sources.length,
+      daily_run_date: runDateUtc,
+      cadence_hours: DISCOVER_CADENCE_HOURS,
+      source_count: permittedSources.length,
       synced_sources: syncedSources,
+      skipped_unlicensed_sources: skippedUnlicensedSources,
       failed_sources: failedSources,
       item_count: items.length,
+      xworkmind_item_count: xworkmindItemCount,
+      podcast_item_count: podcastItemCount,
+      jev_route_mode: jevRouteMode,
+      jev_enriched_count: jevEnrichedCount,
+      jev_last_error: jevLastError,
       items,
     };
 
     if (items.length > 0) {
       inMemoryCatalog = { snapshot, loadedAt: Date.now() };
       if (env.CONTENT_BUCKET) {
-        await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
-          httpMetadata: { contentType: "application/json; charset=utf-8" },
-        }).catch(() => {});
+        await Promise.all([
+          env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+          }).catch(() => {}),
+          env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), {
+            httpMetadata: { contentType: "application/json; charset=utf-8" },
+          }).catch(() => {}),
+          env.CONTENT_BUCKET.put(
+            dailyRunMarkerKey(runDateUtc),
+            JSON.stringify({
+              run_date: runDateUtc,
+              completed_at: nowIso,
+              synced_sources: syncedSources,
+              skipped_unlicensed_sources: skippedUnlicensedSources,
+              failed_sources: failedSources,
+              item_count: items.length,
+              xworkmind_item_count: xworkmindItemCount,
+              podcast_item_count: podcastItemCount,
+              jev_route_mode: jevRouteMode,
+              jev_enriched_count: jevEnrichedCount,
+              jev_last_error: jevLastError,
+              zero_background_ai: {
+                translation_calls: 0,
+                summary_calls: 0,
+                tts_calls: 0,
+                stt_calls: 0,
+                embedding_calls: 0,
+                google_ranking_calls: 0,
+                paid_search_calls: 0,
+                paid_x_api_calls: 0,
+              },
+            }),
+            { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+          ).catch(() => {}),
+        ]);
       }
     }
 
@@ -962,8 +1657,11 @@ export async function refreshDiscoverCatalog(
       "discover_supply_synced",
       {
         distinct_id: "readerpod-discover-cron",
+        daily_run_date: runDateUtc,
+        cadence_hours: DISCOVER_CADENCE_HOURS,
         source_count: snapshot.source_count,
         synced_sources: snapshot.synced_sources,
+        skipped_unlicensed_count: skippedUnlicensedSources.length,
         failed_count: snapshot.failed_sources.length,
         item_count: snapshot.item_count,
         duration_ms: Date.now() - startedAt,
@@ -974,7 +1672,7 @@ export async function refreshDiscoverCatalog(
     return snapshot;
   };
 
-  if (sources === CURATED_DISCOVER_SOURCES) {
+  if (sources === CURATED_DISCOVER_SOURCES && !options?.force) {
     inFlightRefresh = run().finally(() => {
       inFlightRefresh = null;
     });
@@ -1135,7 +1833,7 @@ function scoreArticleHybrid(
   profile: UserSignalProfile | null,
   halfLifeDays: number = 10
 ): number {
-  const pubMs = Date.parse(item.published_at) || nowMs;
+  const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
   const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
   const freshness = Math.exp(-ageDays / halfLifeDays);
 
@@ -1155,80 +1853,15 @@ function scoreArticleHybrid(
     : 0;
 
   const mediaBonus = item.cover_image_url ? 0.08 : 0;
-  const rawScore = item.quality_weight * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus;
+  const effectiveQuality =
+    typeof item.jev_composite_score === "number"
+      ? item.jev_composite_score * 0.65 + item.quality_weight * 0.35
+      : item.quality_weight;
+  const downrankFactor = item.jev_triage_action === "downrank" ? 0.55 : 1.0;
+  const rawScore =
+    (effectiveQuality * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus) *
+    downrankFactor;
   return Number(Math.max(0.01, rawScore).toFixed(4));
-}
-
-async function tryGoogleRankingApiRerank(
-  env: DiscoverEnv,
-  query: string,
-  candidates: DiscoverCatalogArticle[]
-): Promise<{ ordered: DiscoverCatalogArticle[]; usedGoogleRanking: boolean }> {
-  const projectId = (env.GOOGLE_DISCOVERY_ENGINE_PROJECT_ID || "").trim();
-  const accessToken = (env.GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN || "").trim();
-  const apiKey = (env.GOOGLE_RANKING_API_KEY || "").trim();
-  if (!projectId || (!accessToken && !apiKey) || candidates.length === 0) {
-    return { ordered: candidates, usedGoogleRanking: false };
-  }
-
-  const slice = candidates.slice(0, 30);
-  const endpoint =
-    `https://discoveryengine.googleapis.com/v1/projects/${encodeURIComponent(projectId)}` +
-    `/locations/global/rankingConfigs/default_ranking_config:rank` +
-    (apiKey && !accessToken ? `?key=${encodeURIComponent(apiKey)}` : "");
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), GOOGLE_RANKING_TIMEOUT_MS);
-  try {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (accessToken) {
-      headers.Authorization = `Bearer ${accessToken}`;
-    }
-    const resp = await fetch(endpoint, {
-      method: "POST",
-      signal: controller.signal,
-      headers,
-      body: JSON.stringify({
-        model: "semantic-ranker-default@latest",
-        query,
-        topN: slice.length,
-        records: slice.map((item) => ({
-          id: item.id,
-          title: item.title,
-          content: `${item.summary} Topics: ${item.topics.join(", ")}. Source: ${item.source_name}.`,
-        })),
-      }),
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return { ordered: candidates, usedGoogleRanking: false };
-    }
-    const data = (await resp.json()) as {
-      records?: Array<{ id?: string; score?: number }>;
-    };
-    if (!Array.isArray(data.records) || data.records.length === 0) {
-      return { ordered: candidates, usedGoogleRanking: false };
-    }
-    const byId = new Map(slice.map((item) => [item.id, item]));
-    const reranked: DiscoverCatalogArticle[] = [];
-    const seen = new Set<string>();
-    for (const rec of data.records) {
-      if (!rec.id || seen.has(rec.id)) continue;
-      const item = byId.get(rec.id);
-      if (item) {
-        seen.add(rec.id);
-        reranked.push(item);
-      }
-    }
-    for (const item of candidates) {
-      if (!seen.has(item.id)) reranked.push(item);
-    }
-    return { ordered: reranked, usedGoogleRanking: true };
-  } catch {
-    return { ordered: candidates, usedGoogleRanking: false };
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function toDiscoverCard(
@@ -1255,6 +1888,9 @@ function toDiscoverCard(
     topics: item.topics,
     reading_time_minutes: item.reading_time_minutes,
     published_at: item.published_at,
+    ...(item.content_kind ? { content_kind: item.content_kind } : {}),
+    ...(item.audio_enclosure_url ? { audio_enclosure_url: item.audio_enclosure_url } : {}),
+    ...(item.duration_seconds !== undefined ? { duration_seconds: item.duration_seconds } : {}),
     score,
     reason: {
       reason_type: reasonType,
@@ -1285,7 +1921,10 @@ export function buildSectionItems(
 ): Array<{ item: DiscoverCatalogArticle; score: number; reasonType: string; reasonLabel: string }> {
   const dismissed = new Set(options.profile?.dismissed_urls || []);
   const eligible = catalogItems.filter(
-    (item) => !dismissed.has(item.canonical_url) && !(options.excludeUrls?.has(item.canonical_url) ?? false)
+    (item) =>
+      item.jev_triage_action !== "suppress_from_discover" &&
+      !dismissed.has(item.canonical_url) &&
+      !(options.excludeUrls?.has(item.canonical_url) ?? false)
   );
 
   let filtered: DiscoverCatalogArticle[] = eligible;
@@ -1299,7 +1938,15 @@ export function buildSectionItems(
       reasonType = "editorial_pick";
       reasonLabel = "Top editorial pick";
       break;
-    case "for_you":
+    case "for_you": {
+      if (options.preferredTopics.size > 0) {
+        const topicMatched = eligible.filter((i) =>
+          i.topics.some((t) => options.preferredTopics.has(t))
+        );
+        if (topicMatched.length >= 4) {
+          filtered = topicMatched;
+        }
+      }
       halfLifeDays = 12;
       reasonType = options.preferredTopics.size > 0 || options.profile ? "topic_match" : "editorial_pick";
       reasonLabel =
@@ -1307,6 +1954,7 @@ export function buildSectionItems(
           ? `Matches ${Array.from(options.preferredTopics).slice(0, 2).join(" & ")}`
           : "Curated for your reading list";
       break;
+    }
     case "deep_reads": {
       const textEligible = eligible.filter((i) => !isVideoOnlyUrl(i.canonical_url));
       const pool = textEligible.length > 0 ? textEligible : eligible;
@@ -1355,7 +2003,11 @@ export function buildSectionItems(
       } else if (section === "five_min_reads" && item.reading_time_minutes <= 6) {
         score += 0.15;
       } else if (section === "rising") {
-        const ageHours = Math.max(0, (options.nowMs - (Date.parse(item.published_at) || options.nowMs)) / 3_600_000);
+        const ageHours = Math.max(
+          0,
+          (options.nowMs - (Date.parse(item.published_at || item.discovered_at || "") || options.nowMs)) /
+            3_600_000
+        );
         score += Math.exp(-ageHours / 48) * 0.35;
       }
       const label =
@@ -1444,7 +2096,7 @@ export function rankRelatedArticles(
       }
       const topicScore = queryTopics.size > 0 ? topicOverlap / Math.max(1, queryTopics.size) : 0;
 
-      const pubMs = Date.parse(item.published_at) || nowMs;
+      const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
       const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
       const freshness = Math.exp(-ageDays / 30);
 
@@ -1508,19 +2160,32 @@ export async function handleDiscoverFeed(
 
   const savedSet = new Set(profile?.saved_urls || []);
   const nowMs = Date.now();
-  let rankingEngine: RankingEngineName = "hybrid_semantic_freshness";
+  let rankingEngine: RankingEngineName = "sql_rules_hybrid";
 
-  // Optional Google Discovery Engine Ranking API pass on the personalized "for_you" candidates
-  let googleRerankedForYou: DiscoverCatalogArticle[] | null = null;
-  if (snapshot.items.length > 0) {
-    const rankingQuery =
-      preferredTopics.size > 0
-        ? `High-signal long-form articles about ${Array.from(preferredTopics).join(", ")}`
-        : "Thoughtful, high-signal long-form essays in technology, science, philosophy, and economics";
-    const rerankRes = await tryGoogleRankingApiRerank(env, rankingQuery, snapshot.items.slice(0, 30));
-    if (rerankRes.usedGoogleRanking) {
-      rankingEngine = "google_ranking_api";
-      googleRerankedForYou = rerankRes.ordered;
+  // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.
+  // Optional selective personalized rerank via TypeSafe Jev runs ONLY when opted in,
+  // budgeted, and user has explicit topics — using the full qualified catalog (never restricted to Top Picks).
+  let jevRankOrder: Map<string, number> | null = null;
+  if (snapshot.items.length > 0 && preferredTopics.size > 0) {
+    const preScoredForYou = buildSectionItems("for_you", snapshot.items, {
+      nowMs,
+      preferredTopics,
+      profile,
+    })
+      .slice(0, 12)
+      .map((entry) => entry.item);
+    const rerankRes = await rerankCandidatesWithJev(
+      env,
+      Array.from(preferredTopics),
+      preScoredForYou,
+      8
+    );
+    if (rerankRes.usedJev) {
+      rankingEngine = "jev_system_one";
+      jevRankOrder = new Map<string, number>();
+      rerankRes.ordered.forEach((it, idx) => {
+        jevRankOrder!.set(it.canonical_url, idx);
+      });
     }
   }
 
@@ -1529,15 +2194,23 @@ export async function handleDiscoverFeed(
 
   for (const slug of VALID_DISCOVER_SECTIONS) {
     const meta = SECTION_METADATA[slug];
-    const sourcePool =
-      slug === "for_you" && googleRerankedForYou ? googleRerankedForYou : snapshot.items;
-
-    const scored = buildSectionItems(slug, sourcePool, {
+    const scoredRaw = buildSectionItems(slug, snapshot.items, {
       nowMs,
       preferredTopics,
       profile,
       excludeUrls: slug === "for_you" || slug === "rising" ? usedInTopPicks : undefined,
     });
+    const scored =
+      slug === "for_you" && jevRankOrder
+        ? scoredRaw
+            .map((entry) => {
+              const rankIdx = jevRankOrder!.get(entry.item.canonical_url);
+              const jevBoost =
+                rankIdx !== undefined ? Math.max(0.1, 1.2 - rankIdx * 0.12) : 0;
+              return { ...entry, score: Number((entry.score + jevBoost).toFixed(4)) };
+            })
+            .sort((a, b) => b.score - a.score)
+        : scoredRaw;
 
     const diversified = applyPublisherDiversityCap(
       scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
@@ -1599,6 +2272,12 @@ export async function handleDiscoverFeed(
       ranking_engine: rankingEngine,
       cache_status: cacheStatus,
       source_count: snapshot.synced_sources,
+      item_count: snapshot.item_count,
+      xworkmind_item_count: snapshot.xworkmind_item_count ?? 0,
+      podcast_item_count: snapshot.podcast_item_count ?? 0,
+      jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
+      jev_enriched_count: snapshot.jev_enriched_count ?? 0,
+      ...(snapshot.jev_last_error ? { jev_last_error: snapshot.jev_last_error } : {}),
       available_topics: availableTopics,
       sections,
     },
@@ -1662,7 +2341,7 @@ export async function handleDiscoverSectionPage(
       slug,
       title: meta.title,
       subtitle: meta.subtitle,
-      ranking_engine: "hybrid_semantic_freshness" as RankingEngineName,
+      ranking_engine: "sql_rules_hybrid" as RankingEngineName,
       total_count: scored.length,
       next_cursor: hasMore ? String(offset + limit) : null,
       cards: pageItems.map((entry) =>
@@ -1810,7 +2489,7 @@ export async function handleDiscoverRelated(
         title: title || null,
         topics,
       },
-      ranking_engine: "hybrid_semantic_freshness" as RankingEngineName,
+      ranking_engine: "sql_rules_hybrid" as RankingEngineName,
       cache_status: cacheStatus,
       count: relatedCards.length,
       items: relatedCards,

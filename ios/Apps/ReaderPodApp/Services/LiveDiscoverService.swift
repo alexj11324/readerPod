@@ -159,6 +159,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let topics: [String]
     public let readingTimeMinutes: Int
     public let publishedAt: String
+    public let contentKind: String
+    public let audioEnclosureURL: String?
+    public let durationSeconds: Int?
     public let reasonLabel: String?
     public let reasonType: String?
 
@@ -207,6 +210,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case estimatedMinutes = "estimated_minutes"
         case readingMinutes = "reading_minutes"
         case publishedAt = "published_at"
+        case contentKind = "content_kind"
+        case audioEnclosureURL = "audio_enclosure_url"
+        case durationSeconds = "duration_seconds"
         case reason
         case reasonLabel = "reason_label"
         case reasonType = "reason_type"
@@ -228,6 +234,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
         publishedAt: String = Date().formatted(.iso8601),
+        contentKind: String = "article",
+        audioEnclosureURL: String? = nil,
+        durationSeconds: Int? = nil,
         reasonLabel: String? = nil,
         reasonType: String? = nil
     ) {
@@ -246,6 +255,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.topics = topics
         self.readingTimeMinutes = max(1, readingTimeMinutes)
         self.publishedAt = publishedAt
+        self.contentKind = contentKind
+        self.audioEnclosureURL = audioEnclosureURL
+        self.durationSeconds = durationSeconds
         self.reasonLabel = reasonLabel
         self.reasonType = reasonType
     }
@@ -293,6 +305,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 5
         self.readingTimeMinutes = max(1, minutes)
         self.publishedAt = Self.firstString(in: container, keys: [.publishedAt]) ?? Date().formatted(.iso8601)
+        self.contentKind = Self.firstString(in: container, keys: [.contentKind]) ?? "article"
+        self.audioEnclosureURL = Self.firstString(in: container, keys: [.audioEnclosureURL])
+        self.durationSeconds = Self.firstInt(in: container, keys: [.durationSeconds])
 
         if let reasonObj = try? container.decodeIfPresent(ReasonObject.self, forKey: .reason) {
             self.reasonLabel = reasonObj.label
@@ -347,6 +362,9 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         try container.encode(topics, forKey: .topics)
         try container.encode(readingTimeMinutes, forKey: .readingTimeMinutes)
         try container.encode(publishedAt, forKey: .publishedAt)
+        try container.encode(contentKind, forKey: .contentKind)
+        try container.encodeIfPresent(audioEnclosureURL, forKey: .audioEnclosureURL)
+        try container.encodeIfPresent(durationSeconds, forKey: .durationSeconds)
         try container.encodeIfPresent(reasonLabel, forKey: .reasonLabel)
         try container.encodeIfPresent(reasonType, forKey: .reasonType)
     }

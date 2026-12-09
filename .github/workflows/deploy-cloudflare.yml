@@ -1,0 +1,118 @@
+name: Deploy Cloudflare Worker & Django Container
+
+on:
+  push:
+    branches: ["main", "feat/issue-11-recommendation-engine"]
+    paths:
+      - "infra/**"
+      - "backend/**"
+      - ".github/workflows/deploy-cloudflare.yml"
+  workflow_dispatch:
+    inputs:
+      deploy_container:
+        description: "Build & roll out DjangoBackendContainer Docker image (cloud Docker)"
+        type: boolean
+        default: true
+      containers_rollout:
+        description: "Cloudflare Containers rollout strategy"
+        type: choice
+        options:
+          - immediate
+          - gradual
+        default: immediate
+
+concurrency:
+  group: deploy-cloudflare-production
+  cancel-in-progress: false
+
+jobs:
+  pre-deploy-gate:
+    name: Pre-Deploy Discover V2 & Typecheck Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Edge Worker dependencies
+        working-directory: infra
+        run: |
+          npm ci
+          npm install --no-save typescript
+
+      - name: TypeScript strict typecheck
+        working-directory: infra
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: Run full Cloudflare Edge Worker test suite
+        working-directory: infra
+        run: node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs
+
+      - name: L1 Golden HTML Extraction Regression Gate
+        run: bash scripts/extraction-regression-gate.sh
+
+  deploy:
+    name: Build Container (Cloud Docker) & Deploy to Cloudflare
+    needs: pre-deploy-gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify CLOUDFLARE_API_TOKEN secret is configured
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
+            echo "::error::Missing repository secret CLOUDFLARE_API_TOKEN. Add it in Settings -> Secrets and variables -> Actions (with Workers Scripts Edit + Containers Edit + Account Settings Read)."
+            exit 1
+          fi
+
+      - name: Install Wrangler & infra dependencies
+        working-directory: infra
+        run: |
+          npm ci
+          npm install --no-save wrangler
+
+      - name: Deploy Worker & Django Container via Cloudflare Wrangler
+        working-directory: infra
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID || 'd8f6630c7869111a5139bc5ed4d24ace' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.deploy_container }}" = "false" ]; then
+            echo "==> Deploying Edge Worker only (skipping container build)"
+            npx wrangler deploy --containers-rollout none
+          else
+            ROLLOUT="${{ inputs.containers_rollout || 'immediate' }}"
+            echo "==> Building DjangoBackendContainer image on cloud Docker and deploying (rollout=${ROLLOUT})"
+            npx wrangler deploy --containers-rollout "${ROLLOUT}"
+          fi
+
+      - name: Post-Deploy Production Smoke Check
+        run: |
+          set -euo pipefail
+          sleep 4
+          echo "==> Checking GET https://api.getreaderpod.app/health"
+          curl -fsS https://api.getreaderpod.app/health | grep -q '"status":"ok"'
+          echo "==> Checking POST /v1/ops/discover/prewarm returns 410 Gone"
+          STATUS="$(curl -s -o /dev/null -w '%{http_code}' -X POST https://api.getreaderpod.app/v1/ops/discover/prewarm)"
+          if [ "${STATUS}" != "410" ]; then
+            echo "::error::Expected HTTP 410 from /v1/ops/discover/prewarm, got ${STATUS}"
+            exit 1
+          fi
+          echo "==> Checking GET /v1/discover/feed returns 200"
+          FEED_STATUS="$(curl -s -o /dev/null -w '%{http_code}' https://api.getreaderpod.app/v1/discover/feed)"
+          if [ "${FEED_STATUS}" != "200" ]; then
+            echo "::error::Expected HTTP 200 from /v1/discover/feed, got ${FEED_STATUS}"
+            exit 1
+          fi
+          echo "PASS: Production Edge Worker + Container deployment smoke check passed."

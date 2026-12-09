@@ -266,7 +266,9 @@ def test_hermetic_feed_ingestion_dedup_policy_and_timeout():
     assert aeon_item.cover_image_url == "https://aeon.co/images/deep-reading.jpg"
     assert aeon_item.authors == [{"name": "Jane Doe", "slug": "jane-doe"}]
     assert aeon_item.is_timeless_classic is True
-    assert aeon_item.quality_score == pytest.approx(0.96)
+    # Discover V2 (2026-12-09): quality_score remains None until Jev assesses it; source prior is preserved separately
+    assert aeon_item.quality_score is None
+    assert aeon_item.ranking_features["source_prior"] == pytest.approx(0.96)
 
     simon_item = CatalogItem.objects.get(source_domain="simonwillison.net")
     assert simon_item.title == "Building Local-First AI Tools"

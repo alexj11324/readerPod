@@ -10,8 +10,8 @@ WORKDIR /app
 
 RUN pip install --no-cache-dir uv
 
-COPY backend/pyproject.toml /app/pyproject.toml
-RUN uv sync --no-dev --no-install-project
+COPY backend/pyproject.toml backend/uv.lock /app/
+RUN uv sync --frozen --no-dev --no-install-project
 
 COPY backend/ /app/
 

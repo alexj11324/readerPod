@@ -122,7 +122,10 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
     public let detectedLanguage: String
     public let topics: [String]
     public let readingTimeMinutes: Int
-    public let publishedAt: Date
+    public let publishedAt: Date?
+    public let contentKind: String
+    public let audioEnclosureURL: String?
+    public let durationSeconds: Int?
     public let reason: DiscoverReasonLabel
     public let isSaved: Bool
 
@@ -143,6 +146,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         case topics
         case readingTimeMinutes = "reading_time_minutes"
         case publishedAt = "published_at"
+        case contentKind = "content_kind"
+        case audioEnclosureURL = "audio_enclosure_url"
+        case durationSeconds = "duration_seconds"
         case reason
         case isSaved = "is_saved"
     }
@@ -163,7 +169,10 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         detectedLanguage: String = "en",
         topics: [String] = [],
         readingTimeMinutes: Int = 5,
-        publishedAt: Date = Date(),
+        publishedAt: Date? = Date(),
+        contentKind: String = "article",
+        audioEnclosureURL: String? = nil,
+        durationSeconds: Int? = nil,
         reason: DiscoverReasonLabel,
         isSaved: Bool = false
     ) {
@@ -183,6 +192,9 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.topics = topics
         self.readingTimeMinutes = max(1, readingTimeMinutes)
         self.publishedAt = publishedAt
+        self.contentKind = contentKind
+        self.audioEnclosureURL = audioEnclosureURL
+        self.durationSeconds = durationSeconds
         self.reason = reason
         self.isSaved = isSaved
     }
@@ -193,7 +205,7 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.articleID = try container.decode(String.self, forKey: .articleID)
         self.canonicalURL = try container.decode(String.self, forKey: .canonicalURL)
         self.title = try container.decode(String.self, forKey: .title)
-        self.summary = try container.decode(String.self, forKey: .summary)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
         self.translatedTitle = try container.decodeIfPresent(String.self, forKey: .translatedTitle)
         self.translatedSummary = try container.decodeIfPresent(String.self, forKey: .translatedSummary)
         self.translationDisclosure = try container.decodeIfPresent(String.self, forKey: .translationDisclosure)
@@ -204,7 +216,10 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.topics = try container.decodeIfPresent([String].self, forKey: .topics) ?? []
         self.readingTimeMinutes = try container.decode(Int.self, forKey: .readingTimeMinutes)
-        self.publishedAt = try container.decode(Date.self, forKey: .publishedAt)
+        self.publishedAt = try container.decodeIfPresent(Date.self, forKey: .publishedAt)
+        self.contentKind = try container.decodeIfPresent(String.self, forKey: .contentKind) ?? "article"
+        self.audioEnclosureURL = try container.decodeIfPresent(String.self, forKey: .audioEnclosureURL)
+        self.durationSeconds = try container.decodeIfPresent(Int.self, forKey: .durationSeconds)
         self.reason = try container.decode(DiscoverReasonLabel.self, forKey: .reason)
         self.isSaved = try container.decode(Bool.self, forKey: .isSaved)
     }

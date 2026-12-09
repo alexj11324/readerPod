@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import worker from "../index.ts";
 import {
-  DEFAULT_PREWARM_TTS_PROVIDER,
-  DEFAULT_PREWARM_TTS_VOICE_ID,
+  DISCOVER_AI_PREWARM_ENABLED,
+  DISCOVER_PREWARM_DISABLED_REASON,
+  drainLegacyPrewarmMessages,
   enqueueDiscoverPrewarmUrls,
   prewarmDiscoverArticle,
 } from "../discover-prewarm.ts";
@@ -26,97 +28,48 @@ function createMemoryR2() {
   };
 }
 
-test("prewarmDiscoverArticle warms extract, en+zh-Hans summaries, all blocks translation, and all blocks TTS with default Aria voice", async () => {
+test("Discover V2 disables all background AI pre-warming (zero extract/summary/translation/TTS calls)", async () => {
+  assert.equal(DISCOVER_AI_PREWARM_ENABLED, false);
   const bucket = createMemoryR2();
-  const calls = { extract: 0, summarize: [], translate: [], tts: [] };
+  const calls = { extract: 0, summarize: 0, translate: 0, tts: 0 };
 
   const handlers = {
     async extract() {
       calls.extract += 1;
-      return Response.json(
-        {
-          title: "The Roots Weaver",
-          access_state: "full",
-          blocks: [
-            { locator_id: "v0", block_type: "video", plain_text: "The roots weaver" },
-            { locator_id: "p1", block_type: "paragraph", plain_text: "First paragraph of the essay." },
-            { locator_id: "p2", block_type: "paragraph", plain_text: "Second paragraph of the essay." },
-            { locator_id: "h1", block_type: "heading", plain_text: "Section Heading" },
-          ],
-        },
-        { status: 200, headers: { "X-ReaderPod-Cache": "MISS" } }
-      );
+      return Response.json({});
     },
-    async summarize(req) {
-      const body = await req.json();
-      calls.summarize.push(body.target_language);
-      return Response.json({ status: "ok", answer_markdown: "Summary" }, { status: 200 });
+    async summarize() {
+      calls.summarize += 1;
+      return Response.json({});
     },
-    async translate(req) {
-      const body = await req.json();
-      calls.translate.push(body);
-      return Response.json({
-        translations: body.blocks.map((b) => ({ locator_id: b.locator_id, translated_text: "译文" })),
-        cache_hits: 0,
-      });
+    async translate() {
+      calls.translate += 1;
+      return Response.json({});
     },
-    async synthesizeTts(req) {
-      const body = await req.json();
-      calls.tts.push(body);
-      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    async synthesizeTts() {
+      calls.tts += 1;
+      return new Response();
     },
   };
 
   const result = await prewarmDiscoverArticle(
-    "https://aeon.co/videos/dexterity-yields-beauty-in-the-ancient-indigenous-art-of-grass-weaving",
+    "https://aeon.co/essays/example-essay",
     bucket,
     handlers
   );
 
-  assert.equal(result.status, "warmed");
-  assert.equal(calls.extract, 1);
-  assert.deepEqual(calls.summarize.sort(), ["en", "zh-Hans"]);
+  assert.equal(result.status, "disabled_by_policy");
+  assert.equal(result.reason, DISCOVER_PREWARM_DISABLED_REASON);
+  assert.equal(calls.extract, 0);
+  assert.equal(calls.summarize, 0);
+  assert.equal(calls.translate, 0);
+  assert.equal(calls.tts, 0);
+  assert.equal(result.summariesWarmed, 0);
   assert.equal(result.translatedBlocks, 0);
-  assert.equal(calls.translate.length, 0);
-  assert.equal(result.ttsBlocksWarmed, 3);
-  assert.equal(calls.tts[0].provider, DEFAULT_PREWARM_TTS_PROVIDER);
-  assert.equal(calls.tts[0].voice_id, DEFAULT_PREWARM_TTS_VOICE_ID);
-
-  // Second run hits completion marker and skips
-  const second = await prewarmDiscoverArticle(
-    "https://aeon.co/videos/dexterity-yields-beauty-in-the-ancient-indigenous-art-of-grass-weaving",
-    bucket,
-    handlers
-  );
-  assert.equal(second.status, "skipped_cached");
-  assert.equal(calls.extract, 1);
+  assert.equal(result.ttsBlocksWarmed, 0);
 });
 
-test("prewarmDiscoverArticle skips paywall_preview without calling summary/translation/TTS", async () => {
-  const bucket = createMemoryR2();
-  let llmCalled = false;
-  const result = await prewarmDiscoverArticle("https://example.com/paywalled", bucket, {
-    async extract() {
-      return Response.json({ title: "Locked", access_state: "paywall_preview", blocks: [] });
-    },
-    async summarize() {
-      llmCalled = true;
-      return Response.json({});
-    },
-    async translate() {
-      llmCalled = true;
-      return Response.json({});
-    },
-    async synthesizeTts() {
-      llmCalled = true;
-      return new Response();
-    },
-  });
-  assert.equal(result.status, "skipped_paywall");
-  assert.equal(llmCalled, false);
-});
-
-test("enqueueDiscoverPrewarmUrls deduplicates and skips already warmed URLs", async () => {
+test("enqueueDiscoverPrewarmUrls is a strict no-op with zero queue sends", async () => {
   const bucket = createMemoryR2();
   const sent = [];
   const queue = {
@@ -126,11 +79,79 @@ test("enqueueDiscoverPrewarmUrls deduplicates and skips already warmed URLs", as
   };
 
   const out = await enqueueDiscoverPrewarmUrls(
-    ["https://a.example/1#top", "https://a.example/1", "https://a.example/2"],
+    ["https://a.example/1", "https://a.example/2"],
     { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue },
-    { limit: 10 }
+    { limit: 10, force: true }
   );
-  assert.equal(out.enqueued, 2);
-  assert.equal(sent.length, 2);
-  assert.equal(sent[0].kind, "discover_prewarm");
+  assert.equal(out.enqueued, 0);
+  assert.equal(out.disabled, true);
+  assert.equal(out.reason, DISCOVER_PREWARM_DISABLED_REASON);
+  assert.equal(sent.length, 0);
+});
+
+test("legacy discover_prewarm queue messages are safely drained & acked without deleting shared queue or calling AI", async () => {
+  let ackCount = 0;
+  let fetchCalled = false;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    fetchCalled = true;
+    return new Response("unexpected", { status: 500 });
+  };
+
+  try {
+    const legacyMessages = [
+      {
+        id: "legacy-1",
+        attempts: 1,
+        body: {
+          kind: "discover_prewarm",
+          url: "https://aeon.co/essays/old-queued-article",
+          idempotencyKey: "discover-prewarm-1",
+          enqueuedAt: "2026-12-08T12:00:00Z",
+        },
+        ack() {
+          ackCount += 1;
+        },
+        retry() {
+          assert.fail("Legacy prewarm messages must be acked, not retried");
+        },
+      },
+    ];
+
+    const summary = drainLegacyPrewarmMessages(legacyMessages);
+    assert.equal(summary.drained, 1);
+    assert.equal(ackCount, 1);
+
+    // Also test full worker.queue() routing
+    ackCount = 0;
+    await worker.queue(
+      {
+        queue: "readerpod-import-jobs",
+        messages: legacyMessages,
+        ackAll() {},
+        retryAll() {},
+      },
+      { CONTENT_BUCKET: createMemoryR2() },
+      { waitUntil() {} }
+    );
+    assert.equal(ackCount, 1);
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("POST /v1/ops/discover/prewarm returns 410 Gone (DISCOVER_PREWARM_DISABLED)", async () => {
+  const resp = await worker.fetch(
+    new Request("https://api.readerpod.app/v1/ops/discover/prewarm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: "https://aeon.co/essays/test" }),
+    }),
+    { CONTENT_BUCKET: createMemoryR2() },
+    { waitUntil() {} }
+  );
+  assert.equal(resp.status, 410);
+  const body = await resp.json();
+  assert.equal(body.code, "DISCOVER_PREWARM_DISABLED");
 });

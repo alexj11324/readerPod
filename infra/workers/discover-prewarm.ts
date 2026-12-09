@@ -1,32 +1,29 @@
+/**
+ * Legacy Discover AI Pre-Warming Tombstone & Safe Queue Drain (2026-12-09 Decision — Issues #11 & #14, ADR-0014).
+ *
+ * All Discover background generative AI pre-warming (title/summary/full-text/batch translation,
+ * AI summary generation, full-article TTS including free Aria/Fish/MiMo/Edge TTS, and Podcast STT)
+ * is permanently DISABLED.
+ *
+ * - `enqueueDiscoverPrewarmUrls` is a strict no-op (zero queue sends).
+ * - `prewarmDiscoverArticle` is a strict no-op (zero extract/summarize/translate/synthesizeTts calls).
+ * - `drainLegacyPrewarmMessage` safely drains and acknowledges any legacy in-flight `discover_prewarm`
+ *   messages still sitting in `IMPORT_QUEUE` without deleting the shared queue or deleting existing
+ *   legitimate R2 cache objects (`cache/extract/v1/`, `cache/summaries/v1/`, `cache/tts/v1/`).
+ */
+
 import { sha256Hex } from "./r2-cache";
 
-export const DEFAULT_PREWARM_TTS_PROVIDER = "fish_audio";
-export const DEFAULT_PREWARM_TTS_VOICE_ID = "933563129e564b19a115bedd57b7406a"; // Aria (iOS default)
-export const PREWARM_SUMMARY_LANGUAGES: readonly string[] = ["en", "zh-Hans"];
-export const PREWARM_TRANSLATION_TARGET_LANG = "zh-Hans";
+export const DISCOVER_AI_PREWARM_ENABLED = false as const;
+export const DISCOVER_PREWARM_DISABLED_REASON = "discover_ai_prewarm_disabled_2026_12_09" as const;
+
+// Preserved read-only legacy constants for backward import compatibility only (never triggered).
+export const DEFAULT_PREWARM_TTS_PROVIDER = "disabled";
+export const DEFAULT_PREWARM_TTS_VOICE_ID = "";
+export const PREWARM_SUMMARY_LANGUAGES: readonly string[] = [];
+export const PREWARM_TRANSLATION_TARGET_LANG = "";
+
 const PREWARM_MARKER_TTL_MS = 24 * 60 * 60 * 1000;
-const TRANSLATION_BATCH_SIZE = 12;
-const MAX_TTS_BLOCKS_PER_ARTICLE = 80;
-const TTS_CONCURRENCY = 2;
-
-const TRANSLATABLE_BLOCK_TYPES = new Set([
-  "paragraph",
-  "heading",
-  "quote",
-  "list_item",
-  "caption",
-  "callout",
-  "lead",
-]);
-
-const SPOKEN_BLOCK_TYPES = new Set([
-  "paragraph",
-  "heading",
-  "quote",
-  "list_item",
-  "callout",
-  "lead",
-]);
 
 export interface DiscoverPrewarmQueueMessage {
   kind: "discover_prewarm";
@@ -45,32 +42,22 @@ export interface PrewarmHandlers {
 
 export interface PrewarmArticleResult {
   url: string;
-  status: "warmed" | "skipped_cached" | "skipped_paywall" | "skipped_empty" | "error";
-  title?: string;
-  extractCache?: string;
-  totalBlocks: number;
-  summariesWarmed: number;
-  summaryCacheHits: number;
-  translatedBlocks: number;
-  translationCacheHits: number;
-  ttsBlocksWarmed: number;
-  ttsCacheHits: number;
+  status: "disabled_by_policy";
+  reason: typeof DISCOVER_PREWARM_DISABLED_REASON;
+  totalBlocks: 0;
+  summariesWarmed: 0;
+  summaryCacheHits: 0;
+  translatedBlocks: 0;
+  translationCacheHits: 0;
+  ttsBlocksWarmed: 0;
+  ttsCacheHits: 0;
   durationMs: number;
-  error?: string;
 }
 
-interface ExtractedBlockLike {
-  locator_id?: string;
-  block_type?: string;
-  type?: string;
-  plain_text?: string;
-  text?: string;
-}
-
-interface ExtractedPayloadLike {
-  title?: string;
-  access_state?: string;
-  blocks?: ExtractedBlockLike[];
+export interface LegacyPrewarmDrainSummary {
+  drained: number;
+  urls: string[];
+  reason: typeof DISCOVER_PREWARM_DISABLED_REASON;
 }
 
 function canonicalizeUrl(rawUrl: string): string {
@@ -88,6 +75,10 @@ export async function prewarmMarkerKey(url: string): Promise<string> {
   return `cache/prewarm/v1/${hash}.json`;
 }
 
+/**
+ * Read-only compatibility helper for inspecting historical R2 prewarm markers without deleting
+ * legitimate historical cache artifacts.
+ */
 export async function isArticlePrewarmed(
   url: string,
   bucket?: R2Bucket
@@ -105,301 +96,73 @@ export async function isArticlePrewarmed(
   }
 }
 
+/**
+ * Disabled per 2026-12-09 Issue #11 / #14. Never enqueues Discover pre-warming messages.
+ */
 export async function enqueueDiscoverPrewarmUrls(
-  urls: string[],
-  env: {
+  _urls: string[],
+  _env: {
     CONTENT_BUCKET?: R2Bucket;
     IMPORT_QUEUE?: Queue<unknown>;
   },
-  options?: { limit?: number; force?: boolean }
-): Promise<{ enqueued: number; skippedAlreadyWarm: number; urls: string[] }> {
-  const limit = Math.max(1, Math.min(options?.limit ?? 30, 60));
-  const force = options?.force === true;
-  if (!env.IMPORT_QUEUE) {
-    return { enqueued: 0, skippedAlreadyWarm: 0, urls: [] };
-  }
-
-  const seen = new Set<string>();
-  const uniqueUrls: string[] = [];
-  for (const raw of urls) {
-    const clean = canonicalizeUrl(raw);
-    if (!clean || (!clean.startsWith("http://") && !clean.startsWith("https://"))) continue;
-    if (seen.has(clean)) continue;
-    seen.add(clean);
-    uniqueUrls.push(clean);
-    if (uniqueUrls.length >= limit) break;
-  }
-
-  const enqueuedUrls: string[] = [];
-  let skippedAlreadyWarm = 0;
-  const nowIso = new Date().toISOString();
-
-  for (const url of uniqueUrls) {
-    if (!force && (await isArticlePrewarmed(url, env.CONTENT_BUCKET))) {
-      skippedAlreadyWarm += 1;
-      continue;
-    }
-    const urlHash = await sha256Hex(url);
-    const msg: DiscoverPrewarmQueueMessage = {
-      kind: "discover_prewarm",
-      url,
-      idempotencyKey: `discover-prewarm-${urlHash.slice(0, 16)}`,
-      enqueuedAt: nowIso,
-      ...(force ? { force: true } : {}),
-    };
-    try {
-      await env.IMPORT_QUEUE.send(msg);
-      enqueuedUrls.push(url);
-    } catch {
-      // Keep enqueueing remaining articles if one queue send fails transiently
-    }
-  }
-
+  _options?: { limit?: number; force?: boolean }
+): Promise<{
+  enqueued: 0;
+  skippedAlreadyWarm: 0;
+  disabled: true;
+  reason: typeof DISCOVER_PREWARM_DISABLED_REASON;
+  urls: [];
+}> {
   return {
-    enqueued: enqueuedUrls.length,
-    skippedAlreadyWarm,
-    urls: enqueuedUrls,
+    enqueued: 0,
+    skippedAlreadyWarm: 0,
+    disabled: true,
+    reason: DISCOVER_PREWARM_DISABLED_REASON,
+    urls: [],
   };
 }
 
+/**
+ * Disabled per 2026-12-09 Issue #11 / #14. Guarantees ZERO extract, summary, translation, or TTS calls.
+ */
 export async function prewarmDiscoverArticle(
   rawUrl: string,
-  bucket: R2Bucket | undefined,
-  handlers: PrewarmHandlers,
-  options?: { force?: boolean; skipTts?: boolean; includeTranslation?: boolean }
+  _bucket: R2Bucket | undefined,
+  _handlers: PrewarmHandlers,
+  _options?: { force?: boolean; skipTts?: boolean; includeTranslation?: boolean }
 ): Promise<PrewarmArticleResult> {
-  const startedAt = Date.now();
-  const url = canonicalizeUrl(rawUrl);
-  const force = options?.force === true;
-
-  if (!force && (await isArticlePrewarmed(url, bucket))) {
-    return {
-      url,
-      status: "skipped_cached",
-      totalBlocks: 0,
-      summariesWarmed: 0,
-      summaryCacheHits: 0,
-      translatedBlocks: 0,
-      translationCacheHits: 0,
-      ttsBlocksWarmed: 0,
-      ttsCacheHits: 0,
-      durationMs: Date.now() - startedAt,
-    };
-  }
-
-  // Stage 1: Extract full article + video metadata (populates cache/extract/v1/)
-  const extractReq = new Request("https://internal.readerpod/v1/extract", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url, ...(force ? { force_refresh: true } : {}) }),
-  });
-  const extractRes = await handlers.extract(extractReq);
-  if (!extractRes.ok) {
-    return {
-      url,
-      status: "error",
-      totalBlocks: 0,
-      summariesWarmed: 0,
-      summaryCacheHits: 0,
-      translatedBlocks: 0,
-      translationCacheHits: 0,
-      ttsBlocksWarmed: 0,
-      ttsCacheHits: 0,
-      durationMs: Date.now() - startedAt,
-      error: `extract_http_${extractRes.status}`,
-    };
-  }
-
-  const extractCache = extractRes.headers.get("X-ReaderPod-Cache") || "MISS";
-  const extracted = (await extractRes.json()) as ExtractedPayloadLike;
-  if (extracted.access_state === "paywall_preview") {
-    return {
-      url,
-      status: "skipped_paywall",
-      title: extracted.title,
-      extractCache,
-      totalBlocks: 0,
-      summariesWarmed: 0,
-      summaryCacheHits: 0,
-      translatedBlocks: 0,
-      translationCacheHits: 0,
-      ttsBlocksWarmed: 0,
-      ttsCacheHits: 0,
-      durationMs: Date.now() - startedAt,
-    };
-  }
-
-  const blocks = Array.isArray(extracted.blocks) ? extracted.blocks : [];
-  const textBlocks = blocks
-    .map((b, idx) => ({
-      locator_id: (b.locator_id || `blk_${idx}`).trim(),
-      block_type: (b.block_type || b.type || "paragraph").toLowerCase(),
-      plain_text: (b.plain_text || b.text || "").trim(),
-    }))
-    .filter((b) => b.plain_text.length >= 2);
-
-  if (textBlocks.length === 0) {
-    return {
-      url,
-      status: "skipped_empty",
-      title: extracted.title,
-      extractCache,
-      totalBlocks: 0,
-      summariesWarmed: 0,
-      summaryCacheHits: 0,
-      translatedBlocks: 0,
-      translationCacheHits: 0,
-      ttsBlocksWarmed: 0,
-      ttsCacheHits: 0,
-      durationMs: Date.now() - startedAt,
-    };
-  }
-
-  // Stage 2: Pre-warm structured AI Summary for both en and zh-Hans (cache/summaries/v1/)
-  let summariesWarmed = 0;
-  let summaryCacheHits = 0;
-  const summaryBlocksPayload = textBlocks.slice(0, 60).map((b) => ({
-    locator_id: b.locator_id,
-    plain_text: b.plain_text,
-    text: b.plain_text,
-  }));
-
-  await Promise.all(
-    PREWARM_SUMMARY_LANGUAGES.map(async (lang) => {
-      try {
-        const sumReq = new Request("https://internal.readerpod/v1/co-reader/co-reader/summary", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            article_title: extracted.title || "",
-            target_language: lang,
-            blocks: summaryBlocksPayload,
-          }),
-        });
-        const sumRes = await handlers.summarize(sumReq);
-        if (sumRes.ok) {
-          summariesWarmed += 1;
-          if (sumRes.headers.get("X-ReaderPod-Cache") === "HIT") {
-            summaryCacheHits += 1;
-          }
-        }
-      } catch {
-        // Non-fatal: continue warming remaining stages
-      }
-    })
-  );
-
-  // Stage 3: Full-article translation pre-warming is OFF by default (on-demand viewport
-  // translation still caches into R2). Enable only when explicitly requested.
-  let translatedBlocks = 0;
-  let translationCacheHits = 0;
-
-  if (options?.includeTranslation === true) {
-    const translatable = textBlocks.filter((b) => TRANSLATABLE_BLOCK_TYPES.has(b.block_type));
-    for (let i = 0; i < translatable.length; i += TRANSLATION_BATCH_SIZE) {
-      const chunk = translatable.slice(i, i + TRANSLATION_BATCH_SIZE);
-      try {
-        const trReq = new Request("https://internal.readerpod/v1/translations/blocks", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            target_language: PREWARM_TRANSLATION_TARGET_LANG,
-            blocks: chunk.map((b) => ({ locator_id: b.locator_id, text: b.plain_text })),
-          }),
-        });
-        const trRes = await handlers.translate(trReq);
-        if (trRes.ok) {
-          const trJson = (await trRes.json()) as {
-            translations?: unknown[];
-            cache_hits?: number;
-          };
-          translatedBlocks += Array.isArray(trJson.translations) ? trJson.translations.length : chunk.length;
-          translationCacheHits += typeof trJson.cache_hits === "number" ? trJson.cache_hits : 0;
-        }
-      } catch {
-        // Non-fatal: continue remaining batches
-      }
-    }
-  }
-
-  // Stage 4: Pre-warm FULL-ARTICLE TTS audio (default iOS voice Aria / fish_audio) for every spoken block
-  let ttsBlocksWarmed = 0;
-  let ttsCacheHits = 0;
-
-  if (!options?.skipTts) {
-    const spoken = textBlocks
-      .filter((b) => SPOKEN_BLOCK_TYPES.has(b.block_type))
-      .slice(0, MAX_TTS_BLOCKS_PER_ARTICLE);
-
-    let cursor = 0;
-    const worker = async () => {
-      while (cursor < spoken.length) {
-        const idx = cursor;
-        cursor += 1;
-        const block = spoken[idx];
-        try {
-          const ttsReq = new Request("https://internal.readerpod/v1/reader-audio/audio/synthesize", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              text: block.plain_text.slice(0, 3800),
-              provider: DEFAULT_PREWARM_TTS_PROVIDER,
-              voice_id: DEFAULT_PREWARM_TTS_VOICE_ID,
-            }),
-          });
-          const ttsRes = await handlers.synthesizeTts(ttsReq);
-          if (ttsRes.ok) {
-            ttsBlocksWarmed += 1;
-            if (ttsRes.headers.get("X-ReaderPod-Cache") === "HIT") {
-              ttsCacheHits += 1;
-            }
-            // Drain body so Cloudflare Worker fetch streams close cleanly
-            await ttsRes.arrayBuffer();
-          }
-        } catch {
-          // Non-fatal: continue warming remaining paragraphs
-        }
-      }
-    };
-
-    const workers = Array.from({ length: Math.min(TTS_CONCURRENCY, spoken.length) }, () => worker());
-    await Promise.all(workers);
-  }
-
-  // Record completion marker in R2 so cron skips already-warmed articles for 24h
-  if (bucket) {
-    const key = await prewarmMarkerKey(url);
-    try {
-      await bucket.put(
-        key,
-        JSON.stringify({
-          url,
-          title: extracted.title || "",
-          total_blocks: textBlocks.length,
-          summaries_warmed: summariesWarmed,
-          translated_blocks: translatedBlocks,
-          tts_blocks_warmed: ttsBlocksWarmed,
-          warmed_at: Date.now(),
-        }),
-        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-      );
-    } catch {
-      // Ignore marker write error
-    }
-  }
-
   return {
-    url,
-    status: "warmed",
-    title: extracted.title,
-    extractCache,
-    totalBlocks: textBlocks.length,
-    summariesWarmed,
-    summaryCacheHits,
-    translatedBlocks,
-    translationCacheHits,
-    ttsBlocksWarmed,
-    ttsCacheHits,
-    durationMs: Date.now() - startedAt,
+    url: canonicalizeUrl(rawUrl),
+    status: "disabled_by_policy",
+    reason: DISCOVER_PREWARM_DISABLED_REASON,
+    totalBlocks: 0,
+    summariesWarmed: 0,
+    summaryCacheHits: 0,
+    translatedBlocks: 0,
+    translationCacheHits: 0,
+    ttsBlocksWarmed: 0,
+    ttsCacheHits: 0,
+    durationMs: 0,
+  };
+}
+
+/**
+ * Safely drains legacy `kind: "discover_prewarm"` messages from `IMPORT_QUEUE` by acknowledging
+ * them without invoking any extraction, translation, summary, TTS, or STT providers.
+ */
+export function drainLegacyPrewarmMessages(
+  messages: ReadonlyArray<{ body: DiscoverPrewarmQueueMessage; ack: () => void }>
+): LegacyPrewarmDrainSummary {
+  const urls: string[] = [];
+  for (const msg of messages) {
+    if (msg.body?.url) {
+      urls.push(canonicalizeUrl(msg.body.url));
+    }
+    msg.ack();
+  }
+  return {
+    drained: messages.length,
+    urls,
+    reason: DISCOVER_PREWARM_DISABLED_REASON,
   };
 }

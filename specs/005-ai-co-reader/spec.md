@@ -4,9 +4,14 @@
 
 **Created**: 2026-12-07
 
-**Last Updated**: 2026-12-07
+**Last Updated**: 2026-12-09
 
-**Status**: Reviewed (Aligned with Constitution v1.1.0, ADRs 0001–0005 & Issue #1 P0 Scope)
+**Status**: Active — Canonical Folio Naming & 2026-12-09 Zero-Background-Summary Amendment (Issues `#1`, `#11`, `#14`)
+
+> **2026-12-09 Amendment (Binding)**:
+> - **Canonical Name**: The built-in AI reading assistant is named **Folio** across all files, symbols, prompts, and user-facing copy (superseding legacy `Co-Reader` naming).
+> - **Zero Discover Background Summary Pre-Warming**: Discover background jobs, Cron, Queues, save, open, refresh, and sync MUST NOT trigger Folio summary generation (`#11`, `#14`, `ADR-0014`).
+> - **User-Initiated On-Demand Folio Remains Intact**: In-reader Folio summary, Q&A, selected-text explanations, and verifiable `locator_id` citations execute strictly on explicit user request, checking authorized R2 cache first (`cache/summaries/v1/`). Future Folio Inbox/feed-catchup/weekly-recap workflows (P1) may reuse persisted Jev `ArticleDecision` metadata only when explicitly triggered or configured by the user.
 
 **Input**: Issue #1 Section P0.7 ("AI Co-Reader 与可验证引用") — Selected-text & current-article Q&A, terminology explanations, and background context directly inside the reader; verifiable inline citations strictly bound to canonical `locator_id` blocks (strip or flag hallucinated citations before rendering); clear visual distinction between in-article evidence and optional external retrieval; graceful offline degradation; language-agnostic architecture (`en` -> `zh-Hans` launch priority); Cloudflare AI Gateway (`/compat`) + `openai` Python SDK routing.
 

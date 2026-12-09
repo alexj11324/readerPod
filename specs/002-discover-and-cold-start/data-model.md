@@ -1,6 +1,11 @@
 # Data Model: Global Content Discovery, Cold Start & Explainable Ranking
 
-**Feature**: `002-discover-and-cold-start` | **Date**: 2026-12-07 | **Spec**: [spec.md](spec.md)
+**Feature**: `002-discover-and-cold-start` | **Date**: 2026-12-09 (Discover V2 Revision) | **Spec**: [spec.md](spec.md)
+
+> **2026-12-09 Discover V2 Schema Delta (`0004_discover_v2_jev_and_supply`)**:
+> - `DiscoverySource`: adds `source_category`, `license_status` (`verified_commercial|verified_public_feed|unverified|restricted`, default `unverified`), `license_evidence_url`, `display_scope`, `discovery_method`, `feed_verified_at`, `daily_candidate_budget`, `is_withdrawn`; `poll_interval_minutes` default raised to `1440` (24h).
+> - `CatalogItem`: `published_at` is now nullable (never backfilled with ingestion time; `discovered_at` tracks discovery timestamp separately), `quality_score` is now nullable (unassessed = `NULL`, never fabricated `0.92`), adds `quality_score_source`, `content_kind` (`article|x_article|x_post|podcast_episode|video`), `rights_state` (`metadata_only|public_or_licensed_full|authorized_private_full|partial_preview|access_restricted|transient_error|withdrawn`), `license_basis`, `content_hash`, `content_version`, `external_guid`, `audio_enclosure_url`, `duration_seconds`, `triage_action`, `canonical_duplicate_of`, `event_cluster_id`. Legacy `embedding` and `UserPreference.interest_embedding` remain nullable for safe compatibility only (zero writes/reads in Discover V2).
+> - New Zone A / Governance tables: `CuratorProfile`, `ArticleDiscoveryEvidence`, `ArticleDecision` (persisted Jev classification/triage/composite score keyed by `(catalog_item, content_version, evidence_level, question_set_version)`), `ArticlePairRelation` (semantic dedup & directed related-value judgements), `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger` (7-day zero-background-AI & cost audit), `ProviderCallLedger`.
 
 ## 1. Entity Relationship Overview
 

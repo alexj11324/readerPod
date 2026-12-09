@@ -325,7 +325,30 @@ def test_web_partial_extraction_escalates_to_firecrawl_when_configured():
         },
         provider_name="firecrawl",
     )
-    service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+    # Default fail-closed: paid Firecrawl Cloud must NOT run unless explicitly opted in
+    default_service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+    default_result = default_service.extract(url)
+    assert firecrawl.calls == []
+    assert default_result.provider_used == "defuddle"
+
+    # Discover context NEVER escalates to paid Firecrawl Cloud even when allow_paid_fallback=True
+    discover_service = ContentExtractionService(
+        primary_fetcher=primary,
+        firecrawl_provider=firecrawl,
+        allow_paid_fallback=True,
+        context="discover",
+    )
+    discover_service.extract(url)
+    assert firecrawl.calls == []
+
+    # Explicit non-Discover reader opt-in allows paid Firecrawl Cloud fallback
+    primary.calls.clear()
+    service = ContentExtractionService(
+        primary_fetcher=primary,
+        firecrawl_provider=firecrawl,
+        allow_paid_fallback=True,
+        context="reader",
+    )
 
     result = service.extract(url)
 
@@ -364,6 +387,8 @@ def test_firecrawl_provider_adapter_parses_markdown_and_sends_bearer_token():
     service = ContentExtractionService(
         primary_fetcher=StubFetcher(responses={}),
         firecrawl_provider=provider,
+        allow_paid_fallback=True,
+        context="reader",
     )
 
     result = service.extract("https://example.com/md-post")

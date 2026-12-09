@@ -156,7 +156,7 @@ def test_language_preferences_defaults_and_bcp47_validation(trans_client):
     assert body["preferred_read_lang"] == "zh-Hans"
     assert body["preferred_audio_lang"] == "zh-Hans"
     assert body["default_reader_mode"] == "original"
-    assert body["translate_discover_cards"] is True
+    assert body["translate_discover_cards"] is False
 
     # Language-agnostic update to Japanese + bilingual mode
     patch_resp = trans_client.patch(
@@ -165,7 +165,7 @@ def test_language_preferences_defaults_and_bcp47_validation(trans_client):
             "preferred_read_lang": "ja",
             "preferred_audio_lang": "es",
             "default_reader_mode": "bilingual",
-            "translate_discover_cards": False,
+            "translate_discover_cards": True,
         },
         headers={"Authorization": "Bearer tok-alice"},
     )
@@ -174,7 +174,7 @@ def test_language_preferences_defaults_and_bcp47_validation(trans_client):
     assert updated["preferred_read_lang"] == "ja"
     assert updated["preferred_audio_lang"] == "es"
     assert updated["default_reader_mode"] == "bilingual"
-    assert updated["translate_discover_cards"] is False
+    assert updated["translate_discover_cards"] is True
 
     # Invalid BCP-47 tag -> 400
     bad = trans_client.patch(

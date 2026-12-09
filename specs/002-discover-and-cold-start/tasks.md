@@ -2,9 +2,23 @@
 description: "Actionable, user-story-sliced implementation tasks for 002-discover-and-cold-start (aligned with Constitution v1.1.0 & ADRs 0001-0005)"
 ---
 
-# Tasks: Global Content Discovery, Cold Start & Explainable Ranking
+# Tasks: Global Content Discovery, Cold Start & Explainable Ranking (Discover V2 — 2026-12-09)
 
-**Input**: Design documents from `/specs/002-discover-and-cold-start/` and accepted ADRs `0001`–`0005`
+**Input**: Design documents from `/specs/002-discover-and-cold-start/` and accepted ADRs `0001`–`0006`, `ADR-0011`, `ADR-0014`
+
+> **2026-12-09 Discover V2 Task Alignment**: Superseded tasks (`T006` embedding generator, `pgvector` HNSW dependency, Google Ranking API, Discover background AI pre-warming) are replaced by Phase V2 tasks below.
+
+## Phase V2: 2026-12-09 Discover V2 Implementation (Issues `#1`, `#5`, `#7`, `#8`, `#9`, `#11`, `#14`)
+
+- [x] V2-001 Install official TypeSafe Agent Skill (`.agents/skills/typesafe-ai/SKILL.md`) and `typesafe-sdk==0.7.6`
+- [x] V2-002 Update conflicting ADRs (`ADR-0011`, `ADR-0014`, `docs/adr/README.md`) and Specs (`002`, `003`, `005`) to 2026-12-09 Discover V2 contract
+- [ ] V2-003 Disable Discover background AI pre-warming across `infra/workers/discover-prewarm.ts`, `infra/workers/index.ts`, and `infra/wrangler.jsonc` (once-per-24h Discover Cron, safe legacy queue drain, `POST /v1/ops/discover/prewarm` -> 410, paid search disabled by default)
+- [ ] V2-004 Implement server-side free FxTwitter X Article/Post extraction + free-first extraction waterfall (`dom_readability` → `firecrawl_local` → `cf_browser_run`, paid cloud disabled by default) in `infra/workers/extract.ts` and `backend/apps/extraction/service.py`
+- [ ] V2-005 Upgrade `infra/workers/discover.ts` to 24h TTL, full qualified catalog retention, expanded free-first sources (Kagi Small Web, HN, Lobsters, Techmeme, Longreads, AL Daily, Apple Podcasts Top Episodes; XWorkMind disabled), honest `published_at`/`summary`, and remove Google Ranking API dependency (`infra/workers/jev.ts` optional Jev adapter)
+- [ ] V2-006 Add incremental Django migration `0004_discover_v2_jev_and_supply` (`DiscoverySource` licensing/24h fields, `CatalogItem` nullable `published_at`/`quality_score`/podcast/rights/triage fields, `CuratorProfile`, `ArticleDiscoveryEvidence`, `ArticleDecision`, `ArticlePairRelation`, `DiscoverRecommendationSnapshot`, `DiscoverDailyRunLedger`, `ProviderCallLedger`)
+- [ ] V2-007 Implement TypeSafe Jev System One engine (`backend/apps/discovery/jev/client.py`, `questions.py`, `scoring.py`) with `$5/mo` hard budget cap, 429 `Retry-After` backoff, privacy guard, truth-table triage, composite scoring, semantic dedup, and selective rerank
+- [ ] V2-008 Implement free-first daily supply pipeline (`backend/apps/discovery/supply.py`), bounded SQL recall (`backend/apps/discovery/service.py`), snapshot caching, and offline eval + 7-day zero-background-AI verification gate (`backend/apps/discovery/evals.py`, `scripts/discover-v2-gate.sh`)
+- [ ] V2-009 Verify iOS client DTO compatibility (`published_at: null`, empty `summary`, `content_kind`, zero background AI on save/open/refresh/sync) and run all architecture/contract/test gates
 **Prerequisites**: `spec.md`, `plan.md`, `data-model.md`, `contracts/discover-api.yaml`, and `001-article-import-and-library` canonical article & `Queue` contracts
 
 ## Format: `[ID] [P?] [Story] Description`

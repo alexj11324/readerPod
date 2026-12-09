@@ -37,14 +37,15 @@ import {
   handleDiscoverRelated,
   handleDiscoverSectionPage,
   handleDiscoverSignals,
+  isDailyDiscoverRunDue,
   refreshDiscoverCatalog,
 } from "./discover";
 import {
-  enqueueDiscoverPrewarmUrls,
-  prewarmDiscoverArticle,
+  DISCOVER_PREWARM_DISABLED_REASON,
+  drainLegacyPrewarmMessages,
   type DiscoverPrewarmQueueMessage,
-  type PrewarmHandlers,
 } from "./discover-prewarm";
+import type { AiBindingLike } from "./jev";
 import {
   BLOCK_TRANSLATION_SCHEMA,
   FOLIO_QA_PROMPT_VERSION,
@@ -58,6 +59,7 @@ import {
 
 export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET"> {
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  AI?: AiBindingLike;
   EMAIL?: SendEmail;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
@@ -79,6 +81,16 @@ export interface Env extends IngestionEnv, Omit<IntegrationsEnv, "CONTENT_BUCKET
   APIFY_API_TOKEN?: string;
   EXA_API_KEY?: string;
   FIRECRAWL_API_KEY?: string;
+  FIRECRAWL_LOCAL_URL?: string;
+  CF_BROWSER_RUN_URL?: string;
+  CF_BROWSER_RUN_TOKEN?: string;
+  ALLOW_PAID_EXTRACTION_FALLBACK?: string;
+  DISCOVER_ALLOW_PAID_SEARCH?: string;
+  TYPESAFE_API_KEY?: string;
+  JEV_MODEL?: string;
+  JEV_BASE_URL?: string;
+  JEV_MONTHLY_BUDGET_USD?: string;
+  DISCOVER_JEV_PERSONALIZED_RERANK?: string;
   EXTRACTION_DOMAIN_BLOCKLIST?: string;
   EXTRACTION_BLOCKLIST_EXTRA?: string;
   PAYWALL_ALLOWLIST_DOMAINS?: string;
@@ -1234,6 +1246,26 @@ async function handleDiscoverySearch(request: Request, env: Env): Promise<Respon
 
     const maxResults = Math.min(Math.max(Math.floor(Number(body.max_results) || 8), 1), 10);
     const includeBlocklisted = body.include_blocklisted === true;
+
+    // Discover V2 (2026-12-09, Issue #11): Paid search (Exa / Apify) is DISABLED by default.
+    // Must never execute automatically even if API keys are present in env.
+    if ((env.DISCOVER_ALLOW_PAID_SEARCH || "").trim().toLowerCase() !== "true") {
+      return Response.json(
+        {
+          query,
+          provider: "none",
+          results: [],
+          filtered_blocklisted_count: 0,
+          skipped_providers: ["exa_search", "apify_google_search"],
+          disabled_by_policy: true,
+        },
+        {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        }
+      );
+    }
+
     const skippedProviders: string[] = [];
     const combined: SearchResultItem[] = [];
     const seenUrls = new Set<string>();
@@ -1705,6 +1737,17 @@ export class DjangoBackendContainer extends Container<Env> {
       ...(env.PAYWALL_ALLOWLIST_DOMAINS
         ? { PAYWALL_ALLOWLIST_DOMAINS: env.PAYWALL_ALLOWLIST_DOMAINS }
         : {}),
+      ...(env.TYPESAFE_API_KEY ? { TYPESAFE_API_KEY: env.TYPESAFE_API_KEY } : {}),
+      ...(env.JEV_MODEL ? { JEV_MODEL: env.JEV_MODEL } : {}),
+      ...(env.JEV_MONTHLY_BUDGET_USD ? { JEV_MONTHLY_BUDGET_USD: env.JEV_MONTHLY_BUDGET_USD } : {}),
+      ...(env.FIRECRAWL_LOCAL_URL ? { FIRECRAWL_LOCAL_URL: env.FIRECRAWL_LOCAL_URL } : {}),
+      ...(env.CF_BROWSER_RUN_URL ? { CF_BROWSER_RUN_URL: env.CF_BROWSER_RUN_URL } : {}),
+      ...(env.ALLOW_PAID_EXTRACTION_FALLBACK
+        ? { ALLOW_PAID_EXTRACTION_FALLBACK: env.ALLOW_PAID_EXTRACTION_FALLBACK }
+        : {}),
+      ...(env.DISCOVER_JEV_PERSONALIZED_RERANK
+        ? { DISCOVER_JEV_PERSONALIZED_RERANK: env.DISCOVER_JEV_PERSONALIZED_RERANK }
+        : {}),
     };
   }
 }
@@ -1732,38 +1775,15 @@ export default {
       return handleOpsCanary(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/ops/discover/prewarm") {
-      const body = (await request.json().catch(() => ({}))) as {
-        url?: string;
-        enqueue_top?: number;
-        force?: boolean;
-        skip_tts?: boolean;
-      };
-      const handlers: PrewarmHandlers = {
-        extract: (req) => handleWebExtract(req, env, ctx),
-        summarize: (req) => handleLiveCoReaderAsk(req, env, true, ctx),
-        translate: (req) => handleLiveBlockTranslation(req, env, ctx),
-        synthesizeTts: (req) => handleCachedTtsSynthesize(req, env, ctx),
-      };
-      if (body.url && body.url.trim()) {
-        const result = await prewarmDiscoverArticle(body.url.trim(), env.CONTENT_BUCKET, handlers, {
-          force: body.force === true,
-          skipTts: body.skip_tts === true,
-        });
-        return Response.json(result, { status: result.status === "error" ? 502 : 200 });
-      }
-      const catalog = await refreshDiscoverCatalog(env, ctx);
-      const urls = catalog.items.map((item) => item.canonical_url);
-      const queued = await enqueueDiscoverPrewarmUrls(urls, env, {
-        limit: typeof body.enqueue_top === "number" ? body.enqueue_top : 30,
-        force: body.force === true,
-      });
+      // Discover V2 (2026-12-09, Issues #11 & #14, ADR-0014): Background AI pre-warming is permanently disabled.
       return Response.json(
         {
-          status: "queued",
-          catalog_items: catalog.items.length,
-          ...queued,
+          code: "DISCOVER_PREWARM_DISABLED",
+          reason: DISCOVER_PREWARM_DISABLED_REASON,
+          message:
+            "Discover background AI pre-warming (translation, summaries, TTS, STT) is permanently disabled per 2026-12-09 ADR-0014. User-initiated on-demand Reader actions remain active.",
         },
-        { status: 202 }
+        { status: 410, headers: { "Cache-Control": "no-store" } }
       );
     }
     if (!isBackendReservedPath(url.pathname)) {
@@ -1969,6 +1989,26 @@ export default {
   ): Promise<void> {
     const scheduledDate = new Date(controller.scheduledTime || Date.now());
     const scheduledIso = scheduledDate.toISOString();
+    const todayUtc = scheduledIso.slice(0, 10);
+    const cronExpr = (controller.cron || "").trim();
+
+    // 1. Daily 24-hour public Discover collection Cron (`0 5 * * *`, idempotent once per UTC day).
+    //    ZERO background translation, summary, TTS, STT, embedding, or paid-search pre-warming!
+    const isDailyDiscoverTick =
+      cronExpr === "0 5 * * *" ||
+      (!cronExpr && scheduledDate.getUTCHours() === 5 && scheduledDate.getUTCMinutes() === 0);
+    if (isDailyDiscoverTick) {
+      try {
+        if (await isDailyDiscoverRunDue(env, todayUtc)) {
+          await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: todayUtc });
+        }
+      } catch {
+        // Discover daily refresh failures are logged/reported via PostHog; never break other schedules
+      }
+      return;
+    }
+
+    // 2. User-subscribed Inbox RSS polling (`*/15 * * * *`) — preserves independent user feed contract
     const bucket = scheduledIso.slice(0, 16);
     await env.RSS_QUEUE.send({
       kind: "poll_due_feeds",
@@ -1976,18 +2016,8 @@ export default {
       idempotencyKey: `cron-rss-due-${bucket}`,
     });
 
-    // Refresh live Discover RSS/Atom catalog & run L3 synthetic canary every 30 minutes (on :00 and :30 cron ticks)
+    // 3. L3 synthetic canary on :00 and :30 ticks (non-AI extraction health check)
     if (scheduledDate.getUTCMinutes() % 30 === 0) {
-      try {
-        const snapshot = await refreshDiscoverCatalog(env, ctx);
-        await enqueueDiscoverPrewarmUrls(
-          snapshot.items.map((item) => item.canonical_url),
-          env,
-          { limit: 30 }
-        );
-      } catch {
-        // Discover refresh/prewarm failures are reported via PostHog; never fail RSS polling cron
-      }
       try {
         await runScheduledSyntheticCanary(controller, env, ctx);
       } catch {
@@ -2013,23 +2043,10 @@ export default {
       }
     }
 
+    // Safely drain legacy `discover_prewarm` messages without invoking any AI/TTS/translation/summary
+    // providers and without deleting the shared `IMPORT_QUEUE` or affecting `import_job` messages.
     if (prewarmMessages.length > 0) {
-      const handlers: PrewarmHandlers = {
-        extract: (req) => handleWebExtract(req, env, ctx),
-        summarize: (req) => handleLiveCoReaderAsk(req, env, true, ctx),
-        translate: (req) => handleLiveBlockTranslation(req, env, ctx),
-        synthesizeTts: (req) => handleCachedTtsSynthesize(req, env, ctx),
-      };
-      for (const msg of prewarmMessages) {
-        try {
-          await prewarmDiscoverArticle(msg.body.url, env.CONTENT_BUCKET, handlers, {
-            force: msg.body.force === true,
-          });
-          msg.ack();
-        } catch {
-          msg.retry({ delaySeconds: 60 });
-        }
-      }
+      drainLegacyPrewarmMessages(prewarmMessages);
     }
 
     if (ingestionMessages.length > 0) {

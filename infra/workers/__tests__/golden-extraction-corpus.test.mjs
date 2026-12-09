@@ -106,8 +106,23 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     };
 
     try {
+      // 1. Default fail-closed: paid Exa fallback MUST NOT execute without explicit ALLOW_PAID_EXTRACTION_FALLBACK=true
+      const blockedDefault = await handleWebExtract(makeExtractRequest({ url }), {
+        EXA_API_KEY: "test-exa-key",
+      });
+      assert.equal(blockedDefault.status, 502);
+
+      // 2. Discover context ALWAYS blocks paid fallback even if ALLOW_PAID_EXTRACTION_FALLBACK=true
+      const blockedDiscover = await handleWebExtract(
+        makeExtractRequest({ url, context: "discover" }),
+        { EXA_API_KEY: "test-exa-key", ALLOW_PAID_EXTRACTION_FALLBACK: "true" }
+      );
+      assert.equal(blockedDiscover.status, 502);
+
+      // 3. Explicitly approved user-initiated extraction allows Exa markdown fallback & promotes cover cleanly
       const response = await handleWebExtract(makeExtractRequest({ url }), {
         EXA_API_KEY: "test-exa-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
       });
       assert.equal(response.status, 200);
       const data = await response.json();

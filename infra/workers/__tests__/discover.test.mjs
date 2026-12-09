@@ -4,14 +4,26 @@ import { beforeEach, describe, it } from "node:test";
 import worker from "../index.ts";
 import {
   CURATED_DISCOVER_SOURCES,
+  DISCOVER_CADENCE_HOURS,
   VALID_DISCOVER_SECTIONS,
   applyPublisherDiversityCap,
   canonicalizeUrl,
+  isDailyDiscoverRunDue,
+  isDiscoverSourcePermitted,
+  parseApplePodcastsTopEpisodesJson,
   parseRssOrAtomFeed,
+  parseXWorkMindRankingsHtml,
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
 } from "../discover.ts";
+import {
+  extractXPostOrArticleViaFxTwitter,
+  handleWebExtract,
+  isFirecrawlCloudEndpoint,
+  parseXStatusUrl,
+} from "../extract.ts";
+import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
 
 function makeMemoryR2Bucket() {
   const store = new Map();
@@ -225,7 +237,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     );
     assert.equal(feedResp.status, 200);
     const feed = await feedResp.json();
-    assert.equal(feed.ranking_engine, "hybrid_semantic_freshness");
+    assert.equal(feed.ranking_engine, "sql_rules_hybrid");
     assert.equal(feed.personalization_state, "personalized");
     assert.deepEqual(
       feed.sections.map((s) => s.slug),
@@ -364,38 +376,263 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.ok(direct[0].title.toLowerCase().includes("ai"));
   });
 
-  it("uses google_ranking_api when Discovery Engine credentials are configured", async () => {
+  it("NEVER calls Google Ranking API even when legacy credentials are present, and routes TypeSafe Jev via native Cloudflare env.AI binding", async () => {
     const bucket = makeMemoryR2Bucket();
     const snapshot = buildSyntheticSnapshot();
     await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
 
+    let googleCalled = false;
+    let jevCalls = 0;
+    const bindingCalls = [];
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (target.includes("discoveryengine.googleapis.com")) {
-        return Response.json({
-          records: [
-            { id: "id-deep-phil-1", score: 0.99 },
-            { id: "id-short-ai-1", score: 0.95 },
-          ],
-        });
+        googleCalled = true;
+        return Response.json({ records: [] });
       }
       return new Response("unexpected", { status: 500 });
     };
 
+    const mockAiBinding = {
+      async run(model, inputs, options) {
+        jevCalls += 1;
+        bindingCalls.push({ model, inputs, options });
+        const title = String(inputs?.state?.candidate?.title || "");
+        const high = title.toLowerCase().includes("consciousness");
+        return {
+          model: "jev-1.14.0",
+          answers: {
+            relevance: {
+              type: "score",
+              score: high ? 2.9 : 1.1,
+              confidence: 0.92,
+              legend: { "0": "low", "1": "mid", "2": "good", "3": "high" },
+              probabilities: { "0": 0.02, "1": 0.08, "2": 0.2, "3": 0.7 },
+            },
+            substantive: { type: "noul", noul: 0.94 },
+          },
+          usage: { input_tokens: 650, output_tokens: 10 },
+        };
+      },
+    };
+
     try {
-      const resp = await worker.fetch(
+      // 1. Even with Google credentials set, Google Ranking API MUST NOT be invoked
+      const rulesResp = await worker.fetch(
         new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
         {
           CONTENT_BUCKET: bucket,
-          GOOGLE_DISCOVERY_ENGINE_PROJECT_ID: "test-project",
-          GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN: "ya29.test-token",
+          GOOGLE_DISCOVERY_ENGINE_PROJECT_ID: "legacy-project",
+          GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN: "ya29.legacy-token",
+          GOOGLE_RANKING_API_KEY: "legacy-key",
         },
         { waitUntil() {} }
       );
-      assert.equal(resp.status, 200);
-      const data = await resp.json();
-      assert.equal(data.ranking_engine, "google_ranking_api");
+      assert.equal(rulesResp.status, 200);
+      const rulesData = await rulesResp.json();
+      assert.equal(rulesData.ranking_engine, "sql_rules_hybrid");
+      assert.equal(googleCalled, false, "Google Ranking API must NEVER be called in Discover V2");
+
+      // 2. When opted into Jev personalized rerank with native env.AI binding, routes via readerpod-ai-gateway
+      const jevResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?topics=philosophy"),
+        {
+          AI: mockAiBinding,
+          CONTENT_BUCKET: bucket,
+          CF_AIG_GATEWAY_ID: "readerpod-ai-gateway",
+          DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+          JEV_MONTHLY_BUDGET_USD: "5.0",
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(jevResp.status, 200);
+      const jevData = await jevResp.json();
+      assert.equal(jevData.ranking_engine, "jev_system_one");
+      assert.ok(jevCalls > 0);
+      assert.equal(bindingCalls[0].model, "typesafe/jev-1.14.0");
+      assert.deepEqual(bindingCalls[0].options, { gateway: { id: "readerpod-ai-gateway" } });
+      const ledger = await readJevBudgetLedger({ CONTENT_BUCKET: bucket });
+      assert.equal(ledger.calls, jevCalls);
+      assert.ok(ledger.estimated_cost_usd > 0 && ledger.estimated_cost_usd < 0.01);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enables XWorkMind parsing, Apple Podcasts episode parsing, 24h daily cron idempotency, and zero paid search", async () => {
+    const xwm = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "xworkmind-overseas");
+    assert.ok(xwm, "XWorkMind should be registered in source catalog");
+    assert.equal(xwm.isActive, true);
+    assert.equal(isDiscoverSourcePermitted(xwm), true);
+    assert.equal(DISCOVER_CADENCE_HOURS, 24);
+
+    const sampleXwmHtml = `
+      <li data-card="article"><a title="How to get dangerously good with AI agents" href="/en/rankings/articles/overseas/2128546860163879229">Title</a>
+      <img src="https://pbs.twimg.com/media/HYodiixXkAAIgGf?format=jpg&amp;name=small"/>
+      <span title="Bookmarks 109,685">110K</span>
+      <a href="https://x.com/gregisenberg/status/2128546860163879229">Open</a></li>
+      <script>self.__next_f.push([1,"{\\"href\\":\\"/en/rankings/articles/overseas/2128550948322558103\\",\\"prefetch\\":false,\\"title\\":\\"$$4.6M of YouTube Scripting Knowledge\\"} Bookmarks 2,540 https://pbs.twimg.com/media/HYohqNcWkAApCxo?format=jpg https://x.com/FaradayYouTube/status/2128550948322558103"])</script>
+    `;
+    const xwmItems = parseXWorkMindRankingsHtml(sampleXwmHtml, xwm, "2026-12-09T05:00:00Z");
+    assert.equal(xwmItems.length, 2);
+    assert.equal(xwmItems[0].canonical_url, "https://x.com/gregisenberg/status/2128546860163879229");
+    assert.equal(xwmItems[0].title, "How to get dangerously good with AI agents");
+    assert.equal(xwmItems[0].external_bookmarks, 109685);
+    assert.equal(xwmItems[0].content_kind, "x_article");
+    assert.equal(xwmItems[0].published_at, null);
+    assert.equal(xwmItems[1].title, "$4.6M of YouTube Scripting Knowledge");
+    assert.equal(xwmItems[1].external_bookmarks, 2540);
+
+    // Parse Apple Podcasts Top Episodes JSON (episode-level only, no Top Shows, no STT/TTS)
+    const appleSrc = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "apple-podcasts-top-episodes");
+    assert.ok(appleSrc);
+    const episodes = parseApplePodcastsTopEpisodesJson(
+      {
+        feed: {
+          results: [
+            {
+              id: "1000806361452",
+              name: "The Secret Money Behind D.C.",
+              artistName: "The New York Times",
+              kind: "podcast-episodes",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/100x100bb.png",
+              genres: [{ name: "Daily News" }],
+              url: "https://podcasts.apple.com/us/podcast/the-daily/id1200361736?i=1000806361452",
+            },
+            {
+              id: "99999",
+              name: "Show Entry Should Be Ignored",
+              artistName: "Show",
+              kind: "podcasts",
+              url: "https://podcasts.apple.com/us/podcast/show/id99999",
+            },
+          ],
+        },
+      },
+      appleSrc,
+      "2026-12-09T05:00:00Z"
+    );
+    assert.equal(episodes.length, 1);
+    assert.equal(episodes[0].content_kind, "podcast_episode");
+    assert.equal(episodes[0].external_guid, "apple-episode:1000806361452");
+    assert.equal(episodes[0].summary, "");
+    assert.equal(episodes[0].published_at, null);
+
+    // Verify paid discovery search is disabled by default even when EXA_API_KEY/APIFY_API_TOKEN exist
+    const originalFetch = globalThis.fetch;
+    let outboundCalls = 0;
+    globalThis.fetch = async () => {
+      outboundCalls += 1;
+      return new Response("unexpected", { status: 500 });
+    };
+    try {
+      const searchResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discovery/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: "robotics essays" }),
+        }),
+        { EXA_API_KEY: "exa_test", APIFY_API_TOKEN: "apify_test" },
+        { waitUntil() {} }
+      );
+      assert.equal(searchResp.status, 200);
+      const searchJson = await searchResp.json();
+      assert.equal(searchJson.provider, "none");
+      assert.equal(searchJson.disabled_by_policy, true);
+      assert.equal(outboundCalls, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    // Verify 24h daily run idempotency marker
+    const bucket = makeMemoryR2Bucket();
+    assert.equal(await isDailyDiscoverRunDue({ CONTENT_BUCKET: bucket }, "2026-12-09"), true);
+    await bucket.put("discover/daily-run/v1/2026-12-09.json", JSON.stringify({ run_date: "2026-12-09" }));
+    assert.equal(await isDailyDiscoverRunDue({ CONTENT_BUCKET: bucket }, "2026-12-09"), false);
+  });
+
+  it("extracts X Long Articles via free FxTwitter server adapter and blocks paid cloud fallbacks by default", async () => {
+    assert.deepEqual(parseXStatusUrl("https://x.com/0xMovez/status/2129225587289890865"), {
+      screenName: "0xMovez",
+      statusId: "2129225587289890865",
+    });
+    assert.equal(isFirecrawlCloudEndpoint("https://api.firecrawl.dev/v1/scrape"), true);
+    assert.equal(isFirecrawlCloudEndpoint("http://firecrawl-local:3002"), false);
+
+    const originalFetch = globalThis.fetch;
+    const requestedUrls = [];
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      requestedUrls.push(target);
+      if (target === "https://api.fxtwitter.com/0xMovez/status/2129225587289890865") {
+        return Response.json({
+          code: 200,
+          tweet: {
+            id: "2129225587289890865",
+            created_timestamp: 1796481913,
+            author: { name: "Movez", screen_name: "0xMovez", avatar_url: "https://pbs.twimg.com/avatar.jpg" },
+            article: {
+              id: "art_9001",
+              title: "How to become a Robotics Engineer",
+              preview_text: "A structured roadmap from kinematics to real hardware.",
+              created_at: "2026-12-05T14:45:13.000Z",
+              cover_media: { media_info: { original_img_url: "https://pbs.twimg.com/cover.jpg" } },
+              content: {
+                blocks: [
+                  { type: "header-one", text: "Foundations" },
+                  { type: "unstyled", text: "Start with linear algebra and rigid body dynamics." },
+                  { type: "atomic", text: " ", entityRanges: [{ key: 0 }] },
+                ],
+                entityMap: [
+                  { key: "0", value: { type: "MEDIA", data: { mediaItems: [{ mediaId: "m1" }] } } },
+                ],
+              },
+              media_entities: [
+                { media_id: "m1", media_info: { __typename: "ApiImage", original_img_url: "https://pbs.twimg.com/fig1.png" } },
+              ],
+            },
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const direct = await extractXPostOrArticleViaFxTwitter("https://x.com/0xMovez/status/2129225587289890865");
+      assert.ok(direct);
+      assert.equal(direct.extractor_provider, "fxtwitter");
+      assert.equal(direct.x_content_kind, "x_article");
+      assert.equal(direct.x_identity, "article:art_9001");
+      assert.equal(direct.title, "How to become a Robotics Engineer");
+      assert.equal(direct.blocks.some((b) => b.block_type === "cover"), true);
+      assert.equal(direct.blocks.some((b) => b.block_type === "heading"), true);
+      assert.equal(direct.blocks.some((b) => b.block_type === "image"), true);
+
+      // Failure on FxTwitter MUST NOT escalate to paid Exa / Firecrawl Cloud / Apify even if keys are set
+      const failResp = await handleWebExtract(
+        new Request("https://api.readerpod.app/v1/extract", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://x.com/missing/status/999999", context: "discover" }),
+        }),
+        { EXA_API_KEY: "exa_k", FIRECRAWL_API_KEY: "fc_k", APIFY_API_TOKEN: "apify_k" }
+      );
+      assert.equal(failResp.status, 502);
+      assert.equal(
+        requestedUrls.some((u) => u.includes("api.exa.ai") || u.includes("api.firecrawl.dev") || u.includes("apify.com")),
+        false,
+        "Paid cloud extractors must never be invoked automatically on FxTwitter failure"
+      );
+
+      // Jev privacy guard rejects user_id in state
+      const priv = await callJevSystemOne(
+        { TYPESAFE_API_KEY: "ts_key" },
+        { user_id: "usr_secret_123", title: "Test" },
+        { q: { type: "noul", instructions: "Test?" } }
+      );
+      assert.equal(priv.ok, false);
+      assert.equal(priv.unavailableReason, "privacy_violation");
     } finally {
       globalThis.fetch = originalFetch;
     }

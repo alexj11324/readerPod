@@ -17,6 +17,7 @@ dependencies = [
     "feedparser>=6.0",
     "edge-tts>=7.0",
     "gunicorn>=23.0",
+    "typesafe-sdk>=0.7.6",
 ]
 
 [dependency-groups]

@@ -547,19 +547,26 @@ def test_two_stage_discover_feed_section_page_and_related_articles_with_diversit
         dwell_seconds=120,
     )
 
-    # Mock Ranking API promoting indie first, then m3, m2, m1
+    # Persist a Jev directed-related relation promoting indie for anchor
+    from apps.discovery.models import ArticlePairRelation
+
+    ArticlePairRelation.objects.create(
+        source_item=anchor,
+        target_item=indie,
+        direction_mode=ArticlePairRelation.DirectionMode.DIRECTED_RELATED,
+        pair_key=f"related:{anchor.id}:{indie.id}",
+        relation_choice=ArticlePairRelation.RelationChoice.COMPLEMENTARY,
+        validated_duplicate=False,
+        related_score=0.95,
+    )
+
+    # Even if a deprecated GoogleRankingAPIClient is passed, Discover V2 MUST make 0 calls to it
+    google_ranking_calls = 0
+
     def ranking_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "records": [
-                    {"id": str(indie.id), "score": 0.99},
-                    {"id": str(m3.id), "score": 0.95},
-                    {"id": str(m2.id), "score": 0.90},
-                    {"id": str(m1.id), "score": 0.85},
-                ]
-            },
-        )
+        nonlocal google_ranking_calls
+        google_ranking_calls += 1
+        return httpx.Response(200, json={"records": []})
 
     http_client = httpx.Client(transport=httpx.MockTransport(ranking_handler))
     reranker = GoogleRankingAPIClient(
@@ -576,26 +583,33 @@ def test_two_stage_discover_feed_section_page_and_related_articles_with_diversit
     assert "because_you_read" in sections_by_key
 
     for_you_ids = [c["catalog_item_id"] for c in sections_by_key["for_you"]["cards"]]
-    # indie promoted to #1 by Stage 2 Ranking API; mega.com capped at 2 (m3, m2 kept; m1 dropped)
-    assert for_you_ids == [indie.id, m3.id, m2.id]
+    # mega.com capped at 2 (plus indie -> 3 total, m1 dropped by publisher cap)
+    assert len(for_you_ids) == 3
+    assert indie.id in for_you_ids
+    assert sum(1 for cid in for_you_ids if cid in {m1.id, m2.id, m3.id}) == 2
 
     byr_ids = [c["catalog_item_id"] for c in sections_by_key["because_you_read"]["cards"]]
-    assert byr_ids == [indie.id, m3.id, m2.id]
+    # Persisted Jev ArticlePairRelation promotes indie to #1; mega.com capped at 2
+    assert byr_ids[0] == indie.id
+    assert len(byr_ids) == 3
+    assert sum(1 for cid in byr_ids if cid in {m1.id, m2.id, m3.id}) == 2
 
-    # 2. get_discover_section_page honors reranking & publisher cap
+    # 2. get_discover_section_page honors SQL-bounded recall & publisher cap
     page = get_discover_section_page(
         section_key="for_you", user=user, limit=10, now=now, reranker=reranker
     )
     page_ids = [c["catalog_item_id"] for c in page["cards"]]
-    assert page_ids == [indie.id, m3.id, m2.id]
+    assert page_ids == for_you_ids
 
-    # 3. get_related_catalog_items honors Stage 1 + Stage 2 + publisher cap & excludes anchor
+    # 3. get_related_catalog_items honors persisted Jev pair relations + publisher cap & excludes anchor
     related = get_related_catalog_items(
         article_id=anchor.article_id, user=user, limit=5, now=now, reranker=reranker
     )
     related_ids = [c["catalog_item_id"] for c in related]
     assert anchor.id not in related_ids
-    assert related_ids == [indie.id, m3.id, m2.id]
+    assert related_ids[0] == indie.id
+    assert len(related_ids) == 3
+    assert google_ranking_calls == 0
 
     http_client.close()
 
